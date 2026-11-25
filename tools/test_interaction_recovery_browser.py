@@ -105,7 +105,7 @@ def main():
             assert page.locator("#demo-status").is_hidden()
             assert "Пример недоступен" in page.locator("#demo-status").text_content()
             assert page.locator("#panel-settings").is_visible()
-            assert page.locator("#panel-search").is_hidden()
+            assert page.locator("#search-sheet").get_attribute("aria-hidden") == "true"
             assert len(demo_requests) == 1
             assert page.evaluate("mapReady && data===null && fallbackData===null")
             assert not page.locator("#fatal").evaluate("node=>node.classList.contains('is-visible')")
@@ -113,9 +113,9 @@ def main():
             # Uncommitted fields survive notifications from a different module.
             open_panel(page, "module-settings")
             bus = page.locator('[data-module-settings="spb-bus"]')
-            bus_route = bus.get_by_label("Автобусы Петербурга: Номер автобуса")
-            bus_direction = bus.get_by_label("Автобусы Петербурга: Направление")
-            bus_stops = bus.get_by_label("Автобусы Петербурга: Показывать остановки")
+            bus_route = bus.get_by_label("Маршруты Петербурга: Номер маршрута")
+            bus_direction = bus.get_by_label("Маршруты Петербурга: Направление")
+            bus_stops = bus.get_by_label("Маршруты Петербурга: Показывать остановки")
             bus_route.fill("22")
             bus_direction.select_option("2")
             bus_stops.uncheck()

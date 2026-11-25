@@ -26,9 +26,13 @@ def wait_for_map(page):
 def open_panel(page, panel="layers"):
     """Use the working sheet or the separate Settings page through real controls."""
     settings = page.locator("#settings-page")
+    layers = page.locator("#layers-sheet")
+    search = page.locator("#search-sheet")
     if panel in ["settings", "offline", "module-settings"]:
         if settings.is_hidden():
-            if page.locator("#layers-sheet").evaluate("node => node.inert"):
+            if search.get_attribute("aria-hidden") == "false":
+                page.locator("#close-search").click()
+            if layers.get_attribute("aria-hidden") == "true":
                 page.locator("#layers-button").click()
             page.locator("#nav-settings").click()
         if page.locator("#panel-settings").is_hidden():
@@ -42,12 +46,16 @@ def open_panel(page, panel="layers"):
             if settings.is_hidden():
                 break
             page.locator("#settings-back").click()
-        if page.locator("#layers-sheet").evaluate("node => node.inert"):
-            page.locator("#search-button" if panel == "search" else "#layers-button").click()
-        tab = page.locator(f'.sheet-tabs button[data-panel="{panel}"]')
-        if tab.get_attribute("aria-pressed") != "true":
-            tab.click()
-    assert page.locator(f"#panel-{panel}").is_visible()
+        if panel == "search":
+            if layers.get_attribute("aria-hidden") == "false":
+                page.locator("#close-sheet").click()
+            if search.get_attribute("aria-hidden") == "true":
+                page.locator("#search-button").click()
+        elif layers.get_attribute("aria-hidden") == "true":
+            if search.get_attribute("aria-hidden") == "false":
+                page.locator("#close-search").click()
+            page.locator("#layers-button").click()
+    page.locator(f"#panel-{panel}").wait_for(state="visible")
 
 
 def reveal_control(page, selector):

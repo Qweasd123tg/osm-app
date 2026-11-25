@@ -134,4 +134,82 @@ await new Promise(resolve => setTimeout(resolve, 1)); pending.abort();
 await assert.rejects(promise, { name: "AbortError" });
 assert.throws(() => routing.registerProvider({ id: "osrm", modes: ["walk"], plan: () => [] }), /источник/);
 
-console.log("Routing OK: transport subsets, whole-journey type/direct-only validation before display cap, aliases, real alternatives, timestamps, walk/bicycle endpoints, throttling, geometry order, cancellation and bounded errors");
+// Public station coordinates from a real Moscow-to-Nevsky OTP leg. The
+// provider approximates the track with ten points, repeating intermediate stops.
+vm.runInContext(fs.readFileSync(new URL("../app/src/main/assets/modules/metro.js", import.meta.url), "utf8"), context);
+const metroSnapshot = fs.readFileSync(new URL("../app/src/main/assets/modules/metro-spb.json", import.meta.url), "utf8");
+const metroStops = [
+  [30.32238364, 59.85139486], [30.318572, 59.879149], [30.31788, 59.891344],
+  [30.318399, 59.916045], [30.32004476, 59.92597447], [30.32840252, 59.93396545],
+];
+const subwayJourney = plain(direct);
+subwayJourney.stages[0].path[1] = { longitude: 30.322384, latitude: 59.851395 };
+const subway = subwayJourney.stages[1] = {
+  type: "subway", routeID: "2", routeNumber: "2", time: 1080, distance: 9307.84,
+  stops: metroStops.map(([stopLongitude, stopLatitude]) => ({ stopLongitude, stopLatitude })),
+  path: metroStops.flatMap(([longitude, latitude], i) => {
+    const point = { longitude: Number(longitude.toFixed(6)), latitude: Number(latitude.toFixed(6)) };
+    return i === 0 || i === metroStops.length - 1 ? [point] : [point, point];
+  }),
+};
+const subwayPayload = { success: true, result: [subwayJourney] };
+const rawSubway = routing.normalizeTransit(subwayPayload)[0];
+assert.equal(rawSubway.legs[1].geometry.coordinates.length, 10);
+assert.equal(rawSubway.legs[1].routeId, '2');
+
+// An aborted journey must reject while the local file is loading. A corrupt
+// file does not hide the otherwise usable city journey or poison a retry.
+const cancelMetro = new AbortController();
+let loadedLocal;
+const localReadStarted = new Promise(resolve => { loadedLocal = resolve; });
+replies.push(() => json(subwayPayload), (url, { signal }) => {
+  assert.equal(url, "modules/metro-spb.json");
+  loadedLocal();
+  return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("cancelled")), { once: true }));
+});
+const cancelledJourney = routing.plan({ from, to, mode: "transit", signal: cancelMetro.signal });
+await localReadStarted;
+cancelMetro.abort();
+await assert.rejects(cancelledJourney, { name: "AbortError" });
+replies.push(() => json(subwayPayload), () => new Response("{damaged"));
+assert.deepEqual(plain((await routing.plan({ from, to, mode: "transit" }))[0]), plain(rawSubway));
+
+const beforeSubway = calls.length;
+replies.push(() => json({ ...subwayPayload, result: [subwayJourney, subwayJourney] }), (url) => {
+  assert.equal(url, "modules/metro-spb.json");
+  return new Response(metroSnapshot);
+});
+const detailedSubwayPlans = await routing.plan({ from, to, mode: "transit" });
+assert.equal(calls.length, beforeSubway + 2, "Both alternatives share one bundled geometry read");
+for (const route of detailedSubwayPlans) {
+  const track = route.legs[1].geometry.coordinates;
+  assert.ok(track.length > 80, "The normal planner renders the detailed bundled rail trace");
+  assert.deepEqual(plain(track[0]), plain(route.legs[0].geometry.coordinates.at(-1)), "The walking transfer still joins exactly");
+  assert.deepEqual(plain(track.at(-1)), plain(rawSubway.legs[1].geometry.coordinates.at(-1)));
+  assert.equal(route.geometry.coordinates[1], track);
+  assert.equal(route.legs[1].distance, rawSubway.legs[1].distance);
+  assert.equal(route.duration, rawSubway.duration);
+  assert.equal(route.transfers, rawSubway.transfers);
+  assert.ok(route.attribution.some(item => item.url === "https://www.openstreetmap.org/copyright"));
+}
+
+const reversed = plain(subwayJourney);
+reversed.stages[1].stops.reverse();
+reversed.stages[1].path.reverse();
+replies.push(() => json({ ...subwayPayload, result: [reversed] }));
+const reversedRoute = (await routing.plan({ from: to, to: from, mode: "transit" }))[0];
+assert.ok(reversedRoute.legs[1].geometry.coordinates.length > 80);
+assert.deepEqual(plain(reversedRoute.legs[1].geometry.coordinates[0]), plain(rawSubway.legs[1].geometry.coordinates.at(-1)));
+assert.deepEqual(plain(reversedRoute.legs[1].geometry.coordinates.at(-1)), plain(rawSubway.legs[1].geometry.coordinates[0]));
+
+const misordered = plain(subwayJourney);
+[misordered.stages[1].stops[1], misordered.stages[1].stops[2]] = [misordered.stages[1].stops[2], misordered.stages[1].stops[1]];
+for (const [key, value] of [["routeID", "city-line-unknown"], ["distance", 1000], ["stops", misordered.stages[1].stops]]) {
+  const unreliable = plain(subwayJourney);
+  unreliable.stages[1] = { ...subway, [key]: value };
+  const payload = { ...subwayPayload, result: [unreliable] };
+  replies.push(() => json(payload));
+  assert.deepEqual(plain((await routing.plan({ from, to, mode: "transit" }))[0]), plain(routing.normalizeTransit(payload)[0]));
+}
+
+console.log("Routing OK: transport subsets, type/direct-only validation, alternatives, timestamps, walk/bicycle endpoints, throttling, detailed offline metro geometry, exact transfers, cancellation and safe fallback");

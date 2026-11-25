@@ -1,5 +1,6 @@
 """Real screen projection follows trusted touches; no native/phone proof implied."""
 import argparse
+import math
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -7,11 +8,7 @@ import threading
 
 from playwright.sync_api import sync_playwright
 from test_browser import QuietHandler, wait_for_map
-from test_map_gestures_browser import pair_at, send_touch
-
-
-def angle_delta(value):
-    return (value + 180) % 360 - 180
+from test_map_gestures_browser import angle_delta, pair_at, same_center, send_touch
 
 
 def begin(page, cdp, bearing=37):
@@ -23,6 +20,7 @@ def begin(page, cdp, bearing=37):
       window.rotationScreenState=()=>{
         const a=map.project([30.32,59.9]),b=map.project([30.323,59.9]);
         return {angle:Math.atan2(b.y-a.y,b.x-a.x)*180/Math.PI,
+          span:Math.hypot(b.x-a.x,b.y-a.y),
           zoom:map.getZoom(),pitch:map.getPitch(),center:map.getCenter().toArray()};
       };
       window.rotationScreenRecord=()=>rotationScreenSamples.push(rotationScreenState());
@@ -71,6 +69,15 @@ def unchanged_axes(initial, states):
         assert all(abs(a-b)<1e-8 for a,b in zip(state['center'],initial['center'])),(initial,state)
 
 
+def assert_projected_step(before, after, radius_ratio, screen_turn):
+    zoom_step = math.log2(radius_ratio)
+    assert abs(after['zoom'] - before['zoom'] - zoom_step) < .01, (before, after, zoom_step)
+    assert abs(math.log2(after['span'] / before['span']) - zoom_step) < .01, (before, after, zoom_step)
+    assert abs(angle_delta(after['angle'] - before['angle'] - screen_turn)) < .2, (before, after, screen_turn)
+    assert abs(after['pitch'] - before['pitch']) < .01, (before, after)
+    same_center(before, after)
+
+
 def short_live_turn(page, cdp, direction):
     initial=begin(page,cdp)
     try:
@@ -112,14 +119,69 @@ def turn_then_pinch(page, cdp, direction):
         zooming=[move(page,cdp,radius,direction*35) for radius in [76,85,100,115,100]]
     finally:
         result=finish(page,cdp)
-    # Radial handover/reversal cannot restore the initial camera orientation.
+    # Radial motion after a turn keeps the current camera orientation.
     for state in [*zooming,result['final']]:
         assert abs(angle_delta(state['angle']-turned['angle']))<1,{'direction':direction,'turned':turned,'after':state}
         assert abs(state['pitch']-initial['pitch'])<.01,(initial,state)
         assert all(abs(a-b)<1e-8 for a,b in zip(state['center'],initial['center'])),(initial,state)
+    assert result['final']['zoom'] > turned['zoom'] + .3, result
     return {'direction':direction,'screenTravelBeforePinch':before_handover,
       'screenTravelAfterPinch':angle_delta(result['final']['angle']-initial['angle']),
       'zoomBefore':turned['zoom'],'zoomAfter':result['final']['zoom']}
+
+
+def combined_motion(page, cdp, direction):
+    initial = begin(page, cdp)
+    # Change span and angle on the same samples, then reverse both together.
+    path = [(77, 6), (84, 13), (97, 23), (108, 31), (96, 24), (85, 13)]
+    try:
+        rendered = [move(page, cdp, radius, direction * angle) for radius, angle in path]
+        # Past the SDK's small initial activation thresholds, every move must
+        # update both axes on screen while the fingers are still down.
+        for index in range(2, len(path)):
+            last_radius, last_angle = path[index - 1]
+            radius, angle = path[index]
+            assert_projected_step(rendered[index - 1], rendered[index], radius / last_radius,
+                                  direction * (angle - last_angle))
+        assert rendered[3]['zoom'] > initial['zoom'] + .5, rendered
+        assert angle_delta(rendered[3]['angle'] - initial['angle']) * direction > 24, rendered
+    finally:
+        result = finish(page, cdp)
+    assert_projected_step(rendered[-1], result['final'], 1, 0)
+    return {'direction': direction, 'liveZoom': rendered[3]['zoom'],
+            'liveScreenTurn': angle_delta(rendered[3]['angle'] - initial['angle'])}
+
+
+def pinch_turn_pinch(page, cdp, direction):
+    initial = begin(page, cdp)
+    first_pinch = [77, 88, 103] if direction > 0 else [64, 58, 52]
+    radius = first_pinch[-1]
+    try:
+        zoomed = [move(page, cdp, span, 0) for span in first_pinch][-1]
+        assert (zoomed['zoom'] - initial['zoom']) * direction > .3, (initial, zoomed)
+        assert abs(angle_delta(zoomed['angle'] - initial['angle'])) < .2, (initial, zoomed)
+        previous_angle, previous = 0, zoomed
+        for degrees in [8, 15, 23, 17, 9]:
+            angle = direction * degrees
+            turned = move(page, cdp, radius, angle)
+            assert_projected_step(previous, turned, 1, angle - previous_angle)
+            previous_angle, previous = angle, turned
+
+        # Return to pinch at the current bearing without touching up. The
+        # first pinch already activated zoom, so even the first new span
+        # change must be visible without a second activation dead zone.
+        spans = [98, 90, 81, 88] if direction > 0 else [55, 62, 71, 65]
+        previous_radius = radius
+        for span in spans:
+            pinched = move(page, cdp, span, previous_angle)
+            assert_projected_step(previous, pinched, span / previous_radius, 0)
+            previous_radius, previous = span, pinched
+    finally:
+        result = finish(page, cdp)
+    assert_projected_step(previous, result['final'], 1, 0)
+    return {'direction': direction, 'zoomAfterFirstPinch': zoomed['zoom'],
+            'zoomAfterSecondPinch': previous['zoom'],
+            'screenTurn': angle_delta(previous['angle'] - initial['angle'])}
 
 
 def main():
@@ -137,7 +199,8 @@ def main():
             context.route('**/*',lambda route:route.continue_() if route.request.url.startswith(origin) else route.abort())
             page=context.new_page();page.on('pageerror',lambda error:errors.append(str(error)))
             page.goto(origin);wait_for_map(page);cdp=context.new_cdp_session(page)
-            for test in [short_live_turn,long_turn,turn_then_pinch]:
+            page.locator('#loading').wait_for(state='hidden')
+            for test in [short_live_turn,long_turn,turn_then_pinch,combined_motion,pinch_turn_pinch]:
                 for direction in [1,-1]:
                     try:print(test.__name__,test(page,cdp,direction),flush=True)
                     except AssertionError as error:
@@ -148,7 +211,7 @@ def main():
             browser.close()
     finally:
         server.shutdown();server.server_close()
-    print('Rotation motion OK: same screen direction, live short turns, continuous 270-degree arcs and no reset on pinch handover')
+    print('Rotation motion OK: live turns in both directions, continuous 270-degree arcs, concurrent pinch and turn, and axis changes without lifting')
 
 
 if __name__=='__main__':main()

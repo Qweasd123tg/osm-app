@@ -26,6 +26,11 @@ for(const [zoom,expected]of [[15,15],[14.781,15],[19,18],[100,18],[-10,0],[0,0],
   assert.equal(new URL(requests.at(-1).url).searchParams.get('zoom'),String(expected));
 }
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+const letterCalls=[];
+const letterSearch=api.create({places:()=>{throw Error('Single-letter route must not search addresses');},
+  providers:()=>[{moduleId:'routes',search:async query=>{letterCalls.push(query);return [];}}]});
+await letterSearch.submit('А');await letterSearch.submit('a');
+assert.deepEqual(letterCalls,['А','a']);letterSearch.dispose();
 const calls=[],results=[],errors=[];
 let transportResolve;
 const control=api.create({debounceMs:5,places:(query,{signal})=>new Promise(resolve=>calls.push({query,signal,resolve})),

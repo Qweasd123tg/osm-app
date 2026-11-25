@@ -68,7 +68,7 @@ def check_viewport(browser, origin, width, height):
     open_panel(page, "module-settings")
     assert_full_page(page, width, height)
     assert page.locator("#settings-title").inner_text() == "Настройки расширений"
-    field = page.locator('[data-module-settings="spb-bus"]').get_by_label("Автобусы Петербурга: Номер автобуса")
+    field = page.locator('[data-module-settings="spb-bus"]').get_by_label("Маршруты Петербурга: Номер маршрута")
     field.fill("123")
     # Android's actual page callback walks the Settings stack before exiting.
     assert page.evaluate("SloiApp.closeTransientUi()") is True
@@ -113,7 +113,7 @@ def check_viewport(browser, origin, width, height):
             page.locator(f"#{entry}").click()
         assert not page.evaluate("routingUI.isOpen()")
         assert page.locator(f"#panel-{panel}").is_visible()
-        page.locator("#close-sheet").click()
+        page.locator("#close-search" if panel == "search" else "#close-sheet").click()
     assert camera(page) == before
     assert page.evaluate("selectedPlace") == pin
     assert not errors, errors

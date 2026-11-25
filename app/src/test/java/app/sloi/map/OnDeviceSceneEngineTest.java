@@ -301,9 +301,38 @@ public final class OnDeviceSceneEngineTest {
         OnDeviceSceneEngine.ViewportTile tile = new OnDeviceSceneEngine.ViewportTile(16, 38100, 18800);
         String oldName = OnDeviceSceneEngine.viewportCacheFileName("171234-100-10", tile);
         String newName = OnDeviceSceneEngine.viewportCacheFileName("171235-100-10", tile);
-        assertTrue(oldName.startsWith("viewport-v1-r171234-100-10-"));
+        assertTrue(oldName.startsWith("viewport-v2-r171234-100-10-"));
         assertTrue(oldName.contains("16-38100-18800"));
         assertFalse(oldName.equals(newName));
+    }
+
+    @Test public void buildingDetailsPreserveOnlyThePublishedTags() throws Exception {
+        org.json.JSONObject tags = new org.json.JSONObject()
+            .put("addr:housenumber", " 12 к. 2 ")
+            .put("addr:street", " Лесной проспект ")
+            .put("addr:place", "Петербург")
+            .put("building", "apartments")
+            .put("building:use", "residential")
+            .put("building:levels", "9")
+            .put("height", "462 m")
+            .put("contact:phone", "+70000000000");
+        org.json.JSONObject details = new org.json.JSONObject();
+        OnDeviceSceneEngine.addBuildingDetails(details, tags);
+        assertEquals(6, details.length());
+        assertEquals("12 к. 2", details.getString("house_number"));
+        assertEquals("Лесной проспект", details.getString("street"));
+        assertEquals("apartments", details.getString("building_type"));
+        assertEquals("residential", details.getString("building_use"));
+        assertEquals("9", details.getString("levels"));
+        assertEquals(462, details.getDouble("building_height"), 0);
+
+        org.json.JSONObject alternative = new org.json.JSONObject();
+        OnDeviceSceneEngine.addBuildingDetails(alternative, new org.json.JSONObject()
+            .put("addr:housenumber", org.json.JSONObject.NULL)
+            .put("addr:street", " ")
+            .put("addr:place", "Каменка"));
+        assertEquals(1, alternative.length());
+        assertEquals("Каменка", alternative.getString("street"));
     }
 
     @Test public void viewportPrunerDoesNotDeletePinnedCurrentTile() throws Exception {

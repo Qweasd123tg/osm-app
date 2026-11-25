@@ -353,7 +353,10 @@
           if (!runtime) throw new Error("GeoJSON runtime недоступен");
           const color = options.color === undefined ? "#286b52" : options.color;
           const opacity = options.opacity === undefined ? 0.8 : options.opacity;
+          const geometryTolerance = options.geometryTolerance === undefined ? .375 : options.geometryTolerance;
+          if (!Number.isFinite(geometryTolerance) || geometryTolerance < 0 || geometryTolerance > 2) throw new Error("Некорректная точность геометрии слоя");
           const pointMinZoom = options.pointMinZoom === undefined ? 0 : options.pointMinZoom;
+          const pointMaxZoom = options.pointMaxZoom === undefined ? 24 : options.pointMaxZoom;
           const pointLabelMinZoom = options.pointLabelMinZoom === undefined ? pointMinZoom : options.pointLabelMinZoom;
           const pointRadius = options.pointRadius === undefined ? 5 : options.pointRadius;
           const pointLabel = options.pointLabel === undefined ? null : options.pointLabel;
@@ -374,6 +377,7 @@
           if (!["circle", "vehicle"].includes(pointMarker)) throw new Error("Некорректный вид маркера точек");
           if (!["badge", "text", "vehicle"].includes(pointLabelStyle)) throw new Error("Некорректный стиль подписи точек");
           if (!Number.isFinite(pointMinZoom) || pointMinZoom < 0 || pointMinZoom > 24) throw new Error("Некорректный масштаб точек слоя");
+          if (!Number.isFinite(pointMaxZoom) || pointMaxZoom < pointMinZoom || pointMaxZoom > 24) throw new Error("Некорректный верхний масштаб точек слоя");
           if (!Number.isFinite(pointLabelMinZoom) || pointLabelMinZoom < pointMinZoom || pointLabelMinZoom > 24) throw new Error("Некорректный масштаб подписей слоя");
           if (!Number.isFinite(pointRadius) || pointRadius < 2 || pointRadius > 16) throw new Error("Некорректный размер точек слоя");
           if (pointIconBackground !== "none" && (pointIconBackground !== "rounded" || !["bus", "tram", "trolley"].includes(pointIcon))) {
@@ -484,7 +488,7 @@
             const source = `${id}-source`;
             const iconLayer = vehicleMarkers ? `${id}-vehicle-icon` : pointIcons ? `${id}-point-icon` : null;
             record = {
-              source, layers: [`${id}-fill`, `${id}-line`, `${id}-point`], pointLabel, pointMarker, vehicleMarkers,
+              source, layers: [`${id}-fill`, `${id}-line`, `${id}-point`], pointLabel, pointMarker, vehicleMarkers, geometryTolerance, pointMaxZoom,
               pointIcon, pointIcons, pointIconBackground, pointIconMinZoom, pointIconSize, iconLayer, ownedSource: null, ownedLayers: [], motion: null, pointLabelColorProperty, pointLabelStyle,
             };
             if (pointLabel !== null) record.layers.push(`${id}-label`);
@@ -496,17 +500,17 @@
             });
             try {
               if (this.map.getSource(source) || record.layers.some((layerId) => this.map.getLayer(layerId))) throw new Error("Ресурсы модуля уже существуют на карте");
-              this.map.addSource(source, { type: "geojson", data: checked.data });
+              this.map.addSource(source, { type: "geojson", data: checked.data, tolerance: geometryTolerance });
               record.ownedSource = this.map.getSource(source);
               const specs = [
                 { id: record.layers[0], type: "fill", source, filter: ["==", ["geometry-type"], "Polygon"], paint: { "fill-color": paintColor, "fill-opacity": opacity * 0.4 } },
-                { id: record.layers[1], type: "line", source, filter: ["match", ["geometry-type"], ["LineString", "Polygon"], true, false], paint: { "line-color": paintColor, "line-opacity": opacity, "line-width": 3 } },
-                vehicleMarkers ? { id: record.layers[2], type: "symbol", source, minzoom: pointMinZoom,
+                { id: record.layers[1], type: "line", source, filter: ["match", ["geometry-type"], ["LineString", "Polygon"], true, false], layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": paintColor, "line-opacity": opacity, "line-width": 3 } },
+                vehicleMarkers ? { id: record.layers[2], type: "symbol", source, minzoom: pointMinZoom, maxzoom: pointMaxZoom,
                   filter: ["all", ["==", ["geometry-type"], "Point"], ["!=", ["get", "__moduleVehicleBodyImage"], ""]],
                   layout: { "icon-image": ["get", "__moduleVehicleBodyImage"], "icon-size": .95, "icon-anchor": "center", "icon-rotate": ["get", "__moduleVehicleHeading"],
                     "icon-rotation-alignment": "map", "icon-pitch-alignment": "viewport", "icon-keep-upright": false, "icon-allow-overlap": true, "icon-ignore-placement": true },
                   paint: { "icon-opacity": pointAlpha } }
-                  : { id: record.layers[2], type: "circle", source, minzoom: pointMinZoom, filter: ["==", ["geometry-type"], "Point"],
+                  : { id: record.layers[2], type: "circle", source, minzoom: pointMinZoom, maxzoom: pointMaxZoom, filter: ["==", ["geometry-type"], "Point"],
                     paint: { "circle-color": paintColor, "circle-opacity": circleAlpha, "circle-radius": pointRadius, "circle-stroke-color": "#ffffff",
                       "circle-stroke-width": 1.5, "circle-stroke-opacity": circleAlpha, "circle-pitch-alignment": "viewport", "circle-pitch-scale": "viewport" } },
               ];
@@ -518,7 +522,7 @@
               if (record.iconLayer) {
                 const image = vehicleMarkers ? ["get", "__moduleVehicleIconImage"] : pointIconImage;
                 specs.push({
-                  id: record.iconLayer, type: "symbol", source, minzoom: vehicleMarkers ? pointMinZoom : pointIconMinZoom,
+                  id: record.iconLayer, type: "symbol", source, minzoom: vehicleMarkers ? pointMinZoom : pointIconMinZoom, maxzoom: pointMaxZoom,
                   filter: ["all", ["==", ["geometry-type"], "Point"], ["!=", image, ""]],
                   layout: { "icon-image": image, "icon-size": vehicleMarkers ? .95 : pointIconSize, "icon-anchor": "center", "icon-rotate": 0,
                     "icon-rotation-alignment": "viewport", "icon-pitch-alignment": "viewport", "icon-allow-overlap": true, "icon-ignore-placement": true },
@@ -535,6 +539,8 @@
             } catch (error) { this.fail(entry, session, error); throw error; }
           } else {
             try {
+              if (record.geometryTolerance !== geometryTolerance) throw new Error("Точность геометрии источника нельзя менять без перезапуска модуля");
+              if (record.pointMaxZoom !== pointMaxZoom) throw new Error("Верхний масштаб точек источника нельзя менять без перезапуска модуля");
               if (record.pointLabelColorProperty !== pointLabelColorProperty || record.pointLabelStyle !== pointLabelStyle) throw new Error("Стиль подписи источника нельзя менять без перезапуска модуля");
               if (record.pointLabel !== pointLabel) throw new Error("Поле подписи источника нельзя менять без перезапуска модуля");
               if (record.pointMarker !== pointMarker || record.vehicleMarkers !== vehicleMarkers) throw new Error("Вид маркера источника нельзя менять без перезапуска модуля");

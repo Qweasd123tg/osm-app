@@ -146,7 +146,8 @@
         })).filter(stop => coordinate(stop.coordinates));
         const mode = ["walk", "pathwaytransfer", "transfer", "subwaytransfer"].includes(stage.type) ? "walk" : "transit";
         const routeNumber = stage.routeNumber == null ? "" : String(stage.routeNumber).slice(0, 40);
-        return { mode, type: canonicalTransport(String(stage.type || "transit")), routeNumber, distance: stage.distance, duration: stage.time,
+        const routeId = ["string", "number"].includes(typeof stage.routeID) ? String(stage.routeID).slice(0, 64) : "";
+        return { mode, type: canonicalTransport(String(stage.type || "transit")), routeNumber, routeId, distance: stage.distance, duration: stage.time,
           geometry, stops, label: `${transitNames[canonicalTransport(stage.type)] || "Транспорт"}${routeNumber ? ` ${routeNumber}` : ""}` };
       });
       const vehicleLegs = legs.filter(leg => leg.mode === "transit").length;
@@ -173,6 +174,38 @@
     return matching.slice(0, MAX_ALTERNATIVES);
   }
 
+  async function detailMetroGeometry(route, signal) {
+    if (typeof root.SloiMetro?.journeyGeometry !== "function") return route;
+    const metroLegs = route.legs.filter(leg => leg.type === "subway" && /^[1-6]$/.test(leg.routeId) && leg.stops.length >= 2);
+    if (!metroLegs.length || metroLegs.length > 12) return route;
+    const details = await Promise.all(metroLegs.map(async leg => {
+      try {
+        return await root.SloiMetro.journeyGeometry({ lineId: leg.routeId, coordinates: leg.geometry.coordinates,
+          stops: leg.stops.map(stop => stop.coordinates), distance: leg.distance, signal });
+      } catch (error) {
+        check(signal);
+        if (error?.name === "AbortError") throw error;
+        // Geometry from the planner remains usable when the local supplement
+        // is missing or damaged.
+        return null;
+      }
+    }));
+    check(signal);
+    const byLeg = new Map(metroLegs.map((leg, i) => [leg, details[i]]));
+    let points = route.legs.reduce((count, leg) => count + leg.geometry.coordinates.length, 0), changed = false;
+    const legs = route.legs.map(leg => {
+      const geometry = byLeg.get(leg);
+      if (!geometry) return leg;
+      const added = geometry.coordinates.length - leg.geometry.coordinates.length;
+      if (points + added > MAX_POINTS) return leg;
+      points += added; changed = true;
+      return { ...leg, geometry };
+    });
+    if (!changed) return route;
+    return { ...route, legs, geometry: { type: "MultiLineString", coordinates: legs.map(leg => leg.geometry.coordinates) },
+      attribution: [...route.attribution, { title: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright" }] };
+  }
+
   function petersburgTime(date = new Date()) {
     const parts = new Intl.DateTimeFormat("sv-SE", { timeZone: "Europe/Moscow", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" }).formatToParts(date);
     const field = type => parts.find(part => part.type === type).value;
@@ -186,7 +219,8 @@
     // The city wrapper exposes transports/time, not OTP's generic maxTransfers.
     // Enforce the selected constraint against all returned journeys instead of
     // sending an unsupported query argument that the wrapper could ignore.
-    return normalizeTransit(await readJson(url.href, signal), preferences);
+    const routes = normalizeTransit(await readJson(url.href, signal), preferences);
+    return Promise.all(routes.map(route => detailMetroGeometry(route, signal)));
   }
 
   async function plan(request) {

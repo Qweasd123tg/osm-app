@@ -6,8 +6,9 @@ const code = fs.readFileSync(new URL('../app/src/main/assets/modules/metro.js', 
 const snapshotText = fs.readFileSync(new URL('../app/src/main/assets/modules/metro-spb.json', import.meta.url), 'utf8');
 const snapshot = JSON.parse(snapshotText);
 const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
-function create(fetch) {
-  const sandbox = { fetch, AbortController, TextDecoder, setTimeout, clearTimeout, console };
+function create(fetch, theme = 'light') {
+  const document = { documentElement: { dataset: { theme } } };
+  const sandbox = { fetch, document, AbortController, TextDecoder, setTimeout, clearTimeout, console };
   vm.createContext(sandbox); vm.runInContext(code, sandbox);
   return sandbox.SloiMetro;
 }
@@ -28,6 +29,12 @@ const proletarskaya = snapshot.lines[2].stations.find(station => station.name ==
 assert.notDeepEqual(lomonosovskaya.coordinates, proletarskaya.coordinates);
 assert.deepEqual(snapshot.lines.flatMap(line => line.stations).filter(station => station.closed).map(station => station.name), ['Фрунзенская', 'Парк Победы']);
 assert.equal(snapshot.entrances.length, 286);
+assert.equal(snapshot.entrances.filter(entrance => entrance.ref !== undefined).length, 118);
+assert.equal(snapshot.entrances.find(entrance => entrance.id === 'node:92715802').ref, '4');
+assert.equal(snapshot.entrances.find(entrance => entrance.id === 'node:255154184').ref, '1');
+assert.equal(snapshot.entrances.find(entrance => entrance.id === 'node:309943041').ref, undefined);
+assert.equal(snapshot.entrances.find(entrance => entrance.id === 'node:268479754').entranceType, 'entrance');
+assert.equal(snapshot.entrances.find(entrance => entrance.id === 'node:763045998').entranceType, 'exit');
 for (const line of snapshot.lines) {
   assert.match(line.relationId, /^\d+$/);
   assert.equal(line.geometry.type, 'MultiLineString');
@@ -65,16 +72,35 @@ let writes = await activate();
 assert.deepEqual(writes.map(([id]) => id), ['lines', 'stations', 'entrances']);
 assert.deepEqual(writes.map(([, data]) => data.features.length), [6, 75, 286]);
 assert.equal(new Set(writes[0][1].features.map(item => item.properties.color)).size, 6);
+assert.equal(writes[0][2].geometryTolerance, 0);
 assert.equal(writes[1][2].pointLabelStyle, 'text');
 assert.equal(writes[1][2].colorProperty, 'color');
 assert.equal(writes[1][2].pointRadius, 7);
 assert.equal(writes[1][2].pointIcon, undefined);
 assert.equal(writes[1][2].pointMinZoom, 10);
+assert.equal(writes[1][2].pointMaxZoom, 15, 'Street entrances replace the overview station markers');
 assert.equal(writes[1][2].pointLabelMinZoom, 12);
 assert.equal(writes[2][2].pointMinZoom, 15);
 assert.equal(writes[2][2].pointIcon, 'metro-plain');
 assert.equal(writes[2][2].pointIconSize, 1);
 assert.equal(writes[2][2].color, '#005da8');
+assert.equal(writes[2][2].pointLabel, 'label');
+assert.equal(writes[2][2].pointLabelStyle, 'text');
+assert.equal(writes[2][2].pointLabelMinZoom, 17);
+const exits = writes[2][1].features;
+const numberOne = exits.find(item => item.id === 'node:255154184').properties;
+assert.equal(numberOne.label, '1');
+assert.equal(numberOne.ref, '1');
+assert.equal(numberOne.name, 'Вход/выход №1');
+assert.equal(numberOne.detail, 'Московская');
+assert.equal(numberOne.labelColor, '#253e58');
+assert.equal(exits.find(item => item.id === 'node:268479754').properties.name, 'Вход №1');
+assert.equal(exits.find(item => item.id === 'node:763045998').properties.name, 'Выход №5');
+const unnumbered = exits.find(item => item.id === 'node:309943041').properties;
+assert.equal(unnumbered.name, 'Улица Дыбенко');
+assert.equal(unnumbered.label, undefined, 'A missing source ref cannot be shown as an ordinal number');
+assert.match(unnumbered.statusText, /^Вход метро/);
+assert.ok(exits.every(item => item.properties.label === snapshot.entrances.find(entrance => entrance.id === item.id).ref));
 assert.equal(writes[1][1].features.find(item => item.properties.name === 'Парк Победы').properties.opacity, .5);
 assert.equal(writes[0][1].features[5].properties.kind, 'metro_line');
 writes = await activate('6', false);
@@ -91,6 +117,29 @@ await assert.rejects(activate('', 'yes'), /Некорректные настро
 const alreadyAborted = new AbortController(); alreadyAborted.abort();
 await assert.rejects(activate('', true, alreadyAborted.signal), { name: 'AbortError' });
 await assert.rejects(metro.catalog({ signal: alreadyAborted.signal }), { name: 'AbortError' });
+
+{
+  const night = create(async () => response(), 'dark');
+  let activateNight, entrances;
+  night.register({ register(_manifest, activate) { activateNight = activate; } });
+  await activateNight({ settings: { selectedLine: '2', entrances: true }, signal: new AbortController().signal,
+    setGeoJson(id, data, options) { if (id === 'entrances') entrances = { data, options }; } });
+  assert.equal(entrances.options.color, '#326995');
+  assert.equal(entrances.data.features.find(item => item.id === 'node:255154184').properties.labelColor, '#b5d2ff');
+}
+
+// A small gap between geometry parts cannot be treated as a connected rail
+// edge, even when their endpoints can be snapped within the station radius.
+{
+  const disconnected = structuredClone(snapshot);
+  disconnected.lines[1].geometry.coordinates = [
+    [[30.32, 59.85], [30.3201, 59.852], [30.32, 59.8549]],
+    [[30.32, 59.8551], [30.3201, 59.858], [30.32, 59.86]],
+  ];
+  const reader = create(async () => response(JSON.stringify(disconnected)));
+  const endpoints = [[30.32, 59.85], [30.32, 59.86]];
+  assert.equal(await reader.journeyGeometry({ lineId: '2', coordinates: endpoints, stops: endpoints, distance: 1110 }), null);
+}
 
 // Concurrent consumers share the local read, but closing one UI or module must
 // not cancel another consumer's read or allow a stale context to write layers.
@@ -154,7 +203,15 @@ for (const body of ['{', '{}', JSON.stringify({ ...snapshot, version: 9 }), JSON
   const broken = structuredClone(snapshot); broken.entrances[0].stationId = 'unknown';
   await assert.rejects(create(async () => response(JSON.stringify(broken))).catalog(), /Данные метро повреждены/);
 }
+for (const ref of [null, 1, '', '<b>1</b>', '1\n2', '1234567890123']) {
+  const broken = structuredClone(snapshot); broken.entrances[0].ref = ref;
+  await assert.rejects(create(async () => response(JSON.stringify(broken))).catalog(), /Данные метро повреждены/);
+}
+{
+  const broken = structuredClone(snapshot); broken.entrances[0].entranceType = 'constructor';
+  await assert.rejects(create(async () => response(JSON.stringify(broken))).catalog(), /Данные метро повреждены/);
+}
 await assert.rejects(create(async () => response(' ', { 'content-length': String(256 * 1024 + 1) })).catalog(), /Данные метро повреждены/);
 await assert.rejects(create(async () => response(' '.repeat(256 * 1024 + 1))).catalog(), /Данные метро повреждены/);
 await assert.rejects(create(async () => { throw new TypeError('failed fetch'); }).catalog(), /Не удалось открыть данные метро/);
-console.log('metro: 6 offline line geometries, 75 ordered stations, colors, selection, entrances, shared cancellation and bounded resource validation passed');
+console.log('metro: six offline lines, 75 stations, 118 source entrance numbers, theme colors, disconnected track fallback, sharing and validation passed');

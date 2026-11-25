@@ -14,7 +14,7 @@ def check_focus(page, selector):
     field.focus()
     state = field.evaluate("""node => {
         const style=getComputedStyle(node), rect=node.getBoundingClientRect();
-        const panel=node.closest('.sheet-panel,.settings-panel,.routing-panel').getBoundingClientRect();
+        const panel=node.closest('.search-panel,.settings-panel,.routing-panel').getBoundingClientRect();
         const probe=document.createElement('span');probe.style.color='var(--line)';node.parentElement.append(probe);
         const neutral=getComputedStyle(probe).color;probe.remove();
         return {width:style.outlineWidth,offset:style.outlineOffset,color:style.outlineColor,neutral,
@@ -44,7 +44,7 @@ def main():
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.goto(origin)
                 wait_for_map(page)
-                page.wait_for_function("moduleHost && moduleHost.list().length===2")
+                page.wait_for_function("moduleHost && ['spb-bus','shadows'].every(id=>moduleHost.entries.has(id))")
                 open_panel(page)
                 bus = page.locator('[data-module="spb-bus"]')
                 assert bus.is_visible()
@@ -56,8 +56,8 @@ def main():
                 open_panel(page, "module-settings")
                 assert page.locator('#settings-title').inner_text() == "Настройки расширений"
                 settings = page.locator('[data-module-settings="spb-bus"]')
-                route = settings.get_by_label("Автобусы Петербурга: Номер автобуса")
-                direction = settings.get_by_label("Автобусы Петербурга: Направление")
+                route = settings.get_by_label("Маршруты Петербурга: Номер маршрута")
+                direction = settings.get_by_label("Маршруты Петербурга: Направление")
                 route.fill("22")
                 direction.select_option("2")
                 page.evaluate("moduleHost.configure('shadows',{opacity:40})")
@@ -75,7 +75,7 @@ def main():
 
                 open_panel(page, 'search')
                 check_focus(page, '#place-query')
-                page.locator('#close-sheet').click()
+                page.locator('#close-search').click()
                 page.locator('#route-open').click()
                 check_focus(page, '#routing-to')
                 assert not errors, errors

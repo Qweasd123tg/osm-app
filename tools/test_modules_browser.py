@@ -56,6 +56,9 @@ def main():
             headers = {"access-control-allow-origin": origin}
             if urlparse(request.url).path == "/api/visary/operator/route":
                 route.fulfill(json=[{"Id": 77, "ShortName": "3"}], headers=headers)
+            elif urlparse(request.url).path == "/api/visary/content/search":
+                route.fulfill(json=[{'Id':77,'Entity':'route','Title':'3',
+                    'Data':'{"LongName":"Первая — Вторая","TransportType":"bus"}'}],headers=headers)
             elif urlparse(request.url).path == "/api/visary/stop/byRoute":
                 route.fulfill(json=route_payload, headers=headers)
             else:
@@ -118,9 +121,9 @@ def main():
             assert bus.locator("form").count() == 0
             open_panel(page, "module-settings")
             settings = page.locator('[data-module-settings="spb-bus"]')
-            settings.get_by_label("Автобусы Петербурга: Направление").select_option("2")
-            settings.get_by_label("Автобусы Петербурга: Показывать остановки").uncheck()
-            assert settings.get_by_label("Автобусы Петербурга: Цвет маршрута").count() == 0
+            settings.get_by_label("Маршруты Петербурга: Направление").select_option("2")
+            settings.get_by_label("Маршруты Петербурга: Показывать остановки").uncheck()
+            assert settings.get_by_label("Маршруты Петербурга: Цвет маршрута").count() == 0
             settings.locator("form button").click()
             wait_for_module(page, "spb-bus")
             # Rendering options remain available to module configuration without
@@ -130,7 +133,7 @@ def main():
             assert page.evaluate("id => map.getSource(id)._data.features.length", BUS_SOURCE) == 1
             assert page.evaluate("id => map.getSource(id)._data.features[0].geometry.coordinates[0]", BUS_SOURCE) == [30.34, 59.87]
             assert page.evaluate("id => map.getPaintProperty(id,'line-color')", BUS_LINE) == "#1234ab"
-            settings.get_by_role("button", name="Показать модуль Автобусы Петербурга на карте").click()
+            settings.get_by_role("button", name="Показать модуль Маршруты Петербурга на карте").click()
             page.wait_for_function("!map.isMoving()")
             assert page.evaluate("map.getBounds().contains([30.34,59.87]) && map.getBounds().contains([30.33,59.86])")
             assert page.locator("#layers-sheet").evaluate("node => node.inert")

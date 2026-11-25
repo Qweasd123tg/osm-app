@@ -92,7 +92,7 @@ def main():
             # A delayed fix must not reclaim the map after a real user's pan.
             page.evaluate("void locateOnMap()")
             page.wait_for_function("locationCallbacks.length===1")
-            assert page.locator("#place-status").inner_text() == "Определяю местоположение…"
+            assert page.locator("#place-status").text_content() == "Определяю местоположение…"
             pin = page.evaluate("selectedPlace")
             dragged = trusted_pan(page, cdp)
             assert page.locator("#place-status").inner_text() == ""
@@ -104,7 +104,7 @@ def main():
 
             # Cancelling GPS must leave an unrelated search error intact.
             page.evaluate("elements.locate.setAttribute('aria-busy','true');setPlaceStatus('Ошибка поиска',true);invalidateLocation()")
-            assert page.locator("#place-status").inner_text() == "Ошибка поиска"
+            assert page.locator("#place-status").text_content() == "Ошибка поиска"
             assert page.locator("#place-status").evaluate("node=>node.classList.contains('is-error')")
 
             # A new explicit location request still navigates when the user waits.
@@ -155,7 +155,7 @@ def main():
             }""")
             page.get_by_role("button", name="Автобус 26", exact=True).click()
             page.wait_for_function("typeof resolveTransport==='function'")
-            page.locator("#close-sheet").click()
+            page.locator("#close-search").click()
             dragged = trusted_pan(page, cdp)
             page.evaluate("resolveTransport()")
             page.wait_for_timeout(550)  # Exceed the stale fitBounds animation duration.

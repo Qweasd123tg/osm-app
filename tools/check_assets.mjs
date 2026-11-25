@@ -55,6 +55,7 @@ for (const relative of [
   "map-camera.js",
   "map-gestures.js",
   "shadow-viewport.js",
+  "building-info.js",
   "basemap.js",
   "basemap-recovery.js",
   "offline-basemap.js",

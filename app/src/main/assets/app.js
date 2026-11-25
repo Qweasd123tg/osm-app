@@ -9,7 +9,7 @@ let demoPromise = null;
 let navigationGeneration = 0;
 let cameraInputGeneration = 0;
 let locationGeneration = 0;
-let sceneDataStatus = "OpenStreetMap · выберите место или добавьте свой слой";
+let sceneDataStatus = "OpenStreetMap";
 let map = null;
 let offlineBasemap = null;
 let offlinePlaceState = null;
@@ -36,7 +36,7 @@ let pendingScene = null;
 let sceneWatchdog = null;
 let layerRuntime = null;
 let moduleHost = null;
-let activePanel = "layers";
+let activePanel = null;
 let sheetOpener = null;
 let settingsOpener = null;
 let activeSettingsPanel = "settings";
@@ -70,6 +70,7 @@ const elements = {
   fatalMessage: $("fatal-message"),
   regionName: $("region-name"),
   layersButton: $("layers-button"),
+  searchButton: $("search-button"),
   activeCount: $("active-count"),
   mode2d: $("mode-2d"),
   mode3d: $("mode-3d"),
@@ -82,8 +83,10 @@ const elements = {
   daylightPill: $("daylight-pill"),
   timeRange: $("time-range"),
   scrim: $("scrim"),
-  sheet: $("layers-sheet"),
-  closeSheet: $("close-sheet"),
+  layersSheet: $("layers-sheet"),
+  searchSheet: $("search-sheet"),
+  closeLayers: $("close-sheet"),
+  closeSearch: $("close-search"),
   baseLight: $("base-light"),
   baseDark: $("base-dark"),
   shadowToggle: $("shadow-toggle"),
@@ -148,7 +151,7 @@ window.SloiApp = {
       if (routingUI.back) routingUI.back(); else routingUI.close();
       return true;
     }
-    if (elements.sheet.classList.contains("is-open")) {
+    if (activePanel) {
       closeSheet();
       return true;
     }
@@ -370,6 +373,11 @@ function renderModules(snapshots, change) {
         for (const [key, input] of fields) patch[key] = typeof module.settings[key] === "boolean" ? input.checked : typeof module.settings[key] === "number" ? Number(input.value) : input.value;
         try {
           if (module.id === "spb-live") { patch.routes = ""; transportPresets?.clearActive(); }
+          if (module.id === "spb-bus") {
+            const current = moduleHost.get(module.id).settings;
+            const normalize = window.SloiBundledModules.normalizeRouteNumber;
+            if (patch.transportType !== current.transportType || normalize(patch.route) !== normalize(current.route)) patch.routeId = "";
+          }
           await moduleHost.configure(module.id, patch);
         } catch (error) {
           status.textContent = error.message;
@@ -1054,7 +1062,7 @@ function clearScene() {
   defaultFrame = 0;
   renderedShadowGeometry = undefined;
   state.frame = 0;
-  sceneDataStatus = "OpenStreetMap · выберите место или добавьте свой слой";
+  sceneDataStatus = "OpenStreetMap";
   elements.dataStatus.textContent = sceneDataStatus;
   if (mapReady) {
     map.getSource("buildings")?.setData({ type: "FeatureCollection", features: [] });
@@ -1456,14 +1464,17 @@ function renderSearchResults(result) {
   }
   if (result.transport.length) heading("Транспорт");
   for (const route of result.transport) {
+    const transportType = ["bus", "tram", "trolley"].includes(route.transportType) ? route.transportType : "bus";
+    const typeName = { bus: "Автобус", tram: "Трамвай", trolley: "Троллейбус" }[transportType];
+    const sameNumber = result.transport.filter(other => other.transportType === route.transportType && other.settings?.route === route.settings?.route).length > 1;
     const button = document.createElement("button"); button.type = "button"; button.className = "place-result";
     button.dataset.searchResult = `transport:${route.id}`;
     button.classList.add("transport-result");
     const number = document.createElement("strong"); number.className = "transport-result-number";
     number.textContent = route.settings?.route || route.title;
-    const kind = document.createElement("span"); kind.className = "transport-result-type"; kind.textContent = "Автобус";
-    button.append(window.SloiTransportSymbols.create("bus"), number, kind);
-    button.setAttribute("aria-label", `Автобус ${route.settings?.route || route.title}`);
+    const kind = document.createElement("span"); kind.className = "transport-result-type"; kind.textContent = sameNumber && route.subtitle ? `${typeName} · ${route.subtitle}` : typeName;
+    button.append(window.SloiTransportSymbols.create(transportType), number, kind);
+    button.setAttribute("aria-label", `${typeName} ${route.settings?.route || route.title}${sameNumber && route.subtitle ? ` · ${route.subtitle}` : ""}`);
     button.addEventListener("click", async () => {
       cancelSearch(); button.disabled = true;
       const generation = ++navigationGeneration;
@@ -1479,11 +1490,13 @@ function renderSearchResults(result) {
         if (bounds) map.fitBounds(bounds, { padding: 60, maxZoom: 16, duration: 450 });
         closeSheet();
         if (route.moduleId === "spb-bus" && moduleHost.entries.has("spb-live")) {
-          // Opening a bus also shows its reported positions. This runs after
+          // Opening a route also shows its reported positions. This runs after
           // displaying the path, so live data cannot delay opening the route.
           const wasEnabled = moduleHost.get("spb-live").enabled;
           transportPresets?.clearActive();
-          moduleHost.configure("spb-live", { routes: "", route: String(route.settings.route) }).then((snapshot) => {
+          moduleHost.configure("spb-live", { route: String(route.settings.route),
+            routes: JSON.stringify([{ type: transportType, number: String(route.settings.route),
+              color: route.settings.color || { bus: "#1a73f0", tram: "#eb5a2b", trolley: "#c48900" }[transportType] }]) }).then((snapshot) => {
             if (!wasEnabled && generation === navigationGeneration && !snapshot.enabled) return moduleHost.enable("spb-live");
           }).catch((error) => console.debug("Live transport unavailable", error));
         }
@@ -1713,11 +1726,12 @@ function updateBuildingVisibility() {
   const volume = state.buildings && state.mode === "3d" && near;
   const flat = state.buildings && state.mode === "2d" && near;
   const fromViewport = hasViewportBuildings();
-  const pairs = [{ flat: "buildings-flat", extrusion: "buildings-3d", scene: true },
+  const pairs = [{ flat: "buildings-flat", extrusion: "buildings-3d", numbers: "building-numbers", scene: true },
     ...[...viewport.loaded.keys()].map(viewportLayerIds).filter(Boolean)];
   for (const ids of pairs) {
-    for (const [id, visible] of [[ids.flat, flat && (!ids.scene || !fromViewport)],
-      [ids.extrusion, volume && (!ids.scene || !fromViewport)]]) {
+    const available = !ids.scene || !fromViewport;
+    for (const [id, visible] of [[ids.flat, flat && available], [ids.extrusion, volume && available],
+      [ids.numbers, (flat || volume) && available]]) {
       const visibility = visible ? "visible" : "none";
       if (map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== visibility) map.setLayoutProperty(id, "visibility", visibility);
     }
@@ -1842,7 +1856,8 @@ function viewportLayerIds(tileId) {
   const tile = parseViewportTileId(tileId);
   if (!tile) return null;
   const suffix = `${tile.z}-${tile.x}-${tile.y}`;
-  return { source: `viewport-buildings-${suffix}`, flat: `viewport-buildings-flat-${suffix}`, extrusion: `viewport-buildings-3d-${suffix}` };
+  return { source: `viewport-buildings-${suffix}`, flat: `viewport-buildings-flat-${suffix}`,
+    extrusion: `viewport-buildings-3d-${suffix}`, numbers: `viewport-building-numbers-${suffix}` };
 }
 
 function viewportBuildingEnter() {
@@ -1857,8 +1872,8 @@ function removeViewportTile(tileId) {
   if (!mapReady) return;
   const ids = viewportLayerIds(tileId);
   if (!ids) return;
+  if (map.getLayer(ids.numbers)) map.removeLayer(ids.numbers);
   for (const layerId of [ids.flat, ids.extrusion]) {
-    map.off("click", layerId, buildingPopup);
     map.off("mouseenter", layerId, viewportBuildingEnter);
     map.off("mouseleave", layerId, viewportBuildingLeave);
     if (map.getLayer(layerId)) map.removeLayer(layerId);
@@ -1982,8 +1997,10 @@ function addViewportTile(tileId, payload) {
       "fill-extrusion-vertical-gradient": true,
     },
   }, viewportInsertBeforeLayer);
+  if (payload.buildings.features.some(feature => feature.properties?.house_number)) {
+    map.addLayer(window.SloiBuildingInfo.labelLayer(ids.numbers, ids.source, state.basemap), "building-numbers");
+  }
   for (const layerId of [ids.flat, ids.extrusion]) {
-    map.on("click", layerId, buildingPopup);
     map.on("mouseenter", layerId, viewportBuildingEnter);
     map.on("mouseleave", layerId, viewportBuildingLeave);
   }
@@ -2105,7 +2122,7 @@ Object.assign(window.SloiApp, {
         searchErrors.clear();
         searchNeedsRefresh = elements.placeQuery.value.trim().length >= 2;
         routingUI?.invalidateSearchData?.();
-        if (activePanel === "search" && elements.sheet.classList.contains("is-open") && searchNeedsRefresh) {
+        if (activePanel === "search" && searchNeedsRefresh) {
           searchNeedsRefresh = false;
           searchPlaces(elements.placeQuery.value, true);
         }
@@ -2527,11 +2544,14 @@ function applyMapState() {
   window.SloiBasemap.applyTheme(map, state.basemap);
   setPaintIfChanged("ground-shadows", "fill-color", state.basemap === "dark" ? "#09110e" : "#17231f");
   const buildingColor = state.confidence ? confidenceColor : state.basemap === "dark" ? "#39434b" : neutralBuildingColor;
-  const pairs = [{ flat: "buildings-flat", extrusion: "buildings-3d" },
+  const pairs = [{ flat: "buildings-flat", extrusion: "buildings-3d", numbers: "building-numbers" },
     ...[...viewport.loaded.keys()].map(viewportLayerIds).filter(Boolean)];
   for (const ids of pairs) {
     setPaintIfChanged(ids.flat, "fill-color", buildingColor);
     setPaintIfChanged(ids.extrusion, "fill-extrusion-color", buildingColor);
+    if (map.getLayer(ids.numbers)) for (const [name, value] of Object.entries(window.SloiBuildingInfo.numberPaint(state.basemap))) {
+      setPaintIfChanged(ids.numbers, name, value);
+    }
   }
   layerRuntime.apply(state, currentLayerOrder(), { anchor: "module-anchor" });
   updateMapDetail();
@@ -2646,21 +2666,8 @@ function startPlayback() {
   }, 900);
 }
 
-function switchPanel(panel) {
-  if (["offline", "settings", "module-settings", "transport-presets"].includes(panel)) { openSettingsPage(panel); return; }
-  if (!["search", "layers"].includes(panel)) panel = "layers";
-  activePanel = panel;
-  for (const node of elements.sheet.querySelectorAll(".sheet-panel")) node.hidden = node.id !== `panel-${panel}`;
-  for (const button of document.querySelectorAll(".sheet-tabs button")) button.setAttribute("aria-pressed", String(button.dataset.panel === panel));
-  $("layers-title").textContent = panel === "search" ? "Найти место" : "Мои слои";
-  $("nav-map").setAttribute("aria-pressed", String(panel === "search"));
-  elements.layersButton.setAttribute("aria-pressed", String(panel === "layers"));
-  elements.sheet.scrollTop = 0;
-  if (panel === "search" && searchNeedsRefresh) {
-    searchNeedsRefresh = false;
-    searchPlaces(elements.placeQuery.value, true);
-  }
-}
+const activeSheet = () => activePanel === "search" ? elements.searchSheet
+  : activePanel === "layers" ? elements.layersSheet : null;
 
 function showSettingsPanel(panel, focus = true) {
   if (!["settings", "offline", "module-settings", "transport-presets"].includes(panel)) panel = "settings";
@@ -2685,7 +2692,6 @@ function openSettingsPage(panel = "settings") {
     if (routingUI?.isOpen?.()) routingUI.close();
     transportUI?.close();
     closeSheet(false);
-    for (const panel of elements.sheet.querySelectorAll(".sheet-panel")) panel.hidden = true;
     page.hidden = false;
     page.inert = false;
     page.setAttribute("aria-hidden", "false");
@@ -2702,7 +2708,7 @@ function closeSettingsPage(restoreFocus = true) {
   page.inert = true;
   page.setAttribute("aria-hidden", "true");
   $("nav-settings").setAttribute("aria-expanded", "false");
-  setMapInert(elements.sheet.classList.contains("is-open"));
+  setMapInert(Boolean(activePanel));
   if (wasOpen && restoreFocus) {
     const opener = settingsOpener?.isConnected && !settingsOpener.closest(".sheet, .settings-page") && !settingsOpener.inert ? settingsOpener : elements.layersButton;
     opener.focus({ preventScroll: true });
@@ -2715,35 +2721,64 @@ function backSettingsPage() {
   else closeSettingsPage();
 }
 
-function openSheet(panel = "layers") {
-  panel = typeof panel === "string" ? panel : "layers";
+function openSheet(panel = "layers", { focusSearch = false } = {}) {
   if (["offline", "settings", "module-settings", "transport-presets"].includes(panel)) { openSettingsPage(panel); return; }
+  const search = panel === "search";
+  panel = search ? "search" : "layers";
+  const opener = document.activeElement;
   if (routingUI?.isOpen?.()) routingUI.close();
   transportUI?.close();
   if (!$("settings-page").hidden) closeSettingsPage(false);
-  if (!elements.sheet.classList.contains("is-open")) sheetOpener = document.activeElement;
-  switchPanel(panel);
-  elements.sheet.inert = false;
+  if (panel !== activePanel) {
+    if (activePanel) closeSheet(false);
+    const launcher = search ? elements.searchButton : elements.layersButton;
+    sheetOpener = opener?.tabIndex >= 0 && !opener.closest(".sheet, .settings-page, .routing-panel, .transport-panel")
+      ? opener : launcher;
+    activePanel = panel;
+    const sheet = activeSheet();
+    sheet.inert = false;
+    sheet.classList.add("is-open");
+    sheet.setAttribute("aria-hidden", "false");
+    launcher.setAttribute("aria-expanded", "true");
+    elements.layersButton.setAttribute("aria-pressed", String(!search));
+    $("nav-map").setAttribute("aria-pressed", String(search));
+  }
   elements.scrim.classList.add("is-open");
-  elements.sheet.classList.add("is-open");
-  elements.sheet.setAttribute("aria-hidden", "false");
-  elements.layersButton.setAttribute("aria-expanded", "true");
+  const focusTarget = search ? (focusSearch ? elements.placeQuery : elements.closeSearch) : elements.closeLayers;
   setMapInert(true);
-  elements.closeSheet.focus();
+  focusTarget.focus({ preventScroll: true });
+  if (search && searchNeedsRefresh) {
+    searchNeedsRefresh = false;
+    searchPlaces(elements.placeQuery.value, true);
+  }
 }
 
 function closeSheet(restoreFocus = true) {
   if (!$("settings-page").hidden) closeSettingsPage(restoreFocus);
-  const wasOpen = elements.sheet.classList.contains("is-open");
+  const sheet = activeSheet();
+  if (!sheet) return;
+  const search = activePanel === "search";
+  if (search) {
+    if (searchLoading) searchNeedsRefresh = Boolean(elements.placeQuery.value.trim());
+    cancelSearch();
+  }
+  const launcher = search ? elements.searchButton : elements.layersButton;
+  if (sheet.contains(document.activeElement)) document.activeElement.blur();
+  activePanel = null;
+  sheet.inert = true;
+  sheet.setAttribute("aria-hidden", "true");
+  sheet.classList.remove("is-open");
   elements.scrim.classList.remove("is-open");
-  elements.sheet.classList.remove("is-open");
-  elements.sheet.setAttribute("aria-hidden", "true");
-  elements.sheet.inert = true;
-  elements.layersButton.setAttribute("aria-expanded", "false");
+  launcher.setAttribute("aria-expanded", "false");
   setMapInert(!$("settings-page").hidden);
   elements.layersButton.setAttribute("aria-pressed", "false");
   $("nav-map").setAttribute("aria-pressed", "true");
-  if (wasOpen && restoreFocus) (sheetOpener && !sheetOpener.closest(".sheet, .settings-page") ? sheetOpener : elements.layersButton).focus({ preventScroll: true });
+  if (restoreFocus) {
+    const opener = sheetOpener?.isConnected && !sheetOpener.closest("[inert]") && sheetOpener.getClientRects().length
+      ? sheetOpener : launcher;
+    opener.focus({ preventScroll: true });
+  }
+  sheetOpener = null;
 }
 
 function setMapInert(inert) {
@@ -2793,26 +2828,39 @@ function updateOnlineState() {
   }
 }
 
-function buildingPopup(event) {
-  if (routingUI?.isPicking?.()) return;
-  const feature = event.features && event.features[0];
-  if (!feature) return;
-  const properties = feature.properties || {};
+function buildingPopup(event, features) {
+  const info = window.SloiBuildingInfo;
+  const feature = features.find(item => ["Polygon", "MultiPolygon"].includes(item.geometry.type));
+  const number = features.find(item => item.geometry.type === "Point" && item.sourceLayer === "housenumber");
+  const properties = feature?.properties || number?.properties;
+  if (!properties) return;
+  // A house-number point and a footprint are independent in OpenMapTiles.
+  // Only join them if exactly one distinct number falls inside the footprint.
+  const joinedNumber = feature && !properties.house_number && map.getZoom() >= info.minZoom
+    ? info.containedNumber(feature, map.querySourceFeatures("openmaptiles", { sourceLayer: "housenumber" })) : "";
+  const { title, address, rows } = info.details(properties, joinedNumber);
   const content = document.createElement("div");
   content.className = "building-popup";
-  const title = document.createElement("strong");
-  title.textContent = properties.name || "Здание";
-  const height = document.createElement("span");
-  height.textContent = `Высота: ${Math.round(Number(properties.height) || 0)} м`;
-  const source = document.createElement("span");
-  source.textContent = `Источник: ${properties.height_source || "default"}`;
-  content.append(title, height, source);
+  const heading = document.createElement("strong");
+  heading.textContent = title;
+  content.append(heading);
+  const addRow = text => { const row = document.createElement("span"); row.textContent = text; content.append(row); };
+  rows.forEach(addRow);
   if (popup) popup.remove();
-  popup = new maplibregl.Popup({ offset: 12, closeButton: true })
+  const opened = popup = new maplibregl.Popup({ offset: 12, closeButton: true })
     .setLngLat(event.lngLat)
     .setDOMContent(content)
     .addTo(map);
-  popup.on("close", () => { popup = null; });
+  const lookup = new AbortController();
+  opened.on("close", () => { lookup.abort(); if (popup === opened) popup = null; });
+  if (!address && map.getZoom() >= info.minZoom) {
+    window.SloiPlaceNames.resolve({ longitude: event.lngLat.lng, latitude: event.lngLat.lat }, { signal: lookup.signal })
+      .then(place => {
+        if (popup === opened && !lookup.signal.aborted && !routingUI?.isPicking?.() && place?.distance <= 50 && place.name !== title) {
+          addRow(`Рядом: ${place.name}`);
+        }
+      }).catch(() => {});
+  }
 }
 
 elements.regionName.textContent = savedCamera ? "Последнее место" : "OpenStreetMap";
@@ -2903,8 +2951,8 @@ elements.presetForm.addEventListener("submit", (event) => {
   }
 });
 
-elements.layersButton.addEventListener("click", openSheet);
-$("search-button").addEventListener("click", () => { openSheet("search"); elements.placeQuery.focus(); });
+elements.layersButton.addEventListener("click", () => openSheet("layers"));
+elements.searchButton.addEventListener("click", () => openSheet("search", { focusSearch: true }));
 $("route-open").addEventListener("click", () => routingUI?.open());
 $("transport-open").addEventListener("click", () => transportUI?.open());
 $("nav-map").addEventListener("click", closeSheet);
@@ -2913,13 +2961,13 @@ $("nav-module-settings").addEventListener("click", () => openSheet("module-setti
 $("nav-transport-presets").addEventListener("click", () => { openSettingsPage("transport-presets"); transportUI?.showEditor(); });
 $("settings-back").addEventListener("click", backSettingsPage);
 $("nav-settings").addEventListener("click", () => openSheet("settings"));
-for (const button of document.querySelectorAll(".sheet-tabs button")) button.addEventListener("click", () => switchPanel(button.dataset.panel));
 for (const button of document.querySelectorAll("#theme-options button")) button.addEventListener("click", () => {
   themePreference = button.dataset.theme;
   try { localStorage.setItem("sloi-theme", themePreference); } catch (_) { setPresetStatus("Тема действует, но не сохранится.", true); }
   applyTheme();
 });
-elements.closeSheet.addEventListener("click", closeSheet);
+elements.closeLayers.addEventListener("click", closeSheet);
+elements.closeSearch.addEventListener("click", closeSheet);
 elements.scrim.addEventListener("click", closeSheet);
 elements.mode2d.addEventListener("click", () => {
   state.mode = "2d";
@@ -3009,7 +3057,7 @@ document.addEventListener("visibilitychange", () => {
 window.addEventListener("pagehide", saveCamera);
 document.addEventListener("keydown", (event) => {
   const settingsOpen = !$("settings-page").hidden;
-  const surface = settingsOpen ? $("settings-page") : elements.sheet.classList.contains("is-open") ? elements.sheet : null;
+  const surface = settingsOpen ? $("settings-page") : activeSheet();
   if (!surface) return;
   if (event.key === "Escape") {
     event.preventDefault();
@@ -3191,6 +3239,9 @@ try {
     for (const id of ["module-anchor", "route-lines-anchor", "live-vehicles-anchor", "route-points-anchor"]) {
       map.addLayer({ id, type: "background", paint: { "background-opacity": 0 } }, "selected-location");
     }
+    const buildingInfo = window.SloiBuildingInfo;
+    map.addLayer(buildingInfo.labelLayer("building-numbers", "buildings", state.basemap), "route-lines-anchor");
+    for (const id of buildingInfo.baseNumberLayers) map.moveLayer(id, "building-numbers");
     mapReady = true;
     offlineBasemap.refresh();
     initializeLayerRuntime();
@@ -3208,8 +3259,7 @@ try {
     });
     elements.loading.classList.add("is-hidden");
 
-    for (const layer of ["buildings-flat", "buildings-3d"]) {
-      map.on("click", layer, buildingPopup);
+    for (const layer of ["buildings-flat", "buildings-3d", "base-light:building", "base-dark:building", ...buildingInfo.baseNumberLayers]) {
       map.on("mouseenter", layer, () => { map.getCanvas().style.cursor = "pointer"; });
       map.on("mouseleave", layer, () => { map.getCanvas().style.cursor = ""; });
     }
@@ -3242,10 +3292,11 @@ try {
   });
   map.on("moveend", () => { applyMapState(); showFrame(state.frame, false); });
   map.on("click", (event) => {
-    const ids = map.getStyle().layers.filter((layer) => layer.id.startsWith("module-")).map((layer) => layer.id);
-    if (!ids.length) return;
-    const features = map.queryRenderedFeatures(event.point, { layers: ids });
-    if (features.length) showCustomPopup({ features, lngLat: event.lngLat });
+    if (!mapReady || routingUI?.isPicking?.()) return;
+    const features = map.queryRenderedFeatures(event.point);
+    const moduleFeature = features.find(feature => feature.layer.id.startsWith("module-"));
+    if (moduleFeature) showCustomPopup({ features: [moduleFeature], lngLat: event.lngLat });
+    else buildingPopup(event, features.filter(feature => window.SloiBuildingInfo.isBuildingLayer(feature.layer.id)));
   });
 } catch (error) {
   console.error(error);

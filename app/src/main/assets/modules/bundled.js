@@ -3,6 +3,19 @@
 
   const ORIGIN = "https://transport.orgp.spb.ru";
   const MAX_BYTES = 2 * 1024 * 1024;
+  const ROUTE_MODULE = "spb-bus";
+  const GEOMETRY_PATH = "/api/visary/stop/byRoute";
+  const TYPES = Object.freeze({
+    bus: { label: "Автобус", color: "#1a73f0" },
+    tram: { label: "Трамвай", color: "#eb5a2b" },
+    trolley: { label: "Троллейбус", color: "#c48900" },
+  });
+  const typeAliases = Object.freeze({
+    автобус: "bus", bus: "bus", а: "bus",
+    трамвай: "tram", tram: "tram", т: "tram",
+    троллейбус: "trolley", trolleybus: "trolley", trolley: "trolley", тб: "trolley",
+  });
+  const lookalikes = Object.freeze(Object.fromEntries([..."ABCEHKMOPTXY"].map((letter, index) => [letter, "АВСЕНКМОРТХУ"[index]])));
   const cache = new Map();
   const cacheTtl = 5 * 60 * 1000;
   const networkMessage = "Источник транспорта недоступен. Проверьте сеть и доверие к сертификату портала.";
@@ -36,6 +49,8 @@
           credentials: "omit", redirect: "error", signal: controller.signal,
         });
       } catch (error) { aborted(signal); throw new Error(networkMessage); }
+      aborted(signal);
+      if (response.status === 204 || (response.status === 404 && url.pathname === GEOMETRY_PATH)) return null;
       if (!response.ok) throw new Error(`${networkMessage} HTTP ${response.status}.`);
       const declared = Number(response.headers.get("content-length"));
       if (declared > MAX_BYTES) {
@@ -94,16 +109,27 @@
     return points.length >= 2 && points.every(Boolean) ? points : null;
   }
 
-  function parseRoute(payload, direction, routeName, includeStops) {
+  function parseRoute(payload, direction, routeName, includeStops, type = "bus") {
     if (!payload || !Array.isArray(payload.Directions)) throw new Error("Источник транспорта вернул несовместимый маршрут");
     const directions = payload.Directions.filter((item) => item && numeric(item.Direction) === direction);
     if (directions.length !== 1 || !Array.isArray(directions[0].Items)) throw new Error("Выбранное направление маршрута недоступно");
     const items = directions[0].Items.filter((item) => item && numeric(item.Order) !== null)
       .slice().sort((a, b) => numeric(a.Order) - numeric(b.Order));
     const features = [], stops = new Map();
+    let part = null;
     for (const item of items) {
       const coordinates = shapeCoordinates(item.Shape);
-      if (coordinates) features.push({ type: "Feature", properties: { name: `Автобус ${routeName}`, route: routeName, kind: "route", order: numeric(item.Order) }, geometry: { type: "LineString", coordinates } });
+      if (coordinates) {
+        const end = part?.at(-1), start = coordinates[0];
+        // A shared vertex becomes one real line join. Leave missing or
+        // disconnected stretches as separate parts with their original ends.
+        if (end && end[0] === start[0] && end[1] === start[1]) {
+          for (let i = 1; i < coordinates.length; i++) part.push(coordinates[i]);
+        } else {
+          part = coordinates;
+          features.push({ type: "Feature", properties: { name: `${TYPES[type].label} ${routeName}`, route: routeName, transportType: type, kind: "route", order: numeric(item.Order) }, geometry: { type: "LineString", coordinates: part } });
+        }
+      } else part = null;
       if (!includeStops) continue;
       for (const prefix of ["StartStop", "FinishStop"]) {
         const position = lonLat(item[`${prefix}Longitude`], item[`${prefix}Latitude`]);
@@ -118,57 +144,130 @@
     return { type: "FeatureCollection", features: features.concat([...stops.values()]) };
   }
 
+  function routeNumber(value) {
+    const number = typeof value === "string" || Number.isFinite(value) ? String(value).trim() : "";
+    return number.length <= 12 && !/[\x00-\x1f\x7f]/u.test(number) ? number : "";
+  }
+
+  function normalizeRouteNumber(value) {
+    return routeNumber(value).normalize("NFKC").toUpperCase().replace(/[\s\u200B]+/gu, "")
+      .replace(/[‐‑‒–—]/gu, "-").replace(/[ABCEHKMOPTXY]/g, letter => lookalikes[letter]);
+  }
+
+  function routeId(value) {
+    const id = typeof value === "string" || Number.isFinite(value) ? String(value).trim() : "";
+    return id.length <= 128 && !/[\x00-\x1f\x7f]/u.test(id) ? id : "";
+  }
+
   function routeQuery(query) {
-    const match = /^\s*(?:(?:автобус|bus)\s*№?\s*|№\s*)?(\d{1,4}[a-zа-я]?)\s*$/iu.exec(String(query || ""));
-    return match ? match[1] : null;
+    const input = String(query || "").trim();
+    const prefix = /^(автобус|трамвай|троллейбус|bus|tram|trolleybus|trolley|тб|а|т)(?=[\s№:\d])[:\s]*/iu.exec(input);
+    const type = prefix && typeAliases[prefix[1].toLowerCase()];
+    const raw = routeNumber(input.slice(prefix?.[0].length || 0).replace(/^№\s*/u, ""));
+    const number = normalizeRouteNumber(raw);
+    if (/^А\.?$/u.test(number) && (!type || type === "tram")) return { number, types: ["tram"] };
+    if (!/^(?:[A-ZА-ЯЁ]{1,2}-)?\d{1,4}(?:[./-]?[A-ZА-ЯЁ0-9]{1,4})?\.?$/u.test(number)) return null;
+    return { number, types: type ? [type] : Object.keys(TYPES) };
+  }
+
+  async function lookupRoutes(number, types, signal) {
+    const letterOnly = /^А\.?$/u.test(number);
+    if (letterOnly && !types.includes("tram")) return [];
+    // The portal's main search returns all modes together. Its broad text
+    // matching hides the letter-only tram А behind street and stop names.
+    const response = letterOnly
+      ? await requestJson("/api/visary/operator/route", new URLSearchParams({
+        skip: "0", take: "50", transportTypes: "tram", routeShortName: number, desc: "false",
+      }).toString(), signal)
+      : await requestJson(`/api/visary/content/search?${new URLSearchParams({ text: number })}`, null, signal);
+    aborted(signal);
+    const rows = response === null ? [] : Array.isArray(response) ? response : response?.Items;
+    if (!Array.isArray(rows)) throw new Error("Источник транспорта вернул несовместимый список маршрутов");
+    const matches = [], seen = new Set();
+    for (const item of rows) {
+      if (!letterOnly && item?.Entity !== "route") continue;
+      const id = routeId(item?.Id), name = routeNumber(letterOnly ? item?.ShortName : item?.Title);
+      const key = normalizeRouteNumber(name);
+      if (!id || !key.startsWith(number)) continue;
+      let details = item;
+      if (!letterOnly) {
+        if (typeof item.Data !== "string") continue;
+        try { details = JSON.parse(item.Data); } catch (_) { continue; }
+      }
+      const type = details?.TransportType;
+      if (!types.includes(type)) continue;
+      const identity = `${type}:${id}`;
+      if (seen.has(identity)) continue;
+      seen.add(identity);
+      matches.push({ id, type, name, key, destination: details.LongName || "Санкт-Петербург" });
+    }
+    return matches;
   }
 
   async function searchRoutes(query, { signal } = {}) {
-    const route = routeQuery(query);
-    if (!route) return [];
+    const parsed = routeQuery(query);
+    if (!parsed) return [];
     signal = signal || new AbortController().signal;
     aborted(signal);
-    const body = new URLSearchParams({ skip: "0", take: "50", transportTypes: "bus", routeShortName: route, desc: "false" }).toString();
-    const response = await requestJson("/api/visary/operator/route", body, signal);
+    const { number, types } = parsed;
+    const matches = await lookupRoutes(number, types, signal);
     aborted(signal);
-    const routes = Array.isArray(response) ? response : response?.Items;
-    if (!Array.isArray(routes)) throw new Error("Источник транспорта вернул несовместимый список маршрутов");
-    const seen = new Set();
-    return routes.filter((item) => {
-      const name = item && String(item.ShortName || "").trim();
-      if (!name || !name.toLocaleLowerCase("ru").startsWith(route.toLocaleLowerCase("ru")) || seen.has(name)) return false;
-      seen.add(name); return true;
-    }).slice(0, 6).map((item) => ({
-      id: `spb-bus:${String(item.Id)}`, moduleId: "spb-bus", title: `Автобус ${String(item.ShortName).trim()}`,
-      subtitle: String(item.Name || item.LongName || "Санкт-Петербург"),
-      settings: { route: String(item.ShortName).trim(), direction: 1 },
+    matches.sort((a, b) => Number(b.key === number) - Number(a.key === number) || a.key.localeCompare(b.key, "ru", { numeric: true }));
+    return matches.slice(0, 6).map(({ id, type, name, destination }) => ({
+      id: `${ROUTE_MODULE}:${type}:${id}`, moduleId: ROUTE_MODULE, transportType: type, title: `${TYPES[type].label} ${name}`,
+      subtitle: String(destination).slice(0, 160),
+      settings: { route: name, routeId: id, transportType: type, direction: 1, color: TYPES[type].color },
     }));
   }
 
+  const fetchRoute = (id, signal) => requestJson(`${GEOMETRY_PATH}?routeId=${encodeURIComponent(id)}`, null, signal);
+
+  async function resolveRoute(type, number, savedId, signal) {
+    // Search returns a provider ID. Check its identity against the current
+    // settings before trusting it, including after a manual edit or restore.
+    if (savedId) {
+      const payload = await fetchRoute(savedId, signal);
+      if (routeId(payload?.RouteId) === savedId && payload.TransportType === type && normalizeRouteNumber(payload.Number) === number) {
+        return { payload, name: routeNumber(payload.Number) };
+      }
+    }
+    const matches = (await lookupRoutes(number, [type], signal)).filter(item => item.key === number);
+    if (!matches.length) throw new Error(`Маршрут ${number} не найден`);
+    const chosen = matches.find(item => item.id === savedId) || (matches.length === 1 ? matches[0] : null);
+    if (!chosen) throw new Error(`У номера ${number} несколько вариантов. Выберите нужный через поиск.`);
+    const payload = await fetchRoute(chosen.id, signal);
+    if (payload && (payload.TransportType != null && payload.TransportType !== type
+      || payload.Number != null && normalizeRouteNumber(payload.Number) !== number
+      || payload.RouteId != null && routeId(payload.RouteId) !== chosen.id)) {
+      throw new Error("Источник транспорта вернул другой маршрут");
+    }
+    return { payload, name: chosen.name };
+  }
+
   function register(host) {
-    host.register({ id: "spb-bus", apiVersion: 1, version: "1.0.0", title: "Автобусы Петербурга", description: "Маршрут и остановки по данным городского портала транспорта.", capabilities: ["geojson"], defaults: { route: "3", direction: 1, stops: true, color: "#7054aa" } }, async (ctx) => {
-      const route = ctx.settings.route.trim();
-      if (!route || route.length > 12 || ![1, 2].includes(ctx.settings.direction)) throw new Error("Укажите номер маршрута и направление");
-      const body = new URLSearchParams({ skip: "0", take: "50", transportTypes: "bus", routeShortName: route, desc: "false" }).toString();
-      const response = await requestJson("/api/visary/operator/route", body, ctx.signal);
-      const routes = Array.isArray(response) ? response : response && response.Items;
-      if (!Array.isArray(routes)) throw new Error("Источник транспорта вернул несовместимый список маршрутов");
-      const matches = routes.filter((item) => item && String(item.ShortName).trim().toLocaleLowerCase("ru") === route.toLocaleLowerCase("ru"));
-      if (!matches.length) throw new Error(`Автобус ${route} не найден`);
-      if (matches.length !== 1) throw new Error(`Номер ${route} неоднозначен в источнике транспорта`);
-      const id = matches[0].Id;
-      if (!(typeof id === "string" && id.trim()) && !(typeof id === "number" && Number.isFinite(id))) throw new Error("Источник транспорта не указал идентификатор маршрута");
-      const payload = await requestJson(`/api/visary/stop/byRoute?routeId=${encodeURIComponent(id)}`, null, ctx.signal);
+    host.register({ id: ROUTE_MODULE, apiVersion: 1, version: "1.1.0", title: "Маршруты Петербурга",
+      description: "Линии и остановки автобусов, трамваев и троллейбусов по данным городского портала транспорта.",
+      capabilities: ["geojson"], defaults: { route: "3", routeId: "", transportType: "bus", direction: 1, stops: true, color: "#7054aa" },
+    }, async (ctx) => {
+      const route = normalizeRouteNumber(ctx.settings.route);
+      const { transportType, direction, stops, color } = ctx.settings;
+      if (!route || !Object.hasOwn(TYPES, transportType) || ![1, 2].includes(direction)) throw new Error("Укажите номер маршрута, вид транспорта и направление");
+      const { payload, name } = await resolveRoute(transportType, route, routeId(ctx.settings.routeId), ctx.signal);
       aborted(ctx.signal);
-      const geometry = parseRoute(payload, ctx.settings.direction, route, ctx.settings.stops);
-      ctx.setGeoJson("route", geometry, { color: ctx.settings.color, opacity: 0.9, pointMinZoom: 15 });
+      const geometry = parseRoute(payload, direction, name, stops, transportType);
+      ctx.setGeoJson("route", geometry, { color, opacity: 0.9, pointMinZoom: 15, geometryTolerance: 0 });
     });
     return host;
   }
 
   const controls = Object.freeze({
-    "spb-bus": Object.freeze([{ key: "route", label: "Номер автобуса", type: "text", maxLength: 12 }, { key: "direction", label: "Направление", type: "select", options: [{ value: 1, label: "Туда" }, { value: 2, label: "Обратно" }] }, { key: "stops", label: "Показывать остановки", type: "checkbox" }]),
+    [ROUTE_MODULE]: Object.freeze([
+      { key: "transportType", label: "Вид транспорта", type: "select", options: Object.entries(TYPES).map(([value, { label }]) => ({ value, label })) },
+      { key: "route", label: "Номер маршрута", type: "text", maxLength: 12 },
+      { key: "direction", label: "Направление", type: "select", options: [{ value: 1, label: "Туда" }, { value: 2, label: "Обратно" }] },
+      { key: "stops", label: "Показывать остановки", type: "checkbox" },
+    ]),
   });
-  const searchProviders = Object.freeze([Object.freeze({ moduleId: "spb-bus", search: searchRoutes })]);
-  root.SloiBundledModules = Object.freeze({ register, controls, parseRoute, searchProviders });
+  const searchProviders = Object.freeze([Object.freeze({ moduleId: ROUTE_MODULE, search: searchRoutes })]);
+  root.SloiBundledModules = Object.freeze({ register, controls, parseRoute, searchProviders, normalizeRouteNumber });
 })(typeof window !== "undefined" ? window : globalThis);

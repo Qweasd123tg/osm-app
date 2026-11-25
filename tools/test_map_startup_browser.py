@@ -33,7 +33,9 @@ def assert_empty_map(page):
     assert page.evaluate("data === null && frames.length === 0")
     assert page.evaluate("fallbackData === null && !window.SLOI_MAP_DATA")
     assert page.locator("#time-card").is_hidden()
-    assert page.locator("#active-count").inner_text() == "0"
+    # The bundled stops can be enabled without any selected area or geometry.
+    page.wait_for_function("moduleHost?.get('spb-stops').status==='ready'")
+    assert page.locator("#active-count").inner_text() == "1"
     assert page.evaluate("map.getSource('buildings')._data.features.length") == 0
     assert page.evaluate("map.getSource('shadows')._data.features.length") == 0
     assert not page.locator("#fatal").evaluate("node => node.classList.contains('is-visible')")
@@ -186,7 +188,7 @@ def main():
             page.wait_for_function("customLayers.size === 1 && !importBusy")
             local_layer_id = page.evaluate("[...customLayers.keys()][0]")
             assert page.evaluate("data === null && frames.length === 0")
-            assert page.locator("#active-count").inner_text() == "1"
+            assert page.locator("#active-count").inner_text() == "2"
             page.locator("#preset-name").fill("Карта без расчёта")
             page.locator("#preset-form button").click()
             assert page.locator(".preset-name").inner_text() == "Карта без расчёта"
@@ -230,7 +232,7 @@ def main():
             assert page.locator("#layers-sheet").evaluate("node => node.inert")
             page.locator("#locate").click()
             page.wait_for_function("!document.getElementById('my-location').disabled")
-            assert not page.locator("#layers-sheet").evaluate("node => node.inert")
+            assert not page.locator("#search-sheet").evaluate("node => node.inert")
             assert page.locator("#place-status").is_visible()
             assert "доступ к местоположению" in page.locator("#place-status").inner_text()
             assert page.locator("#place-status").evaluate("node => node.classList.contains('is-error')")

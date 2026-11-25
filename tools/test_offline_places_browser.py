@@ -93,7 +93,7 @@ def main():
             before = camera_and_pin(page)
             open_panel(page, "offline")
             assert page.locator("#settings-page").is_visible()
-            assert page.locator("#panel-search").is_hidden()
+            assert page.locator("#search-sheet").get_attribute("aria-hidden") == "true"
             card = page.locator(".city-pack")
             detail = card.locator(".city-pack-copy span")
             import_button = card.get_by_role("button", name="Импортировать пакет Санкт-Петербург")
@@ -203,7 +203,7 @@ def main():
 
             # Route endpoint search must keep the local index revision in its
             # cache context, abort stale work, and refresh the focused endpoint.
-            page.locator("#close-sheet").click()
+            page.locator("#close-search").click()
             page.locator("#route-open").click()
             route_field = page.locator("#routing-to")
             page.evaluate("placeLabel='Маршрутный адрес v1'")

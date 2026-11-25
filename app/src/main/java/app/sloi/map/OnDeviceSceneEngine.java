@@ -55,6 +55,7 @@ public final class OnDeviceSceneEngine {
     private static final long RAW_CACHE_BYTES = 64L * 1024 * 1024;
     private static final long GENERATED_CACHE_BYTES = 24L * 1024 * 1024;
     private static final int VIEWPORT_FORMAT_VERSION = 1;
+    private static final int VIEWPORT_CACHE_VERSION = 2;
     private static final int MAX_VIEWPORT_RESPONSE_BYTES = 4 * 1024 * 1024;
     private static final long VIEWPORT_CACHE_BYTES = 96L * 1024 * 1024;
     private static final long STALE_TEMP_MS = 60L * 60L * 1000L;
@@ -260,6 +261,7 @@ public final class OnDeviceSceneEngine {
             p(properties, "height_source", height.source);
             p(properties, "name", feature.name == null ? "" : feature.name);
             p(properties, "kind", feature.tags.containsKey("building:part") ? "part" : "building");
+            addBuildingDetails(properties, tags);
             JSONObject geo = new JSONObject();
             p(geo, "type", "Feature");
             p(geo, "properties", properties);
@@ -434,7 +436,42 @@ public final class OnDeviceSceneEngine {
         for(Polygon o:outer){List<LinearRing> holes=new ArrayList<>();for(Polygon h:inner)if(o.covers(h.getInteriorPoint()))holes.add((LinearRing)h.getExteriorRing().copy());assembled.add(validPolygon(GF.createPolygon((LinearRing)o.getExteriorRing().copy(),holes.toArray(new LinearRing[0]))));} return polygonal(safeUnion(assembled));
     }
     private static List<Polygon> memberPolygons(JSONObject relation,Map<Long,JSONObject> ways,Map<Long,Coordinate> nodes,String... roles){Set<String> allowed=new HashSet<>(Arrays.asList(roles));ArrayList<LineString> lines=new ArrayList<>();JSONArray ms=relation.optJSONArray("members");if(ms==null)return Collections.emptyList();for(int i=0;i<ms.length();i++){JSONObject m=ms.optJSONObject(i);if(m==null||!"way".equals(m.optString("type"))||!allowed.contains(m.optString("role")))continue;JSONObject w=ways.get(m.optLong("ref"));JSONArray ns=w==null?null:w.optJSONArray("nodes");if(ns==null||ns.length()<2)continue;Coordinate[] cs=new Coordinate[ns.length()];boolean ok=true;for(int j=0;j<cs.length;j++){cs[j]=nodes.get(ns.optLong(j));if(cs[j]==null)ok=false;}if(ok)lines.add(GF.createLineString(cs));} Polygonizer p=new Polygonizer();p.add(lines);ArrayList<Polygon> answer=new ArrayList<>();for(Object g:p.getPolygons())if(g instanceof Polygon&&g!=null&&!((Polygon)g).isEmpty())answer.add((Polygon)g);return answer;}
-    private static void addBuilding(List<Building> out,Set<String> seen,Geometry geometry,JSONObject tags,String source,double lat,double lon){geometry=polygonal(geometry);if(geometry.isEmpty())return;String k=geometry.norm().toText();if(!seen.add(k))return;Height h=height(tags,geometry,lat,lon);out.add(new Building(geometry,h.height,h.minHeight,h.source,tags==null?"":tags.optString("name"),source,tags!=null&&tags.has("building:part")?"part":"building"));}
+    private static void addBuilding(List<Building> out, Set<String> seen, Geometry geometry,
+                                    JSONObject tags, String source, double lat, double lon) {
+        geometry = polygonal(geometry);
+        if (geometry.isEmpty() || !seen.add(geometry.norm().toText())) return;
+        Height h = height(tags, geometry, lat, lon);
+        JSONObject properties = new JSONObject();
+        p(properties, "height", h.height);
+        p(properties, "min_height", h.minHeight);
+        p(properties, "height_source", h.source);
+        p(properties, "name", tags == null ? "" : tags.optString("name"));
+        p(properties, "osm_source", source);
+        p(properties, "kind", tags != null && tags.has("building:part") ? "part" : "building");
+        addBuildingDetails(properties, tags);
+        out.add(new Building(geometry, h.height, h.minHeight, properties));
+    }
+
+    static void addBuildingDetails(JSONObject properties, JSONObject tags) {
+        if (tags == null) return;
+        copyBuildingTag(properties, "house_number", tags, "addr:housenumber", 48);
+        copyBuildingTag(properties, "street", tags, "addr:street", 160);
+        if (!properties.has("street")) copyBuildingTag(properties, "street", tags, "addr:place", 160);
+        copyBuildingTag(properties, "building_type", tags, "building", 40);
+        copyBuildingTag(properties, "building_use", tags, "building:use", 40);
+        copyBuildingTag(properties, "levels", tags, "building:levels", 8);
+        String rawHeight = tags.optString("height", "").trim();
+        if (rawHeight.matches("(?i)[0-9]+(?:[.,][0-9]+)?\\s*(?:m|м|ft|feet|foot)?")) {
+            double height = number(rawHeight);
+            if (height > 0 && height <= 10000) p(properties, "building_height", height);
+        }
+    }
+
+    private static void copyBuildingTag(JSONObject properties, String field, JSONObject tags, String key, int limit) {
+        if (tags.isNull(key)) return;
+        String value = tags.optString(key).trim();
+        if (!value.isEmpty() && value.length() <= limit) p(properties, field, value);
+    }
 
     static Height height(JSONObject tags, Geometry g, double lat, double lon) { double value=number(tags==null?null:tags.opt("height"));String src="height";if(!(value>0)){value=number(tags==null?null:tags.opt("building:levels"));if(value>0){value=Math.max(3,Math.min(120,value*3));src="levels";}else{String t=tags==null?"":tags.optString("building",tags.optString("building:part", ""));value=defaultHeight(t,project(g,new Projection(lat,lon)).getArea());src="default";}}value=Math.min(value,180);double min=minimumHeight(tags==null?null:tags.opt("min_height"),tags==null?null:tags.opt("building:min_level"));return new Height(value,Math.min(min,Math.max(0,value-.1)),src); }
     static double minimumHeight(Object rawHeight,Object rawLevels){double min=number(rawHeight);if(min>=0)return min;double levels=number(rawLevels);return levels>=0?levels*3:0;}
@@ -507,7 +544,22 @@ public final class OnDeviceSceneEngine {
     static Coordinate bearing(double d,double bearing){double a=Math.toRadians(bearing);return new Coordinate(d*Math.sin(a),d*Math.cos(a));}
 
     private static JSONObject bundle(SceneRequest r,SceneContext c,List<Building>b,int initial,boolean cacheHit,String dataSource,JSONObject wind,FramePayload initialPayload){JSONObject root=new JSONObject();p(root,"schemaVersion",1);p(root,"sceneId",c.sceneId);p(root,"cacheHit",cacheHit);JSONObject region=c.display.mapRegion(c.sceneId,r.name,r.latitude,r.longitude);p(root,"region",region);p(root,"buildings",buildingFeatures(b));JSONObject layers=new JSONObject(),shadows=new JSONObject();p(shadows,"initialFrameIndex",initial);p(shadows,"localDate",r.localDate);p(shadows,"timezoneOffsetMinutes",r.timezoneOffsetMinutes);JSONArray fs=new JSONArray();for(FrameMeta f:c.frames)a(fs,f.json(f.index==initial?initialPayload:null,f.index==initial||f.altitude<=.5));p(shadows,"frames",fs);p(layers,"shadows",shadows);if(wind!=null)p(layers,"wind",wind);p(root,"layers",layers);p(root,"source",dataSource);return root;}
-    private static List<Building> visibleBuildings(List<Building> source,Bbox display){Geometry bounds=GF.toGeometry(new Envelope(display.west,display.east,display.south,display.north));ArrayList<Building> visible=new ArrayList<>();for(Building b:source)if(b.geometry.intersects(bounds))visible.add(b);return visible;}private static JSONObject buildingFeatures(List<Building>b){JSONArray fs=new JSONArray();for(Building x:b){JSONObject f=new JSONObject();p(f,"type","Feature");JSONObject properties=new JSONObject();p(properties,"height",x.heightM);p(properties,"min_height",x.minHeightM);p(properties,"height_source",x.heightSource);p(properties,"name",x.name);p(properties,"osm_source",x.source);p(properties,"kind",x.kind);p(f,"properties",properties);p(f,"geometry",geometryJson(x.geometry));a(fs,f);}JSONObject c=new JSONObject();p(c,"type","FeatureCollection");p(c,"features",fs);return c;}
+    private static List<Building> visibleBuildings(List<Building> source,Bbox display){Geometry bounds=GF.toGeometry(new Envelope(display.west,display.east,display.south,display.north));ArrayList<Building> visible=new ArrayList<>();for(Building b:source)if(b.geometry.intersects(bounds))visible.add(b);return visible;}
+
+    private static JSONObject buildingFeatures(List<Building> buildings) {
+        JSONArray features = new JSONArray();
+        for (Building building : buildings) {
+            JSONObject feature = new JSONObject();
+            p(feature, "type", "Feature");
+            p(feature, "properties", building.properties);
+            p(feature, "geometry", geometryJson(building.geometry));
+            a(features, feature);
+        }
+        JSONObject collection = new JSONObject();
+        p(collection, "type", "FeatureCollection");
+        p(collection, "features", features);
+        return collection;
+    }
     private static JSONObject emptyGeoJson(){JSONObject o=new JSONObject();p(o,"type","GeometryCollection");p(o,"geometries",new JSONArray());return o;}
     private static JSONObject geometryJson(Geometry g){JSONObject o=new JSONObject();if(g==null||g.isEmpty())return emptyGeoJson();if(g instanceof Polygon){p(o,"type","Polygon");p(o,"coordinates",polygonCoords((Polygon)g));}else if(g instanceof MultiPolygon){p(o,"type","MultiPolygon");JSONArray a=new JSONArray();for(int i=0;i<g.getNumGeometries();i++)a(a,polygonCoords((Polygon)g.getGeometryN(i)));p(o,"coordinates",a);}else{p(o,"type","GeometryCollection");p(o,"geometries",new JSONArray());}return o;}
     private static JSONArray polygonCoords(Polygon p){JSONArray a=new JSONArray();a(a,coords(p.getExteriorRing().getCoordinates()));for(int i=0;i<p.getNumInteriorRing();i++)a(a,coords(p.getInteriorRingN(i).getCoordinates()));return a;}private static JSONArray coords(Coordinate[] cs){JSONArray a=new JSONArray();for(Coordinate c:cs){JSONArray point=new JSONArray();a(point,round(c.x));a(point,round(c.y));a(a,point);}return a;}private static double round(double x){return Math.rint(x*1e7)/1e7;}
@@ -557,7 +609,7 @@ public final class OnDeviceSceneEngine {
         return "s-" + shortHash("v" + SCENE_ID_VERSION + "|" + boundsIdentity(bounds) + "|"
             + localDate + "|" + utcOffsetMinutes + "|" + selectedMinutes + "|" + source + "|" + revision);
     }
-    private static String shortHash(String value){try{byte[]d=MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));StringBuilder s=new StringBuilder();for(int i=0;i<8;i++)s.append(String.format(Locale.US,"%02x",d[i]));return s.toString();}catch(Exception e){throw new IllegalStateException(e);}}static boolean ownsViewportFeature(ViewportTile tile,Geometry geometry){if(tile==null||geometry==null||geometry.isEmpty())return false;tile.validate();Geometry representative=geometry.getInteriorPoint();Coordinate point=representative==null?null:representative.getCoordinate();if(point==null||!Double.isFinite(point.x)||!Double.isFinite(point.y))return false;int width=1<<tile.z;double xFraction=(point.x+180d)/360d;double tan=Math.tan(Math.toRadians(point.y));double yFraction=(1d-Math.log(tan+Math.sqrt(tan*tan+1d))/Math.PI)/2d;if(!Double.isFinite(xFraction)||!Double.isFinite(yFraction)||xFraction<0d||xFraction>1d||yFraction<0d||yFraction>1d)return false;int ownerX=Math.min(width-1,(int)Math.floor(xFraction*width));int ownerY=Math.min(width-1,(int)Math.floor(yFraction*width));return tile.x==ownerX&&tile.y==ownerY;}static Bbox tileBounds(int z,int x,int y){ViewportTile tile=new ViewportTile(z,x,y);tile.validate();double n=1L<<z;double west=x/n*360d-180d,east=(x+1d)/n*360d-180d;double north=Math.toDegrees(Math.atan(Math.sinh(Math.PI*(1d-2d*y/n))));double south=Math.toDegrees(Math.atan(Math.sinh(Math.PI*(1d-2d*(y+1d)/n))));return new Bbox(south,west,north,east);}static String viewportCacheFileName(String revision,ViewportTile tile){tile.validate();String safe=(revision==null?"unknown":revision).replaceAll("[^A-Za-z0-9._-]","_");if(safe.length()>96)safe=safe.substring(0,72)+"-"+shortHash(revision);return "viewport-v"+VIEWPORT_FORMAT_VERSION+"-r"+safe+"-"+tile.id().replace('/','-')+".json";}private static boolean isViewportCache(JSONObject root,String revision,ViewportTile tile){if(root==null||root.optInt("schemaVersion",-1)!=VIEWPORT_FORMAT_VERSION)return false;JSONObject cachedTile=root.optJSONObject("tile"),pack=root.optJSONObject("pack");return cachedTile!=null&&pack!=null&&tile.id().equals(cachedTile.optString("id"))&&revision.equals(pack.optString("revision"));}private static String frameKey(String scene,int index){return scene+":"+index;}private static String messageOf(Throwable error){String text=error==null?"":error.getMessage();return text==null||text.trim().isEmpty()?error.getClass().getSimpleName():text;}private static void progress(ProgressListener l,String stage,int now,int total){if(l!=null)l.onProgress(stage,now,total);}private static void checkInterrupted(){if(Thread.currentThread().isInterrupted())throw new CancelledException();}
+    private static String shortHash(String value){try{byte[]d=MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));StringBuilder s=new StringBuilder();for(int i=0;i<8;i++)s.append(String.format(Locale.US,"%02x",d[i]));return s.toString();}catch(Exception e){throw new IllegalStateException(e);}}static boolean ownsViewportFeature(ViewportTile tile,Geometry geometry){if(tile==null||geometry==null||geometry.isEmpty())return false;tile.validate();Geometry representative=geometry.getInteriorPoint();Coordinate point=representative==null?null:representative.getCoordinate();if(point==null||!Double.isFinite(point.x)||!Double.isFinite(point.y))return false;int width=1<<tile.z;double xFraction=(point.x+180d)/360d;double tan=Math.tan(Math.toRadians(point.y));double yFraction=(1d-Math.log(tan+Math.sqrt(tan*tan+1d))/Math.PI)/2d;if(!Double.isFinite(xFraction)||!Double.isFinite(yFraction)||xFraction<0d||xFraction>1d||yFraction<0d||yFraction>1d)return false;int ownerX=Math.min(width-1,(int)Math.floor(xFraction*width));int ownerY=Math.min(width-1,(int)Math.floor(yFraction*width));return tile.x==ownerX&&tile.y==ownerY;}static Bbox tileBounds(int z,int x,int y){ViewportTile tile=new ViewportTile(z,x,y);tile.validate();double n=1L<<z;double west=x/n*360d-180d,east=(x+1d)/n*360d-180d;double north=Math.toDegrees(Math.atan(Math.sinh(Math.PI*(1d-2d*y/n))));double south=Math.toDegrees(Math.atan(Math.sinh(Math.PI*(1d-2d*(y+1d)/n))));return new Bbox(south,west,north,east);}static String viewportCacheFileName(String revision,ViewportTile tile){tile.validate();String safe=(revision==null?"unknown":revision).replaceAll("[^A-Za-z0-9._-]","_");if(safe.length()>96)safe=safe.substring(0,72)+"-"+shortHash(revision);return "viewport-v"+VIEWPORT_CACHE_VERSION+"-r"+safe+"-"+tile.id().replace('/','-')+".json";}private static boolean isViewportCache(JSONObject root,String revision,ViewportTile tile){if(root==null||root.optInt("schemaVersion",-1)!=VIEWPORT_FORMAT_VERSION)return false;JSONObject cachedTile=root.optJSONObject("tile"),pack=root.optJSONObject("pack");return cachedTile!=null&&pack!=null&&tile.id().equals(cachedTile.optString("id"))&&revision.equals(pack.optString("revision"));}private static String frameKey(String scene,int index){return scene+":"+index;}private static String messageOf(Throwable error){String text=error==null?"":error.getMessage();return text==null||text.trim().isEmpty()?error.getClass().getSimpleName():text;}private static void progress(ProgressListener l,String stage,int now,int total){if(l!=null)l.onProgress(stage,now,total);}private static void checkInterrupted(){if(Thread.currentThread().isInterrupted())throw new CancelledException();}
 
     public interface ProgressListener { void onProgress(String stage, int current, int total); }
     public static final class ViewportRequest {
@@ -713,7 +765,20 @@ public final class OnDeviceSceneEngine {
         synchronized boolean contains(String id){return values.containsKey(id);}
         private void trim(){int allowed=candidateLimit+(acceptedId==null?0:1);while(values.size()>allowed){String victim=null;for(String id:values.keySet())if(!id.equals(acceptedId)){victim=id;break;}if(victim==null)return;values.remove(victim);}}
     }
-    static final class Height {final double height,minHeight;final String source;Height(double h,double m,String s){height=h;minHeight=m;source=s;}}static final class Building {final Geometry geometry;final double heightM,minHeightM;final String heightSource,name,source,kind;Building(Geometry g,double h,double m,String hs,String n,String s,String k){geometry=g;heightM=h;minHeightM=m;heightSource=hs;name=n;source=s;kind=k;}}static final class ProjectedBuilding {final Geometry geometry;final double heightM,minHeightM;ProjectedBuilding(Geometry g,double h,double m){geometry=g;heightM=h;minHeightM=m;}}static final class SceneContext {final String sceneId;final Projection projection;final List<ProjectedBuilding>buildings;final Geometry ground,clip;final List<FrameMeta>frames;final Bbox display;SceneContext(String i,Projection p,List<ProjectedBuilding>b,Geometry g,Geometry c,List<FrameMeta>f,Bbox d){sceneId=i;projection=p;buildings=b;ground=g;clip=c;frames=f;display=d;}}static final class FrameMeta {
+    static final class Height {final double height,minHeight;final String source;Height(double h,double m,String s){height=h;minHeight=m;source=s;}}
+    static final class Building {
+        final Geometry geometry;
+        final double heightM, minHeightM;
+        final JSONObject properties;
+
+        Building(Geometry geometry, double heightM, double minHeightM, JSONObject properties) {
+            this.geometry = geometry;
+            this.heightM = heightM;
+            this.minHeightM = minHeightM;
+            this.properties = properties;
+        }
+    }
+    static final class ProjectedBuilding {final Geometry geometry;final double heightM,minHeightM;ProjectedBuilding(Geometry g,double h,double m){geometry=g;heightM=h;minHeightM=m;}}static final class SceneContext {final String sceneId;final Projection projection;final List<ProjectedBuilding>buildings;final Geometry ground,clip;final List<FrameMeta>frames;final Bbox display;SceneContext(String i,Projection p,List<ProjectedBuilding>b,Geometry g,Geometry c,List<FrameMeta>f,Bbox d){sceneId=i;projection=p;buildings=b;ground=g;clip=c;frames=f;display=d;}}static final class FrameMeta {
         final int index, minutes;
         final String time, label;
         final double altitude, azimuth;

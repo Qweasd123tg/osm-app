@@ -4,6 +4,8 @@ from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
+import json
+from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import sync_playwright
 from test_browser import QuietHandler, open_panel, wait_for_map
 
@@ -36,10 +38,22 @@ def main():
                 url = request.request.url
                 if url.startswith(origin):
                     request.continue_()
-                elif "/api/visary/operator/route" in url:
-                    request.fulfill(json=[{"Id": 26, "ShortName": "26", "Name": "Вокзал — метро"}, {"Id": 3, "ShortName": "3"}])
+                elif "/api/visary/content/search" in url:
+                    query = parse_qs(urlparse(url).query)['text'][0]
+                    rows = [(26, '26', 'bus'), (3, '3', 'bus')]
+                    if query == '45':
+                        # Exact matches must survive many prefix suggestions,
+                        # and equal numbers on different modes stay separate.
+                        rows = [(4500+i, '450'+str(i), 'bus') for i in range(10)] + [
+                            (1680, '45', 'bus'), (1103, '45', 'trolley'), (1135, '45', 'tram')]
+                    request.fulfill(json=[{'Id': id, 'Entity': 'route', 'Title': number,
+                        'Data': json.dumps({'LongName': 'Вокзал — метро', 'TransportType': kind})}
+                        for id, number, kind in rows])
                 elif "/api/visary/stop/byRoute" in url:
-                    request.fulfill(json={"Directions": [{"Direction": 1, "Items": [{"Order": 1, "Shape": "30.3 59.9,30.32 59.92"}]}]})
+                    id = parse_qs(urlparse(url).query)['routeId'][0]
+                    request.fulfill(json={'RouteId':id, 'Number':'45' if id=='1135' else id,
+                        'TransportType':'tram' if id=='1135' else 'bus',
+                        "Directions": [{"Direction": 1, "Items": [{"Order": 1, "Shape": "30.3 59.9,30.32 59.92"}]}]})
                 else:
                     request.abort()
             context.route("**/*", route)
@@ -95,7 +109,7 @@ def main():
             # Installed transport provider is searchable while its map layer is off.
             assert not page.evaluate("moduleHost.get('spb-bus').enabled")
             field.fill("26")
-            route_button = page.locator(".place-result").filter(has_text="Автобус 26")
+            route_button = page.get_by_role("button", name="Автобус 26", exact=True)
             route_button.wait_for()
             assert page.locator("#place-results").inner_text().find("Транспорт") >= 0
             selected_before = page.evaluate("selectedPlace")
@@ -107,8 +121,34 @@ def main():
 
             open_panel(page, "search")
             field.fill("3")
-            page.locator(".place-result").filter(has_text="Автобус 3").wait_for()
+            page.get_by_role("button", name="Автобус 3", exact=True).wait_for()
             assert not page.evaluate("searchRequests.some(r=>r.query==='3')"), "One-digit route doesn't invoke place provider"
+            field.fill('45')
+            tram = page.get_by_role('button', name='Трамвай 45', exact=True)
+            tram.wait_for()
+            assert page.get_by_role('button', name='Автобус 45', exact=True).count() == 1
+            assert page.get_by_role('button', name='Троллейбус 45', exact=True).count() == 1
+            assert tram.locator('svg path').first.get_attribute('d') == page.evaluate("SloiTransportSymbols.get('tram').paths[0].d")
+            tram.click()
+            page.wait_for_function("moduleHost.get('spb-bus').status==='ready' && moduleHost.get('spb-bus').settings.routeId==='1135'")
+            page.wait_for_function("moduleHost.get('spb-live').settings.route==='45' && moduleHost.get('spb-live').settings.tram")
+            assert page.evaluate("JSON.parse(moduleHost.get('spb-live').settings.routes)[0].type") == 'tram'
+            assert page.evaluate("['bus','tram','trolley'].every(type=>moduleHost.get('spb-live').settings[type])"), 'Search must preserve general-mode type choices'
+            page.evaluate("transportPresets.select(null)")
+            page.wait_for_function("moduleHost.get('spb-live').settings.routes==='' && moduleHost.get('spb-live').settings.route===''")
+            assert page.evaluate("['bus','tram','trolley'].every(type=>moduleHost.get('spb-live').settings[type])"), 'All routes must restore all previously chosen types'
+            assert page.evaluate("map.getLayoutProperty('module-spb-bus:route-line','line-join')") == 'round'
+            assert page.evaluate("map.getStyle().sources['module-spb-bus:route-source'].tolerance") == 0
+            # Editing a selected route must clear its old provider ID so the
+            # next activation does not first fetch the unrelated old route.
+            page.evaluate("moduleHost.disable('spb-bus')")
+            open_panel(page, 'module-settings')
+            settings = page.locator('[data-module-settings="spb-bus"]')
+            settings.get_by_label('Маршруты Петербурга: Вид транспорта').select_option('bus')
+            settings.get_by_label('Маршруты Петербурга: Номер маршрута').fill('26')
+            settings.locator('button[type="submit"]').click()
+            page.wait_for_function("moduleHost.get('spb-bus').settings.route==='26' && moduleHost.get('spb-bus').settings.routeId===''")
+            open_panel(page, 'search')
             field.fill("Ошибка")
             page.wait_for_function("document.querySelector('#place-status').textContent.includes('Нет соединения')")
 

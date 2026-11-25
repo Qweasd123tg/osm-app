@@ -12,6 +12,7 @@
     { id: "5", name: "Фрунзенско-Приморская", color: "#6f5499" },
     { id: "6", name: "Красносельско-Калининская", color: "#8b5a35" },
   ].map(Object.freeze));
+  const entranceNames = Object.freeze({ entrance: "Вход", exit: "Выход" });
   const EMPTY = () => ({ type: "FeatureCollection", features: [] });
   const cancelled = () => Object.assign(new Error("Загрузка отменена"), { name: "AbortError" });
   const incompatible = () => new Error("Данные метро повреждены. Обновите приложение.");
@@ -29,6 +30,7 @@
       && value[0] >= 29.3 && value[0] <= 31.4 && value[1] >= 59.45 && value[1] <= 60.45;
   }
   const validText = (value, length = 120) => typeof value === "string" && value.length > 0 && value.length <= length && !/[\x00-\x1f]/.test(value);
+  const validEntranceRef = value => validText(value, 12) && /^[\p{L}\p{N}]+(?:[.-][\p{L}\p{N}]+)*$/u.test(value);
   function validate(data) {
     if (!data || data.version !== 1 || data.license !== "ODbL-1.0" || !validText(data.sourceUpdatedAt, 40)
       || !Array.isArray(data.lines) || data.lines.length !== 6 || !Array.isArray(data.entrances) || data.entrances.length > 600) throw incompatible();
@@ -55,6 +57,8 @@
     const entranceIds = new Set();
     for (const entrance of data.entrances) {
       if (!entrance || !validText(entrance.id, 64) || entranceIds.has(entrance.id) || !validText(entrance.name)
+        || (entrance.ref !== undefined && !validEntranceRef(entrance.ref))
+        || (entrance.entranceType !== undefined && (typeof entrance.entranceType !== "string" || !Object.hasOwn(entranceNames, entrance.entranceType)))
         || !point(entrance.coordinates) || !lines.some(line => line.id === entrance.line) || !ids.has(entrance.stationId)) throw incompatible();
       entranceIds.add(entrance.id);
     }
@@ -131,6 +135,136 @@
   }
   async function catalog({ signal } = {}) { return (await load(signal)).catalog; }
 
+  const MAX_STATION_OFFSET = 60;
+  const MAX_SNAP_CANDIDATES = 8;
+  const LATITUDE_METERS = 111195;
+  const graphs = new WeakMap();
+
+  function railGraph(line) {
+    const cachedGraph = graphs.get(line);
+    if (cachedGraph) return cachedGraph;
+    const longitudeMeters = LATITUDE_METERS * Math.cos(line.stations[0].coordinates[1] * Math.PI / 180);
+    const meters = (a, b) => Math.hypot((b[0] - a[0]) * longitudeMeters, (b[1] - a[1]) * LATITUDE_METERS);
+    const vertices = new Map(), edges = [];
+    const vertex = coordinates => {
+      const key = coordinates.join(",");
+      if (!vertices.has(key)) vertices.set(key, { coordinates, neighbors: new Map() });
+      return vertices.get(key);
+    };
+    // The relation contains intersecting and disconnected parts. Nodes share
+    // an edge only when that edge actually occurs in a source polyline.
+    for (const part of line.geometry.coordinates) for (let i = 1; i < part.length; i++) {
+      const a = vertex(part[i - 1]), b = vertex(part[i]);
+      if (a === b || a.neighbors.has(b)) continue;
+      const length = meters(a.coordinates, b.coordinates);
+      a.neighbors.set(b, length); b.neighbors.set(a, length);
+      edges.push({ a, b, length });
+    }
+    const graph = { edges, meters, longitudeMeters };
+    graphs.set(line, graph);
+    return graph;
+  }
+
+  function project(point, a, b, graph) {
+    const dx = (b[0] - a[0]) * graph.longitudeMeters;
+    const dy = (b[1] - a[1]) * LATITUDE_METERS;
+    const dot = (point[0] - a[0]) * graph.longitudeMeters * dx + (point[1] - a[1]) * LATITUDE_METERS * dy;
+    const fraction = Math.max(0, Math.min(1, dot / (dx * dx + dy * dy)));
+    const coordinates = fraction === 0 ? a : fraction === 1 ? b
+      : [a[0] + fraction * (b[0] - a[0]), a[1] + fraction * (b[1] - a[1])];
+    return { coordinates, fraction, offset: graph.meters(point, coordinates) };
+  }
+
+  function stationCandidates(station, endpoint, graph) {
+    return graph.edges.map(edge => ({ edge, ...project(station, edge.a.coordinates, edge.b.coordinates, graph) }))
+      .filter(candidate => candidate.offset <= MAX_STATION_OFFSET
+        && graph.meters(candidate.coordinates, endpoint) <= MAX_STATION_OFFSET)
+      .sort((a, b) => a.offset - b.offset).slice(0, MAX_SNAP_CANDIDATES);
+  }
+
+  function shortestRailPath(starts, ends, maxLength) {
+    const best = new Map(), pending = [];
+    const relax = (vertex, length, start, previous) => {
+      // Prefer the actual shortest path, accounting for uncertainty in station
+      // projections. Two platforms can have disconnected nearby track pieces.
+      const cost = length + 2 * start.offset;
+      if (length > maxLength || best.get(vertex)?.cost <= cost) return;
+      const state = { vertex, length, cost, start, previous };
+      best.set(vertex, state); pending.push(state);
+    };
+    for (const start of starts) {
+      const { edge, fraction } = start;
+      relax(edge.a, fraction * edge.length, start, null);
+      relax(edge.b, (1 - fraction) * edge.length, start, null);
+    }
+    while (pending.length) {
+      // A metro line is a small mostly linear graph with a narrow frontier.
+      pending.sort((a, b) => b.cost - a.cost);
+      const state = pending.pop();
+      if (best.get(state.vertex) !== state) continue;
+      for (const [neighbor, length] of state.vertex.neighbors) relax(neighbor, state.length + length, state.start, state);
+    }
+    let match = null;
+    const consider = (start, end, length, state) => {
+      const cost = length + 2 * (start.offset + end.offset);
+      if (length <= maxLength && (!match || cost < match.cost)) match = { start, end, length, cost, state };
+    };
+    for (const end of ends) {
+      const { edge, fraction } = end;
+      for (const [vertex, length] of [[edge.a, fraction * edge.length], [edge.b, (1 - fraction) * edge.length]]) {
+        const state = best.get(vertex);
+        if (state) consider(state.start, end, state.length + length, state);
+      }
+      for (const start of starts) if (start.edge === edge) {
+        consider(start, end, Math.abs(start.fraction - fraction) * edge.length, null);
+      }
+    }
+    return match;
+  }
+
+  function matchesStops(coordinates, stops, graph) {
+    let previous = -1;
+    for (const stop of stops) {
+      let nearest = null;
+      for (let i = 1; i < coordinates.length; i++) {
+        const projection = project(stop, coordinates[i - 1], coordinates[i], graph);
+        if (!nearest || projection.offset < nearest.offset) nearest = { offset: projection.offset, order: i - 1 + projection.fraction };
+      }
+      if (!nearest || nearest.offset > MAX_STATION_OFFSET || nearest.order <= previous) return false;
+      previous = nearest.order;
+    }
+    return true;
+  }
+
+  const withoutRepeatedNodes = coordinates => coordinates.filter(([x, y], i) => i === 0
+    || x !== coordinates[i - 1][0] || y !== coordinates[i - 1][1]);
+
+  async function journeyGeometry({ lineId, coordinates, stops, distance, signal } = {}) {
+    if (signal?.aborted) throw cancelled();
+    if (!lines.some(line => line.id === lineId) || !Number.isFinite(distance) || distance <= 0
+      || !Array.isArray(coordinates) || coordinates.length < 2 || !Array.isArray(stops) || stops.length < 2 || stops.length > 32
+      || !point(coordinates[0]) || !point(coordinates.at(-1)) || !stops.every(point)) return null;
+    const { data } = await load(signal);
+    if (signal?.aborted) throw cancelled();
+    const graph = railGraph(data.lines.find(line => line.id === lineId));
+    const first = coordinates[0], last = coordinates.at(-1);
+    if (graph.meters(first, stops[0]) > MAX_STATION_OFFSET || graph.meters(last, stops.at(-1)) > MAX_STATION_OFFSET) return null;
+    const starts = stationCandidates(stops[0], first, graph), ends = stationCandidates(stops.at(-1), last, graph);
+    if (!starts.length || !ends.length) return null;
+    // Tolerate differences between the journey's distance and the rail trace,
+    // while refusing a route that detours around a gap or skips a long section.
+    const match = shortestRailPath(starts, ends, distance * 1.25 + MAX_STATION_OFFSET);
+    if (!match || match.length < distance * .75 - MAX_STATION_OFFSET) return null;
+    const track = [match.end.coordinates];
+    for (let state = match.state; state; state = state.previous) track.push(state.vertex.coordinates);
+    track.push(match.start.coordinates); track.reverse();
+    const detailed = withoutRepeatedNodes(track);
+    if (detailed.length <= withoutRepeatedNodes(coordinates).length || !matchesStops(detailed, stops, graph)) return null;
+    // Keep the provider's join with preceding/following legs. The only new
+    // off-track spans are the bounded station offsets at either end.
+    return { type: "LineString", coordinates: withoutRepeatedNodes([first, ...detailed, last]).map(point => [...point]) };
+  }
+
   function selectedLine(value) {
     if (typeof value !== "string" || value !== "" && !lines.some(line => line.id === value)) throw new Error("Выберите линию метро");
     return value;
@@ -141,39 +275,52 @@
     const { data } = await load(ctx.signal);
     if (ctx.signal.aborted) throw cancelled();
     const result = { lines: EMPTY(), stations: EMPTY(), entrances: EMPTY() };
+    const dark = root.document?.documentElement?.dataset?.theme === "dark";
+    const stationNames = new Map();
     for (const line of data.lines) {
       if (selected && line.id !== selected) continue;
       const common = { line: line.id, color: line.color, lineName: line.name };
       result.lines.features.push({ type: "Feature", id: `line-${line.id}`, properties: {
         ...common, kind: "metro_line", name: `${line.id} · ${line.name}`, statusText: `${line.stations.length} станций · ${line.stations[0].name} — ${line.stations.at(-1).name}`,
       }, geometry: line.geometry });
-      for (const station of line.stations) result.stations.features.push({ type: "Feature", id: station.id, properties: {
-        ...common, kind: "metro_station", name: station.name, label: station.name, closed: station.closed, opacity: station.closed ? .5 : 1,
-        statusText: `Линия ${line.id} · ${line.name}${station.note ? ` · ${station.note}` : ""}`,
-      }, geometry: { type: "Point", coordinates: station.coordinates } });
+      for (const station of line.stations) {
+        stationNames.set(station.id, station.name);
+        result.stations.features.push({ type: "Feature", id: station.id, properties: {
+          ...common, kind: "metro_station", name: station.name, label: station.name, closed: station.closed, opacity: station.closed ? .5 : 1,
+          statusText: `Линия ${line.id} · ${line.name}${station.note ? ` · ${station.note}` : ""}`,
+        }, geometry: { type: "Point", coordinates: station.coordinates } });
+      }
     }
     if (ctx.settings.entrances) for (const entrance of data.entrances) {
       if (selected && entrance.line !== selected) continue;
       const line = lines.find(item => item.id === entrance.line);
+      const numbered = entrance.ref !== undefined;
+      const label = entranceNames[entrance.entranceType] || "Вход/выход";
       result.entrances.features.push({ type: "Feature", id: entrance.id, properties: {
-        kind: "metro_entrance", line: line.id, lineName: line.name, color: line.color, name: entrance.name,
-        statusText: `Вход метро · Линия ${line.id} · ${line.name}`,
+        kind: "metro_entrance", line: line.id, lineName: line.name, color: line.color,
+        name: numbered ? `${label} №${entrance.ref}` : entrance.name,
+        ...(numbered ? {
+          ref: entrance.ref, label: entrance.ref, labelColor: dark ? "#b5d2ff" : "#253e58",
+          detail: stationNames.get(entrance.stationId) || entrance.name,
+        } : {}),
+        statusText: `${numbered ? "" : `${label} метро · `}Линия ${line.id} · ${line.name}`,
       }, geometry: { type: "Point", coordinates: entrance.coordinates } });
     }
-    ctx.setGeoJson("lines", result.lines, { color: "#6f5499", colorProperty: "color", opacity: .9 });
+    ctx.setGeoJson("lines", result.lines, { color: "#6f5499", colorProperty: "color", opacity: .9, geometryTolerance: 0 });
     ctx.setGeoJson("stations", result.stations, {
       color: "#6f5499", colorProperty: "color", opacity: 1, pointOpacity: "opacity",
-      pointMinZoom: 10, pointLabelMinZoom: 12, pointRadius: 7, pointLabel: "label", pointLabelStyle: "text",
+      pointMinZoom: 10, pointMaxZoom: 15, pointLabelMinZoom: 12, pointRadius: 7, pointLabel: "label", pointLabelStyle: "text",
     });
     ctx.setGeoJson("entrances", result.entrances, {
-      color: root.document?.documentElement?.dataset?.theme === "dark" ? "#326995" : "#005da8", opacity: 1, pointMinZoom: 15, pointRadius: 3,
+      color: dark ? "#326995" : "#005da8", opacity: 1, pointMinZoom: 15, pointRadius: 3,
       pointIcon: "metro-plain", pointIconSize: 1,
+      pointLabel: "label", pointLabelStyle: "text", pointLabelColorProperty: "labelColor", pointLabelMinZoom: 17,
     });
   }
   function register(host) {
-    host.register({ id: "spb-metro", apiVersion: 1, version: "1.1.0", title: "Метро Петербурга", description: "Шесть линий, станции и входы. Схема доступна без сети.", capabilities: ["geojson"], defaults: { entrances: true, selectedLine: "" } }, activate);
+    host.register({ id: "spb-metro", apiVersion: 1, version: "1.2.0", title: "Метро Петербурга", description: "Шесть линий, станции и входы. Схема доступна без сети.", capabilities: ["geojson"], defaults: { entrances: true, selectedLine: "" } }, activate);
     return host;
   }
   const controls = Object.freeze({ "spb-metro": Object.freeze([{ key: "entrances", label: "Показывать входы", type: "checkbox" }]) });
-  root.SloiMetro = Object.freeze({ register, controls, lines, catalog });
+  root.SloiMetro = Object.freeze({ register, controls, lines, catalog, journeyGeometry });
 })(typeof window !== "undefined" ? window : globalThis);

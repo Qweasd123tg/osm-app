@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 const source=fs.readFileSync(fileURLToPath(new URL('../app/src/main/assets/modules/bundled.js',import.meta.url)),'utf8');
 const jsonResponse=(value)=>new Response(JSON.stringify(value),{headers:{'content-type':'application/json'}});
+const row=(Id, Title, TransportType='bus')=>({Id, Title, Entity:'route', Data:JSON.stringify({TransportType})});
 function load(fetch) {
   const sandbox={window:{fetch},AbortController,URL,URLSearchParams,TextDecoder,setTimeout,clearTimeout};
   vm.createContext(sandbox);vm.runInContext(source,sandbox);
@@ -17,7 +18,7 @@ const segment=(order,shape,startId='a',finishId='b')=>({Order:order,Shape:shape,
 const payload={Number:'3',Directions:[{Direction:1,Items:[segment(2,'30.4 59.95,30.5 60','b','c'),segment(1,'30.3 59.9,30.4 59.95')]},
   {Direction:2,Items:[segment(1,'30.4 59.95,30.3 59.9')]}]};
 const requests=[];
-const {api,definitions}=load(async(url,options)=>{requests.push({url,options});return jsonResponse(requests.length===1?[{Id:'1329',ShortName:'33'},{Id:'id/a &b',ShortName:'3'}]:payload);});
+const {api,definitions}=load(async(url,options)=>{requests.push({url,options});return jsonResponse(requests.length===1?[row('1329','33'),row('id/a &b','3')]:payload);});
 function context(definition, overrides={}) {
   const controller=new AbortController(),rendered=[],listeners=[];
   return {controller,rendered,listeners,ctx:{signal:controller.signal,settings:{...definition.manifest.defaults,...overrides},
@@ -25,15 +26,16 @@ function context(definition, overrides={}) {
 }
 const bus=definitions.get('spb-bus'), state=context(bus);
 await bus.factory(state.ctx);
-assert.equal(requests.length,2);assert.equal(requests[0].url,'https://transport.orgp.spb.ru/api/visary/operator/route');
-assert.equal(requests[0].options.method,'POST');
-assert.deepEqual(Object.fromEntries(new URLSearchParams(requests[0].options.body)),{skip:'0',take:'50',transportTypes:'bus',routeShortName:'3',desc:'false'});
+assert.equal(requests.length,2);assert.equal(requests[0].url,'https://transport.orgp.spb.ru/api/visary/content/search?text=3');
+assert.equal(requests[0].options.method,'GET');assert.equal(requests[0].options.body,undefined);
 assert.equal(requests[0].options.credentials,'omit');assert.equal(requests[0].options.redirect,'error');
 assert.equal(requests[1].url,'https://transport.orgp.spb.ru/api/visary/stop/byRoute?routeId=id%2Fa%20%26b');assert.equal(requests[1].options.method,'GET');
 let features=state.rendered[0][1].features;
-assert.equal(features.filter(f=>f.geometry.type==='LineString').length,2);
+assert.equal(features.filter(f=>f.geometry.type==='LineString').length,1);
+assert.deepEqual(JSON.parse(JSON.stringify(features[0].geometry.coordinates)),[[30.3,59.9],[30.4,59.95],[30.5,60]],'Join the ordered shapes at exactly their shared point');
 assert.equal(features[0].properties.order,1);assert.equal(features.filter(f=>f.geometry.type==='Point').length,3);
 assert.equal(state.rendered[0][2].color,'#7054aa');assert.equal(state.listeners.length,0,'Bus module never polls on move');
+assert.equal(state.rendered[0][2].geometryTolerance,0,'Routes retain source geometry when tiled');
 await bus.factory(context(bus,{stops:false,color:'#123456'}).ctx);assert.equal(requests.length,2,'Recent responses are reused without fetching on style changes');
 features=api.parseRoute(payload,2,'3',false).features;assert.equal(features.length,1);assert.equal(features[0].geometry.coordinates[0][0],30.4);
 assert.throws(()=>api.parseRoute(payload,3,'3',true),/направление/);
@@ -44,6 +46,14 @@ features=api.parseRoute(mixed,1,'3',true).features;assert.equal(features.filter(
 const nullCoordinates=segment(1,'30.3 59.9,30.4 59.95');nullCoordinates.StartStopLatitude=null;
 features=api.parseRoute({Directions:[{Direction:1,Items:[nullCoordinates]}]},1,'3',true).features;
 assert.equal(features.filter(f=>f.geometry.type==='Point').length,1,'Null coordinates must not become zero');
+const separate={Directions:[{Direction:1,Items:[
+  segment(1,'30.3 59.9,30.4 59.95'),segment(2,'30.400001 59.95,30.5 60'),
+  segment(3,null),segment(4,'30.5 60,30.6 60'),
+]}]};
+features=api.parseRoute(separate,1,'45',false,'tram').features;
+assert.equal(features.length,3,'Keep both disconnected shapes and omitted parts separate');
+assert.equal(features[1].geometry.coordinates[0][0],30.400001);
+assert.equal(features[0].properties.name,'Трамвай 45');
 
 // Only useful optional modules are registered; no legacy test grid remains.
 assert.deepEqual([...definitions.keys()],['spb-bus']);
@@ -55,13 +65,51 @@ async function failure(fetch, pattern, settings={}) {
   await assert.rejects(definition.factory(test.ctx),pattern);assert.equal(test.rendered.length,0);
 }
 await failure(async()=>{throw new TypeError('certificate failed');},/доверие к сертификату/);
-await failure(async()=>jsonResponse([{Id:'x',ShortName:'33'}]),/не найден/);
-await failure(async()=>jsonResponse([{Id:'a',ShortName:'3'},{Id:'b',ShortName:'3'}]),/неоднозначен/);
+await failure(async()=>jsonResponse([row('x','33')]),/не найден/);
+await failure(async()=>new Response(null,{status:204}),/не найден/);
+await failure(async()=>jsonResponse([row('a','3'),row('b','3')]),/несколько вариантов/);
 await failure(async()=>new Response('{bad'),/повреждённый JSON/);
 await failure(async()=>new Response('bad',{status:503}),/HTTP 503/);
 await failure(async()=>new Response('x',{headers:{'content-length':String(3*1024*1024)}}),/лимит/);
 await failure(async()=>new Response('x'.repeat(2*1024*1024+1)),/лимит/);
 await failure(async()=>{throw new Error('Must not fetch');},/номер маршрута/,{route:'x'.repeat(13)});
+
+const identityCalls=[];
+const routeShapes={
+  '1135':{...payload,RouteId:'1135',Number:'45',TransportType:'tram'},
+  '1103':{...payload,RouteId:'1103',Number:'45',TransportType:'trolley'},
+  '1663':{...payload,RouteId:'1663',Number:'3КР',TransportType:'bus'},
+};
+const typed=load(async value=>{
+  const url=new URL(value);identityCalls.push(url.pathname+url.search);
+  if (url.pathname.endsWith('/byRoute')) {
+    const shape=routeShapes[url.searchParams.get('routeId')];
+    return shape ? jsonResponse(shape) : new Response(null,{status:404});
+  }
+  const number=url.searchParams.get('text');
+  if (number==='45') return jsonResponse([row(1135,'45','tram'),row(999,'45','tram'),row(1103,'45','trolley')]);
+  if (number==='3КР') return jsonResponse([row(1663,'3КР')]);
+  return jsonResponse([]);
+});
+const typedDefinition=typed.definitions.get('spb-bus');
+const selected=context(typedDefinition,{route:'45',routeId:'1135',transportType:'tram',color:'#eb5a2b'});
+await typedDefinition.factory(selected.ctx);
+assert.deepEqual(identityCalls,['/api/visary/stop/byRoute?routeId=1135'],'Selected route opens directly by its verified ID');
+assert.equal(selected.rendered[0][1].features[0].properties.name,'Трамвай 45');
+assert.equal(selected.rendered[0][2].color,'#eb5a2b');
+const switchedType=context(typedDefinition,{route:'45',routeId:'1135',transportType:'trolley'});
+await typedDefinition.factory(switchedType.ctx);
+assert.deepEqual(identityCalls.slice(-2),['/api/visary/content/search?text=45','/api/visary/stop/byRoute?routeId=1103'],'The same number with a changed type must not reopen the saved tram');
+assert.equal(switchedType.rendered[0][1].features[0].properties.name,'Троллейбус 45');
+const switchedNumber=context(typedDefinition,{route:'3KP',routeId:'1135'});
+await typedDefinition.factory(switchedNumber.ctx);
+assert.equal(switchedNumber.rendered[0][1].features[0].properties.name,'Автобус 3КР');
+const obsolete=context(typedDefinition,{route:'45',routeId:'retired',transportType:'trolley'});
+await typedDefinition.factory(obsolete.ctx);
+assert.equal(obsolete.rendered[0][1].features[0].properties.name,'Троллейбус 45','A removed provider ID can recover via current catalog');
+await failure(async(url)=>new URL(url).pathname.endsWith('/byRoute')
+  ? jsonResponse(routeShapes['1135']) : jsonResponse([row('1135','3','bus')]),/другой маршрут/);
+
 let capturedSignal;
 const pending=load((_url,options)=>new Promise((_resolve,reject)=>{
   capturedSignal=options.signal;options.signal.addEventListener('abort',()=>{const error=new Error('aborted');error.name='AbortError';reject(error);});

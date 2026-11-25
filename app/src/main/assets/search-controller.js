@@ -131,7 +131,7 @@
     function input(value, immediate = false) {
       const query = clean(value); cancel();
       if (disposed || composing) return;
-      const shortTransportQuery = /^\d$/.test(query) && (options.providers?.() || []).length > 0;
+      const shortTransportQuery = /^(?:\d|[аa])$/iu.test(query) && (options.providers?.() || []).length > 0;
       if (query.length < 2 && !shortTransportQuery) { emit({ query, places: [], transport: [] }); return; }
       const providers = options.providers?.() || [], location = context(), entry = cached(query, location);
       const missing = !entry || entry.places === null || providers.some(provider => !entry.transport.has(provider.moduleId));

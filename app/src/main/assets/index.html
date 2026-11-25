@@ -34,7 +34,7 @@
     </div>
 
     <header class="topbar">
-      <button id="search-button" class="search-launch" type="button" aria-label="Найти место" aria-haspopup="dialog" aria-controls="layers-sheet">
+      <button id="search-button" class="search-launch" type="button" aria-label="Поиск" aria-haspopup="dialog" aria-controls="search-sheet" aria-expanded="false">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="2"/><path d="m16 16 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         <span class="search-copy"><strong>Поиск</strong><span id="region-name"></span></span>
       </button>
@@ -82,10 +82,35 @@
 
     <nav class="bottom-nav" aria-label="Слои карты">
       <button id="nav-map" type="button" hidden aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2V5Zm6-2v16m6-14v16" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span>Карта</span></button>
-      <button id="layers-button" class="layers-button" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="layers-sheet"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 7 9-4 9 4-9 4-9-4Zm1 5 8 4 8-4M4 17l8 4 8-4" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span>Слои</span><span id="active-count" class="active-count" aria-label="Активных слоёв">0</span></button>
+      <button id="layers-button" class="layers-button" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="layers-sheet" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 7 9-4 9 4-9 4-9-4Zm1 5 8 4 8-4M4 17l8 4 8-4" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span>Слои</span><span id="active-count" class="active-count" aria-label="Активных слоёв">0</span></button>
     </nav>
 
-    <button id="scrim" class="scrim" type="button" tabindex="-1" aria-label="Закрыть каталог слоёв"></button>
+    <button id="scrim" class="scrim" type="button" tabindex="-1" aria-label="Закрыть панель"></button>
+    <section id="search-sheet" class="sheet search-sheet" role="dialog" aria-modal="true" aria-label="Поиск" aria-hidden="true" inert>
+      <div id="panel-search" class="search-panel">
+        <div class="search-header">
+          <form id="place-form" class="place-form">
+            <input id="place-query" type="search" maxlength="120" autocomplete="off" placeholder="Поиск" aria-label="Поиск места">
+            <button id="place-submit" type="submit" aria-label="Найти">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="2"/><path d="m16 16 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </form>
+          <button id="my-location" class="search-location" type="button" aria-label="Моё место" title="Моё место">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 21s6-5.2 6-11a6 6 0 1 0-12 0c0 5.8 6 11 6 11Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="10" r="2.2" stroke="currentColor" stroke-width="1.8"/></svg>
+          </button>
+          <button id="close-search" class="close-button" type="button" aria-label="Закрыть поиск">×</button>
+        </div>
+        <div class="search-body">
+          <button id="load-center" class="secondary-button" type="button" hidden>Обновить тени</button>
+          <div id="place-status" class="place-status" role="status"></div>
+          <button id="cancel-scene" class="secondary-button" type="button" hidden>Отменить расчёт</button>
+          <button id="clear-scene" class="secondary-button" type="button" hidden>Убрать расчёт</button>
+          <button id="location-settings" class="secondary-button" type="button" hidden>Настройки геолокации</button>
+          <div id="place-results" class="place-results"></div>
+        </div>
+      </div>
+    </section>
+
     <section id="layers-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="layers-title" aria-hidden="true" inert>
       <div class="sheet-handle" aria-hidden="true"></div>
       <div class="sheet-title">
@@ -96,27 +121,7 @@
         </div>
       </div>
 
-      <nav class="sheet-tabs" aria-label="Разделы карты">
-        <button type="button" data-panel="search">Поиск</button><button type="button" data-panel="layers">Слои</button>
-      </nav>
-      <div id="panel-search" class="sheet-panel" hidden>
-      <div class="section-label">Найти на карте</div>
-      <form id="place-form" class="place-form">
-        <input id="place-query" type="search" maxlength="120" autocomplete="off" placeholder="Город, улица или место" aria-label="Поиск места">
-        <button id="place-submit" type="submit">Найти</button>
-      </form>
-      <div class="place-actions">
-        <button id="my-location" type="button">Моё место</button>
-        <button id="load-center" type="button" hidden>Обновить тени</button>
-      </div>
-      <div id="place-status" class="place-status" role="status">Найдите место или выберите его на карте.</div>
-      <button id="cancel-scene" class="secondary-button" type="button" hidden>Отменить расчёт</button>
-      <button id="clear-scene" class="secondary-button" type="button" hidden>Убрать расчёт</button>
-      <button id="location-settings" class="secondary-button" type="button" hidden>Настройки геолокации</button>
-      <div id="place-results" class="place-results"></div>
-
-      </div>
-      <div id="panel-layers" class="sheet-panel" hidden>
+      <div id="panel-layers" class="sheet-panel">
       <div class="section-label">Расширения</div>
       <div id="module-list" class="module-list"></div>
       <div class="section-label">На карте</div>
@@ -218,7 +223,7 @@
       </div>
       <div class="sheet-foot">
         <span id="data-status">OpenStreetMap</span>
-        <span>0.6.13</span>
+        <span>0.6.14</span>
       </div>
     </section>
 
@@ -305,6 +310,7 @@
     <script src="transport-presets.js"></script>
     <script src="transport-ui.js"></script>
     <script src="modules/native-shadows.js"></script>
+    <script src="building-info.js"></script>
     <script src="basemap.js"></script>
     <script src="basemap-recovery.js"></script>
     <script src="offline-basemap.js"></script>

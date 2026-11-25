@@ -347,7 +347,7 @@
     function ensureSource() {
       if (source && map.getSource(SOURCE) === source) return;
       if (map.getSource(SOURCE) || LAYERS.some(id => map.getLayer(id))) throw new Error("Слой маршрута уже занят");
-      map.addSource(SOURCE, { type: "geojson", data: empty() }); source = map.getSource(SOURCE);
+      map.addSource(SOURCE, { type: "geojson", data: empty(), tolerance: 0 }); source = map.getSource(SOURCE);
       const beforePoints = map.getLayer("selected-location") ? "selected-location" : undefined;
       const beforeLines = options.lineAnchor && map.getLayer(options.lineAnchor) ? options.lineAnchor : beforePoints;
       const isLine = ["==", ["geometry-type"], "LineString"];

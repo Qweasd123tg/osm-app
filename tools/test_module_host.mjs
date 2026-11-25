@@ -245,3 +245,18 @@ assert.throws(()=>obsoleteWarningContext.reportWarning('late'),{name:'AbortError
 await warningHost.setSuspended(false);assert.equal(warningHost.get('warning').warning,'Повтор через 16 с.');
 warningHost.disable('warning');assert.equal(warningHost.get('warning').warning,null);assert.equal(warningMap.sources.size,0);
 warningHost.dispose();
+
+// Precision belongs to the source, so a route can retain all of its road nodes
+// without disabling simplification for ordinary modules or changing it mid-run.
+const preciseMap=fakeMap(), preciseHost=new Host({map:preciseMap});let preciseContext;
+const routeLine={type:'FeatureCollection',features:[{type:'Feature',properties:{},geometry:{type:'LineString',coordinates:[[30.3,59.9],[30.3001,59.90002],[30.3002,59.9]]}}]};
+preciseHost.register(manifest('precision'),ctx=>{preciseContext=ctx;ctx.setGeoJson('route',routeLine,{geometryTolerance:0,pointMinZoom:10,pointMaxZoom:15,pointLabel:'name',pointLabelMinZoom:12});});
+await preciseHost.enable('precision');
+assert.equal(preciseMap.sources.get('module-precision:route-source').tolerance,0);
+assert.equal(preciseMap.layers.get('module-precision:route-point').maxzoom,15);
+assert.equal(preciseMap.layers.get('module-precision:route-label').maxzoom,undefined,'Hiding a station dot must keep its name visible');
+for (const pointMaxZoom of [-1,9,25,Infinity,'15']) assert.throws(()=>preciseContext.setGeoJson('invalid',routeLine,{pointMinZoom:10,pointMaxZoom}),/масштаб/);
+assert.deepEqual(plain(preciseMap.layers.get('module-precision:route-line').layout),{'line-cap':'round','line-join':'round'});
+for (const geometryTolerance of [-1,3,NaN,Infinity,'0']) assert.throws(()=>preciseContext.setGeoJson('invalid',routeLine,{geometryTolerance}),/точность/);
+assert.throws(()=>preciseContext.setGeoJson('route',routeLine,{geometryTolerance:.375}),/без перезапуска/);
+assert.equal(preciseHost.get('precision').status,'error');assert.equal(preciseMap.sources.size,0);preciseHost.dispose();

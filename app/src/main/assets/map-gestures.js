@@ -76,29 +76,25 @@
 
     function startPair(touches, event) {
       const points = Array.from(touches, point);
+      if (distance(...points) < 1) return;
       const rotate = new TouchRotate();
+      const zoom = new root.maplibregl.TwoFingersTouchZoomHandler();
       rotate.enable({ around: "center" });
+      zoom.enable({ around: "center" });
       rotate.touchstart(event, mapPoints(points), Array.from(touches));
+      zoom.touchstart(event, mapPoints(points), Array.from(touches));
       pair = {
-        rotate,
+        rotate, zoom,
         points,
         previous: points,
         distance: Math.max(1, distance(...points)),
         angle: angle(...points),
-        zoom: map.getZoom(),
-        bearing: map.getBearing(),
         pitch: map.getPitch(),
-        zoomStartDistance: Math.max(1, distance(...points)),
-        zoomStartZoom: map.getZoom(),
-        zoomBearing: map.getBearing(),
-        zoomPitch: map.getPitch(),
-        started: event.timeStamp,
-        minDistance: Math.max(1, distance(...points)),
-        maxDistance: Math.max(1, distance(...points)),
-        lastRotation: 0,
-        lastZoomDelta: 0,
-        lastRadialTravel: 0,
-        lastAngularTravel: 0,
+        pitchOriginY: (points[0].y + points[1].y) / 2,
+        pitchDistance: Math.max(1, distance(...points)),
+        pitchAngle: angle(...points),
+        verticalTravel: 0,
+        verticalSamples: 0,
         mode: null,
       };
     }
@@ -128,7 +124,7 @@
         pair = null;
         return;
       }
-      if (!pair) return;
+      if (!pair) { startPair(event.touches, event); return; }
       const touches = Array.from(event.touches, point);
       const points = pair.points.map((start) => touches.find((touch) => touch.id === start.id));
       if (points.some((touch) => !touch)) {
@@ -140,8 +136,15 @@
     }
 
     function updatePair(points, event, finalSample = false) {
-      const rotationChange = pair.rotate.touchmove(event, mapPoints(points),
-        points.map(({ id }) => ({ identifier: id })))?.bearingDelta || 0;
+      // A coincident sample has no scale or angle. Feeding zero distance to the
+      // SDK would poison its next ratio with Infinity; keep the last valid pair.
+      if (distance(...points) < 1) return;
+      const mapTouches = points.map(({ id }) => ({ identifier: id }));
+      const projected = mapPoints(points);
+      // The stock SDK handlers run independently on the same contacts. A
+      // pinch can turn at any moment, and a turn can change scale immediately.
+      const rotationChange = pair.rotate.touchmove(event, projected, mapTouches)?.bearingDelta || 0;
+      const zoomChange = pair.zoom.touchmove(event, projected, mapTouches)?.zoomDelta || 0;
       const delta = points.map((touch, index) => ({
         x: touch.x - pair.points[index].x,
         y: touch.y - pair.points[index].y,
@@ -156,59 +159,60 @@
       const dx = (delta[0].x + delta[1].x) / 2;
       const lengths = delta.map((value) => Math.hypot(value.x, value.y));
       const separation = Math.max(1, distance(...points));
-      pair.minDistance = Math.min(pair.minDistance, separation);
-      pair.maxDistance = Math.max(pair.maxDistance, separation);
-      const zoomDelta = Math.log2(separation / pair.distance);
       const rotation = angleDelta(angle(...points) - pair.angle);
       const radialTravel = Math.abs(separation - pair.distance);
       const angularTravel = Math.min(separation, pair.distance) * Math.abs(rotation) * Math.PI / 180;
-      const previousSeparation = Math.max(1, distance(...previous));
-      const stepRadial = Math.abs(separation - previousSeparation);
-      const stepAngular = Math.min(separation, previousSeparation)
-        * Math.abs(angleDelta(angle(...points) - angle(...previous))) * Math.PI / 180;
-      Object.assign(pair, { lastRotation: rotation, lastZoomDelta: zoomDelta,
-        lastRadialTravel: radialTravel, lastAngularTravel: angularTravel });
-      const zoomIntent = Math.abs(zoomDelta) > .06 && radialTravel > angularTravel * .8;
-      const radialRange = pair.maxDistance - pair.minDistance;
-      const rotationIntent = pair.rotate.isActive() && angularTravel > radialTravel * 2.5;
+      const coherentVertical = (moves, ratio) => moves[0].y * moves[1].y > 0
+        && moves.every(move => Math.abs(move.y) > Math.abs(move.x) * 1.2)
+        && Math.min(...moves.map(move => Math.abs(move.y))) > Math.max(...moves.map(move => Math.abs(move.y))) * ratio;
       if (!pair.mode) {
         // Recognise the movement, not the initial finger alignment or a 100ms
         // deadline. A naturally staggered second finger can still join a tilt.
-        const coherentVertical = (moves, ratio) => moves[0].y * moves[1].y > 0
-          && moves.every(move => Math.abs(move.y) > Math.abs(move.x) * 1.2)
-          && Math.min(...moves.map(move => Math.abs(move.y))) > Math.max(...moves.map(move => Math.abs(move.y))) * ratio;
         const togetherVertically = delta[0].y * delta[1].y > 0
           && Math.min(...lengths) > 3
           && Math.abs(dy) >= 6 && Math.abs(dy) > Math.abs(dx) * 1.2
           && (coherentVertical(step, .5) || coherentVertical(delta, .75))
-          && Math.abs(zoomDelta) < .3 && Math.abs(rotation) < 18;
-        const ready = Math.min(...lengths) > 1 || event.timeStamp - pair.started > 220;
+          && radialTravel < 6 && angularTravel < 6;
         if (togetherVertically) pair.mode = "pitch";
-        else if (ready && zoomIntent) pair.mode = "zoom";
-        else if (rotationIntent) pair.mode = "rotate";
+        else if (pair.zoom.isActive() || pair.rotate.isActive()) pair.mode = "transform";
       }
-      // Once a pinch is clear its angular drift cannot rotate the map. A real
-      // turn can yield to a clear pinch, starting from the CURRENT orientation;
-      // slight radius wobble must not undo a turn or permanently lock it out.
-      if (!finalSample && pair.mode === "pitch" && Math.abs(zoomDelta) > .4) pair.mode = "zoom";
-      if (!finalSample && pair.mode === "rotate" && Math.abs(zoomDelta) > .16
-        && radialRange > Math.max(8, pair.distance * .1) && stepRadial > stepAngular * 2.5) {
-        pair.mode = "zoom";
-        pair.zoomStartDistance = previousSeparation;
-        pair.zoomStartZoom = map.getZoom();
-        pair.zoomBearing = map.getBearing();
-        pair.zoomPitch = map.getPitch();
+      if (pair.mode === "transform") {
+        const stepDistance = Math.max(1, distance(...previous));
+        const stableSpan = Math.abs(separation - stepDistance) < 6;
+        const stableAngle = Math.min(separation, stepDistance)
+          * Math.abs(angleDelta(angle(...points) - angle(...previous))) * Math.PI / 180 < 6;
+        if (coherentVertical(step, .5) && stableSpan && stableAngle) {
+          const travel = (step[0].y + step[1].y) / 2;
+          if (travel * pair.verticalTravel < 0) { pair.verticalSamples = 0; pair.verticalTravel = 0; }
+          pair.verticalSamples++;
+          pair.verticalTravel += travel;
+        } else { pair.verticalSamples = 0; pair.verticalTravel = 0; }
+        // A leading finger may already have started the SDK transform. Once
+        // both fingers move vertically together, let them tilt without lifting
+        // or undoing the scale/rotation the user has already made.
+        if (!finalSample && pair.verticalSamples >= 2 && Math.abs(pair.verticalTravel) >= 8) {
+          pair.mode = "pitch"; pair.pitch = map.getPitch();
+          pair.pitchOriginY = (points[0].y + points[1].y) / 2 - pair.verticalTravel;
+          pair.pitchDistance = separation; pair.pitchAngle = angle(...points);
+        }
+      }
+      // A deliberate tilt stays a tilt until the fingers also start changing
+      // their span or angle. That transition keeps the current camera pose.
+      const pitchSpanChange = Math.abs(separation - pair.pitchDistance);
+      const pitchAngleChange = Math.min(separation, pair.pitchDistance)
+        * Math.abs(angleDelta(angle(...points) - pair.pitchAngle)) * Math.PI / 180;
+      if (!finalSample && pair.mode === "pitch" && (pitchSpanChange > 12 || pitchAngleChange > 12)) {
+        pair.mode = "transform"; pair.verticalSamples = 0; pair.verticalTravel = 0;
       }
       if (pair.mode === "pitch") {
-        map.jumpTo({ pitch: clamp(pair.pitch - dy * .45, map.getMinPitch(), map.getMaxPitch()) }, { originalEvent: event });
-      } else if (pair.mode === "zoom" || pair.mode === "rotate") {
-        // Once zoom is recognized, keep it until all fingers lift. Angular drift
-        // cannot take over a pinch, even after reversing its zoom direction.
-        // The fixed map centre also prevents an unintended two-finger pan.
+        const pitchTravel = (points[0].y + points[1].y) / 2 - pair.pitchOriginY;
+        map.jumpTo({ pitch: clamp(pair.pitch - pitchTravel * .45, map.getMinPitch(), map.getMaxPitch()) }, { originalEvent: event });
+      } else if (pair.mode === "transform" && (zoomChange || rotationChange)) {
+        // Apply both deltas in one camera update, around the fixed map centre.
         map.jumpTo({
-          zoom: pair.mode === "zoom" ? clamp(pair.zoomStartZoom + Math.log2(separation / pair.zoomStartDistance), map.getMinZoom(), map.getMaxZoom()) : pair.zoom,
-          bearing: pair.mode === "rotate" ? map.getBearing() + rotationChange : pair.zoomBearing,
-          pitch: pair.mode === "zoom" ? pair.zoomPitch : pair.pitch,
+          zoom: clamp(map.getZoom() + zoomChange, map.getMinZoom(), map.getMaxZoom()),
+          bearing: map.getBearing() + rotationChange,
+          pitch: map.getPitch(),
         }, { originalEvent: event });
       }
     }

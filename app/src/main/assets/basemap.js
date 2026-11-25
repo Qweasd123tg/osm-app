@@ -91,6 +91,10 @@
         layer.layout = { ...layer.layout, visibility: mode === active ? visibility : "none" };
         style.layers.push(layer);
       }
+      const numbers = root.SloiBuildingInfo.labelLayer(`base-${mode}:housenumber`, "openmaptiles", mode, true);
+      numbers.metadata = { "sloi:basemap-theme": mode, "sloi:basemap-visibility": "visible" };
+      numbers.layout.visibility = mode === active ? "visible" : "none";
+      style.layers.push(numbers);
     }
     return style;
   }
