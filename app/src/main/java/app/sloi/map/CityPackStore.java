@@ -328,10 +328,10 @@ final class CityPackStore {
             cursor = db.rawQuery(q, new String[] {String.valueOf(west), String.valueOf(east), String.valueOf(south), String.valueOf(north)});
             WKBReader reader = new WKBReader(); long bytes = 0; int rows = 0;
             while (cursor.moveToNext()) {
-                if (++rows > MAX_QUERY_ROWS) throw new IOException("City-pack scene exceeds the 5000-building safety limit");
+                if (++rows > MAX_QUERY_ROWS) throw new IOException("Приблизьте карту для расчёта теней: в видимой области слишком много зданий");
                 byte[] gpkg = cursor.isNull(1) ? null : cursor.getBlob(1);
                 if (gpkg == null) continue;
-                if (gpkg.length > MAX_QUERY_GEOMETRY_BYTES || bytes + gpkg.length > MAX_QUERY_GEOMETRY_BYTES) throw new IOException("City-pack scene geometry exceeds the 20 MiB safety limit");
+                if (gpkg.length > MAX_QUERY_GEOMETRY_BYTES || bytes + gpkg.length > MAX_QUERY_GEOMETRY_BYTES) throw new IOException("Приблизьте карту для расчёта теней: слишком много данных о зданиях");
                 Geometry geometry = readGeoPackageGeometry(gpkg, reader);
                 if (geometry == null || geometry.isEmpty()) continue;
                 bytes += gpkg.length;

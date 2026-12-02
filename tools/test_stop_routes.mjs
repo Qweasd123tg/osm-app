@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const code = fs.readFileSync(new URL('../app/src/main/assets/stop-routes.js', import.meta.url), 'utf8');
+const portal = 'https://transport.orgp.spb.ru/api/visary/stop';
+const north = { Id: 39881, Name: 'УЛ. ГАЛСТЯНА', Latitude: 59.841115, Longitude: 30.319456, TransportType: 'bus' };
+const south = { Id: 39882, Name: 'УЛ. ГАЛСТЯНА', Latitude: 59.840687, Longitude: 30.319708, TransportType: 'bus' };
+const northOsm = { name: 'улица Галстяна', coordinates: [30.3194262, 59.8411465] };
+const southOsm = { name: 'улица Галстяна', coordinates: [30.319661, 59.8406279] };
+const route = (id, number, type = 'bus') => ({ Id: String(id), ShortName: String(number), TransportType: type });
+const northResponse = { ...north, Routes: [null, route(1306, 11), null] };
+const southResponse = { ...south, Routes: [route(1693, 62), null, route(1329, 3), route(1329, 3), route(8, 9, 'unknown')] };
+
+function harness(handler, options = {}) {
+  const requests = [];
+  const window = { fetch: async (url, init) => {
+    requests.push({ url, ...init });
+    return handler(url, init);
+  } };
+  vm.runInNewContext(code, {
+    window, AbortController, TextDecoder, URLSearchParams,
+    setTimeout: options.setTimeout || setTimeout, clearTimeout,
+  });
+  return { load: window.SloiStopRoutes.load, requests };
+}
+const numbers = result => Array.from(result.routes, route => route.number);
+
+{
+  const h = harness((url) => Response.json(url.endsWith('/all') ? [south, north] : url.endsWith('/39881') ? northResponse : southResponse));
+  assert.deepEqual(numbers(await h.load(northOsm)), ['11']);
+  assert.deepEqual(numbers(await h.load(southOsm)), ['3', '62'], 'Opposite platforms must not merge routes');
+  assert.deepEqual(h.requests.map(row => row.url), [portal + '/all', portal + '/39881', portal + '/all', portal + '/39882']);
+  const body = h.requests[0].body;
+  assert.equal(h.requests[0].method, 'POST');
+  assert.match(body.get('topLeftLat'), /^59,\d+$/);
+  assert.match(body.get('bottomRightLon'), /^30,\d+$/);
+  assert.equal(body.get('take'), '50');
+  assert.equal(body.has('transportTypes'), false);
+  assert.deepEqual(numbers(await h.load({ ...northOsm, id: '39881' })), ['11']);
+  assert.equal(h.requests.length, 4, 'A chosen official platform reuses its recent response');
+  assert.equal((await h.load({ ...northOsm, id: '39881', coordinates: [30.4, 59.85] })).kind, 'missing',
+    'Even a cached response must match the point coordinates');
+}
+
+{
+  const h = harness(url => Response.json(url.endsWith('/all')
+    ? [north, { ...south, Latitude: north.Latitude - .0001, TransportType: 'trolley' }]
+    : { ...north, Routes: [] }));
+  const ambiguous = await h.load(northOsm);
+  assert.equal(ambiguous.kind, 'choose');
+  assert.deepEqual(Array.from(ambiguous.platforms, row => row.id), ['39881', '39882']);
+  assert.equal(h.requests.length, 1, 'Do not silently select a nearby same-name platform');
+  assert.equal((await h.load(ambiguous.platforms[0])).routes.length, 0);
+  const unknown = await h.load({ ...northOsm, name: 'Другое название' });
+  assert.equal(unknown.kind, 'choose', 'Proximity alone does not establish a match');
+}
+
+{
+  const h = harness(() => new Response(null, { status: 204 }));
+  assert.equal((await h.load({ ...northOsm, id: '39881' })).kind, 'missing');
+  assert.equal(h.requests[0].url, portal + '/39881', 'Known IDs bypass nearby discovery');
+}
+
+{
+  const h = harness(() => new Response('busy', { status: 503 }));
+  await assert.rejects(h.load(northOsm), /503/);
+  const mismatched = harness(() => Response.json(southResponse));
+  await assert.rejects(mismatched.load({ ...northOsm, id: '39881' }), /повреждённые/);
+  const big = harness(() => new Response('[]', { headers: { 'content-length': '1048577' } }));
+  await assert.rejects(big.load(northOsm), /повреждённые/);
+  const streamed = harness(() => new Response(' '.repeat(1048577) + '[]'));
+  await assert.rejects(streamed.load(northOsm), /повреждённые/);
+}
+
+{
+  const waitForAbort = (_url, init) => new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)));
+  const h = harness(waitForAbort);
+  const abort = new AbortController();
+  const pending = h.load(northOsm, { signal: abort.signal });
+  abort.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert(h.requests[0].signal.aborted);
+  await assert.rejects(h.load(northOsm, { signal: abort.signal }), { name: 'AbortError' });
+  assert.equal(h.requests.length, 1);
+  const deadline = harness(waitForAbort, { setTimeout: callback => setTimeout(callback, 1) });
+  await assert.rejects(deadline.load(northOsm), /не ответил вовремя/);
+}
+console.log('Stop routes OK: platform identity, opposite directions, ambiguous lookup, response limits, cancellation and separate timeout');

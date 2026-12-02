@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 
 from playwright.sync_api import sync_playwright
-from test_browser import QuietHandler, open_panel, wait_for_map
+from test_browser import QuietHandler, open_extension, open_panel, wait_for_map
 
 
 def check_focus(page, selector):
@@ -48,28 +48,33 @@ def main():
                 open_panel(page)
                 bus = page.locator('[data-module="spb-bus"]')
                 assert bus.is_visible()
+                assert bus.locator('button').count() == 1
                 assert bus.locator('input:not([type="checkbox"]),select,form,details').count() == 0
                 assert page.locator('#panel-layers .module-settings').count() == 0
                 assert page.locator('#demo-scenes').is_hidden()
                 before = page.evaluate("({center:map.getCenter().toArray(),zoom:map.getZoom(),pitch:map.getPitch(),bearing:map.getBearing()})")
 
                 open_panel(page, "module-settings")
-                assert page.locator('#settings-title').inner_text() == "Настройки расширений"
-                settings = page.locator('[data-module-settings="spb-bus"]')
+                assert page.locator('#settings-title').inner_text() == "Расширения"
+                assert page.locator('#panel-module-settings form').count() == 0
+                settings = open_extension(page, "spb-bus")
+                assert page.locator('#settings-title').inner_text() == "Маршруты Петербурга"
                 route = settings.get_by_label("Маршруты Петербурга: Номер маршрута")
                 direction = settings.get_by_label("Маршруты Петербурга: Направление")
                 route.fill("22")
                 direction.select_option("2")
                 page.evaluate("moduleHost.configure('shadows',{opacity:40})")
                 assert route.input_value() == "22" and direction.input_value() == "2"
-                assert page.locator('#panel-module-settings').evaluate('node=>node.scrollWidth<=node.clientWidth')
+                assert page.locator('#panel-extension-detail').evaluate('node=>node.scrollWidth<=node.clientWidth')
+                assert page.locator('#panel-extension-detail > section:visible').count() == 1
                 settings.locator('form button[type="submit"]').click()
                 page.wait_for_function("moduleHost.get('spb-bus').settings.route==='22'")
                 assert page.evaluate("moduleHost.get('spb-bus').settings.direction") == 2
                 assert not page.evaluate("moduleHost.get('spb-bus').enabled")
                 assert page.evaluate("({center:map.getCenter().toArray(),zoom:map.getZoom(),pitch:map.getPitch(),bearing:map.getBearing()})") == before
                 page.locator('#settings-back').click()
-                assert page.locator('#panel-settings').is_visible()
+                assert page.locator('#panel-module-settings').is_visible()
+                assert page.evaluate("document.activeElement.dataset.extensionOpen") == "spb-bus"
                 open_panel(page, 'layers')
                 assert bus.is_visible() and settings.is_hidden()
 

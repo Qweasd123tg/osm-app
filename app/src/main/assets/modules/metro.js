@@ -139,6 +139,7 @@
   const MAX_SNAP_CANDIDATES = 8;
   const LATITUDE_METERS = 111195;
   const graphs = new WeakMap();
+  const mapGeometries = new WeakMap();
 
   function railGraph(line) {
     const cachedGraph = graphs.get(line);
@@ -236,8 +237,31 @@
     return true;
   }
 
-  const withoutRepeatedNodes = coordinates => coordinates.filter(([x, y], i) => i === 0
-    || x !== coordinates[i - 1][0] || y !== coordinates[i - 1][1]);
+  const samePoint = (a, b) => a[0] === b[0] && a[1] === b[1];
+  const withoutRepeatedNodes = coordinates => coordinates.filter((point, i) => i === 0 || !samePoint(point, coordinates[i - 1]));
+
+  function displayGeometry(line) {
+    if (mapGeometries.has(line)) return mapGeometries.get(line);
+    const parts = line.geometry.coordinates;
+    const openParts = parts.filter(part => !samePoint(part[0], part.at(-1)));
+    const trackNodes = new Set(openParts.flatMap(part => part.map(point => point.join(","))));
+    const coordinates = [];
+    // The OSM route export includes station footprints as isolated closed
+    // rings. Keep closed paths that touch the track, and retain all parts when
+    // no open track is present. Never join endpoints across a data gap.
+    for (const part of parts) {
+      if (openParts.length && samePoint(part[0], part.at(-1)) && !part.some(point => trackNodes.has(point.join(",")))) continue;
+      const clean = withoutRepeatedNodes(part);
+      if (clean.length < 2) continue;
+      const previous = coordinates.at(-1);
+      if (previous && samePoint(previous.at(-1), clean[0])) previous.push(...clean.slice(1));
+      else if (previous && samePoint(previous.at(-1), clean.at(-1))) previous.push(...clean.reverse().slice(1));
+      else coordinates.push(clean);
+    }
+    const geometry = coordinates.length ? { type: "MultiLineString", coordinates } : line.geometry;
+    mapGeometries.set(line, geometry);
+    return geometry;
+  }
 
   async function journeyGeometry({ lineId, coordinates, stops, distance, signal } = {}) {
     if (signal?.aborted) throw cancelled();
@@ -276,17 +300,19 @@
     if (ctx.signal.aborted) throw cancelled();
     const result = { lines: EMPTY(), stations: EMPTY(), entrances: EMPTY() };
     const dark = root.document?.documentElement?.dataset?.theme === "dark";
+    const metroColor = dark ? "#326995" : "#005da8";
+    const labelColor = dark ? "#d8e7fa" : "#253e58";
     const stationNames = new Map();
     for (const line of data.lines) {
       if (selected && line.id !== selected) continue;
       const common = { line: line.id, color: line.color, lineName: line.name };
       result.lines.features.push({ type: "Feature", id: `line-${line.id}`, properties: {
         ...common, kind: "metro_line", name: `${line.id} · ${line.name}`, statusText: `${line.stations.length} станций · ${line.stations[0].name} — ${line.stations.at(-1).name}`,
-      }, geometry: line.geometry });
+      }, geometry: displayGeometry(line) });
       for (const station of line.stations) {
         stationNames.set(station.id, station.name);
         result.stations.features.push({ type: "Feature", id: station.id, properties: {
-          ...common, kind: "metro_station", name: station.name, label: station.name, closed: station.closed, opacity: station.closed ? .5 : 1,
+          ...common, kind: "metro_station", name: station.name, label: station.name, labelColor, closed: station.closed, opacity: station.closed ? .5 : 1,
           statusText: `Линия ${line.id} · ${line.name}${station.note ? ` · ${station.note}` : ""}`,
         }, geometry: { type: "Point", coordinates: station.coordinates } });
       }
@@ -308,17 +334,18 @@
     }
     ctx.setGeoJson("lines", result.lines, { color: "#6f5499", colorProperty: "color", opacity: .9, geometryTolerance: 0 });
     ctx.setGeoJson("stations", result.stations, {
-      color: "#6f5499", colorProperty: "color", opacity: 1, pointOpacity: "opacity",
-      pointMinZoom: 10, pointMaxZoom: 15, pointLabelMinZoom: 12, pointRadius: 7, pointLabel: "label", pointLabelStyle: "text",
+      color: metroColor, opacity: 1, pointOpacity: "opacity",
+      pointMinZoom: 10, pointMaxZoom: ctx.settings.entrances ? 15 : 24, pointIcon: "metro-plain", pointIconSize: 1,
+      pointLabel: "label", pointLabelColorProperty: "labelColor", pointLabelMinZoom: 10, pointLabelStyle: "text",
     });
     ctx.setGeoJson("entrances", result.entrances, {
-      color: dark ? "#326995" : "#005da8", opacity: 1, pointMinZoom: 15, pointRadius: 3,
+      color: metroColor, opacity: 1, pointMinZoom: 15, pointRadius: 3,
       pointIcon: "metro-plain", pointIconSize: 1,
-      pointLabel: "label", pointLabelStyle: "text", pointLabelColorProperty: "labelColor", pointLabelMinZoom: 17,
+      pointLabel: "label", pointLabelStyle: "text", pointLabelPlacement: "right", pointLabelColorProperty: "labelColor", pointLabelMinZoom: 16,
     });
   }
   function register(host) {
-    host.register({ id: "spb-metro", apiVersion: 1, version: "1.2.0", title: "Метро Петербурга", description: "Шесть линий, станции и входы. Схема доступна без сети.", capabilities: ["geojson"], defaults: { entrances: true, selectedLine: "" } }, activate);
+    host.register({ id: "spb-metro", apiVersion: 1, version: "1.3.0", title: "Метро Петербурга", description: "Шесть линий, станции и входы. Схема доступна без сети.", capabilities: ["geojson"], defaults: { entrances: true, selectedLine: "" }, transientSettings: ["selectedLine"] }, activate);
     return host;
   }
   const controls = Object.freeze({ "spb-metro": Object.freeze([{ key: "entrances", label: "Показывать входы", type: "checkbox" }]) });

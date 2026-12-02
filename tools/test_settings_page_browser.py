@@ -6,7 +6,7 @@ from pathlib import Path
 import threading
 
 from playwright.sync_api import sync_playwright
-from test_browser import QuietHandler, open_panel, wait_for_map
+from test_browser import QuietHandler, open_extension, open_panel, wait_for_map
 
 
 HOST = """(() => {
@@ -67,17 +67,34 @@ def check_viewport(browser, origin, width, height):
 
     open_panel(page, "module-settings")
     assert_full_page(page, width, height)
-    assert page.locator("#settings-title").inner_text() == "Настройки расширений"
-    field = page.locator('[data-module-settings="spb-bus"]').get_by_label("Маршруты Петербурга: Номер маршрута")
+    assert page.locator("#settings-title").inner_text() == "Расширения"
+    detail = open_extension(page, "spb-bus")
+    assert_full_page(page, width, height)
+    field = detail.get_by_label("Маршруты Петербурга: Номер маршрута")
     field.fill("123")
     # Android's actual page callback walks the Settings stack before exiting.
     assert page.evaluate("SloiApp.closeTransientUi()") is True
+    assert page.locator("#panel-module-settings").is_visible()
+    assert page.evaluate("document.activeElement.dataset.extensionOpen") == "spb-bus"
+    assert page.evaluate("SloiApp.closeTransientUi()") is True
     assert page.locator("#panel-settings").is_visible()
     assert page.evaluate("document.activeElement.id") == "nav-module-settings"
-    open_panel(page, "module-settings")
+    open_extension(page, "spb-bus", from_layers=True)
     assert field.input_value() == "123"
     page.keyboard.press("Escape")
-    assert page.locator("#panel-settings").is_visible()
+    assert page.locator("#panel-layers").is_visible()
+    assert page.evaluate("document.activeElement.dataset.extensionOpen") == "spb-bus"
+
+    live = open_extension(page, "spb-live", from_layers=True)
+    preset_editor = live.get_by_role("button", name="Наборы транспорта", exact=True)
+    preset_editor.click()
+    assert page.locator("#panel-transport-presets").is_visible()
+    assert page.locator("[data-create-transport-preset]").is_visible()
+    page.locator("#settings-back").click()
+    assert live.is_visible() and preset_editor.evaluate("node => document.activeElement === node")
+    page.locator("#settings-back").click()
+    assert page.locator("#panel-layers").is_visible()
+    assert page.evaluate("document.activeElement.dataset.extensionOpen") == "spb-live"
 
     open_panel(page, "offline")
     assert_full_page(page, width, height)

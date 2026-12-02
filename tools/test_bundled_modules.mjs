@@ -54,6 +54,17 @@ features=api.parseRoute(separate,1,'45',false,'tram').features;
 assert.equal(features.length,3,'Keep both disconnected shapes and omitted parts separate');
 assert.equal(features[1].geometry.coordinates[0][0],30.400001);
 assert.equal(features[0].properties.name,'Трамвай 45');
+const street = {Directions:[{Direction:1,Items:[
+  segment(1,'30.3 59.9,30.300005 59.900002,30.300005 59.900002,30.3007 59.9,30.3007 59.9005',16267,16273),
+]}]};
+features=api.parseRoute(street,1,'45',true,'tram').features;
+assert.deepEqual(JSON.parse(JSON.stringify(features[0].geometry.coordinates)),[[30.3,59.9],[30.3007,59.9],[30.3007,59.9005]],
+  'Drop duplicate and sub-metre noise while preserving the street corner');
+assert.equal(features[1].properties.stopId,'16267');
+assert.equal(features[1].properties.label,'Начало');
+assert.equal(features[1].properties.transportType,'tram');
+assert.equal(state.rendered[0][2].pointIcon,'bus');
+assert.equal(state.rendered[0][2].pointLabelMinZoom,15.5);
 
 // Only useful optional modules are registered; no legacy test grid remains.
 assert.deepEqual([...definitions.keys()],['spb-bus']);

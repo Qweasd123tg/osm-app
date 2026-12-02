@@ -67,6 +67,11 @@ def check_viewport(browser, origin, width, height):
     content = rect(page, "#panel-layers")
     assert content[1] >= header[1] + header[3] - .1
     assert content[1] + content[3] <= footer[1] + .1
+    for row in ["[data-module='spb-bus']", "[data-layer='buildings']"]:
+        title = rect(page, row + " .extension-row-title")
+        toggle = rect(page, row + " .switch")
+        assert title[0] + title[2] <= toggle[0] and title[2] > 180, (row, title, toggle)
+        assert abs(title[1] - toggle[1]) < 8 and title[3] < 60, (row, title, toggle)
 
     # Long content scrolls without displacing the layer navigation.
     page.locator("#panel-layers").evaluate("""node=>{
@@ -87,9 +92,12 @@ def check_viewport(browser, origin, width, height):
     assert page.locator("#search-sheet").get_attribute("aria-hidden") == "false"
     assert page.locator("#map").evaluate("node=>node.inert")
     assert page.locator(".bottom-nav").evaluate("node=>node.inert")
-    assert page.locator("#search-sheet").inner_text().strip() == "×"
+    assert page.get_by_role("tab", name="Поиск", exact=True).get_attribute("aria-selected") == "true"
+    assert page.get_by_role("tab", name="История", exact=True).is_visible()
     assert page.get_by_role("button", name="Моё место", exact=True).is_visible()
-    assert rect(page, "#search-sheet")[3] < 82
+    assert_rect(rect(page, "#search-sheet"), [0, 0, width, height])
+    search_header = rect(page, ".search-header")
+    search_tabs = rect(page, "#search-tabs")
     assert page.locator("#place-query").get_attribute("placeholder") == "Поиск"
     assert page.locator("#place-query").bounding_box()["height"] >= 44
     assert page.evaluate("document.activeElement.id") == "place-query"
@@ -103,11 +111,17 @@ def check_viewport(browser, origin, width, height):
     page.evaluate("""renderSearchResults({query:'Остановка',places:Array.from({length:18},
         (_,i)=>({name:'Остановка '+i,latitude:59.9+i*.001,longitude:30.32})),transport:[]})""")
     assert page.locator("#place-results button").count() == 18
-    assert rect(page, "#search-sheet")[3] > 135
+    assert_rect(rect(page, "#search-sheet"), [0, 0, width, height])
     form = rect(page, "#place-form")
-    page.locator(".search-body").evaluate("node=>node.scrollTop=node.scrollHeight")
-    assert page.locator(".search-body").evaluate("node=>node.scrollTop") > 0
+    page.locator("#search-results-panel").evaluate("node=>node.scrollTop=node.scrollHeight")
+    assert page.locator("#search-results-panel").evaluate("node=>node.scrollTop") > 0
     assert_rect(rect(page, "#place-form"), form)
+    page.locator("#search-history-tab").click()
+    assert page.locator("#search-history-panel").is_visible()
+    assert page.locator("#search-results-panel").is_hidden()
+    assert_rect(rect(page, "#search-sheet"), [0, 0, width, height])
+    assert_rect(rect(page, ".search-header"), search_header)
+    assert_rect(rect(page, "#search-tabs"), search_tabs)
     page.keyboard.press("Escape")
     page.locator("#search-sheet").wait_for(state="hidden")
     assert page.evaluate("document.activeElement.id") == "search-button"
@@ -120,10 +134,11 @@ def check_viewport(browser, origin, width, height):
     # Keyboard-sized viewport: scrollable results leave the input reachable.
     if width < 800 and height > 500:
         page.set_viewport_size({"width": width, "height": 330})
+        page.wait_for_function("Math.abs(document.getElementById('search-sheet').offsetHeight - 330) < 1")
         reduced_sheet = rect(page, "#search-sheet")
-        assert reduced_sheet[1] >= -.1 and reduced_sheet[1] + reduced_sheet[3] <= 330.1
+        assert_rect(reduced_sheet, [0, 0, width, 330])
         form = rect(page, "#place-form")
-        assert form[1] >= reduced_sheet[1]
+        assert form[1] == search_header[1]
         assert form[1] + form[3] < 330
 
     assert page.evaluate("SloiApp.closeTransientUi()")
@@ -170,7 +185,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Layout OK: separate panels, compact empty search, scrolling results, keyboard and Back focus, small viewport and reduced motion")
+    print("Layout OK: full-height search, fixed input and tabs, independent scrolling, keyboard and Back focus, small viewport and reduced motion")
 
 
 if __name__ == "__main__":

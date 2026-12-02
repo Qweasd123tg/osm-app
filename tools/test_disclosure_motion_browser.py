@@ -24,7 +24,7 @@ def main():
         page.goto(origin);wait_for_map(page)
         open_panel(page)
         page.locator('#layers-sheet').evaluate('e=>Promise.all(e.getAnimations().map(a=>a.finished))')
-        disclosure=page.locator('[data-layer=buildings] .layer-options-details')
+        disclosure=page.locator('.advanced-layer-tools')
         summary=disclosure.locator(':scope > summary')
         closed=disclosure.bounding_box()['height']
         outer=page.locator('#layers-sheet').bounding_box()
@@ -42,25 +42,24 @@ def main():
         assert any(closed+.5<h<expanded-.5 for h in motion['sizes']),motion
         assert disclosure.evaluate('e=>e.open')
         assert page.locator('#layers-sheet').bounding_box()==outer
-        opacity=page.locator('#building-opacity')
-        opacity.focus();page.keyboard.press('Home');page.keyboard.press('ArrowRight')
-        opacity_value=opacity.input_value()
+        preset_name=page.locator('#preset-name')
+        preset_name.fill('Набор')
         summary.focus();page.keyboard.press('Enter')
         disclosure.evaluate('e=>Promise.all(e.getAnimations().map(a=>a.finished))')
         assert not disclosure.evaluate('e=>e.open')
         assert abs(disclosure.bounding_box()['height']-closed)<.5
-        assert page.evaluate('document.activeElement.textContent')=='Настроить'
+        assert page.evaluate('document.activeElement.textContent')=='Свои данные и наборы'
         summary.focus();page.keyboard.press('Enter');page.keyboard.press('Enter');page.keyboard.press('Enter')
         disclosure.evaluate('e=>Promise.all(e.getAnimations().map(a=>a.finished))')
         assert disclosure.evaluate('e=>e.open')
-        assert opacity.input_value()==opacity_value
+        assert preset_name.input_value()=='Набор'
         assert disclosure.evaluate("e=>e.style.height==='' && e.style.overflow===''")
 
         # Leaving the page mid-collapse finishes the logical state and releases
         # its animation, so a later visit has no stale inline clipping.
         summary.focus();page.keyboard.press('Enter')
         page.locator('#nav-settings').click()
-        page.wait_for_function("!document.querySelector('[data-layer=buildings] details').open")
+        page.wait_for_function("!document.querySelector('.advanced-layer-tools').open")
         assert disclosure.evaluate("e=>!e.getAnimations().length && e.style.height==='' && e.style.overflow===''")
         open_panel(page,'layers')
         assert not disclosure.evaluate('e=>e.open')

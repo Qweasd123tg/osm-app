@@ -8,7 +8,9 @@ import threading
 
 from playwright.sync_api import sync_playwright
 from test_browser import QuietHandler, wait_for_map
-from test_map_gestures_browser import angle_delta, pair_at, same_center, send_touch
+from test_map_gestures_browser import (
+    TOUCH_ROTATION_GAIN, angle_delta, assert_camera_axes, camera, pair_at, same_center, send_touch, set_camera,
+)
 
 
 def begin(page, cdp, bearing=37):
@@ -69,8 +71,9 @@ def unchanged_axes(initial, states):
         assert all(abs(a-b)<1e-8 for a,b in zip(state['center'],initial['center'])),(initial,state)
 
 
-def assert_projected_step(before, after, radius_ratio, screen_turn):
+def assert_projected_step(before, after, radius_ratio, finger_turn):
     zoom_step = math.log2(radius_ratio)
+    screen_turn = finger_turn * TOUCH_ROTATION_GAIN
     assert abs(after['zoom'] - before['zoom'] - zoom_step) < .01, (before, after, zoom_step)
     assert abs(math.log2(after['span'] / before['span']) - zoom_step) < .01, (before, after, zoom_step)
     assert abs(angle_delta(after['angle'] - before['angle'] - screen_turn)) < .2, (before, after, screen_turn)
@@ -88,7 +91,11 @@ def short_live_turn(page, cdp, direction):
     travel,increments=projected_travel(initial,result['samples'])
     # Small adjustments must be visible before finger-up, in finger direction.
     assert live*direction>1,{'direction':direction,'live':live,'samples':result['samples']}
-    assert abs(travel-direction*10)<=4,{'direction':direction,'travel':travel}
+    # Only the first two-degree sample can be discarded before activation.
+    assert 8 * TOUCH_ROTATION_GAIN - .2 <= travel * direction <= 10 * TOUCH_ROTATION_GAIN + .2, (
+        direction, travel)
+    for previous, current in zip(moving[1:], moving[2:]):
+        assert_projected_step(previous, current, 1, direction * 2)
     assert max(map(abs,increments),default=0)<=8,{'direction':direction,'increments':increments}
     assert abs(angle_delta(result['final']['angle']-moving[-1]['angle']))<1,result
     unchanged_axes(initial,result['samples'])
@@ -103,7 +110,7 @@ def long_turn(page, cdp, direction):
     finally:
         result=finish(page,cdp)
     travel,increments=projected_travel(initial,result['samples'])
-    assert abs(travel-direction*270)<=4,{'direction':direction,'travel':travel}
+    assert abs(travel - direction * 270 * TOUCH_ROTATION_GAIN) < .3, {'direction':direction,'travel':travel}
     assert all(step*direction>=-.1 for step in increments),{'direction':direction,'increments':increments}
     assert max(map(abs,increments),default=0)<=12,{'direction':direction,'increments':increments}
     unchanged_axes(initial,result['samples'])
@@ -115,7 +122,8 @@ def turn_then_pinch(page, cdp, direction):
     try:
         for degrees in range(5,36,5):turned=move(page,cdp,70,direction*degrees)
         before_handover=angle_delta(turned['angle']-initial['angle'])
-        assert abs(before_handover)>25,{'direction':direction,'travel':before_handover}
+        assert abs(before_handover - direction * 35 * TOUCH_ROTATION_GAIN) < .3, (
+            direction, before_handover)
         zooming=[move(page,cdp,radius,direction*35) for radius in [76,85,100,115,100]]
     finally:
         result=finish(page,cdp)
@@ -144,7 +152,7 @@ def combined_motion(page, cdp, direction):
             assert_projected_step(rendered[index - 1], rendered[index], radius / last_radius,
                                   direction * (angle - last_angle))
         assert rendered[3]['zoom'] > initial['zoom'] + .5, rendered
-        assert angle_delta(rendered[3]['angle'] - initial['angle']) * direction > 24, rendered
+        assert_projected_step(initial, rendered[3], 108 / 70, direction * 31)
     finally:
         result = finish(page, cdp)
     assert_projected_step(rendered[-1], result['final'], 1, 0)
@@ -184,6 +192,44 @@ def pinch_turn_pinch(page, cdp, direction):
             'screenTurn': angle_delta(previous['angle'] - initial['angle'])}
 
 
+def compass_reset(page, reduced_motion):
+    page.emulate_media(reduced_motion="reduce" if reduced_motion else "no-preference")
+    set_camera(page, pitch=29, bearing=-171 if reduced_motion else 68)
+    before = camera(page)
+    button = page.get_by_role("button", name="Север вверху", exact=True)
+    needle_matches_camera = """() => {
+      const node = document.getElementById("compass-needle");
+      const matrix = new DOMMatrixReadOnly(getComputedStyle(node).transform);
+      const bearing = -map.getBearing() * Math.PI / 180;
+      return Math.abs(matrix.b - Math.sin(bearing)) < .002
+        && Math.abs(matrix.a - Math.cos(bearing)) < .002;
+    }"""
+    page.wait_for_function(needle_matches_camera)
+    page.evaluate("""() => {
+      window.compassRotationSamples = [];
+      window.recordCompassRotation = () => compassRotationSamples.push({
+        bearing: map.getBearing(), pitch: map.getPitch(), zoom: map.getZoom(),
+        center: map.getCenter().toArray(),
+      });
+      map.on('rotate', recordCompassRotation);
+    }""")
+    try:
+        button.tap()
+        page.wait_for_function("!map.isMoving() && Math.abs(map.getBearing()) < .01")
+        samples = page.evaluate("compassRotationSamples")
+    finally:
+        page.evaluate("map.off('rotate', recordCompassRotation)")
+    assert samples, before
+    after = camera(page)
+    for sample in [*samples, after]:
+        same_center(before, sample)
+        assert_camera_axes(before, sample, "zoom", "pitch")
+    intermediate = [sample for sample in samples if .1 < abs(sample["bearing"]) < abs(before["bearing"]) - .1]
+    assert bool(intermediate) != reduced_motion, (reduced_motion, samples)
+    page.wait_for_function(needle_matches_camera)
+    return {"reducedMotion": reduced_motion, "initialBearing": before["bearing"], "updates": len(samples)}
+
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--chromium');args=parser.parse_args()
     assets=Path(__file__).resolve().parents[1]/'app/src/main/assets'
@@ -206,12 +252,14 @@ def main():
                     except AssertionError as error:
                         failures.append((test.__name__,direction,str(error)))
                         print('FAIL',test.__name__,direction,str(error),flush=True)
+            for reduced_motion in [False, True]:
+                print("compass_reset", compass_reset(page, reduced_motion), flush=True)
             assert not errors,errors
             assert not failures,failures
             browser.close()
     finally:
         server.shutdown();server.server_close()
-    print('Rotation motion OK: live turns in both directions, continuous 270-degree arcs, concurrent pinch and turn, and axis changes without lifting')
+    print('Rotation motion OK: damped live turns in both directions, continuous arcs, concurrent pinch and turn, and compass reset')
 
 
 if __name__=='__main__':main()

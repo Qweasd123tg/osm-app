@@ -30,7 +30,7 @@ window.snapshots={
 window.configureCalls=[];
 window.host={get:id=>JSON.parse(JSON.stringify(snapshots[id])),
  async configure(id,patch){configureCalls.push({id,patch});Object.assign(snapshots[id].settings,patch);
-   if(window.deferConfigure)await new Promise(resolve=>window.finishConfigure=resolve);
+   if(window.deferConfigure && patch.selectedLine!=='')await new Promise(resolve=>window.finishConfigure=resolve);
    return this.get(id);},
  async enable(id){snapshots[id].enabled=true;snapshots[id].status='ready';return this.get(id)},
  disable(id){snapshots[id].enabled=false;snapshots[id].status='disabled'}};
@@ -126,16 +126,31 @@ def check_view(browser, origin, width, height):
     page.locator('[data-metro-station="2-a"]').click()
     assert page.evaluate('cameraCalls.at(-1).options.center') == [30.3, 59.9]
     assert page.evaluate('cameraCalls.at(-1).kind') == 'station'
+    page.locator('[data-metro-line="2"]').click()
+    page.wait_for_function("snapshots['spb-metro'].settings.selectedLine===''")
+    assert page.locator('[data-metro-line=""]').get_attribute('aria-pressed') == 'true'
+    page.locator('[data-metro-line="2"]').click()
+    page.wait_for_function("snapshots['spb-metro'].settings.selectedLine==='2' && cameraCalls.at(-1).kind==='fit'")
     before = page.evaluate('cameraCalls.length')
     page.evaluate('deferConfigure=true')
     page.locator('[data-metro-line="1"]').click()
     page.locator('.transport-close').click()
     page.evaluate('finishConfigure();deferConfigure=false')
-    page.wait_for_function("snapshots['spb-metro'].settings.selectedLine==='1'")
+    page.wait_for_function("snapshots['spb-metro'].settings.selectedLine===''")
     page.wait_for_timeout(100)
     assert page.evaluate('cameraCalls.length') == before, 'Late metro response must not move camera after close'
     page.evaluate("ui.open('metro')")
     assert page.evaluate('catalogCalls') == 1, 'Opening again reuses loaded catalog'
+    panel.get_by_role('button', name='Скрыть метро').click()
+    assert not page.evaluate("snapshots['spb-metro'].enabled")
+    page.evaluate('deferConfigure=true;finishConfigure=null')
+    page.locator('[data-metro-line="4"]').click()
+    page.wait_for_function("typeof finishConfigure==='function'")
+    panel.get_by_role('button', name='Скрыть метро').click()
+    page.evaluate('finishConfigure();deferConfigure=false')
+    page.wait_for_function("snapshots['spb-metro'].settings.selectedLine===''")
+    page.wait_for_timeout(100)
+    assert not page.evaluate("snapshots['spb-metro'].enabled"), 'Late activation must not restore hidden metro'
     page.keyboard.press('Escape')
     assert panel.is_hidden()
 
@@ -242,7 +257,7 @@ def check_app(browser, origin):
     assert page.evaluate("map.getLayer('module-spb-live:bus-point').type==='symbol' && map.getLayer('module-spb-live:bus-vehicle-icon').type==='symbol'")
     assert page.evaluate("({center:map.getCenter().toArray(),zoom:map.getZoom(),bearing:map.getBearing(),pitch:map.getPitch()})") == before
     page.locator('#settings-back').click()
-    assert page.locator('#panel-settings').is_visible()
+    assert page.locator('[data-module-settings="spb-live"]').is_visible()
     page.locator('#settings-back').click()
     page.locator('#transport-open').click()
     assert page.locator('[data-transport-preset]').get_attribute('aria-pressed') == 'true'
@@ -262,12 +277,13 @@ def check_app(browser, origin):
     page.wait_for_function('!map.isMoving()')
     page.keyboard.press('Escape')
     assert page.locator('#transport-panel').is_hidden()
+    page.wait_for_function("moduleHost.get('spb-metro').status==='ready' && map.getSource('module-spb-metro:lines-source')._data.features.length===6")
     page.reload()
     wait_for_map(page)
     page.wait_for_function("transportUI && moduleHost.get('spb-metro').status==='ready' && moduleHost.get('spb-live').status==='ready'")
     assert len(page.evaluate('transportPresets.list()[0].routes')) == 5
     assert page.evaluate('transportPresets.activeId()') == page.evaluate('transportPresets.list()[0].id')
-    assert page.evaluate("moduleHost.get('spb-metro').settings.selectedLine") == '6'
+    assert page.evaluate("moduleHost.get('spb-metro').settings.selectedLine") == ''
     page.locator('#transport-open').click()
     page.locator('[data-transport-hide]').click()
     assert not page.evaluate("moduleHost.get('spb-live').enabled")

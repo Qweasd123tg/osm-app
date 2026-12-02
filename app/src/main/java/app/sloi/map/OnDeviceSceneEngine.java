@@ -49,7 +49,7 @@ public final class OnDeviceSceneEngine {
     static final double EARTH_RADIUS_M = 6378137d;
     static final double MAX_SHADOW_M = 350d;
     private static final int CACHE_VERSION = 1;
-    private static final int SCENE_ID_VERSION = 3;
+    private static final int SCENE_ID_VERSION = 4;
     private static final int MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
     private static final int MAX_SCENE_BUILDINGS = 5000;
     private static final long RAW_CACHE_BYTES = 64L * 1024 * 1024;
@@ -59,7 +59,6 @@ public final class OnDeviceSceneEngine {
     private static final int MAX_VIEWPORT_RESPONSE_BYTES = 4 * 1024 * 1024;
     private static final long VIEWPORT_CACHE_BYTES = 96L * 1024 * 1024;
     private static final long STALE_TEMP_MS = 60L * 60L * 1000L;
-    private static final double GRID_GUARD_M = 200d;
     private static final String USER_AGENT = "SloiMap/0.4 (+https://github.com/Qweasd123tg/osm-app)";
     private static final String[] OVERPASS = {
         "https://overpass-api.de/api/interpreter",
@@ -120,58 +119,58 @@ public final class OnDeviceSceneEngine {
         } else {
             File rawFile = new File(cacheDir, "osm-v" + CACHE_VERSION + "-" + key + ".json");
             JSONObject raw = readJson(rawFile);
-            cacheHit = raw != null && raw.optInt("cacheVersion") == CACHE_VERSION
+            cacheHit = completeOverpassResponse(raw) && raw.optInt("cacheVersion") == CACHE_VERSION
                 && rawCacheCovers(raw, requiredQueryCoverage);
             if (!cacheHit) {
                 progress(listener, "download", 1, 4);
-                Bbox cacheQuery = display.expand(MAX_SHADOW_M + GRID_GUARD_M);
-                raw = fetchOverpass(cacheQuery, listener);
+                raw = fetchOverpass(requiredQueryCoverage, listener);
                 p(raw, "cacheVersion", CACHE_VERSION);
                 p(raw, "display", display.json());
-                p(raw, "queryBounds", cacheQuery.json());
+                p(raw, "queryBounds", requiredQueryCoverage.json());
                 writeAtomic(rawFile, raw.toString());
                 pruneDirectory(cacheDir, RAW_CACHE_BYTES);
             }
             dataSource = "on-device-openstreetmap-overpass";
             dataRevision = String.valueOf(rawFile.lastModified());
             checkInterrupted(); progress(listener, "buildings", 2, 4);
-            buildings = parseBuildings(raw, request.latitude, request.longitude);
+            // Older responses include an extra margin. It must not consume the scene's building budget.
+            buildings = visibleBuildings(parseBuildings(raw, request.latitude, request.longitude), requiredQueryCoverage);
         }
-        if (buildings.isEmpty()) throw new IOException("No valid building footprints were returned for this area");
         if (buildings.size() > MAX_SCENE_BUILDINGS) {
             throw new IOException("Приблизьте карту для расчёта теней: в видимой области слишком много зданий");
         }
         Projection projection = new Projection(request.latitude, request.longitude);
+        Envelope displayEnvelope = new Envelope(projection.x(display.west), projection.x(display.east),
+            projection.y(display.south), projection.y(display.north));
         List<ProjectedBuilding> projected = new ArrayList<>();
         List<Geometry> ground = new ArrayList<>();
         for (Building b : buildings) {
+            checkInterrupted();
             Geometry g = project(b.geometry, projection);
             if (!g.isEmpty()) {
-                ProjectedBuilding p = new ProjectedBuilding(g, b.heightM, b.minHeightM);
-                projected.add(p); if (p.minHeightM <= .01) ground.add(g);
+                projected.add(new ProjectedBuilding(g, b.heightM, b.minHeightM));
+                if (b.minHeightM <= .01 && g.getEnvelopeInternal().intersects(displayEnvelope)) ground.add(g);
             }
         }
         Geometry groundUnion = safeUnion(ground);
-        Geometry clip = GF.toGeometry(new Envelope(
-            projection.x(display.west), projection.x(display.east), projection.y(display.south), projection.y(display.north)));
-        SceneRequest solarRequest = request;
+        Geometry clip = GF.toGeometry(displayEnvelope);
         String sceneId = sceneIdFor(
             display,
-            solarRequest.localDate,
-            solarRequest.timezoneOffsetMinutes,
+            request.localDate,
+            request.timezoneOffsetMinutes,
             request.selectedMinutes,
             dataSource,
             dataRevision
         );
-        List<FrameMeta> metas = frameMetadata(solarRequest, sceneId);
         int initial = closestFrame(request.selectedMinutes);
+        List<FrameMeta> metas = frameMetadata(request, initial);
         SceneContext context = new SceneContext(sceneId, projection, projected, groundUnion, clip, metas, display);
         progress(listener, "initial-shadow", 3, 4);
         // The initial payload belongs to this response only, never to the retained scene.
         FramePayload initialPayload = metas.get(initial).altitude > .5 ? renderFrame(context, initial) : null;
         checkInterrupted(); progress(listener, "ready", 4, 4);
         List<Building> visible = visibleBuildings(buildings, display);
-        if (visible.isEmpty()) throw new IOException("No valid building footprints are visible in this area");
+        // A footprint just outside the display can still cast a visible shadow inside it.
         JSONObject bundle = bundle(
             request,
             context,
@@ -322,7 +321,11 @@ public final class OnDeviceSceneEngine {
         for (String endpoint : OVERPASS) try {
             checkInterrupted();
             String body = "data=" + URLEncoder.encode(q, "UTF-8");
-            return new JSONObject(httpsGet(endpoint, "POST", body, 15000, 45000, listener));
+            JSONObject response = new JSONObject(httpsGet(endpoint, "POST", body, 15000, 45000, listener));
+            if (!completeOverpassResponse(response)) {
+                throw new IOException("Источник OSM вернул неполный ответ");
+            }
+            return response;
         } catch (HttpStatusException error) {
             if (isTerminalOverpassStatus(error.statusCode)) {
                 throw new IOException("Overpass rejected this query at " + endpoint + ": " + error.describe(), error);
@@ -334,13 +337,18 @@ public final class OnDeviceSceneEngine {
         } catch (IOException error) {
             if (Thread.currentThread().isInterrupted()) throw error;
             if (isOversizedResponse(error)) {
-                throw new IOException("OSM response is larger than the on-device safety limit", error);
+                throw new IOException("Приблизьте карту для расчёта теней: ответ OSM слишком большой", error);
             }
             failure = new IOException("Overpass transport failure at " + endpoint + ": " + messageOf(error), error);
         } catch (org.json.JSONException error) {
             throw new IOException("Overpass returned invalid JSON at " + endpoint, error);
         }
         throw failure == null ? new IOException("No Overpass endpoint") : failure;
+    }
+
+    static boolean completeOverpassResponse(JSONObject response) {
+        return response != null && response.optJSONArray("elements") != null
+            && (response.isNull("remark") || response.optString("remark").trim().isEmpty());
     }
 
     private WindInfo fetchWind(double latitude, double longitude) {
@@ -478,7 +486,20 @@ public final class OnDeviceSceneEngine {
     static double number(Object value){if(value==null)return Double.NaN;java.util.regex.Matcher m=java.util.regex.Pattern.compile("-?\\d+(?:[.,]\\d+)?").matcher(String.valueOf(value));if(!m.find())return Double.NaN;double n=Double.parseDouble(m.group().replace(',','.'));if(n<0||!Double.isFinite(n))return Double.NaN;String s=String.valueOf(value).toLowerCase(Locale.US);return (s.contains("ft")||s.contains("feet")||s.contains("foot"))?n*.3048:n;}
     static double defaultHeight(String type,double area){if("garage".equals(type)||"garages".equals(type)||"shed".equals(type)||"kiosk".equals(type))return 3;if("house".equals(type))return 8;if("residential".equals(type))return 16;if("apartments".equals(type))return 24;if("commercial".equals(type))return 18;if("office".equals(type))return 22;if("retail".equals(type))return 14;if("church".equals(type))return 28;if("cathedral".equals(type))return 36;return area<80?3:area<250?4:area<700?6:area<1500?9:14;}
 
-    private static List<FrameMeta> frameMetadata(SceneRequest r,String sceneId){ArrayList<FrameMeta>a=new ArrayList<>();int[] minutes=frameMinutes();for(int i=0;i<minutes.length;i++)a.add(frame(r,i,minutes[i]));return a;} static int[] frameMinutes(){int[] values=new int[49];for(int i=0;i<48;i++)values[i]=i*30;values[48]=1439;return values;} private static FrameMeta frame(SceneRequest r,int index,int minutes){OffsetDateTime when=r.at(minutes);double[] sun=sunPosition(when,r.latitude,r.longitude);return new FrameMeta(index,minutes,when.toString(),String.format(Locale.US,"%02d:%02d",minutes/60,minutes%60),sun[0],sun[1]);}
+    private static List<FrameMeta> frameMetadata(SceneRequest request, int initial) {
+        int[] minutes = frameMinutes();
+        // The live frame uses the requested time; the remaining slots are still lazy preview frames.
+        minutes[initial] = request.selectedMinutes;
+        List<FrameMeta> frames = new ArrayList<>(minutes.length);
+        for (int i = 0; i < minutes.length; i++) {
+            OffsetDateTime when = request.at(minutes[i]);
+            double[] sun = sunPosition(when, request.latitude, request.longitude);
+            String label = String.format(Locale.US, "%02d:%02d", minutes[i] / 60, minutes[i] % 60);
+            frames.add(new FrameMeta(i, minutes[i], when.toString(), label, sun[0], sun[1]));
+        }
+        return frames;
+    }
+    static int[] frameMinutes(){int[] values=new int[49];for(int i=0;i<48;i++)values[i]=i*30;values[48]=1439;return values;}
     static double[] sunPosition(OffsetDateTime date,double lat,double lon){double rad=Math.PI/180,julian=date.toInstant().toEpochMilli()/86400000d-.5+2440588,n=julian-2451545,ml=normalize(280.46+.9856474*n),ma=normalize(357.528+.9856003*n)*rad,el=(ml+1.915*Math.sin(ma)+.02*Math.sin(2*ma))*rad,ob=(23.439-.0000004*n)*rad,ra=Math.atan2(Math.cos(ob)*Math.sin(el),Math.cos(el)),dec=Math.asin(Math.sin(ob)*Math.sin(el)),gmst=normalize(280.46061837+360.98564736629*(julian-2451545))*rad,hour=gmst+lon*rad-ra,phi=lat*rad,alt=Math.asin(Math.sin(phi)*Math.sin(dec)+Math.cos(phi)*Math.cos(dec)*Math.cos(hour)),azi=Math.atan2(-Math.sin(hour),Math.tan(dec)*Math.cos(phi)-Math.sin(phi)*Math.cos(hour));return new double[]{Math.toDegrees(alt),normalize(Math.toDegrees(azi))};}
     static double normalize(double d){d%=360;return d<0?d+360:d;} static int closestFrame(int min){return min>=1425?48:(int)Math.round(min/30d);}
     private FramePayload renderFrame(SceneContext c,int index){checkInterrupted();FrameMeta f=c.frames.get(index);Geometry shadow=shadow(c.buildings,c.ground,c.clip,f.altitude,f.azimuth,c.projection);JSONObject geo=geometryJson(shadow);return new FramePayload(geo,polygons(shadow).size());}
@@ -488,16 +509,29 @@ public final class OnDeviceSceneEngine {
         if (altitude <= .5) return GF.createGeometryCollection();
         ArrayList<Geometry> pieces = new ArrayList<>();
         double tangent = Math.tan(Math.toRadians(altitude));
+        Coordinate direction = bearing(1, normalize(azimuth + 180));
+        Envelope clipEnvelope = clip == null ? null : clip.getEnvelopeInternal();
         for (ProjectedBuilding building : buildings) {
             checkInterrupted();
             double top = Math.min(building.heightM / tangent, MAX_SHADOW_M);
             double base = Math.min(Math.max(0, building.minHeightM) / tangent, top);
-            pieces.addAll(sweep(building.geometry, bearing(top, normalize(azimuth + 180)),
-                bearing(base, normalize(azimuth + 180))));
+            Coordinate topOffset = new Coordinate(direction.x * top, direction.y * top);
+            Coordinate baseOffset = new Coordinate(direction.x * base, direction.y * base);
+            if (clipEnvelope != null) {
+                Envelope footprint = building.geometry.getEnvelopeInternal();
+                Envelope sweptBounds = new Envelope(
+                    footprint.getMinX() + Math.min(topOffset.x, baseOffset.x),
+                    footprint.getMaxX() + Math.max(topOffset.x, baseOffset.x),
+                    footprint.getMinY() + Math.min(topOffset.y, baseOffset.y),
+                    footprint.getMaxY() + Math.max(topOffset.y, baseOffset.y));
+                if (!clipEnvelope.intersects(sweptBounds)) continue;
+            }
+            pieces.addAll(sweep(building.geometry, topOffset, baseOffset));
         }
         checkInterrupted();
         Geometry united = safeUnion(pieces);
         checkInterrupted();
+        if (united.isEmpty()) return united;
         Geometry out = safeDifference(united, ground);
         checkInterrupted();
         if (clip != null) out = safeIntersection(out, clip);
@@ -564,7 +598,22 @@ public final class OnDeviceSceneEngine {
     private static JSONObject geometryJson(Geometry g){JSONObject o=new JSONObject();if(g==null||g.isEmpty())return emptyGeoJson();if(g instanceof Polygon){p(o,"type","Polygon");p(o,"coordinates",polygonCoords((Polygon)g));}else if(g instanceof MultiPolygon){p(o,"type","MultiPolygon");JSONArray a=new JSONArray();for(int i=0;i<g.getNumGeometries();i++)a(a,polygonCoords((Polygon)g.getGeometryN(i)));p(o,"coordinates",a);}else{p(o,"type","GeometryCollection");p(o,"geometries",new JSONArray());}return o;}
     private static JSONArray polygonCoords(Polygon p){JSONArray a=new JSONArray();a(a,coords(p.getExteriorRing().getCoordinates()));for(int i=0;i<p.getNumInteriorRing();i++)a(a,coords(p.getInteriorRingN(i).getCoordinates()));return a;}private static JSONArray coords(Coordinate[] cs){JSONArray a=new JSONArray();for(Coordinate c:cs){JSONArray point=new JSONArray();a(point,round(c.x));a(point,round(c.y));a(a,point);}return a;}private static double round(double x){return Math.rint(x*1e7)/1e7;}
 
-    static Geometry validPolygon(Geometry g){try{if(g==null||g.isEmpty())return GF.createPolygon();Geometry fixed=g.isValid()?g:GeometryFixer.fix(g);if(!fixed.isValid())fixed=fixed.buffer(0);return polygonal(fixed);}catch(RuntimeException e){try{return polygonal(g.buffer(0));}catch(RuntimeException ignored){return GF.createPolygon();}}}static Geometry polygonal(Geometry g){if(g==null||g.isEmpty())return GF.createGeometryCollection();List<Polygon>p=polygons(g);return p.isEmpty()?GF.createGeometryCollection():p.size()==1?p.get(0):GF.createMultiPolygon(p.toArray(new Polygon[0]));}static List<Polygon> polygons(Geometry g){ArrayList<Polygon>o=new ArrayList<>();if(g instanceof Polygon){if(g.getArea()>0)o.add((Polygon)g);}else if(g!=null)for(int i=0;i<g.getNumGeometries();i++)o.addAll(polygons(g.getGeometryN(i)));return o;}static Geometry safeUnion(Collection<? extends Geometry> c){if(c==null||c.isEmpty())return GF.createGeometryCollection();try{return validPolygon(UnaryUnionOp.union(c));}catch(RuntimeException e){ArrayList<Geometry>a=new ArrayList<>();for(Geometry g:c)a.add(validPolygon(g));try{return validPolygon(UnaryUnionOp.union(a));}catch(RuntimeException ignored){return GF.createGeometryCollection();}}}static Geometry safeDifference(Geometry a,Geometry b){try{return validPolygon(a.difference(b));}catch(RuntimeException e){return validPolygon(GeometryFixer.fix(a).difference(GeometryFixer.fix(b)));}}static Geometry safeIntersection(Geometry a,Geometry b){try{return validPolygon(a.intersection(b));}catch(RuntimeException e){return validPolygon(GeometryFixer.fix(a).intersection(GeometryFixer.fix(b)));}}
+    static Geometry validPolygon(Geometry g){try{if(g==null||g.isEmpty())return GF.createPolygon();Geometry fixed=g.isValid()?g:GeometryFixer.fix(g);if(!fixed.isValid())fixed=fixed.buffer(0);return polygonal(fixed);}catch(RuntimeException e){try{return polygonal(g.buffer(0));}catch(RuntimeException ignored){return GF.createPolygon();}}}static Geometry polygonal(Geometry g){if(g==null||g.isEmpty())return GF.createGeometryCollection();List<Polygon>p=polygons(g);return p.isEmpty()?GF.createGeometryCollection():p.size()==1?p.get(0):GF.createMultiPolygon(p.toArray(new Polygon[0]));}static List<Polygon> polygons(Geometry geometry) {
+        List<Polygon> polygons = new ArrayList<>();
+        collectPolygons(geometry, polygons);
+        return polygons;
+    }
+
+    private static void collectPolygons(Geometry geometry, List<Polygon> polygons) {
+        if (geometry instanceof Polygon && geometry.getArea() > 0) {
+            polygons.add((Polygon) geometry);
+        } else if (geometry instanceof GeometryCollection) {
+            // A clip can touch only an edge or vertex. JTS simple geometries return themselves at index 0.
+            for (int i = 0; i < geometry.getNumGeometries(); i++) collectPolygons(geometry.getGeometryN(i), polygons);
+        }
+    }
+
+    static Geometry safeUnion(Collection<? extends Geometry> c){if(c==null||c.isEmpty())return GF.createGeometryCollection();try{return validPolygon(UnaryUnionOp.union(c));}catch(RuntimeException e){ArrayList<Geometry>a=new ArrayList<>();for(Geometry g:c)a.add(validPolygon(g));try{return validPolygon(UnaryUnionOp.union(a));}catch(RuntimeException ignored){return GF.createGeometryCollection();}}}static Geometry safeDifference(Geometry a,Geometry b){try{return validPolygon(a.difference(b));}catch(RuntimeException e){return validPolygon(GeometryFixer.fix(a).difference(GeometryFixer.fix(b)));}}static Geometry safeIntersection(Geometry a,Geometry b){try{return validPolygon(a.intersection(b));}catch(RuntimeException e){return validPolygon(GeometryFixer.fix(a).intersection(GeometryFixer.fix(b)));}}
     static Geometry project(Geometry g,Projection p){return transform(g,p,true);}static Geometry unproject(Geometry g,Projection p){return transform(g,p,false);}private static Geometry transform(Geometry g,Projection p,boolean project){Geometry copy=g.copy();copy.apply(new org.locationtech.jts.geom.CoordinateFilter(){@Override public void filter(Coordinate c){double x=c.x,y=c.y;if(project){c.x=p.x(x);c.y=p.y(y);}else{c.x=p.lon(x);c.y=p.lat(y);}}});copy.geometryChanged();return copy;}
     static final class Projection {final double lat,lon,latScale,lonScale;Projection(double lat,double lon){this.lat=lat;this.lon=lon;latScale=Math.PI*EARTH_RADIUS_M/180;lonScale=latScale*Math.max(1e-6,Math.cos(Math.toRadians(lat)));}double x(double lon){return(lon-this.lon)*lonScale;}double y(double lat){return(lat-this.lat)*latScale;}double lon(double x){return lon+x/lonScale;}double lat(double y){return lat+y/latScale;}}
     static boolean rawCacheCovers(JSONObject raw, Bbox required) { JSONObject q=raw==null?null:raw.optJSONObject("queryBounds"); return q!=null&&bboxCovers(new Bbox(q.optDouble("south",Double.NaN),q.optDouble("west",Double.NaN),q.optDouble("north",Double.NaN),q.optDouble("east",Double.NaN)),required); }
@@ -783,6 +832,6 @@ public final class OnDeviceSceneEngine {
         final String time, label;
         final double altitude, azimuth;
         FrameMeta(int i,int m,String t,String l,double a,double z){index=i;minutes=m;time=t;label=l;altitude=a;azimuth=z;}
-        JSONObject json(FramePayload payload,boolean computed){JSONObject o=new JSONObject();p(o,"time",time);p(o,"label",label);p(o,"altitude",round(altitude));p(o,"azimuth",round(azimuth));p(o,"shadow_bearing",round(normalize(azimuth+180)));p(o,"computed",computed);p(o,"geometry",payload==null?JSONObject.NULL:payload.geometry);p(o,"polygon_count",payload==null?0:payload.polygonCount);return o;}
+        JSONObject json(FramePayload payload,boolean computed){JSONObject o=new JSONObject();p(o,"time",time);p(o,"label",label);p(o,"minutes",minutes);p(o,"altitude",round(altitude));p(o,"azimuth",round(azimuth));p(o,"shadow_bearing",round(normalize(azimuth+180)));p(o,"computed",computed);p(o,"geometry",payload==null?JSONObject.NULL:payload.geometry);p(o,"polygon_count",payload==null?0:payload.polygonCount);return o;}
     }static final class FramePayload {final JSONObject geometry;final int polygonCount;FramePayload(JSONObject g,int p){geometry=g;polygonCount=p;}}static final class WindInfo {final JSONObject layer;final String localDate;final int utcOffsetMinutes;WindInfo(JSONObject value,String date,int offset){layer=value;localDate=date;utcOffsetMinutes=offset;}}public static final class Bbox {public final double south,west,north,east;public Bbox(double s,double w,double n,double e){south=s;west=w;north=n;east=e;}static Bbox around(double lat,double lon,double r){Projection p=new Projection(lat,lon);return new Bbox(lat-r/p.latScale,lon-r/p.lonScale,lat+r/p.latScale,lon+r/p.lonScale);}Bbox expand(double m){double lat=(south+north)/2;Projection p=new Projection(lat,(west+east)/2);return new Bbox(south-m/p.latScale,west-m/p.lonScale,north+m/p.latScale,east+m/p.lonScale);}JSONObject json(){JSONObject o=new JSONObject();p(o,"south",south);p(o,"west",west);p(o,"north",north);p(o,"east",east);return o;}JSONObject mapRegion(String id,String name,double lat,double lon){JSONObject o=new JSONObject();p(o,"id",id);p(o,"name",name==null||name.trim().isEmpty()?"Выбранный район":name.trim());JSONArray center=new JSONArray();a(center,lon);a(center,lat);p(o,"center",center);JSONArray bounds=new JSONArray();JSONArray sw=new JSONArray();a(sw,west);a(sw,south);JSONArray ne=new JSONArray();a(ne,east);a(ne,north);a(bounds,sw);a(bounds,ne);p(o,"bounds",bounds);return o;}}static final class CancelledException extends RuntimeException {CancelledException(){super("Scene calculation cancelled");}}
 }

@@ -28,6 +28,17 @@
 .transport-preset[aria-pressed="true"] .transport-route-chip { background: var(--surface); }
 .transport-route-chip svg { width: 18px; height: 18px; }
 .transport-route-chip strong { color: var(--ink); font-size: 14px; font-weight: 650; }
+.stop-routes { margin-top: 8px; }
+.stop-routes-status { color: var(--muted); font-size: 13px; line-height: 1.4; }
+.stop-routes-status:empty { display: none; }
+.stop-routes-status + div:not(:empty) { margin-top: 6px; }
+.stop-routes .transport-route-chip { min-height: 36px; border: 0; color: var(--ink); font-size: 14px; font-weight: 650; }
+.stop-routes .transport-route-chip svg { color: var(--route-color); }
+.stop-route-list, .stop-platforms { max-height: 180px; overflow-y: auto; overscroll-behavior: contain; }
+.stop-platforms { display: grid; gap: 4px; }
+.stop-platform { display: flex; align-items: center; gap: 6px; min-height: 44px; text-align: left; }
+.stop-platform svg { width: 18px; height: 18px; flex: none; }
+.stop-routes .secondary-button + .secondary-button, .stop-route-list + .secondary-button { margin-top: 6px; }
 .transport-panel .transport-edit-link, .transport-edit-link { min-height: 44px; padding: 8px 0; border: 0; background: transparent; color: var(--accent-strong); font-size: 13px; }
 .transport-empty { margin: 10px 0; color: var(--muted); font-size: 13px; line-height: 1.45; }
 .transport-status { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.45; }

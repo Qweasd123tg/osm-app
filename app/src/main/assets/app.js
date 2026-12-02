@@ -23,9 +23,12 @@ let mapTouchActive = false;
 let shadowExtensionActive = false;
 let shadowRefreshTimer = null;
 let shadowFailedView = null;
+let shadowRetryAt = 0;
+let shadowFailureBounds = null;
+let shadowDataRevision = 0;
+let acceptedShadowRevision = -1;
 let popup = null;
 let playbackTimer = null;
-let tileErrorTimer = null;
 let sceneRequestId = 0;
 let searchRequestId = 0;
 let frameRequestId = 0;
@@ -40,6 +43,9 @@ let activePanel = null;
 let sheetOpener = null;
 let settingsOpener = null;
 let activeSettingsPanel = "settings";
+let activeExtensionDetail = null;
+let settingsReturnToLayers = false;
+const settingsTrail = [];
 let sliderFrame = null;
 const retainedFrames = new Map();
 let styleFrame = null;
@@ -77,6 +83,7 @@ const elements = {
   connection: $("connection"),
   recenter: $("recenter"),
   locate: $("locate"),
+  compass: $("compass"),
   play: $("play"),
   timeValue: $("time-value"),
   sunValue: $("sun-value"),
@@ -166,7 +173,7 @@ window.SloiApp = {
 
 offlineBasemap = window.SloiOfflineBasemap.install({
   host: window.AndroidHost, getMap: () => map, document, callbacks: window.SloiApp,
-  formatBytes, onUseChange: () => updateOnlineState(),
+  formatBytes,
 });
 
 if (typeof maplibregl === "undefined") {
@@ -181,6 +188,45 @@ const layerSettings = window.SloiLayerSettings;
 const layerLibrary = new window.SloiLayerLibrary.Library();
 const layerControls = new Map();
 for (const layer of layerSettings.registry) layerControls.set(layer.id, createLayerControls(layer));
+
+function createExtensionSwitch(name, onChange) {
+  const label = document.createElement("label"); label.className = "switch";
+  const toggle = document.createElement("input"); toggle.type = "checkbox";
+  toggle.setAttribute("aria-label", name);
+  toggle.addEventListener("change", () => onChange(toggle.checked));
+  label.append(toggle, document.createElement("span"));
+  return { label, toggle };
+}
+
+function createExtensionDetail(id, title, onChange) {
+  const detail = document.createElement("section");
+  detail.dataset.extensionDetail = id;
+  detail.dataset.title = title;
+  detail.hidden = true;
+  const heading = document.createElement("div"); heading.className = "extension-enable";
+  const caption = document.createElement("span"); caption.textContent = "Показывать на карте";
+  const { label, toggle } = createExtensionSwitch("Показывать на карте", onChange);
+  heading.append(caption, label);
+  detail.append(heading);
+  $("panel-extension-detail").append(detail);
+  return { detail, detailToggle: toggle };
+}
+
+function extensionLink(title, detail, directory = false) {
+  const button = document.createElement("button"); button.type = "button";
+  button.className = directory ? "settings-link" : "extension-row-title";
+  button.dataset.extensionOpen = detail.dataset.extensionDetail;
+  button.setAttribute("aria-controls", "panel-extension-detail");
+  if (directory) {
+    const caption = document.createElement("span"); caption.textContent = title;
+    const arrow = document.createElement("span"); arrow.textContent = "›"; arrow.setAttribute("aria-hidden", "true");
+    button.append(caption, arrow);
+  } else button.textContent = title;
+  button.addEventListener("click", () => openSettingsPage("extension-detail", {
+    detail, opener: button, fromLayers: button.closest("#layers-sheet") !== null,
+  }));
+  return button;
+}
 
 function createLayerControls(layer) {
   const prefix = { shadows: "shadow", buildings: "building", wind: "wind", sun: "sun" }[layer.id] || layer.id;
@@ -224,22 +270,33 @@ function createLayerControls(layer) {
     card, up, down, toggle: $(`${prefix}-toggle`),
     opacity: $(`${prefix}-opacity`), output: $(`${prefix}-opacity-value`),
   };
-  const options = card.querySelector(".layer-options");
-  if (["shadows", "wind", "sun"].includes(layer.id)) card.hidden = true;
-  if (options && !options.closest("details")) {
-    const detail = document.createElement("details");
-    detail.className = "layer-options-details";
-    const summary = document.createElement("summary"); summary.textContent = "Настроить";
-    options.replaceWith(detail); detail.append(summary, options);
-  }
-  controls.toggle.addEventListener("change", () => {
+  const setEnabled = (enabled) => {
     if (layer.custom) {
-      state.customLayers[layer.id] = { ...settingsForLayer(layer), enabled: controls.toggle.checked };
-    } else state[layer.id] = controls.toggle.checked;
+      state.customLayers[layer.id] = { ...settingsForLayer(layer), enabled };
+    } else state[layer.id] = enabled;
     haptic();
     applyMapState();
     if (layer.id === "buildings") scheduleViewportTiles();
-  });
+  };
+  controls.toggle.addEventListener("change", () => setEnabled(controls.toggle.checked));
+  card.hidden = ["shadows", "wind", "sun"].includes(layer.id);
+  if (!card.hidden) {
+    const { detail, detailToggle } = createExtensionDetail(layer.id, layer.title, setEnabled);
+    controls.detail = detail;
+    controls.detailToggle = detailToggle;
+    detail.dataset.layerSettings = layer.id;
+    const description = document.createElement("p"); description.className = "extension-description";
+    description.textContent = layer.source;
+    const options = card.querySelector(".layer-options");
+    const opacityCaption = document.createElement("label"); opacityCaption.className = "section-label";
+    opacityCaption.htmlFor = controls.opacity.id; opacityCaption.textContent = "Прозрачность";
+    options.prepend(opacityCaption);
+    detail.append(description, options);
+    const toggleLabel = controls.toggle.parentElement;
+    controls.toggle.setAttribute("aria-label", toggleLabel.getAttribute("aria-label") || `Показывать ${layer.title}`);
+    card.className = "layer-card extension-row";
+    card.replaceChildren(extensionLink(layer.title, detail), toggleLabel);
+  }
   controls.opacity.addEventListener("input", () => {
     const opacity = Number(controls.opacity.value) / 100;
     if (layer.custom) state.customLayers[layer.id] = { ...settingsForLayer(layer), opacity };
@@ -336,25 +393,21 @@ function renderModules(snapshots, change) {
     let controls = moduleCards.get(module.id);
     if (!controls) {
       const card = document.createElement("section");
-      card.className = "module-card";
+      card.className = "module-card extension-row";
       card.dataset.module = module.id;
-      const heading = document.createElement("div");
-      heading.className = "module-heading";
-      const copy = document.createElement("div");
-      copy.className = "module-copy";
-      const title = document.createElement("strong"); title.textContent = module.title;
-      copy.append(title);
-      const toggleLabel = document.createElement("label"); toggleLabel.className = "switch";
-      const toggle = document.createElement("input"); toggle.type = "checkbox";
-      toggle.setAttribute("aria-label", `Модуль ${module.title}`);
-      toggle.addEventListener("change", () => toggle.checked ? moduleHost.enable(module.id) : moduleHost.disable(module.id));
-      toggleLabel.append(toggle, document.createElement("span"));
-      heading.append(copy, toggleLabel);
+      const setEnabled = enabled => enabled ? moduleHost.enable(module.id) : moduleHost.disable(module.id);
+      const { label: toggleLabel, toggle } = createExtensionSwitch(`Модуль ${module.title}`, setEnabled);
+      const { detail, detailToggle } = createExtensionDetail(module.id, module.title, setEnabled);
+      detail.className = "module-configuration";
+      detail.dataset.moduleSettings = module.id;
       const status = document.createElement("p"); status.className = "module-status"; status.setAttribute("role", "status");
+      const settingsStatus = document.createElement("p"); settingsStatus.className = "module-status";
+      settingsStatus.setAttribute("role", "status");
       const form = document.createElement("form"); form.className = "module-settings";
       const fields = new Map();
       for (const spec of window.SloiNativeShadows?.controls[module.id] || window.SloiMetro?.controls[module.id] || window.SloiLiveTransport?.controls[module.id] || window.SloiBundledModules.controls[module.id] || []) {
         const label = document.createElement("label"); label.textContent = spec.label;
+        if (spec.type === "checkbox") label.className = "module-option-flag";
         const input = document.createElement(spec.type === "select" ? "select" : "input");
         input.setAttribute("aria-label", `${module.title}: ${spec.label}`);
         if (spec.type === "select") for (const choice of spec.options) {
@@ -380,9 +433,9 @@ function renderModules(snapshots, change) {
           }
           await moduleHost.configure(module.id, patch);
         } catch (error) {
-          status.textContent = error.message;
           settingsStatus.textContent = error.message;
           settingsStatus.hidden = false;
+          settingsStatus.classList.add("is-error");
         }
       });
       const retry = document.createElement("button"); retry.type = "button"; retry.className = "secondary-button"; retry.textContent = "Повторить";
@@ -390,32 +443,50 @@ function renderModules(snapshots, change) {
       const locate = document.createElement("button"); locate.type = "button"; locate.className = "secondary-button"; locate.textContent = "На карте";
       locate.setAttribute("aria-label", `Показать модуль ${module.title} на карте`);
       locate.addEventListener("click", () => { const bounds = moduleHost.get(module.id).bounds; if (bounds) { closeSheet(); map.fitBounds(bounds, { padding: 100, maxZoom: 16, duration: 500 }); } });
-      const configuration = document.createElement("section"); configuration.className = "module-configuration";
-      configuration.dataset.moduleSettings = module.id;
-      const settingsTitle = document.createElement("h3"); settingsTitle.textContent = module.title;
-      const settingsStatus = document.createElement("p"); settingsStatus.className = "module-status";
-      settingsStatus.setAttribute("role", "status"); settingsStatus.hidden = true;
-      configuration.append(settingsTitle, form, settingsStatus, locate);
-      $("module-settings-list").append(configuration);
-      card.append(heading, status, retry); $(module.example ? "example-module-list" : "module-list").append(card);
+      const actions = document.createElement("div"); actions.className = "extension-actions";
+      actions.append(retry, locate);
+      detail.append(settingsStatus, form, actions);
+      if (!module.example) $("module-settings-list").append(extensionLink(module.title, detail, true));
+      card.append(extensionLink(module.title, detail), toggleLabel, status);
+      $(module.example ? "example-module-list" : "module-list").append(card);
       if (["spb-metro", "spb-live"].includes(module.id)) {
         const browse = document.createElement("button"); browse.type = "button"; browse.className = "secondary-button";
-        browse.textContent = module.id === "spb-metro" ? "Линии метро" : "Наборы маршрутов";
-        browse.addEventListener("click", () => transportUI?.open(module.id === "spb-metro" ? "metro" : "presets"));
-        card.append(browse);
+        browse.textContent = module.id === "spb-metro" ? "Линии метро" : "Наборы транспорта";
+        browse.addEventListener("click", () => {
+          if (module.id === "spb-metro") transportUI?.open("metro");
+          else openTransportPresets();
+        });
+        actions.append(browse);
       }
-      if (module.id === "shadows") card.append(elements.cancelShadowScene);
-      controls = { card, toggle, status, settingsStatus, retry, locate, fields, settingsSignature: JSON.stringify(module.settings) }; moduleCards.set(module.id, controls);
+      if (module.id === "shadows") {
+        const refresh = document.createElement("button");
+        refresh.type = "button"; refresh.className = "secondary-button"; refresh.dataset.shadowRefresh = "";
+        refresh.textContent = "Обновить тени";
+        refresh.addEventListener("click", async () => {
+          try {
+            if (!moduleHost.get("shadows").enabled) await moduleHost.enable("shadows");
+            acceptedShadowRevision = -1;
+            wakeShadowViewport();
+          } catch (error) { setShadowStatus(error.message, true); }
+        });
+        actions.append(refresh, elements.cancelShadowScene);
+      }
+      controls = { card, detail, toggle, detailToggle, status, settingsStatus, retry, locate, fields, settingsSignature: JSON.stringify(module.settings) };
+      moduleCards.set(module.id, controls);
     }
-    controls.toggle.checked = module.enabled;
+    controls.toggle.checked = controls.detailToggle.checked = module.enabled;
     controls.card.dataset.status = module.status;
-    controls.status.textContent = module.error || module.warning || module.storageWarning || statuses[module.status];
-    if (module.id === "shadows" && module.enabled && elements.shadowStatus.textContent) controls.status.textContent = elements.shadowStatus.textContent;
-    controls.status.hidden = !module.error && !module.warning && !module.storageWarning && module.status !== "loading"
-      && ["Выключен", "На карте", "Приостановлен"].includes(controls.status.textContent);
-    controls.settingsStatus.textContent = module.error || module.warning || module.storageWarning || "";
-    controls.settingsStatus.hidden = !controls.settingsStatus.textContent;
-    controls.settingsStatus.classList.toggle("is-error", Boolean(module.error));
+    const liveShadowStatus = module.id === "shadows" && module.enabled && shadowExtensionActive;
+    const shadowMessage = liveShadowStatus ? elements.shadowStatus.textContent : "";
+    const shadowError = Boolean(shadowMessage && elements.shadowStatus.classList.contains("is-error"));
+    const statusError = module.status === "error" || shadowError;
+    const shortStatus = statusError ? statuses.error
+      : module.status === "loading" || (liveShadowStatus && pendingScene?.background) ? statuses.loading : "";
+    controls.status.textContent = shortStatus;
+    controls.status.hidden = !shortStatus;
+    controls.status.classList.toggle("is-error", statusError);
+    controls.settingsStatus.textContent = module.error || module.warning || module.storageWarning || shadowMessage || statuses[module.status];
+    controls.settingsStatus.classList.toggle("is-error", statusError);
     controls.retry.hidden = module.status !== "error";
     controls.locate.hidden = module.status !== "ready" || !module.bounds;
     const settingsSignature = JSON.stringify(module.settings);
@@ -454,7 +525,11 @@ function initializeModules() {
   transportUI = window.SloiTransportUI.install({ map, host: moduleHost, presets: transportPresets, editor: $("transport-presets-editor"),
     onOpen: () => { closeSheet(false); routingUI?.close(); cancelSearch(); $("transport-open").setAttribute("aria-expanded", "true"); },
     onClose: () => { $("transport-open").setAttribute("aria-expanded", "false"); },
-    onEditPresets: () => { openSettingsPage("transport-presets"); transportUI.showEditor(); },
+    onEditPresets: () => {
+      const liveDetails = moduleCards.get("spb-live")?.detail;
+      if (liveDetails) openSettingsPage("extension-detail", { detail: liveDetails, opener: $("transport-open") });
+      openTransportPresets();
+    },
   });
   let hasSavedStops = false;
   try { hasSavedStops = Object.hasOwn(JSON.parse(storage.getItem("sloi-modules-state") || "{}").modules || {}, "spb-stops"); } catch (_) {}
@@ -539,7 +614,11 @@ function attachCustomLayer(entry) {
   const controls = createLayerControls(descriptor);
   layerControls.set(entry.id, controls);
   const actions = document.createElement("div");
-  actions.className = "custom-actions";
+  actions.className = "extension-actions";
+  const detailStatus = document.createElement("p");
+  detailStatus.className = "module-status is-error";
+  detailStatus.setAttribute("role", "status");
+  detailStatus.hidden = true;
   const locate = document.createElement("button");
   locate.type = "button";
   locate.className = "secondary-button";
@@ -568,46 +647,150 @@ function attachCustomLayer(entry) {
       if (map.getSource(style.sourceId)) map.removeSource(style.sourceId);
       customLayers.delete(entry.id);
       controls.card.remove();
+      controls.detail.remove();
       layerControls.delete(entry.id);
       delete state.customLayers[entry.id];
       state.layerOrder = state.layerOrder.filter((id) => id !== entry.id);
       if (popup) { popup.remove(); popup = null; }
       applyMapState();
       setImportStatus(`Слой «${entry.name}» удалён.`);
-      elements.importButton.focus();
+      if (activeExtensionDetail === controls.detail && !$("settings-page").hidden) backSettingsPage();
     } catch (error) {
       remove.disabled = false;
       setImportStatus(error.message, true);
+      detailStatus.textContent = error.message;
+      detailStatus.hidden = false;
     }
   });
   actions.append(locate, remove);
-  controls.card.querySelector(".layer-options").append(actions);
+  controls.detail.append(actions, detailStatus);
 }
 
 function showCustomPopup(event) {
   if (routingUI?.isPicking?.()) return;
   const feature = event.features?.[0];
   if (!feature) return;
+  const properties = feature.properties || {};
+  const officialStop = properties.kind === "stop" && feature.source === "module-spb-bus:route-source";
+  const isStop = feature.geometry?.type === "Point" && (officialStop
+    || (properties.kind === "bus_stop" && feature.source === "module-spb-stops:stops-source"));
   const content = document.createElement("div");
   content.className = "building-popup";
   const heading = document.createElement("strong");
-  heading.textContent = String(feature.properties?.name || "Объект слоя");
+  heading.textContent = String(properties.name || "Объект слоя");
   content.append(heading);
-  if (["vehicle", "metro_station", "metro_entrance", "metro_line", "bus_stop", "stop"].includes(feature.properties?.kind)) {
+  if (isStop) {
+    content.classList.add("stop-popup");
+  } else if (["vehicle", "metro_station", "metro_entrance", "metro_line", "bus_stop", "stop"].includes(properties.kind)) {
     for (const key of ["detail", "statusText"]) {
-      if (!feature.properties[key]) continue;
-      const row = document.createElement("span"); row.textContent = String(feature.properties[key]); content.append(row);
+      if (!properties[key]) continue;
+      const row = document.createElement("span");
+      row.textContent = String(properties[key]);
+      content.append(row);
     }
   } else {
-    for (const [key, value] of Object.entries(feature.properties || {}).filter(([key]) => key !== "name").slice(0, 8)) {
+    for (const [key, value] of Object.entries(properties).filter(([key]) => key !== "name").slice(0, 8)) {
       const row = document.createElement("span");
       row.textContent = `${key}: ${value}`;
       content.append(row);
     }
   }
-  if (popup) popup.remove();
-  popup = new maplibregl.Popup({ offset: 12 }).setLngLat(event.lngLat).setDOMContent(content).addTo(map);
-  popup.on("close", () => { popup = null; });
+  popup?.remove();
+  const opened = popup = new maplibregl.Popup({ offset: 12 }).setLngLat(event.lngLat).setDOMContent(content).addTo(map);
+  const controller = isStop ? new AbortController() : null;
+  opened.on("close", () => {
+    controller?.abort();
+    if (popup === opened) popup = null;
+  });
+  if (!isStop) return;
+
+  const section = document.createElement("div");
+  section.className = "stop-routes";
+  const status = document.createElement("div");
+  status.className = "stop-routes-status";
+  status.setAttribute("role", "status");
+  const body = document.createElement("div");
+  section.append(status, body);
+  content.append(section);
+
+  const { load, types } = window.SloiStopRoutes;
+  const location = { id: officialStop ? properties.stopId : undefined, name: properties.name, coordinates: feature.geometry.coordinates };
+  const current = () => popup === opened && !controller.signal.aborted;
+  // The answer can grow the popup after MapLibre has chosen its anchor.
+  const reposition = () => { if (current()) opened.setLngLat(opened.getLngLat()); };
+  const action = (label, handler) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary-button";
+    button.textContent = label;
+    button.addEventListener("click", handler);
+    return button;
+  };
+
+  function showPlatforms(platforms) {
+    if (!current()) return;
+    status.textContent = "Выберите площадку";
+    const choices = document.createElement("div");
+    choices.className = "stop-platforms";
+    for (const platform of platforms) {
+      const label = `${platform.name} · ${Math.round(platform.distance)} м`;
+      const button = action(label, () => displayRoutes(platform, platforms));
+      button.classList.add("stop-platform");
+      button.setAttribute("aria-label", `${types[platform.type]}, ${label}`);
+      button.prepend(window.SloiTransportSymbols.create(platform.type));
+      choices.append(button);
+    }
+    body.replaceChildren(choices);
+    reposition();
+  }
+
+  async function displayRoutes(stop, alternatives) {
+    if (!current()) return;
+    status.textContent = "Загружаю маршруты…";
+    body.replaceChildren();
+    reposition();
+    try {
+      const result = await load(stop, { signal: controller.signal });
+      if (!current()) return;
+      if (result.kind === "choose") {
+        showPlatforms(result.platforms);
+        return;
+      }
+      if (result.kind === "missing") {
+        status.textContent = "Площадка не найдена";
+      } else if (!result.routes.length) {
+        status.textContent = "Портал не указал маршруты";
+      } else {
+        status.textContent = "";
+        const routes = document.createElement("div");
+        routes.className = "transport-route-preview stop-route-list";
+        const colors = { bus: "#1a73f0", tram: "#eb5a2b", trolley: "#c48900" };
+        for (const route of result.routes) {
+          const title = `${types[route.type]} ${route.number}`;
+          const button = action(route.number, () => {
+            if (!current()) return;
+            opened.remove();
+            openSheet("search", { focusSearch: true });
+            elements.placeQuery.value = title;
+            searchPlaces(title);
+          });
+          button.className = "transport-route-chip";
+          button.style.setProperty("--route-color", colors[route.type]);
+          button.setAttribute("aria-label", title);
+          button.prepend(window.SloiTransportSymbols.create(route.type));
+          routes.append(button);
+        }
+        body.append(routes);
+      }
+    } catch (_) {
+      if (!current()) return;
+      status.textContent = navigator.onLine ? "Не удалось загрузить маршруты" : "Маршруты недоступны без сети";
+      body.append(action("Повторить", () => displayRoutes(stop, alternatives)));
+    }
+    if (alternatives) body.append(action("Другие площадки", () => showPlatforms(alternatives)));
+    reposition();
+  }
+  displayRoutes(location);
 }
 
 async function importGeoJson(name, text) {
@@ -759,11 +942,14 @@ function setPlaceStatus(message, isError = false) {
 function setShadowStatus(message, isError = false) {
   elements.shadowStatus.textContent = message;
   elements.shadowStatus.classList.toggle("is-error", isError);
-  const status = moduleCards.get("shadows")?.status;
-  if (status && shadowExtensionActive) {
-    status.textContent = message;
-    status.hidden = !isError && (!message || message === "На карте");
-    status.classList.toggle("is-error", isError);
+  const controls = moduleCards.get("shadows");
+  if (controls && shadowExtensionActive) {
+    controls.settingsStatus.textContent = message || "На карте";
+    controls.settingsStatus.classList.toggle("is-error", isError);
+    const short = isError ? "Не удалось рассчитать" : pendingScene?.background ? "Загрузка…" : "";
+    controls.status.textContent = short;
+    controls.status.hidden = !short;
+    controls.status.classList.toggle("is-error", isError);
   }
 }
 
@@ -1181,7 +1367,7 @@ function validateBundle(bundle) {
     || !validLonLat(bounds[0]) || !validLonLat(bounds[1])
     || bounds[0][0] >= bounds[1][0] || bounds[0][1] >= bounds[1][1]
     || buildings?.type !== "FeatureCollection" || !Array.isArray(buildings.features)
-    || buildings.features.length === 0 || !Array.isArray(nextFrames) || nextFrames.length === 0) {
+    || !Array.isArray(nextFrames) || nextFrames.length === 0) {
     return false;
   }
   if (!buildings.features.every((feature) => feature?.type === "Feature"
@@ -1259,6 +1445,7 @@ function activateShadowExtension(options, signal) {
   state.shadows = true;
   state.shadowOpacity = options.opacity;
   shadowFailedView = null;
+  shadowRetryAt = 0;
   applyMapState();
   scheduleShadowViewport();
   const timer = window.setInterval(scheduleShadowViewport, 60000);
@@ -1279,6 +1466,21 @@ function currentViewportBox() {
   return bounds && [[bounds.west, bounds.south], [bounds.east, bounds.north]];
 }
 
+function readyShadowStatus() {
+  const frame = frames[state.frame];
+  if (!frame) return "";
+  if (frame.altitude <= .5) return "Сейчас ночь — теней нет";
+  if (!frame.computed || frame.geometry === null) return "Рассчитываю тени…";
+  return frame.geometry.type === "GeometryCollection" && !frame.geometry.geometries.length ? "Теней здесь нет" : "На карте";
+}
+
+function wakeShadowViewport() {
+  shadowFailedView = null;
+  shadowRetryAt = 0;
+  shadowFailureBounds = null;
+  scheduleShadowViewport();
+}
+
 function scheduleShadowViewport() {
   window.clearTimeout(shadowRefreshTimer);
   if (!shadowExtensionActive || !mapReady || document.hidden || mapTouchActive || map.isMoving()) return;
@@ -1287,17 +1489,42 @@ function scheduleShadowViewport() {
     const now = new Date();
     const currentMinutes = now.getHours() * 60 + now.getMinutes();
     const clockMatches = sceneClock().localDate === localDateString(now)
+      && sceneClock().offset === -now.getTimezoneOffset()
       && Math.abs((frames[state.frame]?.minutes ?? Number(frames[state.frame]?.label?.slice(0, 2)) * 60 + Number(frames[state.frame]?.label?.slice(3))) - currentMinutes) <= 15;
     const visible = currentViewportBox();
-    if (activeSceneId && clockMatches && window.SloiShadowViewport.contains(data?.region.bounds, visible)) return;
-    if (pendingScene && window.SloiShadowViewport.contains(pendingScene.displayBounds, visible)) return;
-    const key = JSON.stringify(visible);
-    if (shadowFailedView === key) return;
     let displayBounds;
     try { displayBounds = window.SloiShadowViewport.plan(visible); }
-    catch (error) { setShadowStatus(error.message); return; }
+    catch (error) {
+      if (pendingScene?.background) cancelSceneLoad("");
+      setShadowStatus(error.message);
+      return;
+    }
+    if (pendingScene?.background && !window.SloiShadowViewport.contains(pendingScene.displayBounds, visible)) cancelSceneLoad("");
+    if (activeSceneId && acceptedShadowRevision === shadowDataRevision && clockMatches && window.SloiShadowViewport.contains(data?.region.bounds, visible)) {
+      if (pendingScene?.background) cancelSceneLoad("");
+      setShadowStatus(readyShadowStatus());
+      return;
+    }
+    if (pendingScene && window.SloiShadowViewport.contains(pendingScene.displayBounds, visible)) return;
+    const key = JSON.stringify(visible);
+    if ((shadowFailedView === key || window.SloiShadowViewport.contains(shadowFailureBounds, visible)) && Date.now() < shadowRetryAt) return;
     loadViewportScene("Область карты", { displayBounds, background: true })
-      .catch(error => { shadowFailedView = key; setShadowStatus(error.message, true); });
+      .catch(async error => {
+        if (!shadowExtensionActive || key !== JSON.stringify(currentViewportBox())) return;
+        // Padding is optional: dense margins must not prevent a valid visible
+        // area from being calculated. Retry exactly once without that margin.
+        if (String(error.message).startsWith("Приблизьте карту для расчёта теней") && JSON.stringify(displayBounds) !== key) {
+          try {
+            await loadViewportScene("Область карты", { displayBounds: window.SloiShadowViewport.plan(visible, { padding: false }), background: true });
+            return;
+          } catch (retryError) { error = retryError; }
+        }
+        if (!shadowExtensionActive || key !== JSON.stringify(currentViewportBox())) return;
+        shadowFailedView = key;
+        shadowFailureBounds = displayBounds;
+        shadowRetryAt = Date.now() + 60000;
+        setShadowStatus(error.message, true);
+      });
   }, 550);
 }
 
@@ -1330,7 +1557,7 @@ async function loadViewportScene(name = "Область карты", options = {
     name,
   };
   return new Promise((resolve, reject) => {
-    pendingScene = { requestId, name, resolve, reject, keepCamera: true, background, displayBounds };
+    pendingScene = { requestId, name, resolve, reject, keepCamera: true, background, displayBounds, shadowDataRevision };
     try {
       androidHost("requestScene").requestScene(JSON.stringify(request));
       armSceneWatchdog(requestId);
@@ -1361,6 +1588,7 @@ function getCurrentPosition() {
 }
 
 async function locateOnMap() {
+  setSearchTab("results");
   cancelSearch();
   $("location-settings").hidden = true;
   navigationGeneration++;
@@ -1428,6 +1656,60 @@ let searchLoading = false;
 const nativePlaceRequests = new Map();
 const searchErrors = new Map();
 let lastSearchResults = { query: "", places: [], transport: [] };
+let searchTab = "results";
+let historyStorage;
+try { historyStorage = localStorage; } catch (_) {}
+const searchHistory = window.SloiSearchHistory.create({ storage: historyStorage });
+
+function renderSearchHistory() {
+  const list = $("search-history-list");
+  if (!list) return;
+  const entries = searchHistory.list();
+  const fragment = document.createDocumentFragment();
+  for (const entry of entries) {
+    const button = document.createElement("button");
+    button.type = "button"; button.className = "place-result search-history-item";
+    if (entry.kind === "transport" && entry.transportType) button.append(window.SloiTransportSymbols.create(entry.transportType));
+    const title = document.createElement("span"); title.textContent = entry.title; button.append(title);
+    button.addEventListener("click", () => {
+      elements.placeQuery.value = entry.query;
+      if (entry.kind === "place") {
+        cancelSearch();
+        searchHistory.remember(entry);
+        renderSearchHistory();
+        selectPlace(entry.latitude, entry.longitude, entry.title);
+      } else searchPlaces(entry.query, true);
+    });
+    fragment.append(button);
+  }
+  if (!entries.length) {
+    const empty = document.createElement("p"); empty.className = "search-history-empty";
+    empty.textContent = "История пока пуста"; fragment.append(empty);
+  }
+  list.replaceChildren(fragment);
+  $("clear-search-history").hidden = !entries.length;
+}
+
+function rememberSearch(entry) {
+  searchHistory.remember(entry);
+  renderSearchHistory();
+}
+
+function setSearchTab(value) {
+  searchTab = value === "history" ? "history" : "results";
+  for (const id of ["results", "history"]) {
+    const selected = searchTab === id;
+    const tab = $(`search-${id}-tab`), panel = $(`search-${id}-panel`);
+    if (tab) { tab.setAttribute("aria-selected", String(selected)); tab.tabIndex = selected ? 0 : -1; }
+    if (panel) panel.hidden = !selected;
+  }
+  if (searchTab === "history") {
+    const pending = searchLoading;
+    cancelSearch();
+    searchNeedsRefresh ||= pending && Boolean(elements.placeQuery.value.trim());
+    renderSearchHistory();
+  }
+}
 
 function searchStatus() {
   if (searchErrors.size) {
@@ -1449,19 +1731,6 @@ function renderSearchResults(result) {
     const label = document.createElement("div"); label.className = "section-label"; label.textContent = text; fragment.append(label);
   };
   const places = result.places.map(normalizePlace).filter((place) => place && validLonLat([place.longitude, place.latitude]));
-  if (places.length) heading("Места");
-  for (const place of places) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "place-result";
-    button.textContent = place.name;
-    button.dataset.searchResult = `place:${place.latitude},${place.longitude}:${place.name}`;
-    button.addEventListener("click", () => {
-      cancelSearch();
-      selectPlace(place.latitude, place.longitude, place.name);
-    });
-    fragment.append(button);
-  }
   if (result.transport.length) heading("Транспорт");
   for (const route of result.transport) {
     const transportType = ["bus", "tram", "trolley"].includes(route.transportType) ? route.transportType : "bus";
@@ -1486,6 +1755,8 @@ function renderSearchResults(result) {
         const loaded = configured.enabled ? configured : await moduleHost.enable(route.moduleId);
         if (generation !== navigationGeneration || cameraGeneration !== cameraInputGeneration) return;
         if (loaded.status === "error") throw new Error(loaded.error || "Маршрут недоступен");
+        rememberSearch({ kind: "transport", title: `${typeName} ${route.settings?.route || route.title}`,
+          query: `${typeName.toLowerCase()} ${route.settings?.route || route.title}`, transportType });
         const bounds = moduleHost.get(route.moduleId).bounds;
         if (bounds) map.fitBounds(bounds, { padding: 60, maxZoom: 16, duration: 450 });
         closeSheet();
@@ -1505,6 +1776,20 @@ function renderSearchResults(result) {
         elements.placeStatus.textContent = error.message || "Не удалось открыть маршрут";
         elements.placeStatus.classList.add("is-error"); button.disabled = false;
       }
+    });
+    fragment.append(button);
+  }
+  if (places.length) heading("Места");
+  for (const place of places) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "place-result";
+    button.textContent = place.name;
+    button.dataset.searchResult = `place:${place.latitude},${place.longitude}:${place.name}`;
+    button.addEventListener("click", () => {
+      cancelSearch();
+      rememberSearch({ kind: "place", title: place.name, query: result.query || place.name, latitude: place.latitude, longitude: place.longitude });
+      selectPlace(place.latitude, place.longitude, place.name);
     });
     fragment.append(button);
   }
@@ -1575,6 +1860,8 @@ function cancelSearch() {
 }
 
 function searchPlaces(query, immediate = true) {
+  setSearchTab("results");
+  searchNeedsRefresh = false;
   searchErrors.clear();
   const controller = placeSearchController();
   return immediate ? controller.submit(query) : controller.input(query);
@@ -2157,12 +2444,22 @@ Object.assign(window.SloiApp, {
     try {
       const bundle = await readGeneratedJson(url);
       if (!pendingScene || pendingScene.requestId !== current.requestId) return;
+      if (current.background && (!shadowExtensionActive || current.shadowDataRevision !== shadowDataRevision
+        || !window.SloiShadowViewport.contains(current.displayBounds, currentViewportBox()))) {
+        current.resolve(null);
+        scheduleShadowViewport();
+        return;
+      }
       applyBundle(bundle, current.name, current.keepCamera, current.background);
+      acceptedShadowRevision = current.shadowDataRevision;
       if (window.AndroidHost && typeof window.AndroidHost.acceptScene === "function") {
         window.AndroidHost.acceptScene(activeSceneId);
       }
       const cityPack = String(bundle.source || "").startsWith("city-pack:");
-      setShadowStatus(frames[state.frame]?.altitude <= .5 ? "Сейчас ночь — теней нет" : "На карте");
+      shadowFailedView = null;
+      shadowRetryAt = 0;
+      shadowFailureBounds = null;
+      setShadowStatus(readyShadowStatus());
       if (!current.background) { elements.placeResults.replaceChildren(); closeSheet(); }
       current.resolve(bundle);
     } catch (error) {
@@ -2216,6 +2513,9 @@ Object.assign(window.SloiApp, {
     try {
       const payload = typeof payloadText === "string" ? JSON.parse(payloadText) : payloadText;
       const records = payload?.packs || payload?.cities || [];
+      const installedSignature = () => JSON.stringify([...cityPacks.values()].filter(record => record.status === "installed")
+        .map(record => [record.id, record.revision || record.updatedAt || record.date || record.installedBytes || "installed"]).sort());
+      const previousShadowSources = installedSignature();
       const previous = activeInstalledPack();
       cityPacks.clear();
       for (const record of records) cityPacks.set(String(record.id), { ...record });
@@ -2231,6 +2531,11 @@ Object.assign(window.SloiApp, {
         viewport.blockedSignature = null;
         viewport.pack = null;
         viewport.packRevision = null;
+      }
+      if (previousShadowSources !== installedSignature()) {
+        shadowDataRevision++;
+        if (pendingScene?.background) cancelSceneLoad("");
+        wakeShadowViewport();
       }
       renderCityPacks();
       applyMapState();
@@ -2409,8 +2714,15 @@ function retainFrame(index) {
   }
 }
 
+function shadowViewSupported() {
+  if (!shadowExtensionActive) return true;
+  try { window.SloiShadowViewport.plan(currentViewportBox(), { padding: false }); return true; }
+  catch (_) { return false; }
+}
+
 function shadowWorkAllowed() {
   return mapReady && Boolean(data) && !document.hidden && !map.isMoving() && !mapTouchActive
+    && shadowViewSupported()
     && boundsIntersect(viewportBounds(), { west: data.region.bounds[0][0], south: data.region.bounds[0][1], east: data.region.bounds[1][0], north: data.region.bounds[1][1] });
 }
 
@@ -2450,6 +2762,10 @@ function applyControls() {
     const opacity = Math.round(settings.opacity * 100);
     controls.toggle.checked = settings.enabled;
     controls.toggle.disabled = !available;
+    if (controls.detailToggle) {
+      controls.detailToggle.checked = settings.enabled;
+      controls.detailToggle.disabled = !available;
+    }
     controls.opacity.disabled = !available || !settings.enabled;
     controls.opacity.value = String(opacity);
     controls.output.value = controls.output.textContent = `${opacity}%`;
@@ -2498,7 +2814,7 @@ function initializeLayerRuntime() {
         return layer.id === "shadows" ? { ...settings, enabled: settings.enabled && Boolean(data) } : settings;
       },
       mapLayers: () => {
-        if (layer.id === "shadows") return [{ id: "ground-shadows", opacityProperty: "fill-opacity" }];
+        if (layer.id === "shadows") return [{ id: "ground-shadows", opacityProperty: "fill-opacity", visible: shadowViewSupported }];
         if (layer.id === "wind") return [
           { id: "wind-line", opacityProperty: "line-opacity" },
           { id: "wind-head", opacityProperty: "circle-opacity", extraOpacityProperties: ["circle-stroke-opacity"] },
@@ -2669,34 +2985,48 @@ function startPlayback() {
 const activeSheet = () => activePanel === "search" ? elements.searchSheet
   : activePanel === "layers" ? elements.layersSheet : null;
 
-function showSettingsPanel(panel, focus = true) {
-  if (!["settings", "offline", "module-settings", "transport-presets"].includes(panel)) panel = "settings";
-  const previous = activeSettingsPanel;
-  activeSettingsPanel = panel;
-  for (const node of $("settings-page").querySelectorAll(".settings-panel")) node.hidden = node.id !== `panel-${panel}`;
-  $("settings-title").textContent = { settings: "Настройки", offline: "Офлайн-карты", "module-settings": "Настройки расширений", "transport-presets": "Наборы транспорта" }[panel];
-  $("settings-back").setAttribute("aria-label", panel === "settings" ? "Вернуться к карте" : "Назад в настройки");
-  $("nav-offline").setAttribute("aria-pressed", String(panel === "offline"));
-  $("nav-module-settings").setAttribute("aria-pressed", String(panel === "module-settings"));
-  $("nav-transport-presets").setAttribute("aria-pressed", String(panel === "transport-presets"));
-  if (focus) {
-    const parentLink = previous === "offline" ? $("nav-offline") : previous === "module-settings" ? $("nav-module-settings") : previous === "transport-presets" ? $("nav-transport-presets") : null;
-    (panel === "settings" && parentLink ? parentLink : $("settings-back")).focus({ preventScroll: true });
-  }
+function focusSettingsControl(control, fallback) {
+  const target = control?.isConnected && control.tabIndex >= 0 && !control.disabled
+    && !control.closest("[inert]") && control.getClientRects().length ? control : fallback;
+  target.focus({ preventScroll: true });
 }
 
-function openSettingsPage(panel = "settings") {
+function showSettingsPanel(panel, { detail = null, focus = null } = {}) {
+  const titles = { settings: "Настройки", offline: "Офлайн-карты", "module-settings": "Расширения", "transport-presets": "Наборы транспорта" };
+  activeSettingsPanel = panel;
+  activeExtensionDetail = panel === "extension-detail" ? detail : null;
+  for (const node of $("settings-page").querySelectorAll(".settings-panel")) node.hidden = node.id !== `panel-${panel}`;
+  if (panel === "extension-detail") {
+    for (const section of $("panel-extension-detail").children) section.hidden = section !== detail;
+    $("panel-extension-detail").scrollTop = 0;
+  }
+  $("settings-title").textContent = activeExtensionDetail?.dataset.title || titles[panel];
+  $("settings-back").setAttribute("aria-label", panel === "settings" ? "Вернуться к карте" : "Назад");
+  $("nav-offline").setAttribute("aria-pressed", String(panel === "offline"));
+  $("nav-module-settings").setAttribute("aria-pressed", String(panel === "module-settings"));
+  focusSettingsControl(focus, $("settings-back"));
+}
+
+function openSettingsPage(panel = "settings", { detail = null, opener = document.activeElement, fromLayers = false } = {}) {
   const page = $("settings-page");
   if (page.hidden) {
-    settingsOpener = document.activeElement;
+    settingsOpener = opener;
+    settingsReturnToLayers = fromLayers;
+    settingsTrail.length = 0;
+    if (panel !== "settings" && panel !== "extension-detail" && !fromLayers) {
+      const rootLink = panel === "offline" ? $("nav-offline") : $("nav-module-settings");
+      settingsTrail.push({ panel: "settings", opener: rootLink });
+    }
     if (routingUI?.isOpen?.()) routingUI.close();
     transportUI?.close();
     closeSheet(false);
     page.hidden = false;
     page.inert = false;
     page.setAttribute("aria-hidden", "false");
+  } else if (activeSettingsPanel !== panel || activeExtensionDetail !== detail) {
+    settingsTrail.push({ panel: activeSettingsPanel, detail: activeExtensionDetail, opener });
   }
-  showSettingsPanel(panel);
+  showSettingsPanel(panel, { detail });
   $("nav-settings").setAttribute("aria-expanded", "true");
   setMapInert(true);
 }
@@ -2710,15 +3040,31 @@ function closeSettingsPage(restoreFocus = true) {
   $("nav-settings").setAttribute("aria-expanded", "false");
   setMapInert(Boolean(activePanel));
   if (wasOpen && restoreFocus) {
-    const opener = settingsOpener?.isConnected && !settingsOpener.closest(".sheet, .settings-page") && !settingsOpener.inert ? settingsOpener : elements.layersButton;
-    opener.focus({ preventScroll: true });
+    focusSettingsControl(settingsOpener, elements.layersButton);
   }
+  settingsOpener = null;
+  settingsReturnToLayers = false;
+  settingsTrail.length = 0;
+  activeExtensionDetail = null;
+}
+
+function openTransportPresets() {
+  if (!transportUI) return;
+  openSettingsPage("transport-presets");
+  transportUI.showEditor();
 }
 
 function backSettingsPage() {
   if (activeSettingsPanel === "transport-presets" && transportUI?.editorBack()) return;
-  if (activeSettingsPanel !== "settings") showSettingsPanel("settings");
-  else closeSettingsPage();
+  const previous = settingsTrail.pop();
+  if (previous) {
+    showSettingsPanel(previous.panel, { detail: previous.detail, focus: previous.opener });
+  } else if (settingsReturnToLayers) {
+    const opener = settingsOpener;
+    closeSettingsPage(false);
+    openSheet("layers");
+    focusSettingsControl(opener, elements.closeLayers);
+  } else closeSettingsPage();
 }
 
 function openSheet(panel = "layers", { focusSearch = false } = {}) {
@@ -2742,6 +3088,7 @@ function openSheet(panel = "layers", { focusSearch = false } = {}) {
     launcher.setAttribute("aria-expanded", "true");
     elements.layersButton.setAttribute("aria-pressed", String(!search));
     $("nav-map").setAttribute("aria-pressed", String(search));
+    if (search) setSearchTab("results");
   }
   elements.scrim.classList.add("is-open");
   const focusTarget = search ? (focusSearch ? elements.placeQuery : elements.closeSearch) : elements.closeLayers;
@@ -2808,24 +3155,9 @@ function fitRegion(animate) {
   map.fitBounds(data.region.bounds, { padding, pitch: pitchController.intent || 56, bearing: map.getBearing(), duration: animate ? 650 : 0 });
 }
 
-function setConnectionWarning(message) {
-  window.clearTimeout(tileErrorTimer);
+function showBasemapStatus(message) {
   elements.connection.textContent = message;
-  elements.connection.classList.add("is-visible");
-  if (navigator.onLine) {
-    tileErrorTimer = window.setTimeout(
-      () => elements.connection.classList.remove("is-visible"),
-      4000,
-    );
-  }
-}
-
-function updateOnlineState() {
-  if (offlineBasemap?.isUsingOffline() || navigator.onLine) {
-    elements.connection.classList.remove("is-visible");
-  } else {
-    setConnectionWarning("Нет сети");
-  }
+  elements.connection.classList.toggle("is-visible", Boolean(message));
 }
 
 function buildingPopup(event, features) {
@@ -2870,7 +3202,6 @@ updateSceneClock();
 updateWind(null);
 applyControls();
 showFrame(state.frame);
-updateOnlineState();
 requestCityPacks();
 try { window.AndroidHost?.listOfflinePlaces?.(); } catch (error) { console.debug("Offline search unavailable", error); }
 $("offline-place-retry").addEventListener("click", () => window.AndroidHost?.prepareOfflinePlaces?.());
@@ -2899,6 +3230,8 @@ elements.importFile.addEventListener("change", async () => {
 elements.cancelScene.addEventListener("click", cancelPlaceOperation);
 elements.cancelShadowScene.addEventListener("click", () => {
   shadowFailedView = JSON.stringify(currentViewportBox());
+  shadowFailureBounds = pendingScene?.displayBounds || currentViewportBox();
+  shadowRetryAt = Infinity;
   cancelPlaceOperation();
 });
 elements.demoButton.addEventListener("click", loadDemoScene);
@@ -2958,7 +3291,6 @@ $("transport-open").addEventListener("click", () => transportUI?.open());
 $("nav-map").addEventListener("click", closeSheet);
 $("nav-offline").addEventListener("click", () => openSheet("offline"));
 $("nav-module-settings").addEventListener("click", () => openSheet("module-settings"));
-$("nav-transport-presets").addEventListener("click", () => { openSettingsPage("transport-presets"); transportUI?.showEditor(); });
 $("settings-back").addEventListener("click", backSettingsPage);
 $("nav-settings").addEventListener("click", () => openSheet("settings"));
 for (const button of document.querySelectorAll("#theme-options button")) button.addEventListener("click", () => {
@@ -3013,6 +3345,14 @@ elements.locate.addEventListener("click", () => {
   haptic();
   locateOnMap();
 });
+elements.compass.addEventListener("click", () => {
+  if (!map) return;
+  haptic();
+  cameraInputGeneration++;
+  navigationGeneration++;
+  invalidateLocation();
+  map.easeTo({ bearing: 0, duration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 300 });
+});
 elements.myLocation.addEventListener("click", () => {
   haptic();
   locateOnMap();
@@ -3030,16 +3370,34 @@ elements.loadCenter.addEventListener("click", () => {
 elements.placeForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const query = elements.placeQuery.value.trim();
+  if (query) rememberSearch({ kind: "query", query });
   searchPlaces(query);
 });
+for (const id of ["results", "history"]) {
+  $(`search-${id}-tab`).addEventListener("click", () => {
+    setSearchTab(id);
+    if (id === "results" && searchNeedsRefresh) searchPlaces(elements.placeQuery.value, true);
+  });
+}
+$("search-tabs").addEventListener("keydown", event => {
+  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const next = event.key === "Home" ? "results" : event.key === "End" ? "history" : searchTab === "results" ? "history" : "results";
+  $(`search-${next}-tab`).click();
+  $(`search-${next}-tab`).focus({ preventScroll: true });
+});
+$("clear-search-history").addEventListener("click", () => {
+  searchHistory.clear();
+  renderSearchHistory();
+  $("search-history-tab").focus({ preventScroll: true });
+});
+renderSearchHistory();
 elements.placeQuery.addEventListener("input", () => searchPlaces(elements.placeQuery.value, false));
 elements.placeQuery.addEventListener("compositionstart", () => placeSearchController().compositionStart());
 elements.placeQuery.addEventListener("compositionend", () => {
   searchErrors.clear(); placeSearchController().compositionEnd(elements.placeQuery.value);
 });
 window.addEventListener("pagehide", cancelSearch);
-window.addEventListener("online", updateOnlineState);
-window.addEventListener("offline", updateOnlineState);
 document.addEventListener("visibilitychange", () => {
   moduleHost?.setSuspended(document.hidden);
   if (document.hidden) {
@@ -3052,8 +3410,10 @@ document.addEventListener("visibilitychange", () => {
   } else {
     showFrame(state.frame, false);
     scheduleViewportTiles();
+    wakeShadowViewport();
   }
 });
+window.addEventListener("online", wakeShadowViewport);
 window.addEventListener("pagehide", saveCamera);
 document.addEventListener("keydown", (event) => {
   const settingsOpen = !$("settings-page").hidden;
@@ -3065,7 +3425,7 @@ document.addEventListener("keydown", (event) => {
   } else if (event.key === "Tab") {
     const focusable = [...surface.querySelectorAll("button, input, select, summary, [tabindex='0']")]
       .filter((node) => {
-        if (node.disabled || !node.getClientRects().length) return false;
+        if (node.disabled || node.tabIndex < 0 || !node.getClientRects().length) return false;
         for (let parent = node.parentElement; parent && parent !== surface; parent = parent.parentElement) {
           if (parent.matches("details:not([open])") && parent.querySelector(":scope > summary") !== node) return false;
         }
@@ -3114,11 +3474,14 @@ try {
   };
   window.addEventListener("resize", resizeMapResolution);
   map.on("remove", () => window.removeEventListener("resize", resizeMapResolution));
-  window.SloiBasemapRecovery.install({ map, document });
+  window.SloiBasemapRecovery.install({ map, document, onStatusChange: showBasemapStatus });
   window.SloiMapGestures.install(map, { onActiveChange(active) {
     mapTouchActive = active;
     if (!active && mapReady) { scheduleViewportTiles(); scheduleShadowViewport(); showFrame(state.frame, false); }
   } });
+  const updateCompass = () => { $("compass-needle").style.transform = `rotate(${-map.getBearing()}deg)`; };
+  map.on("rotate", updateCompass);
+  updateCompass();
   // Manual camera input owns navigation. A late GPS, example or route reply
   // must not pull the map back after the user has begun exploring elsewhere.
   const cameraSurface = map.getCanvasContainer();
@@ -3134,6 +3497,22 @@ try {
     for (const type of ["pointerdown", "wheel", "keydown"]) window.removeEventListener(type, manualCameraInput, true);
   });
   map.addControl(new maplibregl.AttributionControl({ compact: true }), "bottom-right");
+  // MapLibre opens compact attribution when the first TileJSON arrives. Start
+  // with its information button, leaving all credits available on demand.
+  const attribution = map.getContainer().querySelector(".maplibregl-ctrl-attrib");
+  const compactAttribution = () => {
+    if (!attribution?.classList.contains("maplibregl-compact") || attribution.classList.contains("maplibregl-attrib-empty")) return;
+    attribution.classList.remove("maplibregl-compact-show");
+    attribution.removeAttribute("open");
+    const button = attribution.querySelector("summary");
+    button.title = "Сведения о карте";
+    button.setAttribute("aria-label", "Сведения о карте");
+    map.off("sourcedata", compactAttribution);
+    map.off("styledata", compactAttribution);
+  };
+  map.on("sourcedata", compactAttribution);
+  map.on("styledata", compactAttribution);
+  compactAttribution();
 
   const initializeMapLayers = () => {
     if (mapReady) return;
@@ -3269,12 +3648,7 @@ try {
   else map.once("style.load", initializeMapLayers);
 
   map.on("error", (event) => {
-    const message = String(event.error && event.error.message || "");
-    if (/tile|network|fetch|request/i.test(message)) {
-      setConnectionWarning("Подложка недоступна");
-    } else {
-      console.warn("MapLibre error", event.error);
-    }
+    console.warn("MapLibre error", event.error);
   });
   map.on("moveend", scheduleViewportTiles);
   map.on("moveend", scheduleShadowViewport);

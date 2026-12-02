@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 
 from playwright.sync_api import sync_playwright
-from test_browser import QuietHandler, open_examples, open_panel, reveal_control, wait_for_map
+from test_browser import QuietHandler, open_examples, open_extension, open_panel, reveal_control, wait_for_map
 
 
 BRIDGE = """(() => {
@@ -111,8 +111,7 @@ def main():
             assert not page.locator("#fatal").evaluate("node=>node.classList.contains('is-visible')")
 
             # Uncommitted fields survive notifications from a different module.
-            open_panel(page, "module-settings")
-            bus = page.locator('[data-module-settings="spb-bus"]')
+            bus = open_extension(page, "spb-bus")
             bus_route = bus.get_by_label("Маршруты Петербурга: Номер маршрута")
             bus_direction = bus.get_by_label("Маршруты Петербурга: Направление")
             bus_stops = bus.get_by_label("Маршруты Петербурга: Показывать остановки")
@@ -136,7 +135,7 @@ def main():
             assert bus_route.input_value() == "22"
             assert bus_direction.input_value() == "2"
             assert not bus_stops.is_checked()
-            open_panel(page, "module-settings")
+            open_extension(page, "spb-bus")
             bus.locator("form button").click()
             page.wait_for_function("moduleHost.get('spb-bus').settings.route==='22'")
             assert page.evaluate("moduleHost.get('spb-bus').settings.direction") == 2

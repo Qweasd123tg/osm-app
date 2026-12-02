@@ -32,7 +32,12 @@
     for (const key of ["title", "version"]) if (typeof input[key] !== "string" || !input[key].trim() || input[key].length > 120) throw new Error(`Манифест: некорректное ${key}`);
     if (!Array.isArray(input.capabilities) || input.capabilities.some((item) => item !== "geojson" && item !== "shadows")) throw new Error("Манифест: неподдерживаемые возможности");
     const defaults = Object.freeze(settingsObject(input.defaults || {}));
-    return Object.freeze({ id: input.id, apiVersion: 1, version: input.version, title: input.title, description: typeof input.description === "string" ? input.description.slice(0, 1000) : "", example: input.example === true, capabilities: Object.freeze([...new Set(input.capabilities)]), defaults });
+    const transientSettings = input.transientSettings ?? [];
+    if (!Array.isArray(transientSettings) || transientSettings.some(key => typeof key !== "string" || !Object.hasOwn(defaults, key))) {
+      throw new Error("Манифест: неизвестная временная настройка");
+    }
+    return Object.freeze({ id: input.id, apiVersion: 1, version: input.version, title: input.title, description: typeof input.description === "string" ? input.description.slice(0, 1000) : "", example: input.example === true, capabilities: Object.freeze([...new Set(input.capabilities)]), defaults,
+      transientSettings: Object.freeze([...new Set(transientSettings)]) });
   }
 
   function mergeSettings(defaults, current, patch) {
@@ -41,6 +46,10 @@
       if (!Object.prototype.hasOwnProperty.call(defaults, key) || typeof value !== typeof defaults[key] || (value === null) !== (defaults[key] === null)) throw new Error(`Неизвестная настройка или неверный тип: ${key}`);
     }
     return Object.freeze(settingsObject({ ...current, ...safe }));
+  }
+
+  function persistentSettings(manifest, settings) {
+    return Object.fromEntries(Object.entries(settings).filter(([key]) => !manifest.transientSettings.includes(key)));
   }
 
   class Host {
@@ -95,7 +104,9 @@
     persist() {
       if (!this.storage) return;
       try {
-        const modules = Object.fromEntries([...this.entries].map(([id, entry]) => [id, { enabled: entry.enabled, settings: entry.settings }]));
+        const modules = Object.fromEntries([...this.entries].map(([id, entry]) => [id, {
+          enabled: entry.enabled, settings: persistentSettings(entry.manifest, entry.settings),
+        }]));
         this.storage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, modules }));
         this.storageWarning = null;
       } catch (_) { this.storageWarning = "Настройки модулей не сохраняются"; }
@@ -119,7 +130,7 @@
         const record = records[id];
         try {
           if (!record || typeof record.enabled !== "boolean") throw new Error("Повреждённая запись");
-          const settings = mergeSettings(entry.manifest.defaults, entry.manifest.defaults, record.settings);
+          const settings = mergeSettings(entry.manifest.defaults, entry.manifest.defaults, persistentSettings(entry.manifest, settingsObject(record.settings)));
           this.stop(entry);
           entry.settings = settings;
           entry.enabled = record.enabled;
@@ -237,7 +248,8 @@
         if (!context) return "";
         const font = style === "vehicle" ? "700 12px sans-serif" : "600 12px sans-serif";
         context.font = font;
-        const width = Math.min(250, Math.max(style === "vehicle" ? 16 : 20, Math.ceil(context.measureText(text).width) + (style === "vehicle" ? 8 : 10))), height = style === "vehicle" ? 15 : 21;
+        const width = Math.min(250, Math.max(style === "vehicle" ? 16 : 20, Math.ceil(context.measureText(text).width) + (style === "badge" ? 10 : 8)));
+        const height = style === "vehicle" ? 15 : style === "text" ? 17 : 21;
         const pixelRatio = style === "vehicle" ? (root.SloiVehicleMarkers?.pixelRatio || 2) : 2;
         canvas.width = width * pixelRatio; canvas.height = height * pixelRatio;
         context.scale(pixelRatio, pixelRatio); context.font = font;
@@ -364,6 +376,7 @@
           const pointOpacity = options.pointOpacity === undefined ? null : options.pointOpacity;
           const colorProperty = options.colorProperty === undefined ? null : options.colorProperty;
           const pointLabelStyle = options.pointLabelStyle === undefined ? "badge" : options.pointLabelStyle;
+          const pointLabelPlacement = options.pointLabelPlacement ?? "below";
           const pointMarker = options.pointMarker === undefined ? "circle" : options.pointMarker;
           const pointIcon = options.pointIcon === undefined ? null : options.pointIcon;
           const pointIconBackground = options.pointIconBackground === undefined ? "none" : options.pointIconBackground;
@@ -376,6 +389,7 @@
             || (pointTransitionMs > 0 && pointMarker !== "vehicle")) throw new Error("Некорректная длительность движения транспорта");
           if (!["circle", "vehicle"].includes(pointMarker)) throw new Error("Некорректный вид маркера точек");
           if (!["badge", "text", "vehicle"].includes(pointLabelStyle)) throw new Error("Некорректный стиль подписи точек");
+          if (!["below", "right"].includes(pointLabelPlacement)) throw new Error("Некорректная позиция подписи точек");
           if (!Number.isFinite(pointMinZoom) || pointMinZoom < 0 || pointMinZoom > 24) throw new Error("Некорректный масштаб точек слоя");
           if (!Number.isFinite(pointMaxZoom) || pointMaxZoom < pointMinZoom || pointMaxZoom > 24) throw new Error("Некорректный верхний масштаб точек слоя");
           if (!Number.isFinite(pointLabelMinZoom) || pointLabelMinZoom < pointMinZoom || pointLabelMinZoom > 24) throw new Error("Некорректный масштаб подписей слоя");
@@ -489,7 +503,7 @@
             const iconLayer = vehicleMarkers ? `${id}-vehicle-icon` : pointIcons ? `${id}-point-icon` : null;
             record = {
               source, layers: [`${id}-fill`, `${id}-line`, `${id}-point`], pointLabel, pointMarker, vehicleMarkers, geometryTolerance, pointMaxZoom,
-              pointIcon, pointIcons, pointIconBackground, pointIconMinZoom, pointIconSize, iconLayer, ownedSource: null, ownedLayers: [], motion: null, pointLabelColorProperty, pointLabelStyle,
+              pointIcon, pointIcons, pointIconBackground, pointIconMinZoom, pointIconSize, iconLayer, ownedSource: null, ownedLayers: [], motion: null, pointLabelColorProperty, pointLabelStyle, pointLabelPlacement,
             };
             if (pointLabel !== null) record.layers.push(`${id}-label`);
             if (iconLayer) record.layers.push(iconLayer);
@@ -514,11 +528,23 @@
                     paint: { "circle-color": paintColor, "circle-opacity": circleAlpha, "circle-radius": pointRadius, "circle-stroke-color": "#ffffff",
                       "circle-stroke-width": 1.5, "circle-stroke-opacity": circleAlpha, "circle-pitch-alignment": "viewport", "circle-pitch-scale": "viewport" } },
               ];
-              if (pointLabel !== null) specs.push(rasterLabels ? { id: record.layers[3], type: "symbol", source, minzoom: pointLabelMinZoom,
-                filter: ["all", ["==", ["geometry-type"], "Point"], ["!=", ["get", "__moduleLabelImage"], ""]], layout: { "icon-image": ["get", "__moduleLabelImage"], "icon-offset": pointLabelStyle === "vehicle" ? [-10, -10] : [0, vehicleMarkers ? 20 : 10], "icon-anchor": pointLabelStyle === "vehicle" ? "bottom-right" : "top", "icon-rotation-alignment": "viewport", "icon-pitch-alignment": "viewport", "icon-allow-overlap": false },
-                paint: { "icon-opacity": pointAlpha } } : { id: record.layers[3], type: "symbol", source, minzoom: pointLabelMinZoom,
-                filter: ["==", ["geometry-type"], "Point"], layout: { "text-field": ["to-string", ["get", pointLabel]], "text-font": ["Noto Sans Regular"], "text-size": 12, "text-offset": [0, vehicleMarkers ? 1.8 : 1.1], "text-anchor": "top", "text-allow-overlap": false, "text-optional": true },
-                paint: { "text-color": paintLabelColor, "text-opacity": pointAlpha, "text-halo-color": "#ffffff", "text-halo-width": 1.5 } });
+              if (pointLabel !== null) {
+                const labelRight = pointLabelPlacement === "right";
+                const vehicleBadge = pointLabelStyle === "vehicle";
+                specs.push(rasterLabels ? { id: record.layers[3], type: "symbol", source, minzoom: pointLabelMinZoom,
+                  filter: ["all", ["==", ["geometry-type"], "Point"], ["!=", ["get", "__moduleLabelImage"], ""]],
+                  layout: { "icon-image": ["get", "__moduleLabelImage"],
+                    "icon-offset": vehicleBadge ? [-10, -10] : labelRight ? [8, 0] : [0, vehicleMarkers ? 20 : 10],
+                    "icon-anchor": vehicleBadge ? "bottom-right" : labelRight ? "left" : "top",
+                    "icon-padding": pointLabelStyle === "text" ? 0 : 2,
+                    "icon-rotation-alignment": "viewport", "icon-pitch-alignment": "viewport", "icon-allow-overlap": false },
+                  paint: { "icon-opacity": pointAlpha } } : { id: record.layers[3], type: "symbol", source, minzoom: pointLabelMinZoom,
+                  filter: ["==", ["geometry-type"], "Point"],
+                  layout: { "text-field": ["to-string", ["get", pointLabel]], "text-font": ["Noto Sans Regular"], "text-size": 12,
+                    "text-offset": labelRight ? [.8, 0] : [0, vehicleMarkers ? 1.8 : 1.1], "text-anchor": labelRight ? "left" : "top",
+                    "text-rotation-alignment": "viewport", "text-pitch-alignment": "viewport", "text-allow-overlap": false, "text-optional": true },
+                  paint: { "text-color": paintLabelColor, "text-opacity": pointAlpha, "text-halo-color": "#ffffff", "text-halo-width": 1.5 } });
+              }
               if (record.iconLayer) {
                 const image = vehicleMarkers ? ["get", "__moduleVehicleIconImage"] : pointIconImage;
                 specs.push({
@@ -541,7 +567,7 @@
             try {
               if (record.geometryTolerance !== geometryTolerance) throw new Error("Точность геометрии источника нельзя менять без перезапуска модуля");
               if (record.pointMaxZoom !== pointMaxZoom) throw new Error("Верхний масштаб точек источника нельзя менять без перезапуска модуля");
-              if (record.pointLabelColorProperty !== pointLabelColorProperty || record.pointLabelStyle !== pointLabelStyle) throw new Error("Стиль подписи источника нельзя менять без перезапуска модуля");
+              if (record.pointLabelColorProperty !== pointLabelColorProperty || record.pointLabelStyle !== pointLabelStyle || record.pointLabelPlacement !== pointLabelPlacement) throw new Error("Стиль подписи источника нельзя менять без перезапуска модуля");
               if (record.pointLabel !== pointLabel) throw new Error("Поле подписи источника нельзя менять без перезапуска модуля");
               if (record.pointMarker !== pointMarker || record.vehicleMarkers !== vehicleMarkers) throw new Error("Вид маркера источника нельзя менять без перезапуска модуля");
               if (record.pointIcon !== pointIcon || record.pointIcons !== pointIcons || record.pointIconBackground !== pointIconBackground

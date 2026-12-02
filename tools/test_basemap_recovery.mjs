@@ -5,7 +5,7 @@ import vm from 'node:vm';
 const code = fs.readFileSync(new URL('../app/src/main/assets/basemap-recovery.js', import.meta.url), 'utf8');
 const ONLINE_URL = 'https://tiles.openfreemap.org/planet';
 const TILE_URL = `${ONLINE_URL}/20261122_124456_pt/14/9572/4764.pbf`;
-const LOCAL_URL = 'https://appassets.androidplatform.net/basemap/p-test/tilejson.json';
+const LOCAL_URL = `https://appassets.androidplatform.net/basemap/p-${'a'.repeat(32)}/tilejson.json`;
 const SOURCE = 'openmaptiles';
 
 function events() {
@@ -24,19 +24,24 @@ function events() {
 
 function harness({ onReload = () => {}, online = true } = {}) {
   let now = 0, sequence = 0;
-  const timers = new Map(), reloads = [];
+  const timers = new Map(), reloads = [], warnings = [];
   const document = { ...events(), hidden: false };
   const window = {
     ...events(), document, navigator: { onLine: online },
     setTimeout(callback, delay) {
       const id = ++sequence;
       timers.set(id, { callback, due: now + delay });
-      assert(timers.size <= 1, 'Only one retry may be scheduled');
+      assert(timers.size <= 2, 'At most one retry and one warning may be scheduled');
       return id;
     },
     clearTimeout(id) { timers.delete(id); },
   };
-  const cache = { _tiles: { a: { state: 'loaded' }, b: { state: 'loaded' } } };
+  const cache = {
+    _tiles: { a: { state: 'loaded' }, b: { state: 'loaded' } },
+    getRenderableIds() {
+      return Object.keys(this._tiles).filter(key => ['loaded', 'reloading', 'expired'].includes(this._tiles[key].state));
+    },
+  };
   const map = {
     ...events(), style: { sourceCaches: { [SOURCE]: cache } },
     bounds: [[30.32, 59.92], [30.34, 59.94]],
@@ -59,12 +64,14 @@ function harness({ onReload = () => {}, online = true } = {}) {
       },
     };
   }
-  function fail(error = { status: 503, url: TILE_URL }, event = { sourceId: SOURCE }) {
+  function fail(error = { status: 503, url: TILE_URL }, event = { sourceId: SOURCE }, partial = false) {
+    if (!partial) cache._tiles.a.state = 'errored';
     cache._tiles.b.state = 'errored';
     map.emit('error', { ...event, tile: cache._tiles.b, error });
   }
   function succeed() {
     map.source.ready = true;
+    cache._tiles.a.state = 'loaded';
     cache._tiles.b.state = 'loaded';
     map.emit('sourcedata', { sourceId: SOURCE });
     map.emit('idle');
@@ -84,8 +91,8 @@ function harness({ onReload = () => {}, online = true } = {}) {
   function setNetwork(online) { window.navigator.onLine = online; window.emit(online ? 'online' : 'offline'); }
   map.source = makeSource(ONLINE_URL);
   vm.runInNewContext(code, { window, URL });
-  const dispose = window.SloiBasemapRecovery.install({ map, document });
-  const api = { map, document, window, reloads, timers, cache, dispose, makeSource, fail, succeed, advance, hide, setNetwork };
+  const dispose = window.SloiBasemapRecovery.install({ map, document, onStatusChange: message => warnings.push(message) });
+  const api = { map, document, window, reloads, timers, warnings, cache, dispose, makeSource, fail, succeed, advance, hide, setNetwork };
   return api;
 }
 
@@ -153,7 +160,7 @@ function harness({ onReload = () => {}, online = true } = {}) {
   h.fail();
   h.map.source.url = LOCAL_URL;
   h.map.emit('sourcedataloading', { sourceId: SOURCE });
-  assert.equal(h.timers.size, 0);
+  assert([...h.timers.values()].every(timer => timer.due === 1200), 'Source switching cancels the online retry; only an independent outage confirmation may remain');
   h.fail();
   h.advance(2000);
   assert.equal(h.reloads.length, 0, 'An offline package must never be refreshed by this helper');
@@ -210,4 +217,65 @@ function harness({ onReload = () => {}, online = true } = {}) {
   h.dispose();
 }
 
-console.log('Basemap recovery OK: transient failures retry with bounded delays, healthy tiles and superseded sources cancel, offline and hidden pauses, cleanup');
+{
+  const h = harness();
+  h.cache._tiles.a.state = 'loaded';
+  h.fail(undefined, undefined, true);
+  h.advance(60000);
+  assert.equal(h.reloads.length, 0, 'A partial outage must never reload away a usable tile');
+  h.cache._tiles.a.state = 'errored';
+  h.fail();
+  h.advance(1000);
+  h.cache._tiles.a.state = 'loaded';
+  h.map.emit('sourcedata', { sourceId: SOURCE });
+  h.advance(60000);
+  assert.equal(h.reloads.length, 0, 'A recovered tile cancels a pending full source reload');
+  h.dispose();
+}
+
+{
+  const h = harness();
+  h.cache._tiles.a.state = 'loading';
+  h.fail(undefined, undefined, true);
+  h.advance(500);
+  assert.deepEqual(h.warnings, [], 'One failed request during initial loading must not show an outage');
+  h.cache._tiles.a.state = 'errored';
+  h.fail();
+  h.advance(1199);
+  assert.deepEqual(h.warnings, []);
+  h.advance(1);
+  assert.deepEqual(h.warnings, ['Подложка недоступна']);
+  h.map.emit('sourcedata', { sourceId: 'spb-stops' });
+  h.map.emit('idle');
+  assert.deepEqual(h.warnings, ['Подложка недоступна'], 'An overlay or idle event must not clear an outage');
+  h.cache._tiles.a.state = 'loaded';
+  h.map.emit('sourcedata', { sourceId: SOURCE, tile: h.cache._tiles.a });
+  assert.deepEqual(h.warnings, ['Подложка недоступна', ''], 'The first renderable basemap tile clears an outage immediately');
+  h.fail(undefined, undefined, true);
+  h.advance(1200);
+  assert.deepEqual(h.warnings, ['Подложка недоступна', ''], 'A partial failure must not claim the map is unavailable');
+  h.dispose();
+}
+
+{
+  const h = harness();
+  h.cache._tiles = {};
+  h.map.emit('idle');
+  h.map.emit('error', { error: { message: 'Failed to fetch font', url: 'https://tiles.openfreemap.org/fonts/Noto/0-255.pbf' } });
+  h.map.emit('error', { sourceId: 'spb-stops', error: { message: 'Network request failed' } });
+  h.advance(2000);
+  assert.deepEqual(h.warnings, [], 'Missing initial tiles and unrelated CDN failures are not outages');
+  h.map.emit('error', { sourceId: SOURCE, error: { status: 403, url: ONLINE_URL } });
+  h.advance(1200);
+  assert.deepEqual(h.warnings, ['Подложка недоступна'], 'A confirmed permanent metadata failure is still visible');
+  h.setNetwork(false);
+  assert.equal(h.warnings.at(-1), 'Нет сети');
+  h.map.source.setUrl(LOCAL_URL);
+  assert.equal(h.warnings.at(-1), '', 'The online outage does not carry over to the installed local basemap');
+  h.map.emit('error', { sourceId: SOURCE, error: { status: 503, url: ONLINE_URL } });
+  h.advance(60000);
+  assert.equal(h.warnings.at(-1), '', 'A late online error cannot mark the installed package unavailable');
+  h.dispose();
+}
+
+console.log('Basemap recovery OK: bounded retries, confirmed outages only, clears on usable tiles, source switches/connectivity and cleanup');

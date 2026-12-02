@@ -18,8 +18,8 @@ assert.equal(h.renders.length,1,'Overview activation uploads the empty source on
 await h.move({zoom:16});assert.equal(h.calls(),1);
 assert(h.renders.at(-1).data.features.length>0);
 assert(h.renders.at(-1).data.features.every(f=>f.properties.kind==='bus_stop'&&f.properties.name&&f.geometry.type==='Point'));
-assert.equal(h.renders.at(-1).options.pointMinZoom,15);assert.equal(h.renders.at(-1).options.pointLabelMinZoom,16);
-assert.equal(h.renders.at(-1).options.pointIcon,'bus');assert.equal(h.renders.at(-1).options.pointIconMinZoom,16);
+assert.equal(h.renders.at(-1).options.pointMinZoom,15);assert.equal(h.renders.at(-1).options.pointLabelMinZoom,15.5);
+assert.equal(h.renders.at(-1).options.pointIcon,'bus');assert.equal(h.renders.at(-1).options.pointIconMinZoom,15);
 assert.equal(h.renders.at(-1).options.pointIconBackground,'rounded');
 assert.equal(h.renders.at(-1).options.color,'#64828c');
 const unchanged=h.renders.length;

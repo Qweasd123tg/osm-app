@@ -7,7 +7,7 @@ import threading
 import json
 from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import sync_playwright
-from test_browser import QuietHandler, open_panel, wait_for_map
+from test_browser import QuietHandler, open_extension, open_panel, wait_for_map
 
 
 def main():
@@ -128,6 +128,7 @@ def main():
             tram.wait_for()
             assert page.get_by_role('button', name='Автобус 45', exact=True).count() == 1
             assert page.get_by_role('button', name='Троллейбус 45', exact=True).count() == 1
+            assert page.locator('#place-results button').first.get_attribute('data-search-result').startswith('transport:'), 'Transport appears above place results'
             assert tram.locator('svg path').first.get_attribute('d') == page.evaluate("SloiTransportSymbols.get('tram').paths[0].d")
             tram.click()
             page.wait_for_function("moduleHost.get('spb-bus').status==='ready' && moduleHost.get('spb-bus').settings.routeId==='1135'")
@@ -142,8 +143,7 @@ def main():
             # Editing a selected route must clear its old provider ID so the
             # next activation does not first fetch the unrelated old route.
             page.evaluate("moduleHost.disable('spb-bus')")
-            open_panel(page, 'module-settings')
-            settings = page.locator('[data-module-settings="spb-bus"]')
+            settings = open_extension(page, 'spb-bus')
             settings.get_by_label('Маршруты Петербурга: Вид транспорта').select_option('bus')
             settings.get_by_label('Маршруты Петербурга: Номер маршрута').fill('26')
             settings.locator('button[type="submit"]').click()
@@ -191,6 +191,44 @@ def main():
             assert ownership["abortedResult"]["status"] == "AbortError", ownership
             assert ownership["stillOwns"] and ownership["cancellations"] == 0, ownership
             assert ownership["calls"] == 2 and ownership["pending"] == 0, ownership
+
+            # The surface stays at the top at a fixed height while results and
+            # history change. Submitted queries persist; selected places can be
+            # reopened without asking any server, including after a restart.
+            field.fill('История')
+            page.locator('#place-submit').click()
+            place = page.get_by_role('button', name='История · результат', exact=True)
+            place.wait_for()
+            place.click()
+            page.wait_for_function("!map.isMoving()")
+            open_panel(page, 'search')
+            page.locator('#search-history-tab').click()
+            history = page.locator('#search-history-list')
+            assert history.get_by_role('button', name='История · результат', exact=True).count() == 1
+            assert history.get_by_role('button', name='Трамвай 45', exact=True).count() == 1
+            assert not page.locator('#search-results-panel').is_visible()
+            before_history = page.evaluate('searchRequests.length')
+            history.get_by_role('button', name='История · результат', exact=True).click()
+            page.wait_for_function("!map.isMoving()")
+            assert page.evaluate('searchRequests.length') == before_history, 'Saved place opens offline without another search'
+            assert page.evaluate('selectedPlace.name') == 'История · результат'
+            page.reload()
+            wait_for_map(page)
+            open_panel(page, 'search')
+            page.locator('#search-history-tab').click()
+            assert history.get_by_role('button', name='История · результат', exact=True).count() == 1
+            page.locator('#clear-search-history').click()
+            assert history.get_by_role('button').count() == 0
+            page.reload()
+            wait_for_map(page)
+            open_panel(page, 'search')
+            page.locator('#search-history-tab').click()
+            assert history.get_by_role('button').count() == 0
+            assert page.locator('#clear-search-history').is_hidden()
+            page.evaluate("() => { navigator.geolocation.getCurrentPosition=(_ok,fail)=>fail({code:1}); }")
+            page.locator('#my-location').click()
+            page.wait_for_function("document.querySelector('#place-status').textContent.includes('Разрешите')")
+            assert page.locator('#search-results-panel').is_visible(), 'Location errors must leave the hidden History tab'
             assert not errors, errors
             browser.close()
     finally:

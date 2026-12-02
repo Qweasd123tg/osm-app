@@ -199,6 +199,57 @@ public final class OnDeviceSceneEngineTest {
         assertFalse(bundle.getJSONObject("layers").has("wind"));
     }
 
+    @Test public void nearbyFootprintCastsIntoEmptyViewportAtExactRequestedTime() throws Exception {
+        File root = Files.createTempDirectory("sloi-shadow-edge").toFile();
+        File cache = new File(root, "raw"), generated = new File(root, "generated");
+        OnDeviceSceneEngine engine = new OnDeviceSceneEngine(cache, generated);
+        OnDeviceSceneEngine.Bbox bounds = new OnDeviceSceneEngine.Bbox(59.9, 30.30, 59.902, 30.31);
+        org.json.JSONArray elements = new org.json.JSONArray();
+        org.json.JSONArray nodeIds = new org.json.JSONArray();
+        double[][] coordinates = {{30.304, 59.8997}, {30.306, 59.8997},
+            {30.306, 59.8999}, {30.304, 59.8999}};
+        for (int index = 0; index < coordinates.length; index++) {
+            elements.put(new org.json.JSONObject().put("type", "node").put("id", index + 1)
+                .put("lon", coordinates[index][0]).put("lat", coordinates[index][1]));
+            nodeIds.put(index + 1);
+        }
+        elements.put(new org.json.JSONObject().put("type", "way").put("id", 10).put("nodes", nodeIds.put(1))
+            .put("tags", new org.json.JSONObject().put("building", "yes").put("height", "60")));
+        org.json.JSONObject raw = new org.json.JSONObject().put("cacheVersion", 1)
+            .put("queryBounds", bounds.expand(OnDeviceSceneEngine.MAX_SHADOW_M).json()).put("elements", elements);
+        File rawFile = new File(cache, "osm-v1-" + OnDeviceSceneEngine.cacheKey(bounds) + ".json");
+        Files.write(rawFile.toPath(), raw.toString().getBytes(StandardCharsets.UTF_8));
+        OnDeviceSceneEngine.SceneRequest request = new OnDeviceSceneEngine.SceneRequest(
+            "edge", bounds, "2026-07-17", 180, 727, "Видимая область");
+        OnDeviceSceneEngine.SceneBuildResult result = engine.buildScene(request, null);
+        org.json.JSONObject bundle = new org.json.JSONObject(new String(
+            Files.readAllBytes(new File(generated, result.file).toPath()), StandardCharsets.UTF_8));
+        assertTrue(result.cacheHit);
+        assertEquals(0, bundle.getJSONObject("buildings").getJSONArray("features").length());
+        org.json.JSONObject frame = bundle.getJSONObject("layers").getJSONObject("shadows")
+            .getJSONArray("frames").getJSONObject(result.initialFrameIndex);
+        assertEquals(727, frame.getInt("minutes"));
+        assertEquals("2026-07-17T12:07+03:00", frame.getString("time"));
+        assertTrue(frame.getInt("polygon_count") > 0);
+
+        raw.put("elements", new org.json.JSONArray());
+        Files.write(rawFile.toPath(), raw.toString().getBytes(StandardCharsets.UTF_8));
+        OnDeviceSceneEngine.SceneBuildResult empty = engine.buildScene(request, null);
+        org.json.JSONObject emptyBundle = new org.json.JSONObject(new String(
+            Files.readAllBytes(new File(generated, empty.file).toPath()), StandardCharsets.UTF_8));
+        org.json.JSONObject emptyFrame = emptyBundle.getJSONObject("layers").getJSONObject("shadows")
+            .getJSONArray("frames").getJSONObject(empty.initialFrameIndex);
+        assertEquals(0, emptyFrame.getInt("polygon_count"));
+        assertEquals("GeometryCollection", emptyFrame.getJSONObject("geometry").getString("type"));
+    }
+
+    @Test public void overpassTimeoutPayloadCannotReplaceCompleteData() throws Exception {
+        assertTrue(OnDeviceSceneEngine.completeOverpassResponse(new org.json.JSONObject("{\"elements\":[]}")));
+        assertFalse(OnDeviceSceneEngine.completeOverpassResponse(new org.json.JSONObject(
+            "{\"elements\":[{\"id\":4}],\"remark\":\"runtime error: Query timed out\"}")));
+        assertFalse(OnDeviceSceneEngine.completeOverpassResponse(new org.json.JSONObject("{}")));
+    }
+
     @Test public void pinnedSceneSurvivesCompletedSuccessorChurn() {
         OnDeviceSceneEngine.PinnedLruCache<String> cache = new OnDeviceSceneEngine.PinnedLruCache<>(1);
         cache.putCandidate("shown", "shown");
@@ -393,6 +444,14 @@ public final class OnDeviceSceneEngineTest {
         assertTrue(swept.getArea() > footprint.getArea());
         assertTrue("bearing 180 moves the shadow towards negative Y", swept.getCentroid().getY() < 5);
         assertTrue(shadow.isValid());
+    }
+
+    @Test public void clippingShadowToATouchedEdgeReturnsEmptyGeometry() {
+        Polygon footprint = rectangle(0, 0, 10, 10);
+        OnDeviceSceneEngine.ProjectedBuilding building = new OnDeviceSceneEngine.ProjectedBuilding(footprint, 10, 0);
+        Geometry shadow = OnDeviceSceneEngine.shadow(Collections.singletonList(building),
+            footprint, rectangle(0, 20, 10, 30), 45, 180, new OnDeviceSceneEngine.Projection(0, 0));
+        assertTrue(shadow.isEmpty());
     }
 
     @Test public void courtyardHoleIsNotFilledAndElevatedBuildingDoesNotStartAtFootprint() {

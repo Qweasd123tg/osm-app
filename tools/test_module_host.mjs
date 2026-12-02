@@ -246,15 +246,32 @@ await warningHost.setSuspended(false);assert.equal(warningHost.get('warning').wa
 warningHost.disable('warning');assert.equal(warningHost.get('warning').warning,null);assert.equal(warningMap.sources.size,0);
 warningHost.dispose();
 
+const selectionStorage = {
+  value: JSON.stringify({version:1,modules:{metro:{enabled:false,settings:{selectedLine:'6',showStops:false}}}}),
+  getItem() { return this.value; },
+  setItem(_key, value) { this.value = value; },
+};
+const selectionHost = new Host({map:fakeMap(),storage:selectionStorage});
+const selectionManifest = {...manifest('metro'),defaults:{selectedLine:'',showStops:true},transientSettings:['selectedLine']};
+selectionHost.register(selectionManifest, () => {});
+await selectionHost.restore();
+assert.deepEqual(plain(selectionHost.get('metro').settings),{selectedLine:'',showStops:false},'Restore ignores an old saved filter');
+await selectionHost.configure('metro',{selectedLine:'2'});
+assert.equal(selectionHost.get('metro').settings.selectedLine,'2');
+assert.deepEqual(JSON.parse(selectionStorage.value).modules.metro.settings,{showStops:false});
+assert.throws(() => selectionHost.register({...manifest('bad-filter'),transientSettings:['unknown']},()=>{}),/временная/);
+selectionHost.dispose();
+
 // Precision belongs to the source, so a route can retain all of its road nodes
 // without disabling simplification for ordinary modules or changing it mid-run.
 const preciseMap=fakeMap(), preciseHost=new Host({map:preciseMap});let preciseContext;
 const routeLine={type:'FeatureCollection',features:[{type:'Feature',properties:{},geometry:{type:'LineString',coordinates:[[30.3,59.9],[30.3001,59.90002],[30.3002,59.9]]}}]};
-preciseHost.register(manifest('precision'),ctx=>{preciseContext=ctx;ctx.setGeoJson('route',routeLine,{geometryTolerance:0,pointMinZoom:10,pointMaxZoom:15,pointLabel:'name',pointLabelMinZoom:12});});
+preciseHost.register(manifest('precision'),ctx=>{preciseContext=ctx;ctx.setGeoJson('route',routeLine,{geometryTolerance:0,pointMinZoom:10,pointMaxZoom:15,pointLabel:'name',pointLabelMinZoom:12,pointLabelPlacement:'right'});});
 await preciseHost.enable('precision');
 assert.equal(preciseMap.sources.get('module-precision:route-source').tolerance,0);
 assert.equal(preciseMap.layers.get('module-precision:route-point').maxzoom,15);
 assert.equal(preciseMap.layers.get('module-precision:route-label').maxzoom,undefined,'Hiding a station dot must keep its name visible');
+assert.equal(preciseMap.layers.get('module-precision:route-label').layout['text-anchor'],'left');
 for (const pointMaxZoom of [-1,9,25,Infinity,'15']) assert.throws(()=>preciseContext.setGeoJson('invalid',routeLine,{pointMinZoom:10,pointMaxZoom}),/масштаб/);
 assert.deepEqual(plain(preciseMap.layers.get('module-precision:route-line').layout),{'line-cap':'round','line-join':'round'});
 for (const geometryTolerance of [-1,3,NaN,Infinity,'0']) assert.throws(()=>preciseContext.setGeoJson('invalid',routeLine,{geometryTolerance}),/точность/);

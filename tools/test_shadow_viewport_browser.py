@@ -30,7 +30,7 @@ def camera(page):
     return page.evaluate("({center:map.getCenter().toArray(),zoom:map.getZoom(),pitch:map.getPitch(),bearing:map.getBearing()})")
 
 
-def make_bundle(request, scene_id):
+def make_bundle(request, scene_id, *, with_buildings=True):
     west, south = request["displayBounds"][0]
     east, north = request["displayBounds"][1]
     longitude, latitude = (west + east) / 2, (south + north) / 2
@@ -38,21 +38,35 @@ def make_bundle(request, scene_id):
     polygon = {"type": "Polygon", "coordinates": [[[longitude, latitude],
         [longitude + dx, latitude], [longitude + dx, latitude + dy],
         [longitude, latitude + dy], [longitude, latitude]]]}
+    minutes = request["selectedMinutes"]
+    label = f"{minutes // 60:02}:{minutes % 60:02}"
+    offset = request["timezoneOffsetMinutes"]
+    suffix = f"{'+' if offset >= 0 else '-'}{abs(offset) // 60:02}:{abs(offset) % 60:02}"
     return {"schemaVersion": 1, "sceneId": scene_id, "source": "city-pack:fixture",
         "region": {"name": "Область карты", "center": [longitude, latitude], "bounds": request["displayBounds"]},
         "buildings": {"type": "FeatureCollection", "features": [{"type": "Feature",
-            "properties": {"height": 12, "min_height": 0}, "geometry": polygon}]},
+            "properties": {"height": 12, "min_height": 0}, "geometry": polygon}] if with_buildings else []},
         "layers": {"shadows": {"initialFrameIndex": 0, "frames": [{
-            "time": request["localDate"] + "T12:00:00+03:00", "label": "12:00",
+            "time": request["localDate"] + "T" + label + suffix, "label": label, "minutes": minutes,
             "altitude": 30, "azimuth": 30, "shadow_bearing": 210,
             "computed": True, "geometry": polygon}]}}}
 
 
-def reply(page, request, scene_id, url="/generated/viewport-fixture.json"):
-    bundle = make_bundle(request, scene_id)
+def reply(page, request, scene_id, url="/generated/viewport-fixture.json", *, with_buildings=True):
+    bundle = make_bundle(request, scene_id, with_buildings=with_buildings)
     page.route("**" + url, lambda route: route.fulfill(json=bundle))
     page.evaluate("args=>SloiApp.onSceneReady(args.id,args.url)", {"id": request["requestId"], "url": url})
     page.wait_for_function("id=>activeSceneId===id && !pendingScene", arg=scene_id)
+
+
+def scene_request(page, count):
+    page.wait_for_function("count => sceneRequests.length === count", arg=count)
+    return page.evaluate("sceneRequests.at(-1)")
+
+
+def scene_error(page, request, message):
+    page.evaluate("({id,message}) => SloiApp.onSceneError(id,message)",
+        {"id": request["requestId"], "message": message})
 
 
 def main():
@@ -88,9 +102,8 @@ def main():
             before = camera(page)
             open_panel(page)
             extension = page.locator('[data-module="shadows"]')
-            extension.locator(".module-heading .switch").click()
-            page.wait_for_function("sceneRequests.length===1")
-            first = page.evaluate("sceneRequests[0]")
+            extension.locator(".switch").click()
+            first = scene_request(page, 1)
             assert not {"radiusM", "latitude", "longitude"}.intersection(first)
             visible = page.evaluate("viewportBounds()")
             assert first["displayBounds"][0][0] <= visible["west"] + 1e-8
@@ -105,6 +118,29 @@ def main():
             assert page.evaluate("map.getSource('shadows')._data.features.length") == 1
             assert page.locator("#time-card").is_hidden(), "Production shadows must not reopen demo time controls"
 
+            # A broad viewport gives a zoom hint. Returning to cached coverage clears it
+            # without starting another native job.
+            page.evaluate("map.jumpTo({zoom:10})")
+            page.wait_for_function("elements.shadowStatus.textContent.includes('Приблизьте карту')")
+            assert page.evaluate("map.getLayoutProperty('ground-shadows','visibility')") == 'none'
+            page.evaluate("camera => map.jumpTo(camera)", before)
+            page.wait_for_function("!elements.shadowStatus.textContent.includes('Приблизьте карту')")
+            assert page.evaluate("map.getLayoutProperty('ground-shadows','visibility')") == 'visible'
+            assert page.evaluate("sceneRequests.length") == 1
+
+            # A pending job for a distant view becomes obsolete when the same camera
+            # returns to already-computed coverage. Its late result cannot replace it.
+            page.evaluate("map.jumpTo({center:[30.34,59.9]})")
+            obsolete = scene_request(page, 2)
+            page.evaluate("camera => map.jumpTo(camera)", before)
+            obsolete_url = "/generated/viewport-obsolete.json"
+            page.route("**" + obsolete_url, lambda route: route.fulfill(json=make_bundle(obsolete, "s-9999999999999999")))
+            page.evaluate("({id,url})=>SloiApp.onSceneReady(id,url)", {"id": obsolete["requestId"], "url": obsolete_url})
+            page.wait_for_function("!pendingScene")
+            assert page.evaluate("activeSceneId") == "s-1111111111111111"
+            assert page.evaluate("acceptedScenes") == ["s-1111111111111111"]
+            assert page.evaluate("sceneRequests.length") == 2
+
             # Panning keeps ready geometry until its replacement arrives. The
             # background result cannot close search, clear suggestions or move pin.
             open_panel(page, "search")
@@ -115,30 +151,52 @@ def main():
                 map.easeTo({center:[30.34,59.9],duration:350});
             }""")
             assert page.evaluate("JSON.stringify(map.getSource('shadows')._data)===oldShadows")
-            page.wait_for_function("!map.isMoving() && sceneRequests.length===2")
+            second = scene_request(page, 3)
             assert page.evaluate("JSON.stringify(map.getSource('shadows')._data)===oldShadows")
-            second = page.evaluate("sceneRequests[1]")
             assert second["displayBounds"] != first["displayBounds"]
             second_camera = camera(page)
-            reply(page, second, "s-2222222222222222", "/generated/viewport-second.json")
+            reply(page, second, "s-2222222222222222", "/generated/viewport-second.json", with_buildings=False)
+            assert page.evaluate("map.getSource('shadows')._data.features.length") == 1
+            assert page.evaluate("map.getSource('buildings')._data.features.length") == 0
             assert camera(page) == second_camera
             assert page.evaluate("JSON.stringify(selectedPlace)") == pin
             assert page.locator("#panel-search").is_visible()
             assert page.locator("#place-query").input_value() == "Невский"
             assert page.get_by_role("button", name="Сохранённый вариант", exact=True).is_visible()
 
-            # Disabling is a real lifecycle stop, including an in-flight native job.
+            # Padded area can exceed the native density budget while the same
+            # full viewport fits. Only the overscan may be removed on retry.
             page.evaluate("map.jumpTo({center:[30.36,59.9]})")
-            page.wait_for_function("sceneRequests.length===3")
-            old_request = page.evaluate("sceneRequests[2]")
+            padded = scene_request(page, 4)
+            scene_error(page, padded, "Приблизьте карту для расчёта теней: в видимой области слишком много зданий")
+            exact = scene_request(page, 5)
+            assert exact["displayBounds"] != padded["displayBounds"]
+            assert exact["displayBounds"] == page.evaluate("currentViewportBox()")
+            scene_error(page, exact, "Источник OSM недоступен")
+            page.wait_for_function("!pendingScene && elements.shadowStatus.textContent.includes('Источник OSM недоступен')")
+            page.evaluate("scheduleShadowViewport()")
+            page.wait_for_timeout(750)
+            assert page.evaluate("sceneRequests.length") == 5
+            page.evaluate("map.jumpTo({center:[30.36001,59.90001]})")
+            page.wait_for_timeout(750)
+            assert page.evaluate("sceneRequests.length") == 5, 'A small pan inside the failed planned area cannot bypass the cooldown'
+            # An online transition bypasses the cooldown on a stationary map.
+            page.evaluate("window.dispatchEvent(new Event('online'))")
+            old_request = scene_request(page, 6)
+            page.evaluate("SloiApp.onCityPacks({packs:[{id:'fixture',status:'installed',revision:'r2',bounds:[[30,59],[31,61]]}]})")
+            replacement = scene_request(page, 7)
+            assert old_request['requestId'] in page.evaluate('sceneCancellations')
+            old_request = replacement
+
+            # Disabling is a real lifecycle stop, including an in-flight native job.
             open_panel(page)
-            extension.locator(".module-heading .switch").click()
+            extension.locator(".switch").click()
             page.wait_for_function("!shadowExtensionActive && !pendingScene")
             assert old_request["requestId"] in page.evaluate("sceneCancellations")
             assert page.evaluate("map.getSource('shadows')._data.features.length") == 0
             page.evaluate("map.jumpTo({center:[30.38,59.9]})")
             page.wait_for_timeout(750)
-            assert page.evaluate("sceneRequests.length") == 3
+            assert page.evaluate("sceneRequests.length") == 7
             # A late successful reply from the stopped extension is ignored.
             page.evaluate("id=>SloiApp.onSceneError(id,'поздняя ошибка')", old_request["requestId"])
             assert page.evaluate("map.getSource('shadows')._data.features.length") == 0
@@ -147,7 +205,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Shadow viewport OK: opt-in lifecycle, full visible bounds, background continuity, camera/pin/search preservation, cancellation")
+    print("Shadow viewport OK: full visible bounds, obsolete response rejection, density retry, network recovery, camera and search preservation")
 
 
 if __name__ == "__main__":

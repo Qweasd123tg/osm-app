@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 
 from playwright.sync_api import sync_playwright
-from test_browser import QuietHandler, load_demo, open_advanced, open_panel, reveal_control, wait_for_map
+from test_browser import QuietHandler, load_demo, open_advanced, open_extension, open_panel, wait_for_map
 
 
 def main():
@@ -31,7 +31,8 @@ def main():
             wait_for_map(page)
             load_demo(page)
             page.wait_for_function("libraryLoaded")
-            assert page.evaluate("map.getPixelRatio()") == 2
+            # 390 × 844 at DPR 3 still fits the 3-million-pixel framebuffer budget.
+            assert page.evaluate("map.getPixelRatio()") == 3
             assert page.locator("#scene-date-label").inner_text() == "17.07.2026 · UTC+03:00"
             open_panel(page, "settings")
             page.locator("#economy-mode").check()
@@ -76,10 +77,13 @@ def main():
             assert page.evaluate("id => customLayers.get(id).color", layer_id) == "#227755"
             assert page.evaluate("id => !!map.getSource(id+'-source')", layer_id)
             open_panel(page)
-            open_advanced(page)
-            reveal_control(page, f'[data-layer="{layer_id}"] button[aria-label="Удалить слой Прогулка"]')
-            page.get_by_role("button", name="Удалить слой Прогулка", exact=True).click()
+            detail = open_extension(page, layer_id, from_layers=True)
+            assert card.locator("input[type=range]").count() == 0
+            assert detail.locator("input[type=range]").is_visible()
+            detail.get_by_role("button", name="Удалить слой Прогулка", exact=True).click()
             page.wait_for_function("customLayers.size === 0")
+            assert page.locator("#panel-layers").is_visible()
+            open_advanced(page)
             page.get_by_role("button", name="Применить набор «С моим слоем»", exact=True).click()
             assert page.evaluate("Object.keys(state.customLayers)") == []
             open_advanced(page)

@@ -33,13 +33,17 @@
     const { map, host, presets, editor } = options;
     let opened = false, disposed = false, tab = "presets", opener = null, pending = false, operation = 0;
     let catalog = null, catalogRequest = null, catalogError = "", selectedLine = "";
+    let metroPending = false, metroOperation = 0;
     let editorMode = "list", editingId = null, editorStatus = null, editorEpoch = 0;
     const panel = node("section", "transport-panel"); panel.id = "transport-panel"; panel.hidden = true;
     panel.setAttribute("role", "region"); panel.setAttribute("aria-labelledby", "transport-title");
     const header = node("header", "transport-header");
     const title = node("h2", "", "Транспорт"); title.id = "transport-title";
     const closeButton = button("transport-close", "×", () => close()); closeButton.setAttribute("aria-label", "Закрыть транспорт");
-    header.append(title, closeButton);
+    const hideMetroButton = button("transport-filter", "Скрыть", hideMetro);
+    hideMetroButton.setAttribute("aria-label", "Скрыть метро");
+    hideMetroButton.hidden = true;
+    header.append(title, hideMetroButton, closeButton);
     const tabs = node("nav", "transport-tabs"); tabs.setAttribute("aria-label", "Разделы транспорта");
     const tabButtons = new Map();
     for (const [id, label] of [["presets", "Наборы"], ["metro", "Метро"]]) {
@@ -58,7 +62,8 @@
       status.textContent = value || ""; status.hidden = !value; status.classList.toggle("is-error", error);
     }
     function moduleMessage() {
-      if (pending) return;
+      hideMetroButton.hidden = tab !== "metro" || (!metroPending && !snapshot("spb-metro")?.enabled);
+      if (tab === "metro" ? metroPending : pending) return;
       const current = snapshot(tab === "metro" ? "spb-metro" : "spb-live");
       if (current?.error) message(current.error, true);
       else if (current?.warning) message(current.warning);
@@ -107,13 +112,33 @@
       const height = panel.getBoundingClientRect().height;
       map.fitBounds(line.bounds, { padding: { top: 80, bottom: height + 24, left: 32, right: 32 }, maxZoom: 15, duration: 450 });
     }
+    function resetMetroSelection() {
+      ++metroOperation;
+      metroPending = false;
+      selectedLine = "";
+      const metro = snapshot("spb-metro");
+      if (metro?.settings.selectedLine) host.configure("spb-metro", { selectedLine: "" })
+        .catch(error => console.debug("Metro selection reset", error));
+    }
+    function hideMetro() {
+      host.disable("spb-metro");
+      resetMetroSelection();
+      renderMetro();
+      moduleMessage();
+      closeButton.focus({ preventScroll: true });
+    }
     async function chooseLine(id, fit = true) {
-      const current = ++operation; pending = true; selectedLine = id; message("Загрузка…"); renderMetro();
+      const current = ++metroOperation;
+      metroPending = true;
+      selectedLine = id;
+      hideMetroButton.hidden = false;
+      message("Загрузка…");
+      renderMetro();
       try {
         const configured = await host.configure("spb-metro", { selectedLine: id });
-        if (current !== operation || disposed) return;
+        if (current !== metroOperation || disposed) return;
         const loaded = configured.enabled ? configured : await host.enable("spb-metro");
-        if (current !== operation || disposed) return;
+        if (current !== metroOperation || disposed) return;
         if (loaded.status === "error") throw new Error(loaded.error || "Метро недоступно");
         if (fit && opened && tab === "metro") {
           const lines = id ? catalog?.lines.filter(line => line.id === id) : catalog?.lines;
@@ -122,15 +147,18 @@
             if (boxes.length) fitLine({ bounds: [[Math.min(...boxes.map(box => box[0][0])), Math.min(...boxes.map(box => box[0][1]))], [Math.max(...boxes.map(box => box[1][0])), Math.max(...boxes.map(box => box[1][1]))]] });
           }
         }
-      } catch (error) { if (current === operation && !disposed) message(error.message || "Метро недоступно", true); }
-      finally { if (current === operation && !disposed) { pending = false; renderMetro(); if (!status.classList.contains("is-error")) moduleMessage(); } }
+      } catch (error) { if (current === metroOperation && !disposed) message(error.message || "Метро недоступно", true); }
+      finally { if (current === metroOperation && !disposed) { metroPending = false; renderMetro(); if (!status.classList.contains("is-error")) moduleMessage(); } }
     }
     function renderMetro() {
       if (disposed) return;
       const lines = catalog?.lines || root.SloiMetro?.lines || [];
       const choices = node("div", "transport-line-choices"); choices.setAttribute("role", "group"); choices.setAttribute("aria-label", "Линии метро");
-      const all = button("transport-line-all", "Все", () => chooseLine("")); all.dataset.metroLine = ""; all.setAttribute("aria-pressed", String(!selectedLine)); all.disabled = pending; choices.append(all);
-      for (const line of lines) { const choice = lineButton(line, () => chooseLine(line.id)); choice.disabled = pending; choices.append(choice); }
+      const all = button("transport-line-all", "Все", () => chooseLine("")); all.dataset.metroLine = ""; all.setAttribute("aria-pressed", String(!selectedLine)); all.disabled = metroPending; choices.append(all);
+      for (const line of lines) {
+        const choice = lineButton(line, () => selectedLine === line.id ? chooseLine("", false) : chooseLine(line.id));
+        choice.disabled = metroPending; choices.append(choice);
+      }
       const list = node("div", "transport-stations");
       const line = catalog?.lines.find(item => item.id === selectedLine);
       if (line) {
@@ -139,7 +167,7 @@
           const row = button("transport-station", undefined, () => {
             if (!Array.isArray(station.coordinates) || station.coordinates.length !== 2) return;
             const offset = -panel.getBoundingClientRect().height / 2;
-            map.easeTo({ center: station.coordinates, zoom: Math.max(16, map.getZoom()), offset: [0, offset], duration: 400 });
+            map.easeTo({ center: station.coordinates, zoom: Math.max(16.25, map.getZoom()), offset: [0, offset], duration: 400 });
             for (const other of list.querySelectorAll(".transport-station")) other.setAttribute("aria-pressed", String(other === row));
           });
           row.style.setProperty("--line-color", line.color); row.dataset.metroStation = station.id; row.setAttribute("aria-pressed", "false");
@@ -172,7 +200,9 @@
       } finally { if (catalogRequest === controller) catalogRequest = null; }
     }
     function setTab(next) {
+      const previous = tab;
       tab = next === "metro" ? "metro" : "presets";
+      if (previous === "metro" && tab !== "metro") resetMetroSelection();
       catalogRequest?.abort(); catalogRequest = null;
       for (const [id, control] of tabButtons) control.setAttribute("aria-pressed", String(id === tab));
       presetContent.hidden = tab !== "presets"; metroContent.hidden = tab !== "metro";
@@ -187,8 +217,10 @@
       renderPresets();
       if (opened && tab === "metro") {
         const selected = snapshot("spb-metro")?.settings.selectedLine;
-        if (typeof selected === "string") selectedLine = selected;
-        renderMetro();
+        if (!metroPending && typeof selected === "string" && selectedLine !== selected) {
+          selectedLine = selected;
+          renderMetro();
+        }
       }
       if (opened) moduleMessage();
       if (editor && editorMode === "list") renderEditorList();
@@ -205,6 +237,7 @@
     function close(restoreFocus = true) {
       if (!opened) return;
       opened = false; catalogRequest?.abort(); catalogRequest = null; panel.hidden = true;
+      if (tab === "metro") resetMetroSelection();
       document.body.classList.remove("has-transport-panel");
       options.onClose?.();
       if (restoreFocus && opener?.isConnected && !opener.closest(".sheet, .settings-page")) opener.focus({ preventScroll: true });

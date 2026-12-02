@@ -29,20 +29,25 @@ def open_panel(page, panel="layers"):
     layers = page.locator("#layers-sheet")
     search = page.locator("#search-sheet")
     if panel in ["settings", "offline", "module-settings"]:
+        target = page.locator(f"#panel-{panel}")
+        if target.is_visible():
+            return
+        for _ in range(6):
+            if settings.is_hidden() or page.locator("#panel-settings").is_visible():
+                break
+            page.locator("#settings-back").click()
         if settings.is_hidden():
             if search.get_attribute("aria-hidden") == "false":
                 page.locator("#close-search").click()
             if layers.get_attribute("aria-hidden") == "true":
                 page.locator("#layers-button").click()
             page.locator("#nav-settings").click()
-        if page.locator("#panel-settings").is_hidden():
-            page.locator("#settings-back").click()
         if panel == "offline":
             page.locator("#nav-offline").click()
         elif panel == "module-settings":
             page.locator("#nav-module-settings").click()
     else:
-        for _ in range(2):
+        for _ in range(6):
             if settings.is_hidden():
                 break
             page.locator("#settings-back").click()
@@ -56,6 +61,16 @@ def open_panel(page, panel="layers"):
                 page.locator("#close-search").click()
             page.locator("#layers-button").click()
     page.locator(f"#panel-{panel}").wait_for(state="visible")
+
+
+def open_extension(page, extension, from_layers=False):
+    """Open an individual module or layer through its working navigation."""
+    panel = "layers" if from_layers else "module-settings"
+    open_panel(page, panel)
+    page.locator(f'#panel-{panel} [data-extension-open="{extension}"]').click()
+    detail = page.locator(f'#panel-extension-detail [data-extension-detail="{extension}"]')
+    detail.wait_for(state="visible")
+    return detail
 
 
 def reveal_control(page, selector):
@@ -116,7 +131,7 @@ def main():
 
             page.evaluate("map.jumpTo({bearing: 37, pitch: 43})")
             camera_before_style = page.evaluate("[map.getBearing(), map.getPitch()]")
-            reveal_control(page, "#building-opacity")
+            buildings = open_extension(page, "buildings", from_layers=True)
             page.locator("#building-opacity").evaluate("node => {node.value = '42'; node.dispatchEvent(new Event('input'))}")
             page.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
             assert page.evaluate("map.getPaintProperty('buildings-3d', 'fill-extrusion-opacity')") == .42
@@ -124,11 +139,12 @@ def main():
             page.locator("#confidence-toggle").check()
             assert page.locator("#height-legend").is_visible()
             assert page.locator("#active-count").inner_text() == "2"
-            page.locator("#building-toggle").uncheck(force=True)
+            enabled = buildings.get_by_role("checkbox", name="Показывать на карте")
+            enabled.uncheck(force=True)
             assert page.locator("#active-count").inner_text() == "1"
             assert page.locator("#confidence-toggle").is_disabled()
             assert not page.locator("#height-legend").is_visible()
-            page.locator("#building-toggle").check(force=True)
+            enabled.check(force=True)
 
             # Dynamic offline layers must inherit the same style and stack as scene buildings.
             assert page.evaluate("""() => {
@@ -190,7 +206,7 @@ def main():
             wait_for_map(broken)
             load_demo(broken)
             open_panel(broken)
-            reveal_control(broken, "#building-opacity")
+            open_extension(broken, "buildings", from_layers=True)
             broken.locator("#building-opacity").evaluate("node => {node.value = '55'; node.dispatchEvent(new Event('input'))}")
             broken.evaluate("() => new Promise(resolve => requestAnimationFrame(resolve))")
             assert broken.evaluate("map.getPaintProperty('buildings-3d', 'fill-extrusion-opacity')") == .55

@@ -106,7 +106,30 @@
       const values = pair.trim().split(/\s+/);
       return values.length === 2 ? lonLat(values[0], values[1]) : null;
     });
-    return points.length >= 2 && points.every(Boolean) ? points : null;
+    if (points.length < 2 || !points.every(Boolean)) return null;
+    const distinct = points.filter(([x, y], index) => index === 0
+      || x !== points[index - 1][0] || y !== points[index - 1][1]);
+    if (distinct.length < 2) return null;
+    const latitudeMeters = 111195;
+    const longitudeMeters = latitudeMeters * Math.cos(distinct[0][1] * Math.PI / 180);
+    const meters = (a, b) => [(b[0] - a[0]) * longitudeMeters, (b[1] - a[1]) * latitudeMeters];
+    const clean = [distinct[0]];
+    for (let index = 1; index < distinct.length - 1; index++) {
+      const point = distinct[index], next = distinct[index + 1], previous = clean.at(-1);
+      // Drop sub-metre sampling spikes near a neighboring vertex. Preserve
+      // every segment endpoint, normal street corners, and real U-turn paths.
+      const [x, y] = meters(previous, point), [dx, dy] = meters(previous, next);
+      const squared = dx * dx + dy * dy;
+      const fraction = squared ? Math.max(0, Math.min(1, (x * dx + y * dy) / squared)) : 0;
+      if (squared && Math.min(Math.hypot(x, y), Math.hypot(dx - x, dy - y)) <= 2
+        && Math.hypot(x - fraction * dx, y - fraction * dy) <= 1) {
+        // Keep the next endpoint so the error bound cannot accumulate over a run.
+        clean.push(next);
+        index++;
+      } else clean.push(point);
+    }
+    if (clean.at(-1) !== distinct.at(-1)) clean.push(distinct.at(-1));
+    return clean;
   }
 
   function parseRoute(payload, direction, routeName, includeStops, type = "bus") {
@@ -134,10 +157,15 @@
       for (const prefix of ["StartStop", "FinishStop"]) {
         const position = lonLat(item[`${prefix}Longitude`], item[`${prefix}Latitude`]);
         if (!position) continue;
-        const stopId = item[`${prefix}Id`];
-        const key = typeof stopId === "string" || typeof stopId === "number" ? String(stopId) : position.join(",");
+        const id = routeId(item[`${prefix}Id`]);
+        const stopId = /^[1-9]\d{0,14}$/.test(id) ? id : "";
+        const key = id || position.join(",");
         if (stops.has(key)) continue;
-        stops.set(key, { type: "Feature", properties: { name: String(item[`${prefix}Name`] || "Остановка"), kind: "stop", route: routeName, stopId: key }, geometry: { type: "Point", coordinates: position } });
+        const name = String(item[`${prefix}Name`] || "Остановка");
+        stops.set(key, { type: "Feature", properties: {
+          name, label: name, kind: "stop", route: routeName, transportType: type,
+          ...(stopId ? { stopId } : {}),
+        }, geometry: { type: "Point", coordinates: position } });
       }
     }
     if (!features.length) throw new Error("Для выбранного направления нет геометрии маршрута");
@@ -245,7 +273,7 @@
   }
 
   function register(host) {
-    host.register({ id: ROUTE_MODULE, apiVersion: 1, version: "1.1.0", title: "Маршруты Петербурга",
+    host.register({ id: ROUTE_MODULE, apiVersion: 1, version: "1.2.0", title: "Маршруты Петербурга",
       description: "Линии и остановки автобусов, трамваев и троллейбусов по данным городского портала транспорта.",
       capabilities: ["geojson"], defaults: { route: "3", routeId: "", transportType: "bus", direction: 1, stops: true, color: "#7054aa" },
     }, async (ctx) => {
@@ -255,7 +283,11 @@
       const { payload, name } = await resolveRoute(transportType, route, routeId(ctx.settings.routeId), ctx.signal);
       aborted(ctx.signal);
       const geometry = parseRoute(payload, direction, name, stops, transportType);
-      ctx.setGeoJson("route", geometry, { color, opacity: 0.9, pointMinZoom: 15, geometryTolerance: 0 });
+      ctx.setGeoJson("route", geometry, {
+        color, opacity: .95, geometryTolerance: 0,
+        pointMinZoom: 15, pointIcon: transportType, pointIconBackground: "rounded", pointIconSize: .7,
+        pointLabel: "label", pointLabelMinZoom: 15.5, pointLabelStyle: "text",
+      });
     });
     return host;
   }

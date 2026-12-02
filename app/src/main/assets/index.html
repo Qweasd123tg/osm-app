@@ -61,6 +61,13 @@
       </svg>
     </button>
 
+    <button id="compass" type="button" aria-label="Север вверху" title="Север вверху">
+      <svg id="compass-needle" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 2 7 12h10Z" fill="#d34f52"/>
+        <path d="m12 22 5-10H7Z" fill="currentColor"/>
+      </svg>
+    </button>
+
     </div>
 
     <div class="map-scale" aria-label="Масштаб карты"><span id="map-scale-label"></span></div>
@@ -100,13 +107,21 @@
           </button>
           <button id="close-search" class="close-button" type="button" aria-label="Закрыть поиск">×</button>
         </div>
-        <div class="search-body">
+        <div id="search-tabs" class="search-tabs" role="tablist" aria-label="Раздел поиска">
+          <button id="search-results-tab" type="button" role="tab" aria-controls="search-results-panel" aria-selected="true">Поиск</button>
+          <button id="search-history-tab" type="button" role="tab" aria-controls="search-history-panel" aria-selected="false" tabindex="-1">История</button>
+        </div>
+        <div id="search-results-panel" class="search-body" role="tabpanel" aria-labelledby="search-results-tab">
           <button id="load-center" class="secondary-button" type="button" hidden>Обновить тени</button>
           <div id="place-status" class="place-status" role="status"></div>
           <button id="cancel-scene" class="secondary-button" type="button" hidden>Отменить расчёт</button>
           <button id="clear-scene" class="secondary-button" type="button" hidden>Убрать расчёт</button>
           <button id="location-settings" class="secondary-button" type="button" hidden>Настройки геолокации</button>
           <div id="place-results" class="place-results"></div>
+        </div>
+        <div id="search-history-panel" class="search-body" role="tabpanel" aria-labelledby="search-history-tab" hidden>
+          <button id="clear-search-history" type="button" hidden>Очистить историю</button>
+          <div id="search-history-list" class="place-results"></div>
         </div>
       </div>
     </section>
@@ -223,7 +238,7 @@
       </div>
       <div class="sheet-foot">
         <span id="data-status">OpenStreetMap</span>
-        <span>0.6.14</span>
+        <span>0.6.15</span>
       </div>
     </section>
 
@@ -258,7 +273,6 @@
       <div id="panel-settings" class="settings-panel" hidden>
       <button id="nav-offline" class="settings-link" type="button" aria-pressed="false"><span>Офлайн-карты</span><span aria-hidden="true">›</span></button>
       <button id="nav-module-settings" class="settings-link" type="button" aria-pressed="false"><span>Расширения</span><span aria-hidden="true">›</span></button>
-      <button id="nav-transport-presets" class="settings-link" type="button" aria-pressed="false"><span>Наборы транспорта</span><span aria-hidden="true">›</span></button>
       <div class="section-label">Вид карты</div>
     <nav class="mode-switch glass" aria-label="Режим карты">
       <button id="mode-2d" type="button" aria-pressed="true">2D</button>
@@ -286,6 +300,7 @@
       <div id="panel-module-settings" class="settings-panel" hidden>
         <div id="module-settings-list"></div>
       </div>
+      <div id="panel-extension-detail" class="settings-panel" hidden></div>
       <div id="panel-transport-presets" class="settings-panel" hidden>
         <div id="transport-presets-editor"></div>
       </div>
@@ -314,11 +329,13 @@
     <script src="basemap.js"></script>
     <script src="basemap-recovery.js"></script>
     <script src="offline-basemap.js"></script>
+    <script src="search-history.js"></script>
     <script src="search-controller.js"></script>
     <script src="place-names.js"></script>
     <script src="modules/routing.js"></script>
     <script src="routing-ui.js"></script>
     <script src="animated-disclosure.js"></script>
+    <script src="stop-routes.js"></script>
     <script src="app.js"></script>
 
   </body>

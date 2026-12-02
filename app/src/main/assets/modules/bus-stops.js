@@ -53,9 +53,9 @@
       const ids = data.features.map(feature => feature.id).join("|");
       if (ids === renderedIds) return;
       ctx.setGeoJson("stops", data, {
-        color: "#64828c", opacity: .9, pointMinZoom: 15, pointLabelMinZoom: 16,
+        color: "#64828c", opacity: 1, pointMinZoom: 15, pointLabelMinZoom: 15.5,
         pointRadius: 4, pointLabel: "label", pointLabelStyle: "text",
-        pointIcon: "bus", pointIconBackground: "rounded", pointIconMinZoom: 16, pointIconSize: .5,
+        pointIcon: "bus", pointIconBackground: "rounded", pointIconMinZoom: 15, pointIconSize: .55,
       });
       renderedIds = ids;
     };

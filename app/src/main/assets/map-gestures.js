@@ -6,6 +6,7 @@
   const distance = (a, b) => Math.hypot(b.x - a.x, b.y - a.y);
   const angle = (a, b) => Math.atan2(b.y - a.y, b.x - a.x) * 180 / Math.PI;
   const angleDelta = (value) => ((value + 180) % 360 + 360) % 360 - 180;
+  const rotationSensitivity = .85;
 
   function install(map, { onActiveChange = () => {} } = {}) {
     const surface = map.getCanvasContainer();
@@ -143,7 +144,7 @@
       const projected = mapPoints(points);
       // The stock SDK handlers run independently on the same contacts. A
       // pinch can turn at any moment, and a turn can change scale immediately.
-      const rotationChange = pair.rotate.touchmove(event, projected, mapTouches)?.bearingDelta || 0;
+      const rotationChange = (pair.rotate.touchmove(event, projected, mapTouches)?.bearingDelta || 0) * rotationSensitivity;
       const zoomChange = pair.zoom.touchmove(event, projected, mapTouches)?.zoomDelta || 0;
       const delta = points.map((touch, index) => ({
         x: touch.x - pair.points[index].x,

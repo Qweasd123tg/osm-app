@@ -116,8 +116,8 @@ def main():
             # survive without a live service or an opened route.
             page.wait_for_function("moduleHost.get('spb-stops').status==='ready' && map.getSource('module-spb-stops:stops-source')._data.features.length>0")
             assert page.evaluate("map.getLayer('module-spb-stops:stops-point').minzoom") == 15
-            assert page.evaluate("map.getLayer('module-spb-stops:stops-label').minzoom") == 16
-            assert page.evaluate("map.getLayer('module-spb-stops:stops-point-icon').minzoom") == 16
+            assert page.evaluate("map.getLayer('module-spb-stops:stops-label').minzoom") == 15.5
+            assert page.evaluate("map.getLayer('module-spb-stops:stops-point-icon').minzoom") == 15
             assert page.evaluate("map.getLayoutProperty('module-spb-stops:stops-point-icon','icon-pitch-alignment')") == 'viewport'
             assert page.evaluate("map.getSource('module-spb-stops:stops-source')._data.features.every(f=>!!f.properties.__modulePointIconImage)")
             page.evaluate("map.jumpTo({center:[30.33,59.93],bearing:0,pitch:0,zoom:14})")

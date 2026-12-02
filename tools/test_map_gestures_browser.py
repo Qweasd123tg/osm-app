@@ -11,6 +11,9 @@ from playwright.sync_api import sync_playwright
 from test_browser import QuietHandler, open_panel, wait_for_map
 
 
+TOUCH_ROTATION_GAIN = .85
+
+
 def send_touch(cdp, kind, points, timestamp=None):
     event = {"type": kind, "touchPoints": [
         {"x": x, "y": y, "id": index, "radiusX": 5, "radiusY": 5, "force": 1}
@@ -237,7 +240,8 @@ def corrected_release(page, cdp, release):
                 Math.abs(point.y-expected[index][1])<.1)""", arg=pair_at(*samples[-1]))
         predicted = camera(page)
         assert predicted["zoom"] > before["zoom"] + .4, predicted
-        assert angle_delta(predicted["bearing"] - before["bearing"]) < -30, predicted
+        expected_turn = -(samples[-1][1] - samples[0][1]) * TOUCH_ROTATION_GAIN
+        assert abs(angle_delta(predicted["bearing"] - before["bearing"] - expected_turn)) < .1, predicted
         actual_radius, actual_angle = 100, 34
         states = page.evaluate("""({points,release})=>{
             const target=map.getCanvas();
@@ -277,7 +281,9 @@ def corrected_release(page, cdp, release):
             assert final == states["first"], states
         else:
             assert abs(final["zoom"] - predicted["zoom"] - math.log2(actual_radius / samples[-1][0])) < .01, (release, predicted, states)
-            assert abs(angle_delta(final["bearing"] - predicted["bearing"] + actual_angle - samples[-1][1])) < .1, (release, predicted, states)
+            corrected_turn = -(actual_angle - samples[-1][1]) * TOUCH_ROTATION_GAIN
+            assert abs(angle_delta(final["bearing"] - predicted["bearing"] - corrected_turn)) < .1, (
+                release, predicted, states, corrected_turn)
             if release == "staged":
                 assert abs(final["zoom"] - states["first"]["zoom"]) > .02, states
                 assert abs(angle_delta(final["bearing"] - states["first"]["bearing"])) > 1, states
