@@ -3,11 +3,12 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 const source=fs.readFileSync(fileURLToPath(new URL('../app/src/main/assets/modules/bundled.js',import.meta.url)),'utf8');
+const spurSource=fs.readFileSync(new URL('../app/src/main/assets/stop-spurs.js',import.meta.url),'utf8');
 const jsonResponse=(value)=>new Response(JSON.stringify(value),{headers:{'content-type':'application/json'}});
 const row=(Id, Title, TransportType='bus')=>({Id, Title, Entity:'route', Data:JSON.stringify({TransportType})});
 function load(fetch) {
   const sandbox={window:{fetch},AbortController,URL,URLSearchParams,TextDecoder,setTimeout,clearTimeout};
-  vm.createContext(sandbox);vm.runInContext(source,sandbox);
+  vm.createContext(sandbox);vm.runInContext(spurSource,sandbox);vm.runInContext(source,sandbox);
   const api=sandbox.window.SloiBundledModules, definitions=new Map();
   api.register({register:(manifest,factory)=>definitions.set(manifest.id,{manifest,factory})});
   return {api,definitions};
@@ -65,6 +66,38 @@ assert.equal(features[1].properties.label,'Начало');
 assert.equal(features[1].properties.transportType,'tram');
 assert.equal(state.rendered[0][2].pointIcon,'bus');
 assert.equal(state.rendered[0][2].pointLabelMinZoom,15.5);
+
+// Two adjacent portions of the city feed for bus 49 at Dvinskaya ul. 15.
+// The vehicle continues east, with an 11m out-and-back to the platform.
+const west = [30.241807, 59.909177], entry = [30.24211, 59.909172];
+const platform = [30.242108, 59.909071], returnPoint = [30.242131, 59.909172];
+const east = [30.242447, 59.909178];
+const shape = points => points.map(p => p.join(' ')).join(',');
+const adjacent = (nextPoints = [platform, returnPoint, east], id = 1473, nextStop = platform) => ({
+  Directions: [{ Direction: 1, Items: [
+    { ...segment(1, shape([west, entry, platform]), 3795, 1473), StartStopLongitude: west[0], StartStopLatitude: west[1],
+      FinishStopLongitude: platform[0], FinishStopLatitude: platform[1] },
+    { ...segment(2, shape(nextPoints), id, 1474), StartStopLongitude: nextStop[0], StartStopLatitude: nextStop[1],
+      FinishStopLongitude: nextPoints.at(-1)[0], FinishStopLatitude: nextPoints.at(-1)[1] },
+  ] }],
+});
+const plain = value => JSON.parse(JSON.stringify(value));
+const getLine = (payload, withStops = false) => plain(api.parseRoute(payload, 1, '49', withStops).features[0].geometry.coordinates);
+assert.deepEqual(getLine(adjacent()), [west, entry, returnPoint, east], 'Remove the near-return beside a confirmed stop');
+const stop = api.parseRoute(adjacent(), 1, '49', true).features.find(f => f.properties.stopId === '1473');
+assert.deepEqual(plain(stop.geometry.coordinates), platform, 'The marker continues to use the actual platform coordinates');
+assert.deepEqual(getLine(adjacent([platform, entry, east])), [west, entry, east], 'A shared road vertex is kept once');
+assert.deepEqual(getLine(adjacent(undefined, 9000)), [west, entry, platform, returnPoint, east], 'Do not trim when the stop identities differ');
+assert.deepEqual(getLine(adjacent(undefined, 1473, returnPoint)), [west, entry, platform, returnPoint, east], 'Do not trim if shape and platform coordinates disagree');
+assert.deepEqual(getLine(adjacent([platform, entry, west])), [west, entry, platform, entry, west], 'Preserve an actual change of direction at the platform');
+assert.deepEqual(getLine(adjacent([platform, [30.24215, 59.90908], east])), [west, entry, platform, [30.24215, 59.90908], east], 'Keep a stop bay with a distinct departure point');
+assert.deepEqual(getLine(adjacent([platform, [30.24211, 59.909025], east])), [west, entry, platform, [30.24211, 59.909025], east], 'Keep onward travel through the platform');
+
+const missing = adjacent();
+missing.Directions[0].Items.splice(1, 0, segment(1.5, null));
+const broken = api.parseRoute(missing, 1, '49', false).features;
+assert.deepEqual(plain(broken.map(f => f.geometry.coordinates)), [[west, entry, platform], [platform, returnPoint, east]],
+  'Neither a terminal nor a gap is bridged by cleaning');
 
 // Only useful optional modules are registered; no legacy test grid remains.
 assert.deepEqual([...definitions.keys()],['spb-bus']);

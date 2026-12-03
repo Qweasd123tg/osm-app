@@ -370,6 +370,7 @@
           const pointMinZoom = options.pointMinZoom === undefined ? 0 : options.pointMinZoom;
           const pointMaxZoom = options.pointMaxZoom === undefined ? 24 : options.pointMaxZoom;
           const pointLabelMinZoom = options.pointLabelMinZoom === undefined ? pointMinZoom : options.pointLabelMinZoom;
+          const pointLabelMaxZoom = options.pointLabelMaxZoom;
           const pointRadius = options.pointRadius === undefined ? 5 : options.pointRadius;
           const pointLabel = options.pointLabel === undefined ? null : options.pointLabel;
           const pointLabelColorProperty = options.pointLabelColorProperty === undefined ? null : options.pointLabelColorProperty;
@@ -393,6 +394,9 @@
           if (!Number.isFinite(pointMinZoom) || pointMinZoom < 0 || pointMinZoom > 24) throw new Error("Некорректный масштаб точек слоя");
           if (!Number.isFinite(pointMaxZoom) || pointMaxZoom < pointMinZoom || pointMaxZoom > 24) throw new Error("Некорректный верхний масштаб точек слоя");
           if (!Number.isFinite(pointLabelMinZoom) || pointLabelMinZoom < pointMinZoom || pointLabelMinZoom > 24) throw new Error("Некорректный масштаб подписей слоя");
+          if (pointLabelMaxZoom !== undefined && (!Number.isFinite(pointLabelMaxZoom) || pointLabelMaxZoom < pointLabelMinZoom || pointLabelMaxZoom > 24)) {
+            throw new Error("Некорректный верхний масштаб подписей слоя");
+          }
           if (!Number.isFinite(pointRadius) || pointRadius < 2 || pointRadius > 16) throw new Error("Некорректный размер точек слоя");
           if (pointIconBackground !== "none" && (pointIconBackground !== "rounded" || !["bus", "tram", "trolley"].includes(pointIcon))) {
             throw new Error("Некорректный фон пиктограммы точек");
@@ -502,7 +506,7 @@
             const source = `${id}-source`;
             const iconLayer = vehicleMarkers ? `${id}-vehicle-icon` : pointIcons ? `${id}-point-icon` : null;
             record = {
-              source, layers: [`${id}-fill`, `${id}-line`, `${id}-point`], pointLabel, pointMarker, vehicleMarkers, geometryTolerance, pointMaxZoom,
+              source, layers: [`${id}-fill`, `${id}-line`, `${id}-point`], pointLabel, pointMarker, vehicleMarkers, geometryTolerance, pointMaxZoom, pointLabelMaxZoom,
               pointIcon, pointIcons, pointIconBackground, pointIconMinZoom, pointIconSize, iconLayer, ownedSource: null, ownedLayers: [], motion: null, pointLabelColorProperty, pointLabelStyle, pointLabelPlacement,
             };
             if (pointLabel !== null) record.layers.push(`${id}-label`);
@@ -531,14 +535,16 @@
               if (pointLabel !== null) {
                 const labelRight = pointLabelPlacement === "right";
                 const vehicleBadge = pointLabelStyle === "vehicle";
-                specs.push(rasterLabels ? { id: record.layers[3], type: "symbol", source, minzoom: pointLabelMinZoom,
+                const zoomRange = { minzoom: pointLabelMinZoom, ...(pointLabelMaxZoom === undefined ? {} : { maxzoom: pointLabelMaxZoom }) };
+                const placement = pointMarker === "vehicle" ? { metadata: { "sloi:place-on-reload": true } } : {};
+                specs.push(rasterLabels ? { id: record.layers[3], type: "symbol", source, ...zoomRange, ...placement,
                   filter: ["all", ["==", ["geometry-type"], "Point"], ["!=", ["get", "__moduleLabelImage"], ""]],
                   layout: { "icon-image": ["get", "__moduleLabelImage"],
                     "icon-offset": vehicleBadge ? [-10, -10] : labelRight ? [8, 0] : [0, vehicleMarkers ? 20 : 10],
                     "icon-anchor": vehicleBadge ? "bottom-right" : labelRight ? "left" : "top",
                     "icon-padding": pointLabelStyle === "text" ? 0 : 2,
                     "icon-rotation-alignment": "viewport", "icon-pitch-alignment": "viewport", "icon-allow-overlap": false },
-                  paint: { "icon-opacity": pointAlpha } } : { id: record.layers[3], type: "symbol", source, minzoom: pointLabelMinZoom,
+                  paint: { "icon-opacity": pointAlpha } } : { id: record.layers[3], type: "symbol", source, ...zoomRange, ...placement,
                   filter: ["==", ["geometry-type"], "Point"],
                   layout: { "text-field": ["to-string", ["get", pointLabel]], "text-font": ["Noto Sans Regular"], "text-size": 12,
                     "text-offset": labelRight ? [.8, 0] : [0, vehicleMarkers ? 1.8 : 1.1], "text-anchor": labelRight ? "left" : "top",
@@ -567,6 +573,7 @@
             try {
               if (record.geometryTolerance !== geometryTolerance) throw new Error("Точность геометрии источника нельзя менять без перезапуска модуля");
               if (record.pointMaxZoom !== pointMaxZoom) throw new Error("Верхний масштаб точек источника нельзя менять без перезапуска модуля");
+              if (record.pointLabelMaxZoom !== pointLabelMaxZoom) throw new Error("Верхний масштаб подписей источника нельзя менять без перезапуска модуля");
               if (record.pointLabelColorProperty !== pointLabelColorProperty || record.pointLabelStyle !== pointLabelStyle || record.pointLabelPlacement !== pointLabelPlacement) throw new Error("Стиль подписи источника нельзя менять без перезапуска модуля");
               if (record.pointLabel !== pointLabel) throw new Error("Поле подписи источника нельзя менять без перезапуска модуля");
               if (record.pointMarker !== pointMarker || record.vehicleMarkers !== vehicleMarkers) throw new Error("Вид маркера источника нельзя менять без перезапуска модуля");

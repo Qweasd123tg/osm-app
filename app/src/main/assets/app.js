@@ -3448,7 +3448,7 @@ try {
     container: "map",
     pixelRatio: renderPixelRatio(),
     maxTileCacheSize: 64,
-    fadeDuration: 0,
+    fadeDuration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180,
     ...(savedCamera || window.SloiMapCamera.defaultCamera),
     pitch: storedPitch,
     minZoom: 1,

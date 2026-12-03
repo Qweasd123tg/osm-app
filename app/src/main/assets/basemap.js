@@ -61,6 +61,12 @@
       paint["text-halo-color"] = colors.halo;
       paint["text-halo-width"] = 1.25;
       paint["text-halo-blur"] = .5;
+      if (/^highway[-_]name/.test(id) && !id.endsWith("motorway")) {
+        // Keep a street's glyphs in one map plane. Viewport-aligned pitch
+        // reflows individual letters along its perspective projection.
+        layer.layout["text-pitch-alignment"] = "map";
+        layer.layout["text-rotation-alignment"] = "map";
+      }
       if (id.startsWith("highway_name")) {
         layer.layout["text-size"] = ["interpolate", ["linear"], ["zoom"], 12, 11, 16, 13, 19, 14];
         layer.layout["symbol-spacing"] = 300;

@@ -140,14 +140,18 @@
         const coordinates = stage.path.map(point => [point?.longitude, point?.latitude]);
         points += coordinates.length;
         if (points > MAX_POINTS) throw new Error("Маршрут слишком большой");
-        const geometry = line(coordinates);
+        let geometry = line(coordinates);
         const stops = (Array.isArray(stage.stops) ? stage.stops : []).slice(0, 500).map(stop => ({
           name: String(stop.stopName || "Остановка").slice(0, 200), coordinates: [stop.stopLongitude, stop.stopLatitude],
         })).filter(stop => coordinate(stop.coordinates));
         const mode = ["walk", "pathwaytransfer", "transfer", "subwaytransfer"].includes(stage.type) ? "walk" : "transit";
+        const type = canonicalTransport(String(stage.type || "transit"));
+        if (mode === "transit" && ["bus", "tram", "trolley"].includes(type)) {
+          geometry = line(root.SloiStopSpurs.clean(geometry.coordinates, stops.slice(1, -1).map(stop => stop.coordinates)));
+        }
         const routeNumber = stage.routeNumber == null ? "" : String(stage.routeNumber).slice(0, 40);
         const routeId = ["string", "number"].includes(typeof stage.routeID) ? String(stage.routeID).slice(0, 64) : "";
-        return { mode, type: canonicalTransport(String(stage.type || "transit")), routeNumber, routeId, distance: stage.distance, duration: stage.time,
+        return { mode, type, routeNumber, routeId, distance: stage.distance, duration: stage.time,
           geometry, stops, label: `${transitNames[canonicalTransport(stage.type)] || "Транспорт"}${routeNumber ? ` ${routeNumber}` : ""}` };
       });
       const vehicleLegs = legs.filter(leg => leg.mode === "transit").length;

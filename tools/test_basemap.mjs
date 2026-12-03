@@ -39,6 +39,15 @@ for(const theme of ['light','dark']) {
   assert.equal(numbers.layout['text-allow-overlap'],false);
   const building=layers.find(l=>l.id===`base-${theme}:building`).paint['fill-color'];
   assert(contrast(numbers.paint['text-color'],building)>3);
+  const roadNames = layers.filter(layer => layer.id.startsWith(`base-${theme}:`)
+    && /^highway[-_]name/.test(layer.id.split(':')[1]));
+  assert(roadNames.length > 0);
+  for (const layer of roadNames) {
+    const shield = layer.id.endsWith('motorway');
+    assert.equal(layer.layout['text-pitch-alignment'], shield ? 'viewport' : 'map');
+    assert.equal(layer.layout['text-rotation-alignment'], shield ? 'viewport' : 'map');
+    assert.equal(layer.layout['symbol-placement'], 'line', 'Road names keep their actual road placement');
+  }
 }
 const buildings=context.window.SloiBuildingInfo;
 const ring=[[0,0],[10,0],[10,10],[0,10],[0,0]], hole=[[4,4],[6,4],[6,6],[4,6],[4,4]];

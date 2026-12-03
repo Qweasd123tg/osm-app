@@ -91,9 +91,10 @@ def main():
             assert page.evaluate("map.getSource('module-spb-metro:entrances-source')._data.features[0].properties.kind") == 'metro_entrance'
             assert page.evaluate("map.getLayer('module-spb-metro:entrances-point').minzoom") == 15
             assert page.evaluate("map.getSource('module-spb-metro:lines-source')._data.features.length") == 6
-            assert page.evaluate("map.getSource('module-spb-metro:stations-source')._data.features.length") == 75
+            assert page.evaluate("map.getSource('module-spb-metro:stations-source')._data.features.length") == 66
             assert page.evaluate("map.getLayer('module-spb-metro:stations-point').maxzoom") == 15
             assert page.evaluate("map.getLayer('module-spb-metro:stations-point-icon').maxzoom") == 15
+            assert page.evaluate("map.getLayer('module-spb-metro:stations-label').maxzoom") == 15
             assert page.evaluate("map.getLayer('module-spb-metro:entrances-point-icon').minzoom") == 15
             assert page.evaluate("map.getLayer('module-spb-metro:entrances-label').minzoom") == 16
             assert page.evaluate("map.getLayoutProperty('module-spb-metro:entrances-label','icon-anchor')") == 'left'
@@ -102,14 +103,14 @@ def main():
             assert page.evaluate("map.listImages().some(id=>id.startsWith('module-spb-metro:label-'))")
             assert all('transport=subway' not in url for url in requests)
             # The station icon and name appear together on the overview.
-            # Street view replaces the station icon with its actual entrances.
+            # Street view replaces the whole station marker with actual entrances.
             page.evaluate("""() => {
               closeSheet();
               window.moskovskayaExit=map.getSource('module-spb-metro:entrances-source')._data.features.find(f=>f.id==='node:255154184');
               map.jumpTo({center:moskovskayaExit.geometry.coordinates,zoom:15.7,pitch:40,bearing:23});
             }""")
             page.wait_for_function("map.queryRenderedFeatures({layers:['module-spb-metro:entrances-point-icon']}).length>0")
-            assert page.evaluate("map.queryRenderedFeatures({layers:['module-spb-metro:entrances-label','module-spb-metro:stations-point-icon']}).length") == 0
+            assert page.evaluate("map.queryRenderedFeatures({layers:['module-spb-metro:entrances-label','module-spb-metro:stations-point-icon','module-spb-metro:stations-label']}).length") == 0
             assert page.evaluate("map.getSource('module-spb-metro:entrances-source')._data.features.filter(f=>Boolean(f.properties.__moduleLabelImage)).length") == 118
             page.evaluate("map.jumpTo({zoom:16.2})")
             page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-metro:entrances-label']})
@@ -122,6 +123,28 @@ def main():
             assert 'Вход/выход №1' in popup and 'Московская' in popup, popup
             page.locator('.maplibregl-popup-close-button').click()
             assert page.evaluate("map.getSource('module-spb-metro:entrances-source')._data.features.find(f=>f.id==='node:309943041').properties.__moduleLabelImage") == ''
+            page.evaluate("""() => {
+              window.interchange=map.getSource('module-spb-metro:stations-source')._data.features.find(f=>f.id==='interchange-sennaya');
+              map.jumpTo({center:interchange.geometry.coordinates,zoom:13,pitch:0,bearing:0});
+            }""")
+            page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-metro:stations-label']})
+              .some(f=>f.properties.name==='Сенная площадь / Садовая / Спасская')""")
+            assert page.evaluate("""map.queryRenderedFeatures({layers:['module-spb-metro:stations-point-icon']})
+              .filter(f=>f.properties.name==='Сенная площадь / Садовая / Спасская').length""") == 1
+            point = page.evaluate("map.project(interchange.geometry.coordinates)")
+            page.mouse.click(point['x'], point['y'])
+            page.locator('.maplibregl-popup-content').wait_for()
+            popup = page.locator('.maplibregl-popup-content').inner_text()
+            assert 'Сенная площадь / Садовая / Спасская' in popup and 'Пересадка · линии 2, 4, 5' in popup, popup
+            page.locator('.maplibregl-popup-close-button').click()
+            page.evaluate("moduleHost.configure('spb-metro', {entrances:false})")
+            page.wait_for_function("moduleHost.get('spb-metro').status==='ready'")
+            page.evaluate("map.jumpTo({zoom:16})")
+            page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-metro:stations-label']})
+              .some(f=>f.properties.name==='Сенная площадь / Садовая / Спасская')""")
+            assert page.evaluate("map.queryRenderedFeatures({layers:['module-spb-metro:entrances-point-icon']}).length") == 0
+            page.evaluate("moduleHost.configure('spb-metro', {entrances:true})")
+            page.wait_for_function("moduleHost.get('spb-metro').status==='ready'")
             page.evaluate("""map.jumpTo({center:map.getSource('module-spb-metro:stations-source')._data.features.find(f=>f.properties.line==='2').geometry.coordinates,zoom:13,pitch:0,bearing:0})""")
             page.wait_for_function("map.queryRenderedFeatures({layers:['module-spb-metro:stations-label']}).length>0 && map.queryRenderedFeatures({layers:['module-spb-metro:stations-point-icon']}).length>0")
             assert page.evaluate("map.queryRenderedFeatures({layers:['module-spb-metro:entrances-point-icon']}).length") == 0

@@ -12,6 +12,20 @@
     { id: "5", name: "Фрунзенско-Приморская", color: "#6f5499" },
     { id: "6", name: "Красносельско-Калининская", color: "#8b5a35" },
   ].map(Object.freeze));
+  const technologicalInstituteAccess = "node:1669571977";
+  // Interchanges from the operator's scheme, matched to OSM station nodes.
+  // Use the first member's real location for the shared overview marker.
+  // https://metro.spb.ru/map.html?v=1
+  const interchanges = [
+    { id: "technological-institute", name: "Технологический институт", members: ["node:1669571976", technologicalInstituteAccess] },
+    { id: "vosstaniya", members: ["node:97036546", "node:5369186762"] },
+    { id: "vladimirskaya", members: ["node:5369186787", "node:94858991"] },
+    { id: "pushkinskaya", members: ["node:2194446558", "node:2080777576"] },
+    { id: "kirovsky-zavod", members: ["node:313476034", "node:13408956405"] },
+    { id: "nevsky-prospekt", members: ["node:291557399", "node:249307183"] },
+    { id: "sennaya", members: ["node:94857612", "node:92580819", "node:1109163153"] },
+    { id: "alexander-nevsky-square", name: "Площадь Александра Невского", members: ["node:94890886", "node:4946155636"] },
+  ];
   const entranceNames = Object.freeze({ entrance: "Вход", exit: "Выход" });
   const EMPTY = () => ({ type: "FeatureCollection", features: [] });
   const cancelled = () => Object.assign(new Error("Загрузка отменена"), { name: "AbortError" });
@@ -293,6 +307,31 @@
     if (typeof value !== "string" || value !== "" && !lines.some(line => line.id === value)) throw new Error("Выберите линию метро");
     return value;
   }
+
+  function mergeInterchanges(features) {
+    const visibleStations = new Map(features.map(feature => [feature.id, feature]));
+    for (const interchange of interchanges) {
+      const stations = interchange.members.map(id => visibleStations.get(id)).filter(Boolean);
+      if (stations.length < 2) continue;
+      const anchor = stations[0];
+      const stationNames = stations.map(({ properties }) => properties.name).join(" / ");
+      const lineIds = stations.map(({ properties }) => properties.line).sort().join(", ");
+      const name = interchange.name || stationNames;
+      for (const station of stations.slice(1)) visibleStations.delete(station.id);
+      visibleStations.set(anchor.id, {
+        ...anchor,
+        id: `interchange-${interchange.id}`,
+        properties: {
+          kind: "metro_station", name, label: name, labelColor: anchor.properties.labelColor,
+          opacity: Math.max(...stations.map(({ properties }) => properties.opacity)),
+          ...(interchange.name ? { detail: stationNames } : {}),
+          statusText: `Пересадка · линии ${lineIds}`,
+        },
+      });
+    }
+    return [...visibleStations.values()];
+  }
+
   async function activate(ctx) {
     const selected = selectedLine(ctx.settings.selectedLine);
     if (typeof ctx.settings.entrances !== "boolean") throw new Error("Некорректные настройки входов метро");
@@ -318,10 +357,12 @@
       }
     }
     if (ctx.settings.entrances) for (const entrance of data.entrances) {
-      if (selected && entrance.line !== selected) continue;
+      const sharedAccess = entrance.stationId === technologicalInstituteAccess;
+      if (selected && entrance.line !== selected && !(selected === "1" && sharedAccess)) continue;
       const line = lines.find(item => item.id === entrance.line);
       const numbered = entrance.ref !== undefined;
       const label = entranceNames[entrance.entranceType] || "Вход/выход";
+      const lineText = sharedAccess ? "Линии 1, 2" : `Линия ${line.id} · ${line.name}`;
       result.entrances.features.push({ type: "Feature", id: entrance.id, properties: {
         kind: "metro_entrance", line: line.id, lineName: line.name, color: line.color,
         name: numbered ? `${label} №${entrance.ref}` : entrance.name,
@@ -329,14 +370,16 @@
           ref: entrance.ref, label: entrance.ref, labelColor: dark ? "#b5d2ff" : "#253e58",
           detail: stationNames.get(entrance.stationId) || entrance.name,
         } : {}),
-        statusText: `${numbered ? "" : `${label} метро · `}Линия ${line.id} · ${line.name}`,
+        statusText: `${numbered ? "" : `${label} метро · `}${lineText}`,
       }, geometry: { type: "Point", coordinates: entrance.coordinates } });
     }
     ctx.setGeoJson("lines", result.lines, { color: "#6f5499", colorProperty: "color", opacity: .9, geometryTolerance: 0 });
+    if (!selected) result.stations.features = mergeInterchanges(result.stations.features);
+    const stationMaxZoom = ctx.settings.entrances ? 15 : 24;
     ctx.setGeoJson("stations", result.stations, {
       color: metroColor, opacity: 1, pointOpacity: "opacity",
-      pointMinZoom: 10, pointMaxZoom: ctx.settings.entrances ? 15 : 24, pointIcon: "metro-plain", pointIconSize: 1,
-      pointLabel: "label", pointLabelColorProperty: "labelColor", pointLabelMinZoom: 10, pointLabelStyle: "text",
+      pointMinZoom: 10, pointMaxZoom: stationMaxZoom, pointIcon: "metro-plain", pointIconSize: 1,
+      pointLabel: "label", pointLabelColorProperty: "labelColor", pointLabelMinZoom: 10, pointLabelMaxZoom: stationMaxZoom, pointLabelStyle: "text",
     });
     ctx.setGeoJson("entrances", result.entrances, {
       color: metroColor, opacity: 1, pointMinZoom: 15, pointRadius: 3,

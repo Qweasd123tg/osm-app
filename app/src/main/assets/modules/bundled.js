@@ -100,6 +100,17 @@
     return lon !== null && lat !== null && Math.abs(lon) <= 180 && Math.abs(lat) <= 85 ? [lon, lat] : null;
   }
 
+  const samePoint = (a, b) => a[0] === b[0] && a[1] === b[1];
+  const stopPosition = (item, prefix) => lonLat(item[`${prefix}Longitude`], item[`${prefix}Latitude`]);
+
+  function isStopHandoff(previous, next, point) {
+    const id = routeId(previous.FinishStopId);
+    if (!id || id !== routeId(next.StartStopId)) return false;
+    const finish = stopPosition(previous, "FinishStop");
+    const start = stopPosition(next, "StartStop");
+    return finish && start && samePoint(finish, point) && samePoint(start, point);
+  }
+
   function shapeCoordinates(shape) {
     if (typeof shape !== "string" || !shape.trim()) return null;
     const points = shape.split(",").map((pair) => {
@@ -138,24 +149,26 @@
     if (directions.length !== 1 || !Array.isArray(directions[0].Items)) throw new Error("Выбранное направление маршрута недоступно");
     const items = directions[0].Items.filter((item) => item && numeric(item.Order) !== null)
       .slice().sort((a, b) => numeric(a.Order) - numeric(b.Order));
-    const features = [], stops = new Map();
-    let part = null;
+    const parts = [], stops = new Map();
+    let part = null, previous = null;
     for (const item of items) {
       const coordinates = shapeCoordinates(item.Shape);
       if (coordinates) {
-        const end = part?.at(-1), start = coordinates[0];
+        const end = part?.coordinates.at(-1), start = coordinates[0];
         // A shared vertex becomes one real line join. Leave missing or
         // disconnected stretches as separate parts with their original ends.
-        if (end && end[0] === start[0] && end[1] === start[1]) {
-          for (let i = 1; i < coordinates.length; i++) part.push(coordinates[i]);
+        if (end && samePoint(end, start)) {
+          if (isStopHandoff(previous, item, start)) part.stopHandoffs.push(start);
+          for (let i = 1; i < coordinates.length; i++) part.coordinates.push(coordinates[i]);
         } else {
-          part = coordinates;
-          features.push({ type: "Feature", properties: { name: `${TYPES[type].label} ${routeName}`, route: routeName, transportType: type, kind: "route", order: numeric(item.Order) }, geometry: { type: "LineString", coordinates: part } });
+          part = { coordinates, stopHandoffs: [], order: numeric(item.Order) };
+          parts.push(part);
         }
       } else part = null;
+      previous = item;
       if (!includeStops) continue;
       for (const prefix of ["StartStop", "FinishStop"]) {
-        const position = lonLat(item[`${prefix}Longitude`], item[`${prefix}Latitude`]);
+        const position = stopPosition(item, prefix);
         if (!position) continue;
         const id = routeId(item[`${prefix}Id`]);
         const stopId = /^[1-9]\d{0,14}$/.test(id) ? id : "";
@@ -168,8 +181,13 @@
         }, geometry: { type: "Point", coordinates: position } });
       }
     }
-    if (!features.length) throw new Error("Для выбранного направления нет геометрии маршрута");
-    return { type: "FeatureCollection", features: features.concat([...stops.values()]) };
+    if (!parts.length) throw new Error("Для выбранного направления нет геометрии маршрута");
+    const lines = parts.map(({ coordinates, stopHandoffs, order }) => ({
+      type: "Feature",
+      properties: { name: `${TYPES[type].label} ${routeName}`, route: routeName, transportType: type, kind: "route", order },
+      geometry: { type: "LineString", coordinates: root.SloiStopSpurs.clean(coordinates, stopHandoffs) },
+    }));
+    return { type: "FeatureCollection", features: lines.concat([...stops.values()]) };
   }
 
   function routeNumber(value) {
@@ -273,7 +291,7 @@
   }
 
   function register(host) {
-    host.register({ id: ROUTE_MODULE, apiVersion: 1, version: "1.2.0", title: "Маршруты Петербурга",
+    host.register({ id: ROUTE_MODULE, apiVersion: 1, version: "1.3.0", title: "Маршруты Петербурга",
       description: "Линии и остановки автобусов, трамваев и троллейбусов по данным городского портала транспорта.",
       capabilities: ["geojson"], defaults: { route: "3", routeId: "", transportType: "bus", direction: 1, stops: true, color: "#7054aa" },
     }, async (ctx) => {

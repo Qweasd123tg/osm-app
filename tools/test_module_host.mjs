@@ -270,9 +270,12 @@ preciseHost.register(manifest('precision'),ctx=>{preciseContext=ctx;ctx.setGeoJs
 await preciseHost.enable('precision');
 assert.equal(preciseMap.sources.get('module-precision:route-source').tolerance,0);
 assert.equal(preciseMap.layers.get('module-precision:route-point').maxzoom,15);
-assert.equal(preciseMap.layers.get('module-precision:route-label').maxzoom,undefined,'Hiding a station dot must keep its name visible');
+assert.equal(preciseMap.layers.get('module-precision:route-label').maxzoom,undefined,'An unspecified label maximum keeps labels independent of marker limits');
 assert.equal(preciseMap.layers.get('module-precision:route-label').layout['text-anchor'],'left');
 for (const pointMaxZoom of [-1,9,25,Infinity,'15']) assert.throws(()=>preciseContext.setGeoJson('invalid',routeLine,{pointMinZoom:10,pointMaxZoom}),/масштаб/);
+for (const pointLabelMaxZoom of [-1,11,25,Infinity,'15',null]) assert.throws(()=>preciseContext.setGeoJson('invalid',routeLine,{pointLabelMinZoom:12,pointLabelMaxZoom}),/масштаб подписей/);
+preciseContext.setGeoJson('stations',data,{pointLabel:'name',pointLabelMinZoom:12,pointLabelMaxZoom:15});
+assert.equal(preciseMap.layers.get('module-precision:stations-label').maxzoom,15);
 assert.deepEqual(plain(preciseMap.layers.get('module-precision:route-line').layout),{'line-cap':'round','line-join':'round'});
 for (const geometryTolerance of [-1,3,NaN,Infinity,'0']) assert.throws(()=>preciseContext.setGeoJson('invalid',routeLine,{geometryTolerance}),/точность/);
 assert.throws(()=>preciseContext.setGeoJson('route',routeLine,{geometryTolerance:.375}),/без перезапуска/);

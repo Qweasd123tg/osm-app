@@ -7,6 +7,7 @@ const context = { URL, URLSearchParams, AbortController, TextDecoder, Intl, Date
   fetch: async (url, options) => { calls.push({ url, options, at: Date.now() }); return replies.shift()(url, options); },
 };
 vm.createContext(context);
+vm.runInContext(fs.readFileSync(new URL("../app/src/main/assets/stop-spurs.js", import.meta.url), "utf8"), context);
 vm.runInContext(fs.readFileSync(new URL("../app/src/main/assets/modules/routing.js", import.meta.url), "utf8"), context);
 const routing = context.SloiRouting;
 const from = [30.32, 59.85], to = [30.335, 59.934];
@@ -51,6 +52,32 @@ assert.deepEqual(plain(travelled[0].geometry.coordinates[1][0]), [30.321, 59.851
 assert.equal(travelled[0].legs[1].stops[0].name, "Начальная");
 assert.equal(travelled[0].transfers, 0);
 assert.equal(routing.petersburgTime(new Date("2026-11-16T23:30:00Z")), "2026-11-17T02:30:00+03:00");
+
+// Surface stages can include a short out-and-back link from the road to an
+// intermediate platform. Clean its display while retaining every real stop,
+// leg endpoint and journey metric; pedestrian access and metro remain intact.
+const approach = [30.3205, 59.85], platform = [30.3205, 59.85006];
+const spurPath = [[30.32, 59.85], approach, platform, platform, approach, [30.321, 59.85]];
+for (const type of ['bus', 'tram', 'trolleybus', 'walk', 'subway']) {
+  const payload = plain(transit);
+  const stage = payload.result[0].stages[1];
+  stage.type = type; stage.routeID = '1278';
+  stage.path = spurPath.map(([longitude, latitude]) => ({ longitude, latitude }));
+  stage.stops = [spurPath[0], platform, spurPath.at(-1)].map(([stopLongitude, stopLatitude], index) => ({
+    stopName: `Остановка ${index}`, stopLongitude, stopLatitude,
+  }));
+  const raw = plain(payload);
+  const result = routing.normalizeTransit(payload)[0];
+  const leg = result.legs[1];
+  const surface = ['bus', 'tram', 'trolleybus'].includes(type);
+  assert.deepEqual(plain(leg.geometry.coordinates), surface ? [spurPath[0], approach, spurPath.at(-1)] : spurPath);
+  assert.deepEqual(plain(leg.stops.map(stop => stop.coordinates)), [spurPath[0], platform, spurPath.at(-1)]);
+  assert.deepEqual(plain(result.geometry.coordinates[1]), plain(leg.geometry.coordinates));
+  assert.equal(leg.routeId, '1278');
+  assert.equal(leg.distance, stage.distance); assert.equal(leg.duration, stage.time);
+  assert.equal(result.distance, raw.result[0].sumDistance); assert.equal(result.duration, raw.result[0].sumTime);
+  assert.deepEqual(plain(payload), raw, 'Normalizing the route must not mutate the provider response');
+}
 
 const direct = plain(transit.result[0]);
 direct.endTime = "2026-11-17T10:20:00+03:00";
