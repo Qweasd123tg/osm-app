@@ -149,6 +149,30 @@
   }
   async function catalog({ signal } = {}) { return (await load(signal)).catalog; }
 
+  async function stationIndex({ signal } = {}) {
+    const { data } = await load(signal);
+    const shared = new Map();
+    // Only merge members that have a common public name. A search for
+    // «Спасская» must still find that specific station of the interchange.
+    for (const group of interchanges) if (group.name) {
+      for (const member of group.members) shared.set(member, group);
+    }
+    const entries = new Map();
+    for (const line of data.lines) for (const station of line.stations) {
+      const group = shared.get(station.id), id = group?.id || station.id;
+      if (!entries.has(id)) entries.set(id, {
+        id, name: group?.name || station.name, coordinates: station.coordinates,
+        aliases: [], lines: [], entrances: [], notes: [],
+      });
+      const entry = entries.get(id);
+      entry.aliases.push(station.name);
+      entry.lines.push({ name: line.name, color: line.color, id: line.id });
+      if (station.note) entry.notes.push(station.note);
+      entry.entrances.push(...data.entrances.filter(entrance => entrance.stationId === station.id));
+    }
+    return [...entries.values()];
+  }
+
   const MAX_STATION_OFFSET = 60;
   const MAX_SNAP_CANDIDATES = 8;
   const LATITUDE_METERS = 111195;
@@ -323,6 +347,7 @@
         id: `interchange-${interchange.id}`,
         properties: {
           kind: "metro_station", name, label: name, labelColor: anchor.properties.labelColor,
+          stationKeys: interchange.name ? interchange.id : stations.map(station => station.id).join(","),
           opacity: Math.max(...stations.map(({ properties }) => properties.opacity)),
           ...(interchange.name ? { detail: stationNames } : {}),
           statusText: `Пересадка · линии ${lineIds}`,
@@ -350,7 +375,9 @@
       }, geometry: displayGeometry(line) });
       for (const station of line.stations) {
         stationNames.set(station.id, station.name);
+        const shared = interchanges.find(group => group.name && group.members.includes(station.id));
         result.stations.features.push({ type: "Feature", id: station.id, properties: {
+          stationKeys: shared?.id || station.id,
           ...common, kind: "metro_station", name: station.name, label: station.name, labelColor, closed: station.closed, opacity: station.closed ? .5 : 1,
           statusText: `Линия ${line.id} · ${line.name}${station.note ? ` · ${station.note}` : ""}`,
         }, geometry: { type: "Point", coordinates: station.coordinates } });
@@ -392,5 +419,5 @@
     return host;
   }
   const controls = Object.freeze({ "spb-metro": Object.freeze([{ key: "entrances", label: "Показывать входы", type: "checkbox" }]) });
-  root.SloiMetro = Object.freeze({ register, controls, lines, catalog, journeyGeometry });
+  root.SloiMetro = Object.freeze({ register, controls, lines, catalog, stationIndex, journeyGeometry });
 })(typeof window !== "undefined" ? window : globalThis);

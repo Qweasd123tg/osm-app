@@ -13,7 +13,8 @@ def check_focus(page, selector):
     field = page.locator(selector)
     field.focus()
     state = field.evaluate("""node => {
-        const style=getComputedStyle(node), rect=node.getBoundingClientRect();
+        const field=node.id==='place-query'?node.closest('form'):node;
+        const style=getComputedStyle(field), rect=field.getBoundingClientRect();
         const panel=node.closest('.search-panel,.settings-panel,.routing-panel').getBoundingClientRect();
         const probe=document.createElement('span');probe.style.color='var(--line)';node.parentElement.append(probe);
         const neutral=getComputedStyle(probe).color;probe.remove();
@@ -51,7 +52,7 @@ def main():
                 assert bus.locator('button').count() == 1
                 assert bus.locator('input:not([type="checkbox"]),select,form,details').count() == 0
                 assert page.locator('#panel-layers .module-settings').count() == 0
-                assert page.locator('#demo-scenes').is_hidden()
+                assert page.locator('#demo-scenes, #load-demo, #demo-status').count() == 0
                 before = page.evaluate("({center:map.getCenter().toArray(),zoom:map.getZoom(),pitch:map.getPitch(),bearing:map.getBearing()})")
 
                 open_panel(page, "module-settings")

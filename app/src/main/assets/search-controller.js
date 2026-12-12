@@ -111,15 +111,26 @@
       const current = () => !disposed && generation === sequence && !active.signal.aborted;
       const providers = options.providers?.() || [], location = context(), key = keyFor(query, location);
       const entry = cached(query, location) || { context: location, places: query.length < 2 ? [] : null, transport: new Map(), at: Date.now() };
-      const update = () => emit(preview(query, location, providers, entry));
+      // A provider can show its local copy while checking the network. These
+      // transitory hits belong to one search, never to the fresh-response LRU.
+      const partial = new Map();
+      const update = () => emit(preview(query, location, providers, partial.size
+        ? { ...entry, transport: new Map([...partial, ...entry.transport]) } : entry));
       const jobs = [];
       if (entry.places === null) jobs.push(Promise.resolve().then(() => options.places(query, { signal: active.signal })).then(places => {
         if (!current()) return;
         entry.places = Array.isArray(places) ? places.slice(0, 6) : [];
         remember(key, entry); update();
       }).catch(error => { if (current() && error?.name !== "AbortError") options.onError?.(error, "places"); }));
-      for (const provider of providers) if (!entry.transport.has(provider.moduleId)) jobs.push(Promise.resolve().then(() => provider.search(query, { signal: active.signal })).then(items => {
+      for (const provider of providers) if (!entry.transport.has(provider.moduleId)) jobs.push(Promise.resolve().then(() => provider.search(query, {
+        signal: active.signal,
+        onPartial(items) {
+          if (!current() || controller !== active || !Array.isArray(items) || entry.transport.has(provider.moduleId)) return;
+          partial.set(provider.moduleId, items.slice(0, 6)); update();
+        },
+      })).then(items => {
         if (!current()) return;
+        partial.delete(provider.moduleId);
         entry.transport.set(provider.moduleId, Array.isArray(items) ? items.slice(0, 6) : []);
         remember(key, entry); update();
       }).catch(error => { if (current() && error?.name !== "AbortError") options.onError?.(error, provider.moduleId); }));

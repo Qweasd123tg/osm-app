@@ -136,7 +136,14 @@ def main():
             page.locator('.maplibregl-popup-content').wait_for()
             popup = page.locator('.maplibregl-popup-content').inner_text()
             assert 'Сенная площадь / Садовая / Спасская' in popup and 'Пересадка · линии 2, 4, 5' in popup, popup
-            page.locator('.maplibregl-popup-close-button').click()
+            page.locator('.metro-choices button').first.wait_for()
+            assert page.locator('.metro-choices button').count() == 3
+            page.locator('.metro-choices').get_by_role('button', name='Садовая', exact=True).click()
+            page.wait_for_function("!map.isMoving() && selectedPlace?.name==='Садовая'")
+            assert page.locator("#place-entrances button").count() > 0
+            assert page.evaluate("map.getZoom()") > 15
+            page.locator("#place-dismiss").click()
+            page.evaluate("map.jumpTo({center:interchange.geometry.coordinates,zoom:13})")
             page.evaluate("moduleHost.configure('spb-metro', {entrances:false})")
             page.wait_for_function("moduleHost.get('spb-metro').status==='ready'")
             page.evaluate("map.jumpTo({zoom:16})")

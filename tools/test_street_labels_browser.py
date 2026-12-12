@@ -164,13 +164,15 @@ def main():
         cors = {"Access-Control-Allow-Origin": "*"}
         if url.path.startswith("/street-tile/"):
             route.fulfill(body=tile if url.path == tile_path else b"", content_type="application/x-protobuf")
+        elif url.path.startswith(("/vendor/map-fonts/", "/fonts/")):
+            # Match the bundled Cyrillic range as well as a remote fallback.
+            # The pixel test requires isolated synthetic rectangles, not real letters.
+            route.fulfill(body=fixture_glyphs(), content_type="application/x-protobuf", headers=cors)
         elif route.request.url.startswith(origin):
             route.continue_()
         elif url.path == "/planet":
             route.fulfill(json={"tilejson": "3.0.0", "minzoom": 0, "maxzoom": 14,
                                 "tiles": [origin + "/street-tile/{z}/{x}/{y}.pbf"]}, headers=cors)
-        elif url.path.startswith("/fonts/"):
-            route.fulfill(body=fixture_glyphs(), content_type="application/x-protobuf", headers=cors)
         else:
             route.abort()
 

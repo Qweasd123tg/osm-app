@@ -102,7 +102,13 @@ def main():
             assert import_button.is_disabled()
             card.get_by_role("button", name="Отмена", exact=True).click()
             assert page.evaluate("nativeCalls.cancel") == ["saint-petersburg"]
-            publish(page, status="available")
+            publish(page, status="available", resumeBytes=8388608)
+            assert "Загружено 8.0 МБ" in detail.inner_text()
+            card.get_by_role("button", name="Продолжить", exact=True).click()
+            assert page.evaluate("nativeCalls.downloads.length") == 2
+            assert page.evaluate("cityPacks.get(cityFixture.id).current") == 8388608
+            card.get_by_role("button", name="Отмена", exact=True).click()
+            publish(page, status="available", resumeBytes=0)
 
             import_button.click()
             assert page.evaluate("nativeCalls.imports") == ["saint-petersburg"]
@@ -171,8 +177,9 @@ def main():
             assert page.evaluate("placeRequests.length") == request_count + 1
             page.evaluate("placeLabel=''")
             state(page, "deleted", rows=0)
-            page.wait_for_function("document.querySelector('#place-results').children.length===0")
-            assert page.locator("#place-status").inner_text() == "Ничего не найдено"
+            # The stale list is cleared before the replacement query completes.
+            page.wait_for_function("document.querySelector('#place-status').innerText==='Ничего не найдено'")
+            assert page.locator("#place-results > *").count() == 0
             assert camera_and_pin(page) == before
 
             # Installation/deletion normally happens with search hidden behind
@@ -243,6 +250,8 @@ def main():
             assert camera_and_pin(page) == snapshot
             open_panel(page, "offline")
             card.get_by_role("button", name="Удалить", exact=True).click()
+            assert page.evaluate("nativeCalls.deletes") == []
+            card.get_by_role("button", name="Удалить?", exact=True).click()
             assert page.evaluate("nativeCalls.deletes") == ["saint-petersburg"]
             publish(page, status="available", imported=False)
             state(page, "empty-final", rows=0)

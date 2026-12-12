@@ -12,6 +12,11 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Rule;
@@ -28,16 +33,16 @@ public final class OfflineBasemapStoreTest {
         final List<URL> requests = new ArrayList<>();
         final List<HttpURLConnection> connections = new ArrayList<>();
         String template = TEMPLATE;
-        int failAt = -1, status = 200, closed;
+        int failAt = -1, failCount = 1, status = 200, closed;
         boolean emptyTiles, unknownLength, gzip;
         byte[] tileBytes = PBF;
-        Runnable onRead;
+        Runnable onRead, onDisconnect;
         @Override public HttpURLConnection open(URL url) throws IOException {
             int number = requests.size(); requests.add(url);
             byte[] body = url.getPath().equals("/planet")
                 ? ("{\"tilejson\":\"3.0.0\",\"minzoom\":0,\"maxzoom\":14,\"tiles\":[\"" + template
                     + "\"],\"vector_layers\":[{\"id\":\"water\",\"fields\":{}}],\"attribution\":\"OpenStreetMap\"}").getBytes(StandardCharsets.UTF_8)
-                : url.getPath().startsWith("/fonts/") ? PBF : tileBytes;
+                : tileBytes;
             if (gzip) {
                 java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
                 try (java.util.zip.GZIPOutputStream zip = new java.util.zip.GZIPOutputStream(out)) { zip.write(body); }
@@ -45,7 +50,10 @@ public final class OfflineBasemapStoreTest {
             }
             final byte[] response = body;
             HttpURLConnection connection = new HttpURLConnection(url) {
-                @Override public int getResponseCode() { return number == failAt ? 503 : emptyTiles && url.getPath().startsWith("/planet/") ? 204 : status; }
+                @Override public int getResponseCode() {
+                    if (number >= failAt && number < failAt + failCount) return 503;
+                    return emptyTiles && url.getPath().startsWith("/planet/") ? 204 : status;
+                }
                 @Override public String getContentType() { return url.getPath().equals("/planet") ? "application/json" : "application/x-protobuf"; }
                 @Override public long getContentLengthLong() { return unknownLength ? -1 : response.length; }
                 @Override public String getContentEncoding() { return gzip ? "gzip" : null; }
@@ -58,7 +66,10 @@ public final class OfflineBasemapStoreTest {
                         }
                     };
                 }
-                @Override public void disconnect() { closed++; }
+                @Override public void disconnect() {
+                    closed++;
+                    if (onDisconnect != null) onDisconnect.run();
+                }
                 @Override public boolean usingProxy() { return false; }
                 @Override public void connect() {}
             };
@@ -87,7 +98,9 @@ public final class OfflineBasemapStoreTest {
         assertEquals("installed", record.getString("status"));
         assertEquals(15, record.getInt("tileCount"));
         assertEquals(TEMPLATE, record.getString("revision"));
-        assertEquals(31, server.requests.size()); // Metadata + 15 glyph blocks + one tile at each zoom.
+        assertEquals(16, server.requests.size()); // Metadata and one tile per zoom.
+        assertFalse(record.has("fontCoverage"));
+        assertFalse(new File(root, record.getString("id") + "/fonts").exists());
         assertEquals(server.requests.size(), server.closed);
         File directory = new File(root, record.getString("id"));
         JSONObject local = new JSONObject(new String(Files.readAllBytes(new File(directory, "tilejson.json").toPath()), StandardCharsets.UTF_8));
@@ -114,12 +127,56 @@ public final class OfflineBasemapStoreTest {
     @Test public void failedReplacementKeepsCompleteExistingPackage() throws Exception {
         File root = temporary.newFolder(); Server server = new Server(); OfflineBasemapStore store = store(root, server);
         JSONObject ready = store.download(request("one"), null);
-        server.failAt = server.requests.size() + 20;
+        server.failAt = server.requests.size() + 5;
+        server.failCount = 2;
         expectIOException("HTTP 503", () -> store.download(request("two"), null));
         assertEquals(ready.toString(), store.record().toString());
         assertEquals(ready.toString(), store(root, new Server()).record().toString());
         assertEquals(1, packages(root).size());
         for (File file : root.listFiles()) assertFalse(file.getName().startsWith("staging-"));
+    }
+
+    @Test public void retriesOneShortServiceOutageWithoutRepeatingTheWholeMap() throws Exception {
+        Server server = new Server();
+        server.failAt = 5;
+        OfflineBasemapStore store = store(temporary.newFolder(), server);
+        try {
+            assertEquals("installed", store.download(request("retry"), null).getString("status"));
+            assertEquals(17, server.requests.size());
+            assertEquals(server.requests.get(server.failAt), server.requests.get(server.failAt + 1));
+        } finally { store.close(); }
+    }
+
+    @Test public void cancellationDoesNotBlockTheBridgeOnAnAndroidSocket() throws Exception {
+        Server server = new Server();
+        OfflineBasemapStore store = store(temporary.newFolder(), server);
+        CountDownLatch reading = new CountDownLatch(1), disconnecting = new CountDownLatch(1), release = new CountDownLatch(1);
+        server.onRead = () -> { reading.countDown(); await(release); };
+        server.onDisconnect = () -> { disconnecting.countDown(); await(release); };
+        ExecutorService worker = Executors.newSingleThreadExecutor(), bridge = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> transfer = worker.submit(() -> {
+                expectIOException("отменена", () -> store.download(request("cancel"), null));
+                return null;
+            });
+            assertTrue(reading.await(2, TimeUnit.SECONDS));
+            bridge.submit(store::cancel).get(500, TimeUnit.MILLISECONDS);
+            assertTrue(disconnecting.await(2, TimeUnit.SECONDS));
+            assertFalse(transfer.isDone());
+            release.countDown();
+            transfer.get(2, TimeUnit.SECONDS);
+            assertNull(store.record());
+        } finally {
+            release.countDown();
+            store.close();
+            worker.shutdownNow();
+            bridge.shutdownNow();
+        }
+    }
+
+    private static void await(CountDownLatch latch) {
+        try { assertTrue(latch.await(3, TimeUnit.SECONDS)); }
+        catch (InterruptedException error) { Thread.currentThread().interrupt(); throw new AssertionError(error); }
     }
 
     @Test public void cancelledReplacementKeepsOldPackageAndCanBeRetried() throws Exception {
@@ -154,26 +211,11 @@ public final class OfflineBasemapStoreTest {
         assertEquals(50_000_000L, OfflineBasemapStore.MAX_BYTES);
     }
 
-    @Test public void validEmpty204TilesAreInstalledAndGlyphsRemainNonempty() throws Exception {
+    @Test public void validEmpty204TilesAreInstalledAndRestored() throws Exception {
         File root = temporary.newFolder(); Server server = new Server(); server.emptyTiles = true;
         OfflineBasemapStore store = store(root, server); JSONObject record = store.download(request("empty"), null);
         for (OfflineBasemapStore.Tile tile : OfflineBasemapStore.tiles(SMALL)) assertEquals(0, new File(root, record.getString("id") + "/" + tile.path()).length());
         assertNotNull(store(root, new Server()).record());
-        assertTrue(store.cachedFont("https://tiles.openfreemap.org/fonts/Noto%20Sans%20Regular/1024-1279.pbf").length() > 0);
-    }
-
-    @Test public void glyphLookupOnlyServesKnownHttpsOriginAndBlocksTraversal() throws Exception {
-        Server server = new Server(); OfflineBasemapStore store = store(temporary.newFolder(), server);
-        store.download(request("one"), null);
-        assertNotNull(store.cachedFont("https://tiles.openfreemap.org/fonts/Noto%20Sans%20Bold/0-255.pbf"));
-        for (String url : new String[]{
-            "http://tiles.openfreemap.org/fonts/Noto%20Sans%20Bold/0-255.pbf",
-            "https://evil.test/fonts/Noto%20Sans%20Bold/0-255.pbf",
-            "https://tiles.openfreemap.org.evil.test/fonts/Noto%20Sans%20Bold/0-255.pbf",
-            "https://tiles.openfreemap.org:444/fonts/Noto%20Sans%20Bold/0-255.pbf",
-            "https://tiles.openfreemap.org/fonts/Noto%20Sans%20Bold/0-255.pbf?q=1",
-            "https://tiles.openfreemap.org/fonts/../0-255.pbf",
-            "https://tiles.openfreemap.org/fonts/Noto%20Sans%20Regular/65536-65791.pbf"}) assertNull(url, store.cachedFont(url));
     }
 
     @Test public void unsupportedTemplateAndRedirectAreRejectedWithoutFollowing() throws Exception {
@@ -200,11 +242,10 @@ public final class OfflineBasemapStoreTest {
         assertArrayEquals(PBF, Files.readAllBytes(new File(root, record.getString("id") + "/tiles/0/0/0.pbf").toPath()));
     }
 
-    @Test public void deleteRemovesBothCurrentAndPreviousAndCancelsLookup() throws Exception {
+    @Test public void deleteRemovesBothCurrentAndPrevious() throws Exception {
         File root = temporary.newFolder(); OfflineBasemapStore store = store(root, new Server());
         store.download(request("one"), null); store.download(request("two"), null); assertEquals(2, packages(root).size());
         store.delete(); assertNull(store.record()); assertTrue(packages(root).isEmpty());
-        assertNull(store.cachedFont("https://tiles.openfreemap.org/fonts/Noto%20Sans%20Bold/0-255.pbf"));
         assertNull(store(root, new Server()).record());
     }
 
@@ -227,5 +268,195 @@ public final class OfflineBasemapStoreTest {
             "{\"requestId\":\"a\",\"bounds\":[[-181,0],[1,1]]}",
             "{\"requestId\":\"a\",\"bounds\":[[0,0],[1,1],[2,2]]}"}) expectIOException("Некоррект", () -> OfflineBasemapStore.Request.parse(json));
         expectIOException("Некоррект", () -> new OfflineBasemapStore.Bounds(Double.NaN, 0, 1, 1).validate());
+    }
+
+    private static final OfflineBasemapStore.Bounds MOSCOW =
+        new OfflineBasemapStore.Bounds(37.61001, 55.75001, 37.61002, 55.75002);
+
+    private static OfflineBasemapStore.Request area(String name, OfflineBasemapStore.Bounds bounds, String replaceId)
+            throws Exception {
+        JSONObject data = new JSONObject().put("requestId", "test").put("name", name)
+            .put("bounds", bounds.json()).put("keepExisting", true);
+        if (replaceId != null) data.put("replaceId", replaceId);
+        return OfflineBasemapStore.Request.parse(data.toString());
+    }
+
+    private static void assertAreas(OfflineBasemapStore store, String... ids) throws Exception {
+        JSONObject record = store.record();
+        assertEquals(ids[0], record.getString("id"));
+        JSONArray areas = record.getJSONArray("areas");
+        assertEquals(ids.length, areas.length());
+        for (int i = 0; i < ids.length; i++) {
+            JSONObject area = areas.getJSONObject(i);
+            assertEquals(ids[i], area.getString("id"));
+            assertEquals(OfflineBasemapStore.ORIGIN + "/basemap/" + ids[i] + "/tilejson.json", area.getString("tileJsonUrl"));
+            assertFalse(area.has("areas"));
+        }
+    }
+
+    @Test public void legacyPointerMigratesWithoutChangingOldUrlAndReplacementIsTargeted() throws Exception {
+        File root = temporary.newFolder();
+        Server server = new Server();
+        OfflineBasemapStore original = store(root, server);
+        String first = original.download(request("old"), null).getString("id");
+        original.close();
+        // Legacy manifests may still describe glyphs that are now in the APK.
+        File manifest = new File(root, first + "/manifest.json");
+        JSONObject legacy = new JSONObject(new String(Files.readAllBytes(manifest.toPath()), StandardCharsets.UTF_8));
+        legacy.put("fontCoverage", "latin-cyrillic");
+        Files.write(manifest.toPath(), legacy.toString().getBytes(StandardCharsets.UTF_8));
+        File index = new File(root, "active.json");
+        Files.write(index.toPath(), new JSONObject().put("id", first).toString().getBytes(StandardCharsets.UTF_8));
+        OfflineBasemapStore migrated = store(root, server);
+        assertAreas(migrated, first);
+        String second = migrated.download(area("Москва", MOSCOW, null), null).getString("id");
+        assertAreas(migrated, second, first);
+        assertEquals(2 + OfflineBasemapStore.tiles(SMALL).size() + OfflineBasemapStore.tiles(MOSCOW).size(),
+            server.requests.size());
+        for (URL url : server.requests) assertFalse(url.getPath().startsWith("/fonts/"));
+        migrated.record().getJSONArray("areas").getJSONObject(1).put("name", "mutated");
+        assertEquals("Петербург", migrated.record().getJSONArray("areas").getJSONObject(1).getString("name"));
+        migrated.close();
+
+        OfflineBasemapStore restored = store(root, server);
+        assertAreas(restored, second, first);
+        String updated = restored.download(area("Петербург, центр", SMALL, first), null).getString("id");
+        assertAreas(restored, updated, second);
+        assertTrue(new File(root, first + "/tilejson.json").isFile());
+        int requests = server.requests.size();
+        expectIOException("не найдена", () -> restored.download(area("Устаревшая", SMALL, first), null));
+        assertEquals(requests, server.requests.size());
+        String latest = restored.download(request("legacy"), null).getString("id");
+        assertAreas(restored, latest, second);
+        restored.close();
+        assertAreas(store(root, server), latest, second);
+        assertEquals(2, packages(root).size());
+    }
+
+    @Test public void failedTransferAndFailedIndexWritesPreserveEveryArea() throws Exception {
+        File root = temporary.newFolder();
+        Server server = new Server();
+        OfflineBasemapStore store = store(root, server);
+        String first = store.download(request("one"), null).getString("id");
+        String second = store.download(area("Москва", MOSCOW, null), null).getString("id");
+        server.status = 429;
+        expectIOException("занят", () -> store.download(area("Обновление", SMALL, first), null));
+        server.status = 200;
+        assertAreas(store, second, first);
+        File temp = new File(root, "active.tmp");
+        assertTrue(temp.mkdir());
+        assertThrows(IOException.class, () -> store.download(area("Обновление", SMALL, first), null));
+        assertThrows(IOException.class, () -> store.deleteArea(second));
+        assertAreas(store, second, first);
+        assertTrue(temp.delete());
+        assertEquals(2, packages(root).size());
+        store.close();
+        assertAreas(store(root, server), second, first);
+    }
+
+    @Test public void deleteDuringDownloadCancelsPublicationAndRemovesOnlyChosenArea() throws Exception {
+        File root = temporary.newFolder();
+        Server server = new Server();
+        OfflineBasemapStore store = store(root, server);
+        String first = store.download(request("one"), null).getString("id");
+        String second = store.download(area("Москва", MOSCOW, null), null).getString("id");
+        expectIOException("не найдена", () -> store.deleteArea("../active.json"));
+        expectIOException("отменена", () -> store.download(area("Новое", SMALL, null), (phase, current, total) -> {
+            if ("install".equals(phase)) {
+                assertThrows(IOException.class, () -> store.download(request("concurrent"), null));
+                try { store.deleteArea(second); }
+                catch (IOException error) { throw new AssertionError(error); }
+            }
+        }));
+        assertAreas(store, first);
+        assertEquals(1, packages(root).size());
+        assertFalse(new File(root, second).exists());
+        store.close();
+        expectIOException("отменена", () -> store.deleteArea(first));
+        expectIOException("отменена", () -> store.download(request("stale"), null));
+        OfflineBasemapStore restarted = store(root, server);
+        assertAreas(restarted, first);
+        restarted.deleteArea(first);
+        assertNull(restarted.record());
+        assertNull(store(root, server).record());
+        assertTrue(packages(root).isEmpty());
+    }
+
+    @Test public void looksUpBuildingsByCoverageAndSkipsIncompletePackagesOnRestart() throws Exception {
+        File root = temporary.newFolder();
+        Server server = new Server();
+        OfflineBasemapStore store = store(root, server);
+        OfflineBasemapStore.Bounds wide = new OfflineBasemapStore.Bounds(30.27, 59.89, 30.33, 59.91);
+        String first = store.download(area("Центр", wide, null), null).getString("id");
+        String second = store.download(area("Москва", MOSCOW, null), null).getString("id");
+        String third = store.download(area("Квартал", SMALL, null), null).getString("id");
+        assertEquals(second, store.buildingTiles(MOSCOW, MOSCOW).id);
+        assertEquals(third, store.buildingTiles(SMALL, SMALL).id);
+        assertEquals(first, store.buildingTiles(SMALL, wide).id);
+        OfflineBasemapStore.BuildingTiles selected = store.buildingTiles(SMALL, SMALL);
+        assertTrue(new File(selected.directory, selected.tiles.get(0).path()).delete());
+        assertEquals(first, store.buildingTiles(SMALL, SMALL).id);
+        store.close();
+        OfflineBasemapStore restored = store(root, server);
+        assertAreas(restored, second, first);
+        assertFalse(new File(root, third).exists());
+        restored.deleteArea(first);
+        assertAreas(restored, second);
+        assertFalse(new File(root, first).exists());
+        restored.download(area("Новый район", SMALL, null), null);
+        restored.delete();
+        assertTrue(packages(root).isEmpty());
+    }
+
+    @Test public void areaLimitRejectsAddBeforeNetworkButAllowsUpdateWithoutEviction() throws Exception {
+        File root = temporary.newFolder();
+        Server server = new Server();
+        OfflineBasemapStore store = store(root, server);
+        List<String> ids = new ArrayList<>();
+        for (int i = 0; i < OfflineBasemapStore.MAX_AREAS; i++) {
+            ids.add(0, store.download(area("Место " + i, SMALL, null), null).getString("id"));
+        }
+        int requests = server.requests.size();
+        expectIOException("Уже сохранено", () -> store.download(area("Лишняя", MOSCOW, null), null));
+        assertEquals(requests, server.requests.size());
+        assertAreas(store, ids.toArray(new String[0]));
+        String old = ids.remove(ids.size() - 1);
+        ids.add(0, store.download(area("Новое", MOSCOW, old), null).getString("id"));
+        store.close();
+        assertAreas(store(root, server), ids.toArray(new String[0]));
+    }
+
+    @Test public void unreadableIndexDoesNotTriggerOrphanCleanupOrOverwrite() throws Exception {
+        File root = temporary.newFolder();
+        Server server = new Server();
+        OfflineBasemapStore store = store(root, server);
+        String first = store.download(request("one"), null).getString("id");
+        String second = store.download(area("Москва", MOSCOW, null), null).getString("id");
+        store.close();
+        File index = new File(root, "active.json");
+        byte[] saved = Files.readAllBytes(index.toPath());
+        int requests = server.requests.size();
+        for (String damaged : new String[]{"{", "{\"ids\":[]}"}) {
+            Files.write(index.toPath(), damaged.getBytes(StandardCharsets.UTF_8));
+            OfflineBasemapStore restarted = store(root, server);
+            assertNull(restarted.record());
+            expectIOException("список", () -> restarted.download(request("legacy"), null));
+            assertEquals(requests, server.requests.size());
+            assertEquals(2, packages(root).size());
+            restarted.close();
+        }
+        Files.write(index.toPath(), saved);
+        assertAreas(store(root, server), second, first);
+    }
+
+    @Test public void malformedOptionsCannotSilentlyReplaceTheLatestMap() throws Exception {
+        JSONObject data = new JSONObject().put("requestId", "a").put("bounds", SMALL.json());
+        data.put("keepExisting", "yes");
+        expectIOException("Некоррект", () -> OfflineBasemapStore.Request.parse(data.toString()));
+        data.put("keepExisting", true);
+        for (Object invalid : new Object[]{"../active.json", "", 3, JSONObject.NULL}) {
+            data.put("replaceId", invalid);
+            expectIOException("Некоррект", () -> OfflineBasemapStore.Request.parse(data.toString()));
+        }
     }
 }

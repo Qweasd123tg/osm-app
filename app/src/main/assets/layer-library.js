@@ -74,6 +74,15 @@
     const name = typeof value.name === "string" ? value.name.trim().slice(0, 60) : "";
     if (!name) throw new Error("Укажите название локального слоя");
     const color = normalizeColor(value.color);
+    let extension;
+    if (value.extension !== undefined) {
+      const api = root.SloiDataExtension;
+      if (!api) throw new Error("Поддержка расширений недоступна");
+      extension = api.normalizeMetadata(value.extension);
+      if (id !== api.storageId(extension.id)) {
+        throw new Error("Идентификатор слоя не совпадает с идентификатором расширения");
+      }
+    }
 
     const cloned = jsonClone(value.data);
     const runtime = settings.runtime || root.SloiLayerRuntime;
@@ -99,6 +108,7 @@
       data: safeData,
       bounds: validated.bounds,
       featureCount: validated.featureCount,
+      ...(extension ? { extension } : {}),
     };
   }
 
@@ -200,8 +210,22 @@
           request.onsuccess = () => {
             try {
               const records = request.result || [];
-              const existingIds = new Set(records.map((record) => record && record.id));
-              if (!existingIds.has(entry.id) && records.length >= maxEntries) {
+              const existing = records.find((record) => record?.id === entry.id);
+              if (existing && (entry.extension || existing.extension)) {
+                // Only an incoming extension can repair its own key. Apply the same checks as load().
+                let repair = false;
+                if (entry.extension) {
+                  try {
+                    normalizeEntry(existing, { requireId: true, runtime: this.runtime });
+                  } catch (_error) {
+                    repair = true;
+                  }
+                }
+                if (!repair) {
+                  throw new Error(`Слой «${existing.name}» уже установлен. Удалите его перед установкой другой версии`);
+                }
+              }
+              if (records.length + (existing ? 0 : 1) > maxEntries) {
                 throw new Error(`Можно сохранить не больше ${maxEntries} локальных слоёв`);
               }
               let totalBytes = storedRecordSize(entry);
@@ -256,10 +280,22 @@
     }
 
     async updateColor(id, color) {
+      const normalizedColor = normalizeColor(color);
+      return this.updateRecord(id, (record) => ({ ...record, color: normalizedColor }), "цвет слоя");
+    }
+
+    async updateExtensionSettings(id, settings) {
+      return this.updateRecord(id, (record) => {
+        if (!record.extension) throw new Error("У этого слоя нет настроек расширения");
+        const normalized = root.SloiDataExtension.normalizeSettings(settings, Boolean(record.extension.filter));
+        return { ...record, extension: { ...record.extension, ...normalized } };
+      }, "настройки расширения");
+    }
+
+    async updateRecord(id, modify, label) {
       if (typeof id !== "string" || !customIdPattern.test(id)) {
         throw new Error("Некорректный идентификатор локального слоя");
       }
-      const normalizedColor = normalizeColor(color);
       const database = await this.open();
       return new Promise((resolve, reject) => {
         let settled = false;
@@ -276,15 +312,18 @@
           const request = store.get(id);
           request.onerror = () => fail(requestError("Не удалось прочитать локальный слой", request));
           request.onsuccess = () => {
-            const record = request.result;
-            if (!record || typeof record !== "object" || record.id !== id) {
+            try {
+              const record = request.result;
+              if (!record || typeof record !== "object" || record.id !== id) {
+                throw new Error("Локальный слой не найден");
+              }
+              updated = modify(record);
+              const putRequest = store.put(updated);
+              putRequest.onerror = () => fail(requestError(`Не удалось изменить ${label}`, putRequest));
+            } catch (error) {
               transaction.abort();
-              fail(new Error("Локальный слой не найден"));
-              return;
+              fail(error);
             }
-            updated = { ...record, color: normalizedColor };
-            const putRequest = store.put(updated);
-            putRequest.onerror = () => fail(requestError("Не удалось изменить цвет слоя", putRequest));
           };
           transaction.oncomplete = () => {
             if (!settled) {
@@ -292,12 +331,12 @@
               resolve(updated);
             }
           };
-          transaction.onerror = () => fail(requestError("Не удалось изменить цвет слоя", transaction));
+          transaction.onerror = () => fail(requestError(`Не удалось изменить ${label}`, transaction));
           transaction.onabort = () => {
-            if (!settled) fail(requestError("Изменение цвета слоя отменено", transaction));
+            if (!settled) fail(requestError("Изменение локального слоя отменено", transaction));
           };
         } catch (error) {
-          fail(new Error(`Не удалось изменить цвет слоя: ${error.message}`));
+          fail(new Error(`Не удалось изменить ${label}: ${error.message}`));
         }
       });
     }

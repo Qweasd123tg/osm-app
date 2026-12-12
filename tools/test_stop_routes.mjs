@@ -44,6 +44,12 @@ const numbers = result => Array.from(result.routes, route => route.number);
 }
 
 {
+  const h = harness(() => Response.json({ ...north, Routes: [route(1306, 11), route(1306, 11), route(1307, 11)] }));
+  const result = await h.load({ ...northOsm, id: north.Id });
+  assert.deepEqual(Array.from(result.routes, route => route.id), ['1306', '1307'], 'Same-number variants retain distinct exact IDs');
+}
+
+{
   const h = harness(url => Response.json(url.endsWith('/all')
     ? [north, { ...south, Latitude: north.Latitude - .0001, TransportType: 'trolley' }]
     : { ...north, Routes: [] }));

@@ -15,14 +15,25 @@
       const { latitude, longitude } = value;
       if (![latitude, longitude].every(Number.isFinite) || Math.abs(latitude) > 85 || Math.abs(longitude) > 180) return null;
       entry.latitude = latitude; entry.longitude = longitude;
+      if (["metro_station", "bus_stop"].includes(value.placeKind)) {
+        entry.placeKind = value.placeKind;
+        entry.placeId = clean(value.placeId);
+      }
     }
-    if (value.kind === "transport" && ["bus", "tram", "trolley"].includes(value.transportType)) entry.transportType = value.transportType;
+    if (value.kind === "transport" && ["bus", "tram", "trolley"].includes(value.transportType)) {
+      entry.transportType = value.transportType;
+      if (/^\d{1,12}$/.test(value.routeId) && /^[\p{L}\p{N}][\p{L}\p{N} .-]{0,11}$/u.test(value.number || "")) {
+        entry.routeId = String(value.routeId); entry.number = value.number;
+        if (/^[1-9]\d{0,15}$/.test(value.stopId)) entry.stopId = String(value.stopId);
+        if ([1, 2].includes(Number(value.direction))) entry.direction = Number(value.direction);
+      }
+    }
     return entry;
   }
 
   function identity(entry) {
     return entry.kind === "place" ? `place:${entry.latitude},${entry.longitude}:${fold(entry.title)}`
-      : `${entry.kind}:${fold(entry.query)}`;
+      : entry.routeId ? `route:${entry.transportType}:${entry.routeId}` : `${entry.kind}:${fold(entry.query)}`;
   }
 
   function create({ storage } = {}) {
@@ -43,13 +54,19 @@
     const persist = () => { try { storage?.setItem(key, JSON.stringify(entries)); } catch (_) {} };
     return Object.freeze({
       list: () => entries.map(entry => ({ ...entry })),
-      remember(value) {
+      remember(value, submittedQuery) {
         const entry = normalize(value);
         if (!entry) return;
         // Choosing a result replaces its plain submitted query with the useful
         // place/transport entry rather than occupying two history rows.
         entries = [entry, ...entries.filter(old => identity(old) !== identity(entry)
-          && !(entry.kind !== "query" && old.kind === "query" && fold(old.query) === fold(entry.query)))].slice(0, limit);
+          && !(entry.kind !== "query" && old.kind === "query" && [fold(entry.query), fold(clean(submittedQuery))].includes(fold(old.query))))].slice(0, limit);
+        persist();
+      },
+      remove(value) {
+        const item = normalize(value);
+        if (!item) return;
+        entries = entries.filter(entry => identity(entry) !== identity(item));
         persist();
       },
       clear() { entries = []; persist(); },

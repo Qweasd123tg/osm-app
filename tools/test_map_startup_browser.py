@@ -1,4 +1,4 @@
-"""Ordinary map startup must be independent of the optional shadow example."""
+"""The production map must start without a preselected district or test geometry."""
 
 import argparse
 from functools import partial
@@ -6,6 +6,7 @@ from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
 import threading
+from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
 from test_browser import QuietHandler, open_advanced, open_panel, wait_for_map
@@ -31,7 +32,9 @@ BRIDGE = """(() => {
 
 def assert_empty_map(page):
     assert page.evaluate("data === null && frames.length === 0")
-    assert page.evaluate("fallbackData === null && !window.SLOI_MAP_DATA")
+    assert page.evaluate("""typeof fallbackData === 'undefined' && typeof demoPromise === 'undefined'
+        && typeof loadDemoScene === 'undefined' && !('SLOI_MAP_DATA' in window)""")
+    assert page.locator("#demo-scenes, #load-demo, #demo-status").count() == 0
     assert page.locator("#time-card").is_hidden()
     # The bundled stops can be enabled without any selected area or geometry.
     page.wait_for_function("moduleHost?.get('spb-stops').status==='ready'")
@@ -46,6 +49,10 @@ def main():
     parser.add_argument("--chromium")
     args = parser.parse_args()
     assets = Path(__file__).resolve().parents[1] / "app/src/main/assets"
+    assert not (assets / "map-data.js").exists()
+    app_source = (assets / "app.js").read_text()
+    for marker in ["map-data.js", "loadDemoScene", "Московская, Санкт-Петербург", "30.3229", "59.8521"]:
+        assert marker not in app_source, marker
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(assets)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
@@ -55,15 +62,13 @@ def main():
                 args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
             errors = []
             demo_requests = []
-            allow_demo = False
 
             def route_request(route):
                 url = route.request.url
-                if url.endswith("/map-data.js"):
+                if urlsplit(url).path.endswith("/map-data.js"):
                     demo_requests.append(url)
-                    if not allow_demo:
-                        route.abort()
-                        return
+                    route.abort()
+                    return
                 if url.startswith(origin):
                     route.continue_()
                 else:
@@ -78,10 +83,11 @@ def main():
             wait_for_map(page)
             page.wait_for_function("libraryLoaded")
             assert_empty_map(page)
+            assert page.evaluate("selectedPlace === null && map.getSource('selected-location')._data.features.length === 0")
             assert page.evaluate("state.mode") == "2d"
             assert page.evaluate("map.getZoom()") == 2
             assert page.evaluate("Math.abs(map.getCenter().lng) < 1e-6 && Math.abs(map.getCenter().lat - 20) < 1e-6")
-            assert demo_requests == [], "The optional map data must not be requested on startup"
+            assert demo_requests == [], "The test fixture must not be requested on startup"
             assert page.evaluate("sceneRequests") == []
 
             # Reload restores a user-controlled camera, without restoring a scene.
@@ -147,7 +153,13 @@ def main():
             assert page.evaluate("data === null && viewport.loaded.size === 0")
             assert page.evaluate("viewportRequests") == []
             page.evaluate("SloiApp.onCityPacks({packs:[]})")
-            assert building_toggle.is_disabled()
+            # A fresh client can toggle vector buildings even without a pack.
+            assert building_toggle.is_enabled()
+            building_switch.click()
+            assert page.evaluate("map.getLayoutProperty('base-light:building','visibility')") == "none"
+            assert page.evaluate("map.getLayoutProperty('base-light:housenumber','visibility')") == "none"
+            building_switch.click()
+            assert page.evaluate("map.getLayoutProperty('base-light:building','visibility')") == "visible"
             page.locator("#close-sheet").click()
             assert_empty_map(page)
 
@@ -209,7 +221,6 @@ def main():
             page.evaluate("selectPlace(52.52, 13.405, 'Новое выбранное место')")
             page.wait_for_function("!map.isMoving()")
             assert page.locator("#my-location").is_enabled()
-            assert page.locator("#my-location").is_enabled()
             selected_status = page.locator("#place-status").inner_text()
             selected_camera = page.evaluate("map.getCenter().toArray()")
             page.evaluate("""async () => {
@@ -243,37 +254,15 @@ def main():
             assert page.evaluate("customLayers.size === 1 && data === null")
             assert demo_requests == []
 
-            scene_count_before_demo = page.evaluate("sceneRequests.length")
-
-            # A missing optional example must not turn normal map startup fatal.
-            page.evaluate("async () => {try {await loadDemoScene()} catch (_) {}}")
-            assert len(demo_requests) == 1
-            assert page.evaluate("mapReady && data === null && frames.length === 0")
-            assert not page.locator("#fatal").evaluate("node => node.classList.contains('is-visible')")
-            page.evaluate("""() => {
-                navigator.geolocation.getCurrentPosition = success => {window.lateDemoLocation = success};
-                void locateOnMap();
-            }""")
-            assert page.locator("#my-location").is_disabled()
-            allow_demo = True
-            page.evaluate("loadDemoScene()")
-            page.wait_for_function("!map.isMoving()")
-            assert page.locator("#my-location").is_enabled()
-            demo_camera = page.evaluate("map.getCenter().toArray()")
-            demo_status = page.locator("#place-status").inner_text()
-            page.evaluate("""async () => {
-                lateDemoLocation({coords:{latitude:35.68,longitude:139.76}});
-                await Promise.resolve(); await Promise.resolve();
-            }""")
-            assert page.evaluate("map.getCenter().toArray()") == demo_camera
-            assert page.locator("#place-status").inner_text() == demo_status
-            assert page.locator("#my-location").is_enabled()
-            assert len(demo_requests) == 2, "A failed optional load must be retryable"
-            assert page.evaluate("data.buildings.features.length > 0 && frames.length > 0")
-            assert page.evaluate("activeSceneId") is None
-            assert page.evaluate("map.getLayoutProperty('buildings-3d', 'visibility') !== 'none'")
+            # Restore the last intentional camera, even after a late GPS callback
+            # and a denied permission request. Neither should save a new center.
+            page.reload()
+            wait_for_map(page)
+            page.wait_for_function("libraryLoaded && customLayers.size === 1")
+            restored_center = page.evaluate("map.getCenter().toArray()")
+            assert all(abs(a - b) < 1e-6 for a, b in zip(restored_center, selected_camera))
+            assert page.evaluate("data === null && frames.length === 0 && sceneRequests.length === 0")
             assert page.evaluate("moduleHost.get('shadows').enabled") is False
-            assert page.evaluate("sceneRequests.length") == scene_count_before_demo
 
             # Both reads and writes may be blocked: the base map must still start.
             blocked_context = browser.new_context(viewport={"width": 390, "height": 844})
@@ -288,12 +277,13 @@ def main():
             assert blocked.evaluate("map.getZoom()") == 2
             blocked.evaluate("map.jumpTo({center:[-73.98,40.75],zoom:14})")
             assert blocked.evaluate("map.getZoom()") == 14
+            assert not demo_requests, demo_requests
             assert not errors, errors
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
-    print("Map startup OK: no baked district, camera restore, navigation and stale geolocation, optional shadow module, independent overlays, optional demo recovery")
+    print("Map startup OK: no baked district, camera restore, navigation and stale geolocation, optional shadow module, independent overlays")
 
 
 if __name__ == "__main__":

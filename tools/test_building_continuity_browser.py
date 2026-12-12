@@ -73,6 +73,44 @@ def main():
             assert abs(scales[0] - 250) < 1e-8
             assert abs(scales[1] - 100) < 1e-8
             assert height[4] == 0 and height[6] == ["get", "height"]
+            # Stream adjacent tiles as separate bridge replies. They must enter
+            # the active layer group in their final style, with no full style
+            # serialization or reshuffling as individual chunks arrive.
+            streamed = page.evaluate("""async () => {
+                const original = {read:readViewportJson, apply:applyMapState, move:map.moveLayer, style:map.getStyle};
+                let passes=0, moves=0, serializations=0;
+                const request=viewport.requestId;
+                const tiles=[...viewport.pending].filter(id=>id!==fixtureTile).slice(0,5);
+                try {
+                    map.getStyle=function(){serializations++;return original.style.call(this)};
+                    map.moveLayer=function(...args){moves++;return original.move.apply(this,args)};
+                    applyMapState=function(){passes++;return original.apply()};
+                    readViewportJson=async id=>{
+                        const t=parseViewportTileId(id), b=t.bounds;
+                        const x=(b.west+b.east)/2, y=(b.north+b.south)/2;
+                        return {schemaVersion:1,pack:{id:'fixture',revision:'1'},featureCount:1,
+                            tile:{...t,bounds:[[b.west,b.south],[b.east,b.north]]},
+                            buildings:{type:'FeatureCollection',features:[{type:'Feature',
+                                properties:{height:18,min_height:0,house_number:'24'},
+                                geometry:{type:'Polygon',coordinates:[[[x,y],[x+.0001,y],[x,y+.0001],[x,y]]]}}]}};
+                    };
+                    for(const id of tiles) await SloiApp.onViewportTileReady(request,id,id);
+                    const visible=tiles.every(id=>{
+                        const ids=viewportLayerIds(id);
+                        return map.getLayoutProperty(ids.flat,'visibility')==='none'
+                            && map.getLayoutProperty(ids.extrusion,'visibility')==='visible'
+                            && map.getLayoutProperty(ids.numbers,'visibility')==='visible'
+                            && map.getPaintProperty(ids.extrusion,'fill-extrusion-opacity')===.65;
+                    });
+                    original.apply();
+                    return {passes,moves,serializations,visible,count:tiles.length,error:viewport.error};
+                } finally {
+                    map.moveLayer=original.move;map.getStyle=original.style;
+                    applyMapState=original.apply;readViewportJson=original.read;
+                }
+            }""")
+            assert streamed["count"] == 5 and streamed["visible"] and not streamed["error"], streamed
+            assert streamed["passes"] == streamed["moves"] == streamed["serializations"] == 0, streamed
             for scale in [80, 175, 251, 600, 100]:
                 requests_before = page.evaluate("buildingRequests.length")
                 page.evaluate("scale=>map.zoomTo(zoomForScale(scale),{duration:180})", scale)

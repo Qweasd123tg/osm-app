@@ -101,7 +101,8 @@ def check_viewport(browser, origin, width, height):
     assert page.locator("#place-query").get_attribute("placeholder") == "Поиск"
     assert page.locator("#place-query").bounding_box()["height"] >= 44
     assert page.evaluate("document.activeElement.id") == "place-query"
-    focus = page.locator("#place-query").evaluate("node=>{const s=getComputedStyle(node);return {offset:s.outlineOffset,width:s.outlineWidth}}")
+    focus = page.locator("#place-form").evaluate("node=>{const s=getComputedStyle(node);return {offset:s.outlineOffset,width:s.outlineWidth}}")
+    assert page.locator("#place-query").evaluate("node=>getComputedStyle(node).outlineStyle") == "none"
     assert focus["offset"] == "-1px", focus
     assert focus["width"] == "1px", focus
     assert page.locator("#place-query").evaluate("node=>{const a=node.getBoundingClientRect(),b=node.closest('.search-panel').getBoundingClientRect();return a.left>=b.left&&a.right<=b.right}")

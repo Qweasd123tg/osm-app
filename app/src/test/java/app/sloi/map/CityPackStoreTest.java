@@ -4,8 +4,17 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertThrows;
 
+import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.UnknownHostException;
+import javax.net.ssl.SSLHandshakeException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -17,12 +26,140 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.Test;
+import org.junit.Rule;
+import org.junit.rules.TemporaryFolder;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.io.WKBWriter;
 
 /** Pure helper coverage: Android SQLite and HTTPS are intentionally not needed by these tests. */
 public final class CityPackStoreTest {
+    @Rule public TemporaryFolder temporary = new TemporaryFolder();
+
+    private static final String ZIP_NAME = "SanktPetersburg.osm.geopackage.zip";
+    private static final String MD5 = "3410cd82822424350035ecf99a96e282";
+
+    private static class ChecksumServer implements CityArchiveDownloader.Connections {
+        int opened, closed;
+        int status = 200;
+        IOException failure;
+        String body = MD5 + "  " + ZIP_NAME + "\n";
+        Runnable onRead = () -> {};
+
+        @Override public HttpURLConnection open() throws IOException {
+            opened++;
+            return new HttpURLConnection(new URL("https://example.test/CHECKSUM.txt")) {
+                @Override public int getResponseCode() throws IOException {
+                    if (failure != null) throw failure;
+                    return status;
+                }
+                @Override public InputStream getInputStream() {
+                    assertEquals(200, status);
+                    onRead.run();
+                    return new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+                }
+                @Override public void disconnect() {}
+                @Override public boolean usingProxy() { return false; }
+                @Override public void connect() {}
+            };
+        }
+        @Override public void close(HttpURLConnection connection) { closed++; }
+    }
+
+    @Test public void checksumRequiresOneExactArchiveNameAndValidMd5() throws Exception {
+        CityPackStore store = new CityPackStore(temporary.newFolder());
+        try {
+            ChecksumServer server = new ChecksumServer();
+            String entry = MD5 + "  " + ZIP_NAME;
+            server.body = entry + ".bak\r\n" + MD5 + " *" + ZIP_NAME + "\r\n";
+            assertEquals(MD5, store.fetchChecksum(0, server));
+            for (String bad : new String[] {entry + ".bak", MD5 + "  Other" + ZIP_NAME, entry + " extra",
+                    "invalid  " + ZIP_NAME, entry + "\n" + entry, "x".repeat(128 * 1024) + "\n" + entry, ""}) {
+                server.body = bad;
+                int before = server.opened;
+                IOException error = assertThrows(IOException.class, () -> store.fetchChecksum(0, server));
+                assertTrue(error.getMessage().contains("некорректный список"));
+                assertEquals(before + 1, server.opened);
+                assertEquals(server.opened, server.closed);
+            }
+        } finally { store.close(); }
+    }
+
+    @Test public void checksumRetriesTransientHttpOnceAndReportsPermanentStatusImmediately() throws Exception {
+        CityPackStore store = new CityPackStore(temporary.newFolder());
+        try {
+            ChecksumServer recovering = new ChecksumServer() {
+                @Override public void close(HttpURLConnection connection) { super.close(connection); status = 200; }
+            };
+            recovering.status = 503;
+            assertEquals(MD5, store.fetchChecksum(0, recovering));
+            assertEquals(2, recovering.closed);
+            for (int status : new int[] {404, 429, 501, 502, 206}) {
+                ChecksumServer server = new ChecksumServer();
+                server.status = status;
+                IOException error = assertThrows(IOException.class, () -> store.fetchChecksum(0, server));
+                assertTrue(error.getMessage().contains("HTTP " + status));
+                assertEquals(status == 502 ? 2 : 1, server.opened);
+                assertEquals(server.opened, server.closed);
+            }
+        } finally { store.close(); }
+    }
+
+    @Test public void checksumDistinguishesTimeoutDnsTlsAndNetworkFailures() throws Exception {
+        CityPackStore store = new CityPackStore(temporary.newFolder());
+        try {
+            IOException[] errors = {new SocketTimeoutException(), new UnknownHostException(),
+                new SSLHandshakeException("certificate"), new IOException("reset")};
+            String[] labels = {"время ожидания", "DNS", "TLS", "Ошибка сети"};
+            for (int i = 0; i < errors.length; i++) {
+                ChecksumServer server = new ChecksumServer();
+                server.failure = errors[i];
+                IOException error = assertThrows(IOException.class, () -> store.fetchChecksum(0, server));
+                assertTrue(error.getMessage().contains(labels[i]));
+                assertEquals(errors[i], error.getCause());
+                assertEquals(errors[i] instanceof SSLHandshakeException ? 1 : 2, server.opened);
+                assertEquals(server.opened, server.closed);
+            }
+        } finally { store.close(); }
+    }
+
+    @Test public void cancellationBeforeReadOrRetryStopsChecksumRequest() throws Exception {
+        CityPackStore store = new CityPackStore(temporary.newFolder());
+        try {
+            ChecksumServer first = new ChecksumServer();
+            first.onRead = store::cancelActiveRequests;
+            assertThrows(IOException.class, () -> store.fetchChecksum(0, first));
+            assertThrows(IOException.class, () -> store.fetchChecksum(0, first));
+            assertEquals(1, first.opened);
+            assertEquals(1, first.closed);
+            ChecksumServer second = new ChecksumServer() {
+                @Override public void close(HttpURLConnection connection) {
+                    super.close(connection);
+                    store.cancelActiveRequests();
+                }
+            };
+            second.status = 503;
+            assertThrows(IOException.class, () -> store.fetchChecksum(1, second));
+            assertEquals(1, second.opened);
+            assertEquals(1, second.closed);
+        } finally { store.close(); }
+    }
+
+    @Test public void interruptedChecksumReadPreservesInterruptAndNeverRetries() throws Exception {
+        CityPackStore store = new CityPackStore(temporary.newFolder());
+        try {
+            ChecksumServer server = new ChecksumServer();
+            server.onRead = Thread.currentThread()::interrupt;
+            assertThrows(IOException.class, () -> store.fetchChecksum(0, server));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(1, server.opened);
+            assertEquals(1, server.closed);
+        } finally {
+            Thread.interrupted();
+            store.close();
+        }
+    }
+
     @Test public void progressThrottlesByteBurstsButKeepsInitialPhasesAndCompletion() {
         AtomicLong nanos = new AtomicLong(1_000_000_000L);
         List<String> events = new ArrayList<>();
@@ -128,6 +265,42 @@ public final class CityPackStoreTest {
         assertTrue(CityPackStore.isStagingJunkName("saint-petersburg.zip.part"));
         assertTrue(CityPackStore.isStagingJunkName("saint-petersburg.gpkg.tmp-wal"));
         assertTrue(CityPackStore.isStagingJunkName("saint-petersburg.gpkg.tmp-shm"));
+    }
+
+    @Test public void reopeningStoreKeepsConfirmedArchiveButExplicitCancelOrDeleteDiscardsIt() throws Exception {
+        String id = "saint-petersburg";
+        for (boolean delete : new boolean[]{false, true}) {
+            File root = temporary.newFolder();
+            File data = new File(root, "city-packs");
+            File staging = new File(data, "staging");
+            assertTrue(staging.mkdirs());
+            File installed = new File(data, id + ".gpkg");
+            Files.write(installed.toPath(), new byte[]{1, 2, 3});
+            CityPackStore.writeMeta(new File(data, id + ".meta"), new CityPackStore.PackMeta(3, "date", "validated"));
+            File zip = new File(staging, id + ".zip.part");
+            CityArchiveDownloaderTest.interruptedZip(zip, new byte[2 * CityArchiveDownloader.CHUNK_BYTES], false);
+            File orphan = new File(staging, id + ".zip.part.resume.tmp");
+            Files.write(orphan.toPath(), new byte[]{1});
+            File ready = new File(staging, id + ".gpkg.ready");
+            Files.write(ready.toPath(), new byte[]{1});
+
+            CityPackStore initial = new CityPackStore(root);
+            assertTrue(initial.listPacksJson(false).contains("\"resumeBytes\":1048576"));
+            assertFalse(orphan.exists());
+            initial.close();
+
+            CityPackStore reopened = new CityPackStore(root);
+            try {
+                assertTrue(reopened.listPacksJson(false).contains("\"resumeBytes\":1048576"));
+                if (delete) reopened.delete(id);
+                else reopened.cancelDownload(id);
+                assertFalse(zip.exists());
+                assertFalse(CityArchiveDownloader.resumeMarker(zip).exists());
+                assertFalse(ready.exists());
+                assertTrue(reopened.listPacksJson(false).contains("\"resumeBytes\":0"));
+                assertEquals(!delete, installed.exists());
+            } finally { reopened.close(); }
+        }
     }
 
     @Test public void metadataWriterUsesRealNewlinesAndReaderAcceptsTheNewFormat() throws Exception {

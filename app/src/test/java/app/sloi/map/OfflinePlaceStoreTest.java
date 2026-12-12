@@ -181,15 +181,24 @@ public final class OfflinePlaceStoreTest {
             OfflinePlaceStore.Source source=source(city,"r1");publishFixture(root,source);
             OfflinePlaceStore store=new OfflinePlaceStore(root);
             assertTrue(store.statusJson().getBoolean("ready"));assertEquals(5,store.statusJson().getLong("rows"));
+            assertTrue(store.covers(59.93, 30.36));
+            assertFalse(store.covers(55.75, 37.6));
             assertEquals(3,store.statusJson().getLong("addresses"));
             assertEquals(store.signature(),store.statusJson().getString("revision"));
             assertEquals(store.signature(),new OfflinePlaceStore(root).signature());
             store.retainSources(Collections.emptyList());
             assertFalse(store.statusJson().getBoolean("ready"));assertEquals(0,store.statusJson().getLong("rows"));
+            assertFalse(store.covers(59.93, 30.36));
             assertNull(store.search("Невский",6,59.93,30.36));
             assertFalse(new File(root,"offline-places/saint-petersburg.json").exists());
             assertFalse(new File(root,"offline-places/"+source.filename()).exists());
         } finally { remove(root); }
+    }
+
+    @Test public void commonProspectAbbreviationsMatchTheExistingOfflineIndex() {
+        assertEquals(Arrays.asList("невский", "проспект", "12к1"), OfflinePlaceStore.tokens("Невский пр‑кт, 12 корп. 1"));
+        assertEquals("12к1", OfflinePlaceStore.houseQuery("Невский пр-т 12к1"));
+        assertEquals(Arrays.asList("проспект", "просвещения", "8"), OfflinePlaceStore.tokens("ПР-Т Просвещения 8"));
     }
 
     @Test public void failedOrInterruptedReplacementLeavesPreviousReadyPointerAndFile() throws Exception {

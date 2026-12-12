@@ -122,6 +122,15 @@
     for (const { outline, fillRule, fill, backing } of outlines.get(symbol)) {
       context.fillStyle = fill || (backing ? backingColor : color);
       context.fill(outline, fillRule);
+      if (plainMetro && fill === "#326995") {
+        // Keep the night SVG silhouette, including its dark backing. A thin
+        // inner highlight separates the small blue M from the backing.
+        context.clip(outline, fillRule);
+        context.strokeStyle = "#8bceff";
+        context.lineWidth = 1.25;
+        context.lineJoin = "round";
+        context.stroke(outline);
+      }
     }
     return image(context);
   }

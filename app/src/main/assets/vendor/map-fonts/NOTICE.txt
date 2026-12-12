@@ -1,0 +1,9 @@
+Noto Sans 2.008
+Regular and Bold: Copyright 2015-2021 Google LLC. All Rights Reserved.
+Italic: Copyright 2015-2022 Google LLC. All Rights Reserved.
+
+These subsets were converted from the hinted TrueType fonts to MapLibre
+SDF glyph blocks using fontnik 0.7.7. The blocks remain under the SIL
+Open Font License 1.1 included in OFL.txt.
+
+https://github.com/notofonts/noto-fonts/tree/ffebf8c1ee449e544955a7e813c54f9b73848eac/hinted/ttf/NotoSans

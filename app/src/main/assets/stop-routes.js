@@ -105,15 +105,23 @@
 
   function routesOf(rows) {
     const routes = new Map();
+    const variants = new Map();
     for (const row of rows) {
-      if (!idOf(row?.Id) || !knownType(row?.TransportType)) continue;
+      const id = idOf(row?.Id);
+      if (!id || !knownType(row?.TransportType)) continue;
       const number = clean(row.ShortName, 48);
       if (!/^[\p{L}\p{N}][\p{L}\p{N} .-]{0,11}$/u.test(number)) continue;
       const type = row.TransportType;
-      const key = `${type}:${number.normalize("NFKC").toUpperCase().replace(/\s+/gu, "")}`;
-      if (!routes.has(key)) routes.set(key, { type, number });
+      const key = `${type}:${id}`;
+      if (routes.has(key)) continue;
+      const label = `${type}:${number.normalize("NFKC").toUpperCase().replace(/\s+/gu, "")}`;
+      const destination = clean(row.LongName, 160);
+      routes.set(key, { type, number, id, label, destination });
+      variants.set(label, (variants.get(label) || 0) + 1);
     }
-    return [...routes.values()].sort((a, b) => collator.compare(a.number, b.number) || a.type.localeCompare(b.type));
+    return [...routes.values()]
+      .map(({ type, number, id, label, destination }) => ({ type, number, id, ...(destination && variants.get(label) > 1 ? { destination } : {}) }))
+      .sort((a, b) => collator.compare(a.number, b.number) || a.type.localeCompare(b.type));
   }
 
   async function byId(id, coordinates, signal) {
@@ -150,21 +158,31 @@
     const rows = await request("/all", body, signal);
     if (rows === null) return { kind: "missing" };
     if (!Array.isArray(rows) || rows.length > pageSize) throw dataError();
+    const result = matchPlatforms({ name, coordinates }, rows.map(platformOf), rows.length < pageSize);
+    return result.kind === "matched" ? byId(result.platform.id, coordinates, signal) : result;
+  }
+
+  // The portal and the offline directory must resolve opposite platforms in
+  // exactly the same way. A direct platform ID never falls back to a namesake.
+  function matchPlatforms({ id, name, coordinates }, candidates, complete = true) {
+    if (!validPosition(coordinates)) return { kind: "missing" };
+    const officialId = idOf(id);
     const platforms = new Map();
-    for (const row of rows) {
-      const platform = platformOf(row);
+    for (const platform of candidates) {
       if (!platform) continue;
       const meters = distance(coordinates, platform.coordinates);
-      if (meters <= nearbyMeters) platforms.set(platform.id, { ...platform, distance: meters });
+      if (officialId) {
+        if (officialId === platform.id && meters <= directMeters) return { kind: "matched", platform };
+      } else if (meters <= nearbyMeters) platforms.set(platform.id, { ...platform, distance: meters });
     }
     const nearby = [...platforms.values()].sort((a, b) => a.distance - b.distance || collator.compare(a.id, b.id));
     if (!nearby.length) return { kind: "missing" };
     const key = nameKey(name);
     const exact = key ? nearby.filter(platform => nameKey(platform.name) === key) : [];
     const close = exact.filter(platform => platform.distance <= exactMeters);
-    if (rows.length < pageSize && close.length === 1) return byId(close[0].id, coordinates, signal);
+    if (complete && close.length === 1) return { kind: "matched", platform: close[0] };
     return { kind: "choose", platforms: exact.length ? exact : nearby };
   }
 
-  root.SloiStopRoutes = Object.freeze({ load, types });
+  root.SloiStopRoutes = Object.freeze({ load, types, matchPlatforms, platformOf });
 })(typeof window !== "undefined" ? window : globalThis);

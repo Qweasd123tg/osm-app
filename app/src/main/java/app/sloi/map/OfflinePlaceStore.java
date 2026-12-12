@@ -41,6 +41,7 @@ final class OfflinePlaceStore {
     private static final Pattern CORPUS = Pattern.compile("(\\d+[\\p{L}]?)\\s*(?:корпус|корп[.]?|к[.]?)\\s*(\\d+[\\p{L}]?)(?![\\p{L}\\p{N}])");
     private static final Pattern FRACTION = Pattern.compile("(\\d+[\\p{L}]?)\\s*/\\s*(\\d+[\\p{L}]?)");
     private static final Pattern JOINED_STREET_HOUSE = Pattern.compile("(\\p{L}{3,})(?=\\d)");
+    private static final Pattern PROSPEKT_ABBREVIATION = Pattern.compile("(?<![\\p{L}\\p{N}])пр\\s*[-‑–—]\\s*(?:кт|т)(?![\\p{L}\\p{N}])");
     private final File directory;
     private final Object buildLock = new Object();
     private volatile Map<String, Record> active;
@@ -148,6 +149,11 @@ final class OfflinePlaceStore {
         }
     }
 
+    boolean covers(double latitude, double longitude) {
+        for (Record record : active.values()) if (contains(record.bounds, latitude, longitude)) return true;
+        return false;
+    }
+
     /** null = no ready city index; [] = ready local data with no match. Bias only ranks. */
     String search(String query, int limit, double latitude, double longitude) throws IOException {
         List<Record> records = new ArrayList<>(active.values());
@@ -155,13 +161,15 @@ final class OfflinePlaceStore {
         List<String> tokens = tokens(query);
         if (tokens.isEmpty()) return "[]";
         limit = Math.max(1, Math.min(6, limit));
+        String normalized = normalizeQuery(query);
+        String houseQuery = houseQuery(query);
+        boolean numeric = !houseQuery.isEmpty();
         List<Hit> hits = new ArrayList<>();
         for (Record record : records) {
+            if (Thread.currentThread().isInterrupted()) throw new IOException("Поиск отменён");
             SQLiteDatabase db = null; Cursor cursor = null;
             try {
                 db = SQLiteDatabase.openDatabase(new File(directory, record.filename).getPath(), null, SQLiteDatabase.OPEN_READONLY);
-                boolean numeric = !houseQuery(query).isEmpty();
-                String houseQuery = houseQuery(query);
                 double biasLat = Double.isFinite(latitude) && Math.abs(latitude) <= 85 ? latitude : (record.bounds.south + record.bounds.north) / 2;
                 double biasLon = Double.isFinite(longitude) && Math.abs(longitude) <= 180 ? longitude : (record.bounds.west + record.bounds.east) / 2;
                 double lonScale = Math.cos(Math.toRadians(biasLat));
@@ -184,16 +192,15 @@ final class OfflinePlaceStore {
                     + " ORDER BY " + (numeric ? "CASE WHEN p.house_norm=? THEN 0 ELSE 1 END," : "")
                     + "CASE WHEN p.name_norm=? THEN 0 ELSE 1 END," + kindRank + ",d LIMIT " + limit;
                 if (numeric) arguments.add(houseQuery);
-                arguments.add(normalize(query));
+                arguments.add(normalized);
                 cursor = db.rawQuery(sql, arguments.toArray(new String[0]));
                 while (cursor.moveToNext()) hits.add(new Hit(cursor.getString(0), cursor.getString(1), cursor.getDouble(2), cursor.getDouble(3),
-                    cursor.getInt(4), cursor.getDouble(5), cursor.getString(6).equals(normalize(query)),
+                    cursor.getInt(4), cursor.getDouble(5), cursor.getString(6).equals(normalized),
                     !houseQuery.isEmpty() && cursor.getString(7).equals(houseQuery)));
             } catch (Exception error) {
                 throw new IOException("Локальный поиск недоступен. Обновите пакет города.", error);
             } finally { if (cursor != null) cursor.close(); if (db != null) db.close(); }
         }
-        final boolean numeric = !houseQuery(query).isEmpty();
         hits.sort(Comparator.comparingInt((Hit hit) -> hit.exactHouse ? 0 : 1).thenComparingInt(hit -> hit.exact ? 0 : 1)
             .thenComparingInt(hit -> numeric ? hit.kind : hit.kind == 1 ? 0 : hit.kind == 2 ? 1 : 2).thenComparingDouble(hit -> hit.distance));
         JSONArray result = new JSONArray(); Set<String> seen = new LinkedHashSet<>();
@@ -224,7 +231,7 @@ final class OfflinePlaceStore {
             final String metric = "((lat-?)*(lat-?)+(lon-?)*(lon-?)*" + longitudeScale * longitudeScale + ")";
             final String sql = "SELECT name,display,lat,lon,kind," + metric + " AS d FROM places"
                 + " WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ?"
-                + " AND (kind<>0 OR " + metric + "<=?)"
+                + " AND (kind<>0 OR " + metric + "<=CAST(? AS REAL))"
                 + " ORDER BY CASE WHEN kind=0 THEN 0 ELSE 1 END,d LIMIT 24";
             String[] arguments = {String.valueOf(latitude), String.valueOf(latitude), String.valueOf(longitude), String.valueOf(longitude),
                 String.valueOf(latitude-latitudeSpan), String.valueOf(latitude+latitudeSpan),
@@ -424,7 +431,7 @@ final class OfflinePlaceStore {
     }
 
     static List<String> tokens(String query) {
-        String cleaned = normalize(text(query, 160));
+        String cleaned = normalizeQuery(query);
         if (cleaned.isEmpty()) return Collections.emptyList();
         LinkedHashSet<String> result = new LinkedHashSet<>();
         for (String token : cleaned.split(" ")) { result.add(token.length() > 64 ? token.substring(0, 64) : token); if (result.size() == 12) break; }
@@ -446,10 +453,15 @@ final class OfflinePlaceStore {
     }
 
     static String houseQuery(String query) {
-        String normalized = normalize(text(query, 160));
+        String normalized = normalizeQuery(query);
         // Do not deduplicate before finding the house: "1-я Советская 1" needs
         // the final 1 even though its first occurrence is the street ordinal.
         return houseQuery(java.util.Arrays.asList(normalized.split(" ")));
+    }
+
+    private static String normalizeQuery(String query) {
+        String lower = text(query, 160).toLowerCase(Locale.ROOT);
+        return normalize(PROSPEKT_ABBREVIATION.matcher(lower).replaceAll("проспект"));
     }
 
     static String houseQuery(List<String> tokens) {

@@ -41,6 +41,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import javax.net.ssl.HttpsURLConnection;
 
 /** Offline-first OSM building and shadow calculator.  It deliberately has no Android UI dependency. */
@@ -71,7 +74,17 @@ public final class OnDeviceSceneEngine {
     private final File generatedDir;
     private final File viewportDir;
     private final CityPackStore cityPackStore;
-    private final Set<HttpsURLConnection> activeConnections = Collections.synchronizedSet(new HashSet<>());
+    private final OfflineBasemapStore offlineBasemapStore;
+    interface ConnectionFactory { HttpsURLConnection open(String address) throws IOException; }
+    private final ConnectionFactory connections;
+    private final Set<HttpsURLConnection> activeConnections = new HashSet<>();
+    private final ThreadPoolExecutor disconnectExecutor = new ThreadPoolExecutor(1, 1, 10, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<>(1), runnable -> {
+            Thread thread = new Thread(runnable, "sloi-scene-disconnect");
+            thread.setDaemon(true);
+            return thread;
+        }, new ThreadPoolExecutor.DiscardOldestPolicy());
+    private boolean closed;
     /** Retain only the scene shown by the UI and the latest completed replacement. */
     private final PinnedLruCache<SceneContext> contexts = new PinnedLruCache<>(1);
     /** Text accounting is a conservative UTF-16 estimate, not a bound on total process heap. */
@@ -86,10 +99,24 @@ public final class OnDeviceSceneEngine {
     }
 
     public OnDeviceSceneEngine(File cacheDir, File generatedDir, File viewportDir, CityPackStore cityPackStore) {
+        this(cacheDir, generatedDir, viewportDir, cityPackStore, null);
+    }
+
+    OnDeviceSceneEngine(File cacheDir, File generatedDir, File viewportDir, CityPackStore cityPackStore,
+            OfflineBasemapStore offlineBasemapStore) {
+        this(cacheDir, generatedDir, viewportDir, cityPackStore, offlineBasemapStore,
+            address -> (HttpsURLConnection) new URL(address).openConnection());
+    }
+
+    OnDeviceSceneEngine(File cacheDir, File generatedDir, File viewportDir, CityPackStore cityPackStore,
+            OfflineBasemapStore offlineBasemapStore, ConnectionFactory connections) {
         this.cacheDir = requireDirectory(cacheDir, "cacheDir");
         this.generatedDir = requireDirectory(generatedDir, "generatedDir");
         this.viewportDir = requireDirectory(viewportDir, "viewportDir");
         this.cityPackStore = cityPackStore;
+        this.offlineBasemapStore = offlineBasemapStore;
+        this.connections = connections;
+        disconnectExecutor.allowCoreThreadTimeOut(true);
         pruneDirectory(this.cacheDir, RAW_CACHE_BYTES);
         pruneDirectory(this.generatedDir, GENERATED_CACHE_BYTES);
         pruneDirectory(this.viewportDir, VIEWPORT_CACHE_BYTES);
@@ -98,44 +125,13 @@ public final class OnDeviceSceneEngine {
     public SceneBuildResult buildScene(SceneRequest request, ProgressListener listener) throws IOException {
         request.validate(); checkInterrupted(); progress(listener, "cache", 0, 4);
         Bbox display = request.displayBounds;
-        String key = cacheKey(display);
-        Bbox requiredQueryCoverage = display.expand(MAX_SHADOW_M);
-        CityPackStore.PackSelection pack = cityPackStore == null ? null : cityPackStore.loadBuildings(
-            requiredQueryCoverage.south,
-            requiredQueryCoverage.west,
-            requiredQueryCoverage.north,
-            requiredQueryCoverage.east
-        );
-        boolean cacheHit;
-        String dataSource;
-        String dataRevision;
-        List<Building> buildings;
-        if (pack != null) {
-            cacheHit = true;
-            dataSource = "city-pack:" + pack.id;
-            dataRevision = pack.revision;
-            progress(listener, "buildings", 2, 4);
-            buildings = parseBuildings(pack, request.latitude, request.longitude);
-        } else {
-            File rawFile = new File(cacheDir, "osm-v" + CACHE_VERSION + "-" + key + ".json");
-            JSONObject raw = readJson(rawFile);
-            cacheHit = completeOverpassResponse(raw) && raw.optInt("cacheVersion") == CACHE_VERSION
-                && rawCacheCovers(raw, requiredQueryCoverage);
-            if (!cacheHit) {
-                progress(listener, "download", 1, 4);
-                raw = fetchOverpass(requiredQueryCoverage, listener);
-                p(raw, "cacheVersion", CACHE_VERSION);
-                p(raw, "display", display.json());
-                p(raw, "queryBounds", requiredQueryCoverage.json());
-                writeAtomic(rawFile, raw.toString());
-                pruneDirectory(cacheDir, RAW_CACHE_BYTES);
-            }
-            dataSource = "on-device-openstreetmap-overpass";
-            dataRevision = String.valueOf(rawFile.lastModified());
-            checkInterrupted(); progress(listener, "buildings", 2, 4);
-            // Older responses include an extra margin. It must not consume the scene's building budget.
-            buildings = visibleBuildings(parseBuildings(raw, request.latitude, request.longitude), requiredQueryCoverage);
-        }
+        int initial = closestFrame(request.selectedMinutes);
+        List<FrameMeta> metas = frameMetadata(request, initial);
+        boolean skipNight = request.currentTimeOnly && metas.get(initial).altitude <= .5;
+        SceneBuildings dataset = skipNight
+            ? new SceneBuildings(Collections.emptyList(), "night", "", true, false, false)
+            : loadSceneBuildings(request, listener);
+        List<Building> buildings = dataset.buildings;
         if (buildings.size() > MAX_SCENE_BUILDINGS) {
             throw new IOException("Приблизьте карту для расчёта теней: в видимой области слишком много зданий");
         }
@@ -148,7 +144,7 @@ public final class OnDeviceSceneEngine {
             checkInterrupted();
             Geometry g = project(b.geometry, projection);
             if (!g.isEmpty()) {
-                projected.add(new ProjectedBuilding(g, b.heightM, b.minHeightM));
+                if (b.heightM > b.minHeightM) projected.add(new ProjectedBuilding(g, b.heightM, b.minHeightM));
                 if (b.minHeightM <= .01 && g.getEnvelopeInternal().intersects(displayEnvelope)) ground.add(g);
             }
         }
@@ -159,34 +155,105 @@ public final class OnDeviceSceneEngine {
             request.localDate,
             request.timezoneOffsetMinutes,
             request.selectedMinutes,
-            dataSource,
-            dataRevision
+            dataset.source,
+            dataset.revision
         );
-        int initial = closestFrame(request.selectedMinutes);
-        List<FrameMeta> metas = frameMetadata(request, initial);
-        SceneContext context = new SceneContext(sceneId, projection, projected, groundUnion, clip, metas, display);
+        SceneContext context = new SceneContext(sceneId, projection, projected, groundUnion, clip, metas, display, !skipNight);
         progress(listener, "initial-shadow", 3, 4);
         // The initial payload belongs to this response only, never to the retained scene.
         FramePayload initialPayload = metas.get(initial).altitude > .5 ? renderFrame(context, initial) : null;
         checkInterrupted(); progress(listener, "ready", 4, 4);
-        List<Building> visible = visibleBuildings(buildings, display);
+        List<Building> visible = dataset.includeFootprints ? visibleBuildings(buildings, display) : Collections.emptyList();
         // A footprint just outside the display can still cast a visible shadow inside it.
         JSONObject bundle = bundle(
             request,
             context,
             visible,
             initial,
-            cacheHit,
-            dataSource,
+            dataset.cacheHit,
+            dataset.source,
             null,
             initialPayload
         );
+        if (dataset.limitedCoverage) p(bundle, "limitedCoverage", true);
         String relative = "bundle-" + sceneId + ".json";
         writeAtomic(new File(generatedDir, relative), bundle.toString());
         checkInterrupted();
         contexts.putCandidate(sceneId, context);
         pruneDirectory(generatedDir, GENERATED_CACHE_BYTES);
-        return new SceneBuildResult(sceneId, relative, initial, cacheHit, buildings.size());
+        return new SceneBuildResult(sceneId, relative, initial, dataset.cacheHit, buildings.size());
+    }
+
+    private SceneBuildings loadSceneBuildings(SceneRequest request, ProgressListener listener) throws IOException {
+        Bbox display = request.displayBounds;
+        Bbox query = display.expand(MAX_SHADOW_M);
+        CityPackStore.PackSelection city = cityPackStore == null ? null
+            : cityPackStore.loadBuildings(query.south, query.west, query.north, query.east);
+        if (city != null) {
+            progress(listener, "buildings", 2, 4);
+            return new SceneBuildings(parseBuildings(city, request.latitude, request.longitude),
+                "city-pack:" + city.id, city.revision, true, true, false);
+        }
+
+        OfflineBasemapStore.BuildingTiles local = offlineBasemapStore == null ? null
+            : offlineBasemapStore.buildingTiles(basemapBounds(display), basemapBounds(query));
+        if (local != null) {
+            progress(listener, "buildings", 2, 4);
+            List<Building> buildings = new ArrayList<>();
+            for (VectorTileBuildings.Building footprint : VectorTileBuildings.read(local, query, MAX_SCENE_BUILDINGS)) {
+                checkInterrupted();
+                for (int i = 0; i < footprint.geometry.getNumGeometries(); i++) {
+                    if (buildings.size() >= MAX_SCENE_BUILDINGS) {
+                        throw new IOException("Приблизьте карту для расчёта теней: в видимой области слишком много зданий");
+                    }
+                    // OpenMapTiles groups detached buildings. Index each polygon
+                    // independently so the sweep can skip areas outside the view.
+                    buildings.add(new Building(footprint.geometry.getGeometryN(i), footprint.height, footprint.minHeight, null));
+                }
+            }
+            // The vector basemap already draws these buildings and their addresses.
+            return new SceneBuildings(buildings, "basemap:" + local.id, local.id, true, false, local.limitedCoverage);
+        }
+
+        File rawFile = new File(cacheDir, "osm-v" + CACHE_VERSION + "-" + cacheKey(display) + ".json");
+        JSONObject raw = readJson(rawFile);
+        boolean cacheHit = completeOverpassResponse(raw) && raw.optInt("cacheVersion") == CACHE_VERSION
+            && rawCacheCovers(raw, query);
+        if (!cacheHit) {
+            progress(listener, "download", 1, 4);
+            raw = fetchOverpass(query, listener);
+            p(raw, "cacheVersion", CACHE_VERSION);
+            p(raw, "display", display.json());
+            p(raw, "queryBounds", query.json());
+            writeAtomic(rawFile, raw.toString());
+            pruneDirectory(cacheDir, RAW_CACHE_BYTES);
+        }
+        checkInterrupted();
+        progress(listener, "buildings", 2, 4);
+        // Older responses include an extra margin. It must not consume the scene's building budget.
+        List<Building> buildings = visibleBuildings(parseBuildings(raw, request.latitude, request.longitude), query);
+        return new SceneBuildings(buildings, "on-device-openstreetmap-overpass", String.valueOf(rawFile.lastModified()),
+            cacheHit, true, false);
+    }
+
+    private static OfflineBasemapStore.Bounds basemapBounds(Bbox bounds) {
+        return new OfflineBasemapStore.Bounds(bounds.west, bounds.south, bounds.east, bounds.north);
+    }
+
+    private static final class SceneBuildings {
+        final List<Building> buildings;
+        final String source, revision;
+        final boolean cacheHit, includeFootprints, limitedCoverage;
+
+        SceneBuildings(List<Building> buildings, String source, String revision, boolean cacheHit,
+                boolean includeFootprints, boolean limitedCoverage) {
+            this.buildings = buildings;
+            this.source = source;
+            this.revision = revision;
+            this.cacheHit = cacheHit;
+            this.includeFootprints = includeFootprints;
+            this.limitedCoverage = limitedCoverage;
+        }
     }
 
     public FrameBuildResult buildFrame(String sceneId, int frameIndex, ProgressListener listener) throws IOException {
@@ -194,6 +261,10 @@ public final class OnDeviceSceneEngine {
         SceneContext context = contexts.get(sceneId);
         if (context == null) throw new IOException("Scene is no longer in memory; rebuild it before calculating another frame");
         if (frameIndex < 0 || frameIndex >= context.frames.size()) throw new IllegalArgumentException("Invalid frame index");
+        FrameMeta frame = context.frames.get(frameIndex);
+        if (!context.daylightAvailable && frame.altitude > .5) {
+            throw new IOException("Для дневного кадра нужно рассчитать тени заново");
+        }
         String relative = "frame-" + sceneId + "-" + frameIndex + ".json";
         File output = new File(generatedDir, relative);
         String existing; synchronized (frames) { existing = frames.get(frameKey(sceneId, frameIndex)); }
@@ -204,7 +275,6 @@ public final class OnDeviceSceneEngine {
             return new FrameBuildResult(sceneId, frameIndex, relative, true);
         }
         progress(listener, "shadow", 0, 1); checkInterrupted();
-        FrameMeta frame = context.frames.get(frameIndex);
         FramePayload payload = frame.altitude > .5 ? renderFrame(context, frameIndex) : null;
         JSONObject json = new JSONObject(); p(json,"sceneId",sceneId); p(json,"frameIndex",frameIndex);
         p(json,"geometry",payload == null ? JSONObject.NULL : payload.geometry); p(json,"polygon_count",payload == null ? 0 : payload.polygonCount); p(json,"computed",true);
@@ -307,11 +377,32 @@ public final class OnDeviceSceneEngine {
 
     public void clearMemory() { contexts.clear(); synchronized (frames) { frames.clear(); } }
 
-    /** Disconnects all in-flight HTTPS requests; safe to call from the UI thread while a worker is blocked. */
+    /** Schedule socket shutdown away from the bridge and the Android UI thread. */
     public void cancelActiveRequests() {
-        HttpsURLConnection[] snapshot;
-        synchronized (activeConnections) { snapshot = activeConnections.toArray(new HttpsURLConnection[0]); }
-        for (HttpsURLConnection connection : snapshot) connection.disconnect();
+        synchronized (activeConnections) {
+            if (activeConnections.isEmpty() || closed) return;
+            HttpsURLConnection[] snapshot = activeConnections.toArray(new HttpsURLConnection[0]);
+            disconnectExecutor.execute(() -> {
+                for (HttpsURLConnection connection : snapshot) disconnectOwned(connection);
+            });
+        }
+    }
+
+    public void close() {
+        synchronized (activeConnections) {
+            if (closed) return;
+            cancelActiveRequests();
+            closed = true;
+            disconnectExecutor.shutdown();
+        }
+    }
+
+    private void disconnectOwned(HttpsURLConnection connection) {
+        synchronized (activeConnections) {
+            if (!activeConnections.remove(connection)) return;
+        }
+        try { connection.disconnect(); }
+        catch (RuntimeException ignored) { /* The worker may have already closed the stream. */ }
     }
 
     private JSONObject fetchOverpass(Bbox queryBox, ProgressListener listener) throws IOException {
@@ -373,8 +464,11 @@ public final class OnDeviceSceneEngine {
 
     private String httpsGet(String address, String method, String body, int connectTimeoutMs, int readTimeoutMs, ProgressListener listener) throws IOException {
         checkInterrupted();
-        HttpsURLConnection c = (HttpsURLConnection) new URL(address).openConnection();
-        activeConnections.add(c);
+        HttpsURLConnection c = connections.open(address);
+        synchronized (activeConnections) {
+            if (closed) throw new CancelledException();
+            activeConnections.add(c);
+        }
         try {
             checkInterrupted();
             c.setConnectTimeout(connectTimeoutMs); c.setReadTimeout(readTimeoutMs); c.setUseCaches(false); c.setRequestMethod(method); c.setRequestProperty("User-Agent", USER_AGENT); c.setRequestProperty("Accept", "application/json"); c.setRequestProperty("Connection", "close");
@@ -389,7 +483,7 @@ public final class OnDeviceSceneEngine {
             long length = c.getContentLengthLong();
             int total = length > 0 && length <= Integer.MAX_VALUE ? (int) length : 0;
             return readLimited(c.getInputStream(), MAX_RESPONSE_BYTES, listener, total);
-        } finally { activeConnections.remove(c); c.disconnect(); }
+        } finally { disconnectOwned(c); }
     }
 
     private static List<Building> parseBuildings(JSONObject raw, double centerLat, double centerLon) {
@@ -658,7 +752,7 @@ public final class OnDeviceSceneEngine {
         return "s-" + shortHash("v" + SCENE_ID_VERSION + "|" + boundsIdentity(bounds) + "|"
             + localDate + "|" + utcOffsetMinutes + "|" + selectedMinutes + "|" + source + "|" + revision);
     }
-    private static String shortHash(String value){try{byte[]d=MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));StringBuilder s=new StringBuilder();for(int i=0;i<8;i++)s.append(String.format(Locale.US,"%02x",d[i]));return s.toString();}catch(Exception e){throw new IllegalStateException(e);}}static boolean ownsViewportFeature(ViewportTile tile,Geometry geometry){if(tile==null||geometry==null||geometry.isEmpty())return false;tile.validate();Geometry representative=geometry.getInteriorPoint();Coordinate point=representative==null?null:representative.getCoordinate();if(point==null||!Double.isFinite(point.x)||!Double.isFinite(point.y))return false;int width=1<<tile.z;double xFraction=(point.x+180d)/360d;double tan=Math.tan(Math.toRadians(point.y));double yFraction=(1d-Math.log(tan+Math.sqrt(tan*tan+1d))/Math.PI)/2d;if(!Double.isFinite(xFraction)||!Double.isFinite(yFraction)||xFraction<0d||xFraction>1d||yFraction<0d||yFraction>1d)return false;int ownerX=Math.min(width-1,(int)Math.floor(xFraction*width));int ownerY=Math.min(width-1,(int)Math.floor(yFraction*width));return tile.x==ownerX&&tile.y==ownerY;}static Bbox tileBounds(int z,int x,int y){ViewportTile tile=new ViewportTile(z,x,y);tile.validate();double n=1L<<z;double west=x/n*360d-180d,east=(x+1d)/n*360d-180d;double north=Math.toDegrees(Math.atan(Math.sinh(Math.PI*(1d-2d*y/n))));double south=Math.toDegrees(Math.atan(Math.sinh(Math.PI*(1d-2d*(y+1d)/n))));return new Bbox(south,west,north,east);}static String viewportCacheFileName(String revision,ViewportTile tile){tile.validate();String safe=(revision==null?"unknown":revision).replaceAll("[^A-Za-z0-9._-]","_");if(safe.length()>96)safe=safe.substring(0,72)+"-"+shortHash(revision);return "viewport-v"+VIEWPORT_CACHE_VERSION+"-r"+safe+"-"+tile.id().replace('/','-')+".json";}private static boolean isViewportCache(JSONObject root,String revision,ViewportTile tile){if(root==null||root.optInt("schemaVersion",-1)!=VIEWPORT_FORMAT_VERSION)return false;JSONObject cachedTile=root.optJSONObject("tile"),pack=root.optJSONObject("pack");return cachedTile!=null&&pack!=null&&tile.id().equals(cachedTile.optString("id"))&&revision.equals(pack.optString("revision"));}private static String frameKey(String scene,int index){return scene+":"+index;}private static String messageOf(Throwable error){String text=error==null?"":error.getMessage();return text==null||text.trim().isEmpty()?error.getClass().getSimpleName():text;}private static void progress(ProgressListener l,String stage,int now,int total){if(l!=null)l.onProgress(stage,now,total);}private static void checkInterrupted(){if(Thread.currentThread().isInterrupted())throw new CancelledException();}
+    private static String shortHash(String value){try{byte[]d=MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));StringBuilder s=new StringBuilder();for(int i=0;i<8;i++)s.append(String.format(Locale.US,"%02x",d[i]));return s.toString();}catch(Exception e){throw new IllegalStateException(e);}}static boolean ownsViewportFeature(ViewportTile tile,Geometry geometry){if(tile==null||geometry==null||geometry.isEmpty())return false;tile.validate();Geometry representative=geometry.getInteriorPoint();Coordinate point=representative==null?null:representative.getCoordinate();if(point==null||!Double.isFinite(point.x)||!Double.isFinite(point.y))return false;int width=1<<tile.z;double xFraction=(point.x+180d)/360d;double tan=Math.tan(Math.toRadians(point.y));double yFraction=(1d-Math.log(tan+Math.sqrt(tan*tan+1d))/Math.PI)/2d;if(!Double.isFinite(xFraction)||!Double.isFinite(yFraction)||xFraction<0d||xFraction>1d||yFraction<0d||yFraction>1d)return false;int ownerX=Math.min(width-1,(int)Math.floor(xFraction*width));int ownerY=Math.min(width-1,(int)Math.floor(yFraction*width));return tile.x==ownerX&&tile.y==ownerY;}static Bbox tileBounds(int z,int x,int y){ViewportTile tile=new ViewportTile(z,x,y);tile.validate();double n=1L<<z;double west=x/n*360d-180d,east=(x+1d)/n*360d-180d;double north=Math.toDegrees(Math.atan(Math.sinh(Math.PI*(1d-2d*y/n))));double south=Math.toDegrees(Math.atan(Math.sinh(Math.PI*(1d-2d*(y+1d)/n))));return new Bbox(south,west,north,east);}static String viewportCacheFileName(String revision,ViewportTile tile){tile.validate();String safe=(revision==null?"unknown":revision).replaceAll("[^A-Za-z0-9._-]","_");if(safe.length()>96)safe=safe.substring(0,72)+"-"+shortHash(revision);return "viewport-v"+VIEWPORT_CACHE_VERSION+"-r"+safe+"-"+tile.id().replace('/','-')+".json";}private static boolean isViewportCache(JSONObject root,String revision,ViewportTile tile){if(root==null||root.optInt("schemaVersion",-1)!=VIEWPORT_FORMAT_VERSION)return false;JSONObject cachedTile=root.optJSONObject("tile"),pack=root.optJSONObject("pack");return cachedTile!=null&&pack!=null&&tile.id().equals(cachedTile.optString("id"))&&revision.equals(pack.optString("revision"));}private static String frameKey(String scene,int index){return scene+":"+index;}private static String messageOf(Throwable error){String text=error==null?"":error.getMessage();return text==null||text.trim().isEmpty()?error.getClass().getSimpleName():text;}private static void progress(ProgressListener l,String stage,int now,int total){if(l!=null)l.onProgress(stage,now,total);}static void checkInterrupted(){if(Thread.currentThread().isInterrupted())throw new CancelledException();}
 
     public interface ProgressListener { void onProgress(String stage, int current, int total); }
     public static final class ViewportRequest {
@@ -699,9 +793,16 @@ public final class OnDeviceSceneEngine {
         public final Bbox displayBounds;
         public final double latitude, longitude;
         public final int timezoneOffsetMinutes, selectedMinutes;
+        public final boolean currentTimeOnly;
 
         SceneRequest(String id, Bbox bounds, String date, int offset, int selected, String name) {
+            this(id, bounds, date, offset, selected, name, false);
+        }
+
+        private SceneRequest(String id, Bbox bounds, String date, int offset, int selected, String name,
+                boolean currentTimeOnly) {
             requestId = id;
+            this.currentTimeOnly = currentTimeOnly;
             displayBounds = bounds;
             latitude = bounds == null ? Double.NaN : (bounds.south + bounds.north) / 2;
             longitude = bounds == null ? Double.NaN : (bounds.west + bounds.east) / 2;
@@ -724,7 +825,8 @@ public final class OnDeviceSceneEngine {
                     new Bbox(southwest.getDouble(1), southwest.getDouble(0),
                         northeast.getDouble(1), northeast.getDouble(0)),
                     input.getString("localDate"), input.getInt("timezoneOffsetMinutes"),
-                    input.getInt("selectedMinutes"), input.optString("name", ""));
+                    input.getInt("selectedMinutes"), input.optString("name", ""),
+                    Boolean.TRUE.equals(input.opt("currentTimeOnly")));
                 request.validate();
                 return request;
             } catch (org.json.JSONException error) {
@@ -827,7 +929,29 @@ public final class OnDeviceSceneEngine {
             this.properties = properties;
         }
     }
-    static final class ProjectedBuilding {final Geometry geometry;final double heightM,minHeightM;ProjectedBuilding(Geometry g,double h,double m){geometry=g;heightM=h;minHeightM=m;}}static final class SceneContext {final String sceneId;final Projection projection;final List<ProjectedBuilding>buildings;final Geometry ground,clip;final List<FrameMeta>frames;final Bbox display;SceneContext(String i,Projection p,List<ProjectedBuilding>b,Geometry g,Geometry c,List<FrameMeta>f,Bbox d){sceneId=i;projection=p;buildings=b;ground=g;clip=c;frames=f;display=d;}}static final class FrameMeta {
+    static final class ProjectedBuilding {final Geometry geometry;final double heightM,minHeightM;ProjectedBuilding(Geometry g,double h,double m){geometry=g;heightM=h;minHeightM=m;}}
+    static final class SceneContext {
+        final String sceneId;
+        final Projection projection;
+        final List<ProjectedBuilding> buildings;
+        final Geometry ground, clip;
+        final List<FrameMeta> frames;
+        final Bbox display;
+        final boolean daylightAvailable;
+
+        SceneContext(String sceneId, Projection projection, List<ProjectedBuilding> buildings, Geometry ground,
+                Geometry clip, List<FrameMeta> frames, Bbox display, boolean daylightAvailable) {
+            this.sceneId = sceneId;
+            this.projection = projection;
+            this.buildings = buildings;
+            this.ground = ground;
+            this.clip = clip;
+            this.frames = frames;
+            this.display = display;
+            this.daylightAvailable = daylightAvailable;
+        }
+    }
+    static final class FrameMeta {
         final int index, minutes;
         final String time, label;
         final double altitude, azimuth;

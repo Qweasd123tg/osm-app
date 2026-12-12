@@ -28,6 +28,364 @@
     return preview;
   }
 
+  function fitMapBounds(map, bounds, padding, maxZoom) {
+    const options = { padding, maxZoom, duration: 450 };
+    if (root.SloiMapCamera?.fitBounds) root.SloiMapCamera.fitBounds(map, bounds, options);
+    else map.fitBounds(bounds, { ...options, bearing: map.getBearing(), pitch: map.getPitch() });
+  }
+
+  function chevron() {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", "m7 10 5 5 5-5");
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "2");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.append(path);
+    return svg;
+  }
+
+  function createRoutePanel(options, closeWorkspace) {
+    const { map, host, presets } = options;
+    let session = null;
+    const panel = node("section", "transport-route-panel");
+    panel.id = "transport-route-panel";
+    panel.hidden = true;
+    panel.setAttribute("aria-labelledby", "transport-route-title");
+    const header = node("header", "transport-route-header");
+    const summary = button("transport-route-summary", undefined, () => setCollapsed(!session.collapsed));
+    summary.dataset.routeSummary = "";
+    summary.setAttribute("aria-controls", "transport-route-body");
+    const badge = node("span", "transport-route-badge");
+    const title = node("span", "transport-route-title");
+    title.id = "transport-route-title";
+    const text = node("span", "transport-route-heading");
+    const detail = node("span", "transport-route-destination");
+    const saved = node("span", "transport-route-saved");
+    text.append(title, detail, saved);
+    summary.append(badge, text, chevron());
+    const exit = button("transport-route-exit", "×", () => closeRoute());
+    exit.dataset.routeClose = "";
+    exit.setAttribute("aria-label", "Убрать маршрут");
+    header.append(summary, exit);
+    const body = node("div", "transport-route-body");
+    body.id = "transport-route-body";
+    const directions = node("div", "transport-route-directions");
+    directions.setAttribute("role", "group");
+    directions.setAttribute("aria-label", "Направление маршрута");
+    const stops = node("ol", "transport-route-stops");
+    stops.setAttribute("aria-label", "Остановки по порядку");
+    const feedback = node("div", "transport-route-feedback");
+    feedback.setAttribute("role", "status");
+    body.append(directions, stops, feedback);
+    panel.append(header, body);
+    document.body.append(panel);
+
+    function terminal(direction) {
+      const name = direction?.stops.at(-1)?.name || "";
+      return name.replace(/^конечная станция\s+/iu, "")
+        .replace(/\s*\(?посадки(?:\s*[-–]\s*|\s+(?:и\s+)?)высадки\s+нет\)?$/iu, "").trim();
+    }
+
+    function updateHeader(current) {
+      const route = current.route || current.selection;
+      if (badge.dataset.type !== route.type) {
+        badge.replaceChildren(icon(route.type));
+        badge.dataset.type = route.type;
+      }
+      title.textContent = `${TYPES[route.type]} ${route.number}`;
+      detail.textContent = current.route?.circular ? "Кольцевой маршрут"
+        : current.route?.directions.length === 1 ? terminal(current.direction) : "";
+      detail.hidden = !detail.textContent;
+      saved.hidden = !route.savedAt;
+      saved.textContent = route.savedAt ? root.SloiBundledModules.savedLabel(route.savedAt) : "";
+      panel.style.setProperty("--route-color", current.route?.color || root.SloiLiveTransport.types[route.type].color);
+    }
+
+    function updateSummaryLabel() {
+      const action = session?.collapsed ? "Развернуть" : "Свернуть";
+      summary.setAttribute("aria-label", `${action}: ${title.textContent}${saved.hidden ? "" : ", " + saved.textContent}`);
+    }
+
+    function setCollapsed(collapsed) {
+      if (!session) return;
+      if (!session.collapsed && collapsed) rememberScroll(session);
+      session.collapsed = collapsed;
+      panel.classList.toggle("is-collapsed", collapsed);
+      body.hidden = collapsed;
+      if (!collapsed) restoreScroll(session);
+      summary.setAttribute("aria-expanded", String(!collapsed));
+      updateSummaryLabel();
+      summary.focus({ preventScroll: true });
+    }
+
+    function focusStop(stop, row) {
+      if (!session) return;
+      session.fit = null;
+      session.stopMarker?.remove();
+      if (root.maplibregl?.Marker) {
+        const pin = node("div", "transport-route-stop-pin");
+        pin.style.setProperty("--route-color", session.route.color);
+        pin.setAttribute("aria-hidden", "true");
+        session.stopMarker = new root.maplibregl.Marker({ element: pin }).setLngLat(stop.coordinates).addTo(map);
+      }
+      if (options.onRouteStop) options.onRouteStop(stop);
+      else map.easeTo({ center: stop.coordinates, zoom: Math.max(map.getZoom(), 16.25), offset: [0, -panel.offsetHeight / 2], duration: 400 });
+      stops.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+      row.setAttribute("aria-pressed", "true");
+    }
+
+    function rememberScroll(current) {
+      if (current.rendered && !current.collapsed) current.scroll.set(current.rendered, stops.scrollTop);
+    }
+
+    function restoreScroll(current) {
+      if (!current.rendered || current.collapsed) return;
+      const previous = current.scroll.get(current.rendered);
+      const boarding = stops.querySelector(".is-boarding");
+      if (previous !== undefined || !boarding) stops.scrollTop = previous ?? 0;
+      else {
+        const row = boarding.getBoundingClientRect(), list = stops.getBoundingClientRect();
+        stops.scrollTop += row.top - list.top + (row.height - list.height) / 2;
+      }
+    }
+
+    function render(current) {
+      rememberScroll(current);
+      const focused = document.activeElement?.dataset.routeDirection;
+      updateHeader(current);
+      updateSummaryLabel();
+      directions.replaceChildren();
+      directions.hidden = !(current.route?.directions.length > 1);
+      if (!directions.hidden) {
+        for (const direction of current.route.directions) {
+          const buttonText = direction.id === 1 ? "Туда" : "Обратно";
+          const control = button("transport-route-direction", undefined, () => {
+            if (session !== current || current.direction === direction) return;
+            current.fit = null;
+            current.stopMarker?.remove();
+            current.stopMarker = null;
+            showDirection(current, direction);
+          });
+          control.dataset.routeDirection = direction.id;
+          control.setAttribute("aria-pressed", String(current.direction === direction));
+          control.append(node("strong", "", buttonText), node("span", "", terminal(direction)));
+          directions.append(control);
+        }
+      }
+      stops.replaceChildren();
+      stops.hidden = !current.direction?.stops.length;
+      const boarding = current.selection.stopId && current.direction?.stops.find(stop => stop.id === String(current.selection.stopId));
+      for (const stop of current.direction?.stops || []) {
+        const item = node("li", "");
+        const row = button("transport-route-stop", undefined, () => focusStop(stop, row));
+        row.dataset.routeStop = stop.id;
+        if (stop === boarding) {
+          row.classList.add("is-boarding");
+          row.setAttribute("aria-label", `${stop.name}, остановка посадки`);
+        }
+        row.setAttribute("aria-pressed", "false");
+        row.append(node("span", "transport-route-stop-dot"), node("span", "", stop.name));
+        item.append(row);
+        stops.append(item);
+      }
+      current.rendered = current.direction;
+      restoreScroll(current);
+      feedback.replaceChildren();
+      feedback.hidden = !current.error && (current.direction || !current.loading);
+      if (!feedback.hidden) {
+        feedback.append(node("span", current.error ? "is-error" : "", current.error || "Загрузка маршрута…"));
+        if (current.error) {
+          const retry = button("transport-edit-link", "Повторить", () => {
+            if (current.direction) showDirection(current, current.direction);
+            else openRoute(current.selection);
+          });
+          retry.dataset.routeRetry = "";
+          feedback.append(retry);
+        }
+      }
+      if (focused) directions.querySelector(`[data-route-direction="${focused}"]`)?.focus({ preventScroll: true });
+    }
+
+    function fitRoute(bounds) {
+      const wide = matchMedia("(min-width: 800px)").matches;
+      const actions = document.querySelector(".map-actions")?.getBoundingClientRect();
+      const layers = document.querySelector(".bottom-nav")?.getBoundingClientRect();
+      const right = actions?.width ? window.innerWidth - actions.left + 20 : 32;
+      const top = Math.max(48, (layers?.bottom || 0) + 16);
+      const bottom = wide ? 36 : window.innerHeight - panel.offsetTop + 22;
+      const left = wide ? Math.max(panel.offsetWidth, dock?.offsetWidth || 0) + 48 : 26;
+      fitMapBounds(map, bounds, { top: Math.max(0, Math.min(top, window.innerHeight - bottom - 36)), bottom, left, right }, 16);
+    }
+
+    let endpoints = [];
+    function clearEndpoints() {
+      map.off("move", refreshEndpoints);
+      for (const { marker } of endpoints) marker.remove();
+      endpoints = [];
+    }
+    function refreshEndpoints() {
+      if (!endpoints.length) return;
+      const visible = map.getZoom() < 15;
+      endpoints[0].element.hidden = !visible;
+      if (endpoints.length === 2) {
+        const [a, b] = endpoints.map(point => map.project(point.coordinates));
+        endpoints[1].element.hidden = !visible || Math.hypot(a.x - b.x, a.y - b.y) < 26;
+      }
+    }
+    function showEndpoints(current) {
+      if (!root.maplibregl?.Marker) return;
+      const list = current.direction.stops;
+      if (list.length < 2) return;
+      const first = list[0], last = list.at(-1);
+      const loop = current.route.circular || (first.id && first.id === last.id);
+      for (const stop of loop ? [first] : [first, last]) {
+        const end = stop === last;
+        const element = node("div", "transport-route-endpoint" + (end ? " is-end" : ""));
+        element.setAttribute("aria-label", `${loop ? "Кольцевой маршрут" : end ? "Конец" : "Начало"}: ${stop.name}`);
+        element.style.setProperty("--route-color", current.route.color);
+        const marker = new root.maplibregl.Marker({ element }).setLngLat(stop.coordinates).addTo(map);
+        endpoints.push({ marker, element, coordinates: stop.coordinates });
+      }
+      refreshEndpoints();
+      map.on("move", refreshEndpoints);
+    }
+
+    async function showDirection(current, direction) {
+      const request = {};
+      clearEndpoints();
+      current.directionRequest = request;
+      current.direction = direction;
+      current.error = "";
+      render(current);
+      const { id, number, type, color } = current.route;
+      try {
+        const snapshot = await host.setPreview("spb-bus", { enabled: true, settings: {
+          route: number, routeId: id, transportType: type, direction: direction.id, stops: true, color,
+        } });
+        if (session !== current || current.directionRequest !== request) return false;
+        if (snapshot.status === "error") throw new Error(snapshot.error || "Не удалось показать маршрут");
+        showEndpoints(current);
+        if (snapshot.bounds && current.fit?.()) fitRoute(snapshot.bounds);
+        current.fit = null;
+        return true;
+      } catch (error) {
+        if (session === current && current.directionRequest === request) {
+          current.error = error.message || "Не удалось показать маршрут";
+          render(current);
+        }
+        return false;
+      }
+    }
+
+    async function openRoute(selection) {
+      const type = selection?.type === "trolleybus" ? "trolley" : selection?.type;
+      if (!Object.hasOwn(TYPES, type) || !selection?.id || !String(selection.number ?? "").trim()) return false;
+      selection = { ...selection, type, number: String(selection.number).trim(), id: String(selection.id) };
+      const opener = session?.opener || document.activeElement;
+      session?.controller.abort();
+      session?.stopMarker?.remove();
+      clearEndpoints();
+      root.SloiBundledModules.releaseRoute();
+      closeWorkspace(false);
+      const current = { selection, opener, scroll: new Map(), controller: new AbortController(), loading: true };
+      session = current;
+      const fit = options.onOpenRoute?.(selection);
+      if (session !== current) return false;
+      current.fit = typeof fit === "function" ? fit : () => true;
+      panel.hidden = false;
+      document.body.classList.add("has-transport-route");
+      render(current);
+      setCollapsed(false);
+      try {
+        await Promise.all(["spb-bus", "spb-live"].map(id => host.setPreview(id, { enabled: false })));
+        if (session !== current) return false;
+        const route = await root.SloiBundledModules.loadRoute(selection, { signal: current.controller.signal });
+        if (session !== current) return false;
+        current.loading = false;
+        current.route = route;
+        const atStop = selection.stopId ? route.directions.filter(({ stops }) => stops.some(stop => stop.id === String(selection.stopId))) : [];
+        const candidates = atStop.length ? atStop : route.directions;
+        const direction = candidates.find(item => item.id === Number(selection.direction)) || candidates[0];
+        const presetColor = presets.list().find(preset => preset.id === presets.activeId())?.routes.find(item => item.type === type
+          && root.SloiBundledModules.normalizeRouteNumber(item.number) === root.SloiBundledModules.normalizeRouteNumber(route.number))?.color;
+        if (presetColor) route.color = presetColor;
+        updateLivePreview();
+        return await showDirection(current, direction);
+      } catch (error) {
+        if (session === current) {
+          current.loading = false;
+          current.error = error.message || "Маршрут недоступен";
+          render(current);
+        }
+        return false;
+      }
+    }
+
+    function updateLivePreview() {
+      const route = session?.route;
+      if (!route) return;
+      const { id, type, number, color } = route;
+      const preview = root.navigator?.onLine === false ? { enabled: false } : {
+        enabled: true, settings: { route: "", previewRouteId: id, routes: JSON.stringify([{ type, number, color }]) },
+      };
+      host.setPreview("spb-live", preview).catch(error => console.debug("Live route preview failed", error));
+    }
+
+    function closeRoute(restoreFocus = true) {
+      if (!session) return false;
+      const { controller, opener, stopMarker } = session;
+      session = null;
+      controller.abort();
+      stopMarker?.remove();
+      clearEndpoints();
+      root.SloiBundledModules.releaseRoute();
+      panel.hidden = true;
+      document.body.classList.remove("has-transport-route");
+      for (const id of ["spb-bus", "spb-live"]) host.setPreview(id, null).catch(error => console.debug("Route preview reset", error));
+      if (restoreFocus) {
+        const target = opener?.isConnected && opener.tabIndex >= 0 && !opener.closest(".sheet, .settings-page, [hidden]")
+          ? opener : document.getElementById("transport-open");
+        target?.focus({ preventScroll: true });
+      }
+      return true;
+    }
+
+    function onCameraMove(event) {
+      if (session && event.originalEvent) session.fit = null;
+    }
+    const dock = document.querySelector(".topbar");
+    function updateHeight() {
+      document.body.style.setProperty("--transport-route-height", `${panel.offsetHeight}px`);
+      if (dock) document.body.style.setProperty("--transport-dock-height", `${dock.offsetHeight}px`);
+    }
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(panel);
+    if (dock) observer.observe(dock);
+    updateHeight();
+    map.on("movestart", onCameraMove);
+    root.addEventListener("offline", updateLivePreview);
+    root.addEventListener("online", updateLivePreview);
+    return {
+      openRoute, closeRoute, isOpen: () => Boolean(session),
+      back() { if (!session) return false; if (session.collapsed) closeRoute(); else setCollapsed(true); return true; },
+      dispose() {
+        closeRoute(false);
+        observer.disconnect();
+        map.off("movestart", onCameraMove);
+        root.removeEventListener("offline", updateLivePreview);
+        root.removeEventListener("online", updateLivePreview);
+        document.body.style.removeProperty("--transport-route-height");
+        document.body.style.removeProperty("--transport-dock-height");
+        panel.remove();
+      },
+    };
+  }
+
   function install(options) {
     if (!options?.map || !options.host || !options.presets) throw new Error("Транспорт недоступен");
     const { map, host, presets, editor } = options;
@@ -56,6 +414,7 @@
     content.append(presetContent, metroContent);
     const status = node("p", "transport-status"); status.setAttribute("role", "status"); status.hidden = true;
     panel.append(header, tabs, content, status); document.body.append(panel);
+    const routePanel = createRoutePanel(options, closeWorkspace);
 
     function snapshot(id) { try { return host.get(id); } catch (_) { return null; } }
     function message(value, error = false) {
@@ -110,7 +469,7 @@
     function fitLine(line) {
       if (!line?.bounds || line.bounds.length !== 2) return;
       const height = panel.getBoundingClientRect().height;
-      map.fitBounds(line.bounds, { padding: { top: 80, bottom: height + 24, left: 32, right: 32 }, maxZoom: 15, duration: 450 });
+      fitMapBounds(map, line.bounds, { top: 80, bottom: height + 24, left: 32, right: 32 }, 15);
     }
     function resetMetroSelection() {
       ++metroOperation;
@@ -231,10 +590,15 @@
     }
     function open(next = "presets") {
       if (disposed) return;
+      routePanel.closeRoute(false);
       opener = document.activeElement; options.onOpen?.(); opened = true; panel.hidden = false;
       document.body.classList.add("has-transport-panel"); setTab(next); closeButton.focus({ preventScroll: true });
     }
     function close(restoreFocus = true) {
+      routePanel.closeRoute(restoreFocus);
+      closeWorkspace(restoreFocus);
+    }
+    function closeWorkspace(restoreFocus = true) {
       if (!opened) return;
       opened = false; catalogRequest?.abort(); catalogRequest = null; panel.hidden = true;
       if (tab === "metro") resetMetroSelection();
@@ -325,12 +689,15 @@
     const unsubscribe = presets.subscribe(refresh);
     function onMove() { if (opened && tab === "presets") moduleMessage(); }
     map.on("moveend", onMove);
-    const onKey = event => { if (opened && event.key === "Escape") { event.preventDefault(); close(); } };
+    function back() { if (routePanel.back()) return true; if (!opened) return false; closeWorkspace(); return true; }
+    const onKey = event => { if (event.key === "Escape" && back()) event.preventDefault(); };
     document.addEventListener("keydown", onKey);
     refresh();
-    return Object.freeze({ open, close, isOpen: () => opened, back() { if (!opened) return false; close(); return true; }, refresh, refreshStatus, showEditor,
+    return Object.freeze({ open, close, isOpen: () => opened || routePanel.isOpen(), back, refresh, refreshStatus, showEditor,
+      openRoute: selection => disposed ? Promise.resolve(false) : routePanel.openRoute(selection),
+      closeRoute: routePanel.closeRoute,
       editorBack() { if (editorMode !== "edit") return false; renderEditorList(); return true; },
-      dispose() { if (disposed) return; close(false); disposed = true; ++operation; catalogRequest?.abort(); unsubscribe?.(); map.off("moveend", onMove); document.removeEventListener("keydown", onKey); panel.remove(); editor?.replaceChildren(); },
+      dispose() { if (disposed) return; closeWorkspace(false); routePanel.dispose(); disposed = true; ++operation; catalogRequest?.abort(); unsubscribe?.(); map.off("moveend", onMove); document.removeEventListener("keydown", onKey); panel.remove(); editor?.replaceChildren(); },
     });
   }
   root.SloiTransportUI = Object.freeze({ install });

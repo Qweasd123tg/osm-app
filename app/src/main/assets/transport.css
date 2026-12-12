@@ -80,4 +80,77 @@ body.has-transport-panel .topbar { visibility: hidden; pointer-events: none; }
 @media (min-width: 800px) { .transport-panel { right: auto; left: 24px; bottom: 24px; width: 400px; height: min(50dvh, 480px); } }
 @media (max-width: 359px) { .transport-panel { padding-inline: 10px; } .transport-line-choices { gap: 1px; } .transport-panel .transport-line-choice { flex-basis: 35px; } .transport-edit-route { grid-template-columns: 98px minmax(42px, 1fr) 40px 32px; gap: 4px; } .transport-route-color { width: 40px; } .transport-remove-route { width: 32px; } }
 @media (max-height: 620px) { .transport-panel { height: 55dvh; padding-top: 4px; gap: 4px; } .transport-header { min-height: 36px; } .transport-tabs button { min-height: 34px; } }
-@media (prefers-reduced-motion: reduce) { .transport-panel, .transport-preset-form { animation: none; } }
+.transport-route-panel {
+  position: fixed; z-index: 18; left: 12px; right: 12px;
+  bottom: calc(max(16px, var(--navigation-inset)) + var(--transport-dock-height, 52px) + 8px);
+  max-width: 472px; margin: 0 auto; border-radius: 22px;
+  background: var(--surface); color: var(--ink); box-shadow: var(--shadow);
+  overflow: hidden; animation: transport-enter 180ms var(--spatial);
+}
+.transport-route-panel.is-collapsed { right: auto; max-width: calc(100% - 88px); border-radius: 17px; }
+.transport-route-header { display: flex; align-items: center; min-width: 0; padding: 4px 5px; }
+.transport-route-summary, .transport-route-exit, .transport-route-direction, .transport-route-stop {
+  border: 0; min-height: 44px; background: transparent; text-align: left; color: var(--ink);
+}
+.transport-route-panel button:focus-visible { outline: 1px solid var(--accent); outline-offset: -2px; }
+.transport-route-summary {
+  display: flex; align-items: center; flex: 1; gap: 10px; min-width: 0; padding: 4px 6px;
+  border-radius: 14px;
+}
+.transport-route-summary > svg { width: 20px; height: 20px; margin-left: auto; color: var(--muted); }
+.is-collapsed .transport-route-summary > svg { transform: rotate(180deg); }
+.transport-route-heading { display: grid; gap: 2px; min-width: 0; }
+.transport-route-title { font-size: 16px; font-weight: 680; letter-spacing: -.02em; }
+.transport-route-destination { overflow: hidden; font-size: 11px; text-overflow: ellipsis; color: var(--muted); white-space: nowrap; }
+.is-collapsed .transport-route-destination { display: none; }
+.transport-route-badge {
+  display: grid; place-items: center; width: 34px; height: 34px; flex: 0 0 34px; border-radius: 12px;
+  background: color-mix(in srgb, var(--route-color) 15%, var(--surface)); color: var(--route-color);
+}
+html[data-theme="dark"] .transport-route-badge { color: color-mix(in srgb, var(--route-color) 75%, white); }
+.transport-route-badge svg { width: 20px; height: 20px; }
+.transport-route-exit { width: 44px; flex: 0 0 44px; padding: 0; border-radius: 14px; text-align: center; font-size: 25px; color: var(--muted); }
+.transport-route-body { padding: 0 10px 8px; animation: transport-enter 155ms var(--spatial); }
+.transport-route-directions { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 3px; padding: 3px; border-radius: 15px; background: var(--container); }
+.transport-route-direction { display: grid; align-content: center; gap: 2px; min-width: 0; padding: 6px 8px; border-radius: 12px; }
+.transport-route-direction strong { font-size: 12px; font-weight: 650; }
+.transport-route-direction span {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+  font-size: 11px; line-height: 1.25; color: var(--muted);
+}
+.transport-route-direction[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-strong); }
+.transport-route-stops { overflow: auto; max-height: min(26dvh, 220px); margin: 4px 0 0; padding: 0; list-style: none; overscroll-behavior: contain; scrollbar-width: thin; }
+.transport-route-stops li { position: relative; }
+.transport-route-stop { display: flex; align-items: center; gap: 14px; width: 100%; padding: 5px 10px; border-radius: 11px; font-size: 13px; }
+.transport-route-stop[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-strong); }
+.transport-route-stop-dot { position: relative; flex: 0 0 10px; width: 10px; height: 10px; border: 2px solid var(--route-color); border-radius: 50%; background: var(--surface); z-index: 1; }
+.transport-route-stops li:first-child .transport-route-stop-dot,
+.transport-route-stops li:last-child .transport-route-stop-dot { background: var(--route-color); }
+.transport-route-stops li:not(:only-child)::after {
+  content: ""; position: absolute; inset: 0 auto 0 14px; width: 2px; pointer-events: none;
+  background: color-mix(in srgb, var(--route-color) 42%, var(--line));
+}
+.transport-route-stops li:first-child::after { top: 50%; }
+.transport-route-stops li:last-child::after { bottom: 50%; }
+.transport-route-feedback { display: flex; align-items: center; justify-content: space-between; min-height: 40px; gap: 8px; padding: 0 7px; color: var(--muted); font-size: 13px; }
+.transport-route-feedback .is-error { color: var(--error); }
+.transport-route-stop-pin { width: 14px; height: 14px; border: 3px solid var(--surface); border-radius: 50%; background: var(--route-color); box-shadow: 0 0 0 2px var(--route-color); pointer-events: none; }
+@media (max-width: 799px) {
+  body.has-transport-route .map-scale, body.has-transport-route .map-actions {
+    bottom: calc(max(16px, var(--navigation-inset)) + var(--transport-dock-height, 52px) + 20px + var(--transport-route-height, 0px));
+  }
+}
+@media (min-width: 800px) {
+  .transport-route-panel { left: 24px; right: auto; width: min(400px, 40vw); bottom: calc(max(24px, var(--navigation-inset)) + var(--transport-dock-height, 52px) + 8px); }
+  .transport-route-panel.is-collapsed { width: max-content; }
+}
+@media (prefers-reduced-motion: reduce) { .transport-panel, .transport-preset-form, .transport-route-panel, .transport-route-body { animation: none; } }
+.transport-route-saved { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.transport-route-stop.is-boarding { background: color-mix(in srgb, var(--route-color) 12%, var(--surface)); font-weight: 650; }
+.transport-route-stop.is-boarding .transport-route-stop-dot { box-shadow: 0 0 0 2px var(--surface-solid), 0 0 0 4px var(--route-color); }
+.transport-route-endpoint {
+  width: 17px; height: 17px; border: 3px solid white; border-radius: 50%; background: var(--route-color);
+  pointer-events: none; box-shadow: 0 1px 4px #0006;
+}
+.transport-route-endpoint.is-end { border-radius: 5px; }
+.transport-route-endpoint[hidden] { display: none; }

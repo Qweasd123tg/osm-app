@@ -1,13 +1,20 @@
 (function (root) {
   "use strict";
   const SOURCE = "route-plan-source";
-  const LAYERS = ["route-plan-casing", "route-plan-line", "route-plan-walk", "route-plan-stops", "route-plan-endpoints"];
+  const LAYERS = ["route-plan-casing", "route-plan-line", "route-plan-walk", "route-plan-stops", "route-plan-endpoints",
+    "route-plan-metro-stops", "route-plan-metro-labels"];
   const empty = () => ({ type: "FeatureCollection", features: [] });
-  const coordinates = place => {
-    if (Array.isArray(place) && place.length === 2) return place;
-    const pair = [Number(place?.longitude ?? place?.lon), Number(place?.latitude ?? place?.lat)];
+  function coordinates(place) {
+    const values = Array.isArray(place) ? place : [place?.longitude ?? place?.lon, place?.latitude ?? place?.lat];
+    if (values.length !== 2 || values.some(value => typeof value !== "number" && !(typeof value === "string" && value.trim()))) return null;
+    const pair = values.map(Number);
     return pair.every(Number.isFinite) && Math.abs(pair[0]) <= 180 && Math.abs(pair[1]) <= 85 ? pair : null;
-  };
+  }
+  const swapKey = key => key === "from" ? "to" : "from";
+  const placeName = place => String(place?.name || place?.display_name || "").trim().slice(0, 160) || "Точка на карте";
+  const samePoint = (a, b) => a && b && a.every((coordinate, index) => Math.abs(coordinate - b[index]) < 0.00001);
+  const fold = value => String(value || "").trim().toLocaleLowerCase("ru").replace(/ё/g, "е");
+  const arrival = new Intl.DateTimeFormat("ru-RU", { timeZone: "Europe/Moscow", hour: "2-digit", minute: "2-digit" });
   const duration = seconds => { const minutes = Math.max(1, Math.ceil(seconds / 60)); return minutes < 60 ? `${minutes} мин` : `${Math.floor(minutes / 60)} ч${minutes % 60 ? ` ${minutes % 60} мин` : ""}`; };
   const distance = meters => meters < 1000 ? `${Math.round(meters)} м` : `${(meters / 1000).toFixed(1).replace(".", ",")} км`;
   const node = (tag, className, text) => { const element = document.createElement(tag); if (className) element.className = className; if (text) element.textContent = text; return element; };
@@ -16,12 +23,18 @@
     bicycle: '<circle cx="5.5" cy="16.5" r="4"/><circle cx="18.5" cy="16.5" r="4"/><path d="m5.5 16.5 5-9 8 9M5.5 16.5h9L9 6H6m8-2h3l2 4"/>',
     train: '<rect x="5" y="3" width="14" height="17" rx="4"/><path d="M5 11h14M12 3v8M9 20l-2 2m8-2 2 2M8 16h1m6 0h1"/>',
     ferry: '<path d="M3 15 12 11l9 4-4 5H7ZM7 13V6h10v7M10 6V3h4v3M2 22l4-1 6 1 6-1 4 1"/>',
-    locate: '<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/>',
     pin: '<path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2.5"/>',
+    swap: '<path d="M8 20V4m-4 4 4-4 4 4m4-4v16m-4-4 4 4 4-4"/>',
+    fit: '<path d="M9 4H4v5m11-5h5v5m0 6v5h-5m-6 0H4v-5"/><circle cx="12" cy="12" r="3"/>',
   };
+  const uiIcons = { pin: "place", locate: "target", close: "close", home: "home", work: "work", favorite: "bookmark", route: "route", refresh: "refresh" };
   function icon(kind) {
-    const transport = root.SloiTransportSymbols?.create(kind === "subway" ? "metro-plain" : kind, "routing-icon");
+    const transport = ["bus", "tram", "trolley", "subway", "walk", "bicycle", "train"].includes(kind)
+      ? root.SloiTransportSymbols?.create(kind === "subway" ? "metro-plain" : kind, "routing-icon") : null;
     if (transport) return transport;
+    if (uiIcons[kind] && root.SloiIcons) {
+      const svg = root.SloiIcons.create(uiIcons[kind]); svg.setAttribute("class", "routing-icon"); return svg;
+    }
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("class", "routing-icon"); svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "currentColor"); svg.setAttribute("stroke-width", "1.8");
@@ -30,12 +43,24 @@
     svg.innerHTML = iconPaths[kind] || iconPaths.pin;
     return svg;
   }
+  function iconButton(className, kind, label) {
+    const button = node("button", className); button.type = "button";
+    button.title = label; button.setAttribute("aria-label", label); button.append(icon(kind));
+    return button;
+  }
   const legIcon = leg => leg.mode !== "transit" ? leg.mode : ({ trolleybus: "trolley", rail: "train", metro: "subway" }[leg.type] || leg.type);
   const routeColors = Object.freeze({
     walk: "#23b34b", bicycle: "#168a85", bus: "#1a73f0", tram: "#eb5a2b",
     trolley: "#e9a300", subway: "#9b4db2", transit: "#1a73f0",
   });
-  const legColor = leg => routeColors[leg.mode === "transit" ? legIcon(leg) : leg.mode] || routeColors.transit;
+  function legColor(leg) {
+    if (leg.type === "subway") {
+      const lines = root.SloiMetro?.lines || [];
+      const line = lines.find(item => item.id === leg.routeId) || lines.find(item => item.id === leg.routeNumber);
+      if (line) return line.color;
+    }
+    return routeColors[leg.mode === "transit" ? legIcon(leg) : leg.mode] || routeColors.transit;
+  }
   const transferLabel = transfers => {
     if (transfers === 0) return "Без пересадок";
     const last = transfers % 10, lastTwo = transfers % 100;
@@ -86,53 +111,18 @@
   function fitRoute(map, panel, route, from, to) {
     const bounds = routeBounds(route.geometry, from, to);
     if (!bounds) return;
-    const canvas = map.getCanvas(), container = map.getContainer();
-    // A route can finish just after rotation or a WebView resize.
-    if (canvas.clientWidth !== container.clientWidth || canvas.clientHeight !== container.clientHeight) map.resize();
+    const canvas = root.SloiMapCamera.syncCanvas(map);
     const area = routeViewport(canvas, panel);
     if (!area) return;
-    const maxZoom = Math.min(map.getMaxZoom(), 17), bearing = map.getBearing(), pitch = map.getPitch();
-    const flat = map.cameraForBounds(bounds, { maxZoom });
-    if (!flat) return;
-    const target = flat.center;
-    const [[west, south], [east, north]] = bounds;
-    const corners = [[west, south], [west, north], [east, south], [east, north]].map(point => root.maplibregl.LngLat.convert(point));
-    const midpoint = { x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2 };
-    // MapLibre's cameraForBounds calculates the scale in 2D. Project the
-    // corners with a scratch copy of the pinned 4.7 transform to keep the
-    // real bearing, pitch and padding without moving the live camera twice.
-    const transform = map.transform.clone();
-    function atZoom(zoom) {
-      transform.zoom = zoom;
-      transform.center = target;
-      transform.setLocationAtPoint(target, midpoint);
-      const fits = corners.every(corner => {
-        const point = transform.locationPoint(corner);
-        return point.x >= area.left && point.x <= area.right && point.y >= area.top && point.y <= area.bottom;
-      });
-      return fits ? { center: transform.center, zoom: transform.zoom } : null;
-    }
-    let camera = atZoom(maxZoom);
-    if (!camera) {
-      // Start near the route scale; the world limits can prevent centering a
-      // mid-latitude route high in the screen at the map's minimum zoom.
-      const minZoom = map.getMinZoom();
-      let low = Math.max(minZoom, flat.zoom), high = maxZoom;
-      camera = atZoom(low);
-      while (!camera && low > minZoom) {
-        high = low;
-        low = Math.max(minZoom, low - 1);
-        camera = atZoom(low);
-      }
-      if (!camera) return;
-      for (let i = 0; i < 12; i++) {
-        const zoom = (low + high) / 2, candidate = atZoom(zoom);
-        if (candidate) { low = zoom; camera = candidate; }
-        else high = zoom;
-      }
-    }
-    const reducedMotion = root.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    map.easeTo({ ...camera, pitch, bearing, duration: reducedMotion ? 0 : 450 });
+    // Leave room for a station name below the last stop, even on a short screen.
+    const height = area.bottom - area.top;
+    const stationInset = route.legs.some(leg => leg.type === "subway" && leg.stops?.length)
+      ? Math.min(27, height / 8, Math.max(0, height - 24)) : 0;
+    root.SloiMapCamera.fitBounds(map, bounds, {
+      padding: { left: area.left, top: area.top, right: canvas.clientWidth - area.right,
+        bottom: canvas.clientHeight - area.bottom + stationInset },
+      maxZoom: 17, eventData: { sloiRouteFit: true },
+    });
   }
 
   function install(options) {
@@ -140,19 +130,33 @@
     if (!map || !root.SloiRouting || typeof options.searchPlaces !== "function") throw new Error("Построение маршрутов недоступно");
     let disposed = false, opened = false, active = null, generation = 0, mode = "walk", selectedRoute = null, source = null;
     let fromPlace = null, toPlace = null, useLocation = true, opener = null, fitOnReady = true, externalDestinationKey = null, picking = null;
+    let routePoints = null, fitCamera = null, stopMarker = null, focusedStop = null;
+    const cameraPosition = () => [...map.getCenter().toArray(), map.getZoom(), map.getBearing(), map.getPitch()];
     const panel = node("section", "routing-panel"); panel.id = "routing-panel"; panel.hidden = true;
     panel.setAttribute("role", "region"); panel.setAttribute("aria-labelledby", "routing-title");
     const header = node("header", "routing-header");
-    const title = node("h2", "", "Маршрут"); title.id = "routing-title";
-    const close = node("button", "routing-close", "×"); close.type = "button"; close.setAttribute("aria-label", "Закрыть маршрут");
-    header.append(title, close);
-    const form = node("form", "routing-form");
+    const title = node("h2", "", "Маршрут"); title.id = "routing-title"; title.tabIndex = -1;
+    const close = iconButton("routing-close", "close", "Закрыть маршрут");
+    const fit = iconButton("routing-fit", "fit", "Показать весь маршрут"); fit.hidden = true;
+    fit.addEventListener("click", () => {
+      clearFocusedStop();
+      if (selectedRoute && routePoints) fitRoute(map, panel, selectedRoute, ...routePoints);
+    });
+    const headerActions = node("div", "routing-header-actions"); headerActions.append(fit, close);
+    header.append(title, headerActions);
+    root.SloiSheetMotion?.bind(panel, [header], closePanel, () => opened && !picking);
+    const form = node("form", "routing-form"); form.id = "routing-form";
     const inputs = {}, mapButtons = {};
+    const endpointGroup = node("div", "routing-endpoints");
+    const endpointFields = node("div", "routing-endpoint-fields");
+    const swap = iconButton("routing-swap", "swap", "Поменять местами");
+    endpointGroup.append(endpointFields, swap); form.append(endpointGroup);
+    const placeFor = key => key === "from" ? fromPlace : toPlace;
     const draftMarkers = new Map(), nameRequests = new Map();
     function cancelPlaceName(key) { nameRequests.get(key)?.abort(); nameRequests.delete(key); }
     function updateDraftMarkers() {
-      for (const [key, place] of [["from", useLocation ? null : fromPlace], ["to", toPlace]]) {
-        const point = coordinates(place);
+      swap.disabled = !toPlace || !(fromPlace || useLocation && routePoints);
+      for (const [key, point] of [["from", useLocation ? routePoints?.[0] : coordinates(fromPlace)], ["to", coordinates(toPlace)]]) {
         if (!point || (!opened && !picking && !selectedRoute)) { draftMarkers.get(key)?.remove(); draftMarkers.delete(key); continue; }
         let marker = draftMarkers.get(key);
         if (!marker) {
@@ -177,34 +181,63 @@
     }
     for (const [key, label] of [["from", "Откуда"], ["to", "Куда"]]) {
       const row = node("div", "routing-field");
-      const fieldLabel = node("label", "", label); fieldLabel.htmlFor = `routing-${key}`;
+      const fieldLabel = node("label", "routing-field-label", key === "from" ? "А" : "Б"); fieldLabel.htmlFor = `routing-${key}`;
+      fieldLabel.dataset.endpoint = key; fieldLabel.setAttribute("aria-hidden", "true");
       const input = node("input"); input.id = `routing-${key}`; input.type = "search"; input.autocomplete = "off"; input.maxLength = 160; input.placeholder = label;
-      input.setAttribute("aria-autocomplete", "list"); input.setAttribute("aria-controls", "routing-suggestions");
+      input.setAttribute("aria-label", label); input.setAttribute("role", "combobox");
+      input.setAttribute("aria-autocomplete", "list"); input.setAttribute("aria-controls", "routing-suggestions"); input.setAttribute("aria-expanded", "false");
+      input.enterKeyHint = "search";
       row.append(fieldLabel, input); inputs[key] = input;
       const fieldActions = node("div", "routing-field-actions");
       if (key === "from") {
-        const locate = node("button", "routing-origin"); locate.type = "button";
-        locate.setAttribute("aria-label", "Использовать моё местоположение"); locate.append(icon("locate"));
-        locate.addEventListener("click", () => { abort(); cancelPlaceName("from"); clearResults(); fromPlace = null; useLocation = true; updateDraftMarkers(); input.value = "Моё место"; search.cancel(); suggestions.replaceChildren(); status.textContent = ""; });
+        const locate = iconButton("routing-origin", "locate", "Использовать моё местоположение");
+        locate.addEventListener("click", () => {
+          if (!useLocation) {
+            abort(); cancelPlaceName("from"); fromPlace = null; useLocation = true; clearResults();
+          }
+          input.value = "Моё место"; stopSearch(); setStatus();
+        });
         fieldActions.append(locate);
       }
-      const pick = node("button", "routing-map-point"); pick.type = "button";
-      pick.setAttribute("aria-label", key === "from" ? "Выбрать начало на карте" : "Выбрать конец на карте");
-      pick.title = pick.getAttribute("aria-label"); pick.append(icon("pin"));
+      const pick = iconButton("routing-map-point", "pin", key === "from" ? "Выбрать начало на карте" : "Выбрать конец на карте");
       pick.addEventListener("click", () => beginPicking(key)); mapButtons[key] = pick;
       fieldActions.append(pick); row.append(fieldActions);
-      form.append(row);
+      endpointFields.append(row);
     }
     const suggestions = node("div", "routing-suggestions"); suggestions.id = "routing-suggestions";
+    suggestions.setAttribute("role", "listbox"); suggestions.setAttribute("aria-label", "Результаты поиска");
+    const searchMessage = node("p", "routing-search-status"); searchMessage.setAttribute("role", "status");
     const results = node("div", "routing-results routing-options");
     results.setAttribute("role", "group"); results.setAttribute("aria-label", "Варианты маршрута");
     const modes = node("div", "routing-modes"); modes.setAttribute("role", "group"); modes.setAttribute("aria-label", "Способ передвижения");
     const parameters = node("details", "routing-parameters"); parameters.hidden = true;
-    parameters.append(node("summary", "", "Параметры"));
+    const parameterTitle = node("summary", "", "Параметры");
+    const departureRow = node("div", "routing-departure");
+    const departureLabel = node("label", "", "Выезд, МСК");
+    const departure = node("input"); departure.type = "time"; departure.id = "routing-departure";
+    departureLabel.htmlFor = departure.id;
+    const nowButton = node("button", "routing-now", "Сейчас"); nowButton.type = "button";
+    nowButton.setAttribute("aria-label", "Выехать сейчас");
+    const refreshDeparture = () => {
+      const choice = departure.value;
+      const tomorrow = choice && root.SloiRouting.departureInfo(choice).tomorrow;
+      parameterTitle.textContent = choice ? `Параметры · ${tomorrow ? "завтра " : ""}${choice}` : "Параметры";
+      departureLabel.textContent = tomorrow ? "Завтра, МСК" : "Выезд, МСК";
+      nowButton.setAttribute("aria-pressed", String(!choice));
+    };
+    refreshDeparture();
+    departureRow.append(departureLabel, departure, nowButton);
+    parameters.append(parameterTitle, departureRow);
     const directLabel = node("label", "routing-preference");
     const directOnly = node("input"); directOnly.id = "routing-direct-only"; directOnly.type = "checkbox";
     directLabel.append(directOnly, node("span", "", "Без пересадок")); parameters.append(directLabel);
-    const preferencesChanged = () => { abort(); clearResults(); status.textContent = ""; };
+    const preferencesChanged = () => { abort(); clearResults(); setStatus(); };
+    departure.addEventListener("change", () => { refreshDeparture(); preferencesChanged(); });
+    nowButton.addEventListener("click", () => {
+      if (!departure.value) return;
+      departure.value = ""; refreshDeparture(); preferencesChanged();
+    });
+    parameters.addEventListener("toggle", refreshDeparture);
     directOnly.addEventListener("change", preferencesChanged);
     const transportChoices = new Map();
     const transportTypes = node("fieldset", "routing-transport-types");
@@ -223,23 +256,25 @@
       button.append(icon(key === "transit" ? "bus" : key), node("span", "", text));
       button.setAttribute("aria-pressed", String(key === mode));
       button.addEventListener("click", () => {
+        if (mode === key) return;
         abort(); mode = key; clearResults(); parameters.hidden = mode !== "transit";
         for (const item of modes.children) item.setAttribute("aria-pressed", String(item === button));
-        status.textContent = "";
+        setStatus();
       }); modes.append(button);
     }
     const actions = node("div", "routing-actions");
     const submit = node("button", "routing-submit", "Построить"); submit.type = "submit";
+    submit.setAttribute("form", form.id);
     const cancel = node("button", "routing-cancel", "Отменить"); cancel.type = "button"; cancel.hidden = true;
-    actions.append(submit, cancel); form.append(suggestions, results, modes, parameters, actions);
+    actions.append(submit, cancel); form.append(suggestions, searchMessage, results, modes);
     const status = node("p", "routing-status"); status.setAttribute("role", "status");
     const details = node("div", "routing-details");
-    form.append(details);
     const attribution = node("div", "routing-attribution");
+    form.append(details, parameters, status, actions);
     const chip = node("div", "routing-chip"); chip.hidden = true;
     const resume = node("button", "routing-resume"); resume.type = "button";
-    const clearButton = node("button", "routing-clear", "×"); clearButton.type = "button"; clearButton.setAttribute("aria-label", "Убрать маршрут");
-    chip.append(resume, clearButton); panel.append(header, form, status, attribution);
+    const clearButton = iconButton("routing-clear", "close", "Убрать маршрут");
+    chip.append(resume, clearButton); panel.append(header, form, attribution);
     const picker = node("section", "routing-picker"); picker.id = "routing-picker"; picker.hidden = true;
     picker.setAttribute("role", "region"); picker.setAttribute("aria-labelledby", "routing-picker-title");
     const pickerTitle = node("strong"); pickerTitle.id = "routing-picker-title";
@@ -250,6 +285,23 @@
     const target = node("div", "routing-picker-target"); target.hidden = true; target.setAttribute("aria-hidden", "true"); target.append(icon("locate"));
     document.body.append(panel, chip, target, picker);
 
+    // Android WebView resizes the whole page on IME open. Mobile browsers can
+    // instead leave layout fixed and resize only the visible viewport.
+    const viewport = root.visualViewport;
+    function positionPanel() {
+      const inset = Math.abs(viewport?.scale - 1) < .01 ? Math.round(root.innerHeight - viewport.height - viewport.offsetTop) : 0;
+      const keyboard = opened && Object.values(inputs).includes(document.activeElement) && inset > 80;
+      panel.classList.toggle("is-keyboard-inset", keyboard);
+      if (keyboard) {
+        panel.style.setProperty("--route-keyboard-inset", `${inset + 8}px`);
+        panel.style.setProperty("--route-visible-height", `${Math.floor(viewport.height)}px`);
+      } else {
+        panel.style.removeProperty("--route-keyboard-inset");
+        panel.style.removeProperty("--route-visible-height");
+      }
+    }
+    viewport?.addEventListener("resize", positionPanel);
+    viewport?.addEventListener("scroll", positionPanel);
     function positionTarget() {
       if (!picking) return;
       const rect = map.getCanvas().getBoundingClientRect();
@@ -258,7 +310,7 @@
     }
     function beginPicking(key) {
       if (disposed || !opened) return;
-      abort(); cancelPlaceName(key); search.cancel(); suggestions.replaceChildren(); status.textContent = "";
+      abort(); stopSearch(); setStatus();
       picking = key; opened = false; panel.hidden = true; chip.hidden = true;
       document.activeElement?.blur?.();
       pickerTitle.textContent = key === "from" ? "Начало маршрута" : "Конец маршрута";
@@ -277,15 +329,16 @@
         const longitude = ((point.lng + 180) % 360 + 360) % 360 - 180;
         const latitude = point.lat;
         const place = { name: "Точка на карте", longitude, latitude };
-        clearResults();
-        if (key === "from") { fromPlace = place; useLocation = false; } else toPlace = place;
-        inputs[key].value = place.name;
-        resolvePickedName(key, place);
+        setEndpoint(key, place);
+        if (placeFor(key) === place) resolvePickedName(key, place);
       }
-      picking = null; picker.hidden = true; target.hidden = true;
-      document.body.classList.remove("is-picking-route");
+      hidePicker();
       opened = true; panel.hidden = false; updateDraftMarkers();
       mapButtons[key].focus({ preventScroll: true });
+    }
+    function hidePicker() {
+      picking = null; picker.hidden = true; target.hidden = true;
+      document.body.classList.remove("is-picking-route");
     }
     pickConfirm.addEventListener("click", () => finishPicking(true));
     pickCancel.addEventListener("click", () => finishPicking(false));
@@ -295,36 +348,189 @@
       generation++; active?.abort(); active = null;
       submit.disabled = false; cancel.hidden = true;
     }
-    let focusedField = "to";
-    const search = root.SloiSearch.create({ places: options.searchPlaces, providers: () => [],
-      contextKey: () => { const centre = map.getCenter(); return `${root.SloiOfflinePlacesRevision || ""}|${centre.lng.toFixed(2)},${centre.lat.toFixed(2)},${Math.round(map.getZoom())}`; },
-      onResults(value) {
-        if (!opened) return;
-        suggestions.replaceChildren();
-        for (const place of value.places) {
-          if (!coordinates(place)) continue;
-          const button = node("button", "routing-suggestion", place.display_name || place.name || "Место"); button.type = "button";
-          button.addEventListener("click", () => {
-            abort(); cancelPlaceName(focusedField); clearResults(); search.cancel();
-            if (focusedField === "from") { fromPlace = place; useLocation = false; } else toPlace = place;
-            inputs[focusedField].value = place.name || place.display_name || "Место"; updateDraftMarkers();
-            suggestions.replaceChildren(); status.textContent = "";
-            inputs[focusedField === "from" ? "to" : "from"].focus({ preventScroll: true });
-          }); suggestions.append(button);
+    function setStatus(message = "", type = "", key = null) {
+      status.textContent = message;
+      status.dataset.type = type;
+      const anchor = key ? suggestions : actions;
+      if (status.nextElementSibling !== anchor) form.insertBefore(status, anchor);
+      const refresh = !!selectedRoute && !message;
+      actions.hidden = refresh;
+      if (refresh) {
+        if (submit.parentNode !== headerActions) {
+          submit.setAttribute("aria-label", "Обновить маршрут");
+          submit.replaceChildren(icon("refresh"));
+          headerActions.insertBefore(submit, fit);
         }
+      } else {
+        if (submit.parentNode !== actions) actions.prepend(submit);
+        submit.removeAttribute("aria-label");
+        submit.textContent = type === "pending" ? "Строим…" : type === "failure" ? "Повторить" : "Построить";
+      }
+      for (const [field, input] of Object.entries(inputs)) {
+        if (field === key) {
+          input.setAttribute("aria-invalid", "true");
+          input.setAttribute("aria-describedby", status.id);
+        } else {
+          input.removeAttribute("aria-invalid");
+          input.removeAttribute("aria-describedby");
+        }
+      }
+    }
+    status.id = "routing-status";
+    function setEndpoint(key, place) {
+      const point = coordinates(place);
+      if (!point) return false;
+      const other = swapKey(key), coincident = samePoint(point, coordinates(placeFor(other)));
+      const previous = coordinates(placeFor(key));
+      const changed = !previous || previous.some((value, index) => value !== point[index]) || coincident;
+      if (changed) abort();
+      cancelPlaceName(key);
+      if (key === "from") { fromPlace = place; useLocation = false; } else toPlace = place;
+      inputs[key].value = placeName(place);
+      if (coincident) {
+        cancelPlaceName(other);
+        if (other === "from") { fromPlace = null; useLocation = true; } else toPlace = null;
+        inputs[other].value = other === "from" ? "Моё место" : "";
+      }
+      if (changed) clearResults();
+      else updateDraftMarkers();
+      if (!active) setStatus();
+      return true;
+    }
+    swap.addEventListener("click", () => {
+      const origin = fromPlace || (useLocation && routePoints && {
+        name: "Моё место", longitude: routePoints[0][0], latitude: routePoints[0][1],
+      });
+      if (!origin || !toPlace) return;
+      abort(); stopSearch(); cancelPlaceName("from"); cancelPlaceName("to");
+      fromPlace = toPlace; toPlace = origin; useLocation = false;
+      inputs.from.value = placeName(fromPlace); inputs.to.value = placeName(toPlace);
+      clearResults(); setStatus();
+    });
+
+    let searchField = null, searchQuery = "", searchLoading = false, searchError = false, highlighted = -1;
+    let remotePlaces = [], matches = [];
+    function stopSearch() {
+      searchField = null; searchQuery = ""; remotePlaces = []; matches = []; highlighted = -1;
+      searchLoading = false; searchError = false; search.cancel();
+      suggestions.replaceChildren(); searchMessage.textContent = "";
+      for (const input of Object.values(inputs)) {
+        input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant");
+      }
+    }
+    function selectSuggestion(place) {
+      const key = searchField;
+      if (!key || !setEndpoint(key, place)) return;
+      const other = swapKey(key);
+      stopSearch();
+      if (!placeFor(other) && !(other === "from" && useLocation)) inputs[other].focus({ preventScroll: true });
+      else submit.focus({ preventScroll: true });
+    }
+    function updateHighlight(index) {
+      highlighted = index;
+      const input = inputs[searchField];
+      if (!input) return;
+      const buttons = [...suggestions.children];
+      buttons.forEach((button, i) => button.setAttribute("aria-selected", String(i === index)));
+      if (buttons[index]) {
+        input.setAttribute("aria-activedescendant", buttons[index].id);
+        buttons[index].scrollIntoView({ block: "nearest", inline: "nearest" });
+      } else input.removeAttribute("aria-activedescendant");
+    }
+    function renderSuggestions() {
+      if (!opened || !searchField) return;
+      const query = fold(searchQuery);
+      const tokens = query.match(/[\p{L}\p{N}]+/gu) || [];
+      const saved = (options.getSavedPlaces?.() || []).filter(place => {
+        if (!coordinates(place)) return false;
+        const words = fold(`${place.name || ""} ${place.address || ""}`).match(/[\p{L}\p{N}]+/gu) || [];
+        return tokens.every(token => words.some(word => word.startsWith(token)));
+      }).slice(0, 4);
+      const local = saved.map(place => ({
+        place, icon: ["home", "work"].includes(place.role) ? place.role : "favorite", subtitle: place.address || "",
+      }));
+      const seen = new Set(saved.map(place => coordinates(place).join(",")));
+      const remote = [];
+      for (const place of remotePlaces) {
+        const point = coordinates(place)?.join(",");
+        if (!point || seen.has(point)) continue;
+        seen.add(point);
+        const name = placeName(place), address = place.display_name || "";
+        const symbol = place.kind === "metro_station" ? "subway" : place.kind === "bus_stop" ? "bus" : "pin";
+        remote.push({ place, icon: symbol, subtitle: address.startsWith(`${name}, `) ? address.slice(name.length + 2) : address === name ? "" : address });
+      }
+      const previous = matches[highlighted]?.place;
+      const identity = place => place?.id || `${coordinates(place)?.join(",")}:${placeName(place)}`;
+      matches = [...local, ...remote].slice(0, 7);
+      suggestions.replaceChildren();
+      matches.forEach((match, index) => {
+        const button = node("button", "routing-suggestion");
+        button.type = "button"; button.tabIndex = -1; button.id = `routing-match-${index}`;
+        button.setAttribute("role", "option");
+        const copy = node("span", "routing-suggestion-copy");
+        copy.append(node("strong", "", placeName(match.place)));
+        if (match.subtitle) copy.append(node("span", "", match.subtitle));
+        button.append(icon(match.icon), copy);
+        button.addEventListener("mousedown", event => event.preventDefault());
+        button.addEventListener("click", () => selectSuggestion(match.place));
+        suggestions.append(button);
+      });
+      inputs[searchField].setAttribute("aria-expanded", String(matches.length > 0));
+      updateHighlight(previous ? matches.findIndex(match => identity(match.place) === identity(previous)) : -1);
+      renderSearchMessage();
+    }
+    function renderSearchMessage() {
+      if (!opened || !searchField) return;
+      searchMessage.textContent = matches.length || searchQuery.length < 2 ? ""
+        : searchLoading ? "Ищем места…" : searchError ? "Поиск недоступен. Можно выбрать точку на карте." : "Ничего не найдено";
+    }
+    const search = root.SloiSearch.create({ places: options.searchPlaces, providers: () => options.placeProviders || [],
+      debounceMs: 130,
+      contextKey: () => { const centre = map.getCenter(); return `${root.SloiOfflinePlacesRevision || ""}|${centre.lng.toFixed(2)},${centre.lat.toFixed(2)},${Math.round(map.getZoom())}`; },
+      onResults(value) { remotePlaces = [...value.transport, ...value.places]; renderSuggestions(); },
+      onLoading(loading) { searchLoading = loading; renderSearchMessage(); },
+      onError(_error, provider) {
+        if (provider === "places") { searchError = true; renderSearchMessage(); }
       },
-      onError(error) { if (opened) status.textContent = error.message || "Поиск недоступен"; },
     });
     for (const [key, input] of Object.entries(inputs)) {
-      input.addEventListener("focus", () => { if (focusedField !== key) { search.cancel(); suggestions.replaceChildren(); } focusedField = key; });
+      const hasPoint = () => placeFor(key) || key === "from" && useLocation;
+      input.addEventListener("focus", () => {
+        stopSearch(); searchField = key; searchQuery = hasPoint() ? "" : input.value.trim();
+        search.input(searchQuery);
+        if (hasPoint()) input.select();
+        positionPanel();
+      });
+      input.addEventListener("blur", event => {
+        if (!suggestions.contains(event.relatedTarget)) stopSearch();
+        positionPanel();
+      });
       input.addEventListener("input", () => {
-        abort(); cancelPlaceName(key); clearResults(); focusedField = key;
+        abort(); cancelPlaceName(key);
         if (key === "from") { fromPlace = null; useLocation = false; } else toPlace = null;
-        updateDraftMarkers();
-        status.textContent = ""; search.input(input.value);
+        clearResults(); setStatus();
+        searchField = key; searchQuery = input.value.trim(); remotePlaces = []; highlighted = -1; searchError = false;
+        search.input(searchQuery);
       });
       input.addEventListener("compositionstart", () => search.compositionStart());
-      input.addEventListener("compositionend", () => search.compositionEnd(input.value));
+      input.addEventListener("compositionend", () => {
+        searchQuery = input.value.trim(); if (searchField === key) search.compositionEnd(searchQuery);
+        else { search.compositionEnd(""); stopSearch(); }
+      });
+      input.addEventListener("keydown", event => {
+        if (event.isComposing || searchField !== key) return;
+        if ((event.key === "ArrowDown" || event.key === "ArrowUp") && matches.length) {
+          event.preventDefault();
+          const direction = event.key === "ArrowDown" ? 1 : -1;
+          updateHighlight(highlighted < 0 ? (direction > 0 ? 0 : matches.length - 1) : (highlighted + direction + matches.length) % matches.length);
+        }
+        if (event.key === "Enter" && (highlighted >= 0 || !hasPoint())) {
+          event.preventDefault();
+          const candidate = matches[highlighted] || matches[0];
+          if (candidate) selectSuggestion(candidate.place);
+          else { searchError = false; search.submit(searchQuery); }
+        }
+      });
     }
 
     function routeFeatures(route, from, to) {
@@ -338,10 +544,22 @@
       const seen = new Set();
       for (const leg of route.legs) for (const stop of leg.stops || []) {
         const key = stop.coordinates.join(","); if (seen.has(key)) continue; seen.add(key);
-        features.push({ type: "Feature", properties: { kind: "stop", name: stop.name, routeColor: legColor(leg) }, geometry: { type: "Point", coordinates: stop.coordinates } });
+        features.push({ type: "Feature", properties: { kind: "stop", name: stop.name, routeColor: legColor(leg),
+          metro: leg.type === "subway" }, geometry: { type: "Point", coordinates: stop.coordinates } });
       }
       for (const [index, point] of [from, to].entries()) features.push({ type: "Feature", properties: { kind: "endpoint", number: index + 1 }, geometry: { type: "Point", coordinates: point } });
       return { type: "FeatureCollection", features };
+    }
+
+    function stationPaint() {
+      const dark = document.documentElement.dataset.theme === "dark";
+      return { "text-color": dark ? "#d8e7ff" : "#213b60", "text-halo-color": dark ? "#1d232b" : "#f7f8fa",
+        "text-halo-width": 1.7 };
+    }
+
+    function updateTheme() {
+      if (!source || map.getSource(SOURCE) !== source || !map.getLayer(LAYERS[6])) return;
+      for (const [property, value] of Object.entries(stationPaint())) map.setPaintProperty(LAYERS[6], property, value);
     }
 
     function ensureSource() {
@@ -368,17 +586,37 @@
         paint: { "line-color": lineColor, "line-width": 4, "line-dasharray": [1, 1.4] },
       }, beforeLines);
       map.addLayer({ id: LAYERS[3], type: "circle", source: SOURCE, minzoom: 15, filter: ["==", ["get", "kind"], "stop"], paint: { "circle-color": "#ffffff", "circle-radius": 4, "circle-stroke-color": ["get", "routeColor"], "circle-stroke-width": 2 } }, beforePoints);
-      map.addLayer({ id: LAYERS[4], type: "circle", source: SOURCE, filter: ["==", ["get", "kind"], "endpoint"], paint: { "circle-color": "#3974d5", "circle-radius": 6, "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 } }, beforePoints);
+      // Reserve the footprint of the DOM badges in MapLibre's label collision index.
+      map.addLayer({ id: LAYERS[4], type: "symbol", source: SOURCE, filter: ["==", ["get", "kind"], "endpoint"],
+        layout: { "text-field": ["match", ["get", "number"], 1, "А", "Б"], "text-size": 13,
+          "text-font": ["Noto Sans Bold"], "text-padding": 11, "text-allow-overlap": true,
+          "text-ignore-placement": false, "text-pitch-alignment": "viewport", "text-rotation-alignment": "viewport" },
+        paint: { "text-color": "#fff" } }, beforePoints);
+      const metro = ["==", ["get", "metro"], true];
+      const beforeVehicles = map.getLayer("transport-icons-anchor") ? "transport-icons-anchor" : LAYERS[3];
+      map.addLayer({ id: LAYERS[5], type: "circle", source: SOURCE, minzoom: 8.75, maxzoom: 15, filter: metro,
+        paint: { "circle-color": "#fff", "circle-radius": ["interpolate", ["linear"], ["zoom"], 9, 2.3, 14, 4],
+          "circle-stroke-width": 2, "circle-stroke-color": ["get", "routeColor"], "circle-pitch-alignment": "viewport" } }, beforeVehicles);
+      map.addLayer({ id: LAYERS[6], type: "symbol", source: SOURCE, minzoom: 9.5, maxzoom: 15, filter: metro,
+        layout: { "text-field": ["get", "name"], "text-font": ["Noto Sans Bold"],
+          "text-size": ["interpolate", ["linear"], ["zoom"], 9.5, 11, 13, 12.5], "text-padding": 3,
+          "text-variable-anchor": ["right", "left", "bottom", "top"], "text-radial-offset": 1.6,
+          "text-pitch-alignment": "viewport", "text-rotation-alignment": "viewport", "text-max-width": 10 },
+        paint: stationPaint() }, beforeVehicles);
     }
 
-    function showRoute(route, from, to, fit) {
-      ensureSource(); source.setData(routeFeatures(route, from, to)); selectedRoute = route; updateDraftMarkers();
-      resume.textContent = `${duration(route.duration)} · ${distance(route.distance)}`;
+    function showRoute(route, from, to, shouldFit) {
+      const hadRoute = Boolean(selectedRoute);
+      ensureSource(); source.setData(routeFeatures(route, from, to)); selectedRoute = route; routePoints = [from, to]; updateDraftMarkers();
+      resume.replaceChildren(icon(legIcon({ mode: route.mode, type: "bus" })), node("span", "", `${route.local ? "≈ " : ""}${duration(route.duration)} · ${distance(route.distance)}`));
+      resume.setAttribute("aria-label", `Открыть маршрут, ${duration(route.duration)}, ${distance(route.distance)}`);
+      fit.hidden = false; panel.classList.add("has-route");
       chip.hidden = opened;
       attribution.replaceChildren();
       for (const item of route.attribution) { const link = node("a", "", item.title); link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer"; attribution.append(link); }
       renderSteps(route);
-      if (fit) fitRoute(map, panel, route, from, to);
+      if (shouldFit) fitRoute(map, panel, route, from, to);
+      if (!hadRoute) options.onRouteChange?.(true);
     }
 
     function renderRoutes(routes, from, to) {
@@ -386,9 +624,10 @@
       routes.forEach((route, index) => {
         const button = node("button", "routing-option"); button.type = "button";
         button.setAttribute("aria-pressed", String(index === 0));
-        const top = node("span", "routing-option-top"); top.append(node("strong", "", duration(route.duration)));
-        if (Number.isFinite(route.arrivalTime)) top.append(node("span", "routing-option-arrival", `К ${new Intl.DateTimeFormat("ru-RU", { timeZone: "Europe/Moscow", hour: "2-digit", minute: "2-digit" }).format(route.arrivalTime)}`));
-        const meta = node("span", "routing-option-meta", `${distance(route.distance)}${route.mode === "transit" ? ` · ${transferLabel(route.transfers)}` : ""}`);
+        const top = node("span", "routing-option-top"); top.append(node("strong", "", (route.local ? "≈ " : "") + duration(route.duration)));
+        if (Number.isFinite(route.arrivalTime)) top.append(node("span", "routing-option-arrival", `К ${arrival.format(route.arrivalTime)}`));
+        const meta = node("span", "routing-option-meta", [distance(route.distance),
+          route.mode === "transit" ? transferLabel(route.transfers) : "", route.local ? "Офлайн" : ""].filter(Boolean).join(" · "));
         const legs = node("span", "routing-option-legs");
         legs.setAttribute("aria-label", route.legs.map(leg => leg.label).join(" → "));
         const summaryLegs = [];
@@ -399,7 +638,9 @@
         }
         summaryLegs.slice(0, 3).forEach((leg, legIndex) => {
           if (legIndex) legs.append(node("span", "routing-leg-separator", "›"));
-          const badge = node("span", "routing-leg-badge"); badge.append(icon(legIcon(leg)), node("span", "", leg.mode === "walk" ? duration(leg.duration) : leg.mode === "transit" && leg.routeNumber ? leg.routeNumber : leg.label));
+          const badge = node("span", "routing-leg-badge");
+          const badgeLabel = route.mode === "transit" && leg.mode === "walk" ? duration(leg.duration) : leg.routeNumber || leg.label;
+          badge.append(icon(legIcon(leg)), node("span", "", badgeLabel));
           badge.style.setProperty("--route-color", legColor(leg));
           badge.setAttribute("aria-label", leg.label); legs.append(badge);
         });
@@ -419,43 +660,135 @@
       showRoute(routes[0], from, to, fitOnReady);
     }
 
+    function clearFocusedStop() {
+      stopMarker?.remove(); stopMarker = null;
+      focusedStop?.setAttribute("aria-pressed", "false"); focusedStop = null;
+    }
+
+    function focusStop(stop, row, color) {
+      if (disposed || !opened || !row.isConnected) return;
+      const canvas = root.SloiMapCamera.syncCanvas(map), area = routeViewport(canvas, panel);
+      if (!area) return;
+      clearFocusedStop();
+      focusedStop = row; row.setAttribute("aria-pressed", "true");
+      const pin = node("div", "transport-route-stop-pin routing-stop-pin");
+      pin.style.setProperty("--route-color", color); pin.setAttribute("aria-hidden", "true");
+      stopMarker = new root.maplibregl.Marker({ element: pin }).setLngLat(stop.coordinates).addTo(map);
+      map.easeTo({ center: stop.coordinates, zoom: Math.max(map.getZoom(), 16),
+        offset: [(area.left + area.right - canvas.clientWidth) / 2, (area.top + area.bottom - canvas.clientHeight) / 2],
+        duration: root.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 400 });
+    }
+
+    function stopList(leg) {
+      const group = node("details", "routing-stop-list");
+      group.append(node("summary", "", (leg.type === "subway" ? "Станции" : "Остановки") + " · " + leg.stops.length));
+      const rows = node("div", "routing-stop-rows");
+      const color = legColor(leg);
+      group.append(rows);
+      // Populate only the legs the user expands. Opening the itinerary alone
+      // should not create hundreds of stop buttons for long journeys.
+      const populate = () => {
+        if (rows.childElementCount) return;
+        const fragment = document.createDocumentFragment();
+        for (const stop of leg.stops) {
+          const row = node("button", "routing-stop", stop.name);
+          row.type = "button"; row.setAttribute("aria-pressed", "false");
+          row.addEventListener("click", () => focusStop(stop, row, color));
+          fragment.append(row);
+        }
+        rows.append(fragment);
+      };
+      group.firstElementChild.addEventListener("click", populate, { once: true });
+      group.addEventListener("toggle", () => {
+        if (group.open) populate();
+        else if (focusedStop && group.contains(focusedStop)) clearFocusedStop();
+      });
+      return group;
+    }
+
     function renderSteps(route) {
+      clearFocusedStop();
       const expanded = details.querySelector(".routing-itinerary")?.open === true;
       details.replaceChildren();
+      if (route.local) {
+        const gaps = [];
+        if (route.startGap >= 10) gaps.push("До начала пути " + distance(route.startGap));
+        if (route.endGap >= 10) gaps.push("От конца пути до цели " + distance(route.endGap));
+        if (gaps.length) details.append(node("div", "routing-local-note", gaps.join(" · ")));
+        if (route.drawbridge) details.append(node("div", "routing-local-note", "На пути разводной мост. Уточните время разводки."));
+      }
       if (route.mode !== "transit") return;
       const disclosure = node("details", "routing-itinerary"); disclosure.open = expanded;
-      disclosure.append(node("summary", "", "Поездка по шагам"));
+      const summary = node("summary"); summary.append(icon("route"), node("span", "", "Поездка по шагам")); disclosure.append(summary);
       const list = node("ol", "routing-steps");
       for (const leg of route.legs) {
-        const step = node("li"); step.style.setProperty("--route-color", legColor(leg)); const title = node("strong", "", `${leg.label} · ${duration(leg.duration)}`); step.append(icon(legIcon(leg)), title);
-        if (leg.stops.length) step.append(node("span", "", `${leg.stops[0].name} → ${leg.stops[leg.stops.length - 1].name}`));
+        const step = node("li"); step.style.setProperty("--route-color", legColor(leg));
+        const copy = node("div", "routing-step-copy");
+        copy.append(node("strong", "", leg.label));
+        if (leg.stops.length > 1) copy.append(node("span", "", `${leg.stops[0].name} → ${leg.stops.at(-1).name}`));
+        else if (leg.stops.length === 1) copy.append(node("span", "", leg.stops[0].name));
+        else if (leg.distance > 0) copy.append(node("span", "", distance(leg.distance)));
+        if (leg.mode === "transit" && leg.stops.length > 1) copy.append(stopList(leg));
+        step.append(icon(legIcon(leg)), copy, node("span", "routing-step-time", duration(leg.duration)));
         list.append(step);
       }
       disclosure.append(list); details.append(disclosure);
+      disclosure.addEventListener("toggle", () => {
+        if (!disclosure.open && focusedStop && disclosure.contains(focusedStop)) clearFocusedStop();
+      });
+      summary.addEventListener("click", () => {
+        // The disclosure controller changes height in the document click
+        // handler. Reveal the first two steps once expansion has settled.
+        root.requestAnimationFrame(async () => {
+          if (!disclosure.open || disclosure.dataset.disclosureMotion === "closing") return;
+          try { await Promise.all(disclosure.getAnimations().map(animation => animation.finished)); }
+          catch (_) { return; }
+          if (!opened || !disclosure.isConnected || !disclosure.open) return;
+          const step = list.children[Math.min(1, list.children.length - 1)];
+          const cutOff = (step?.getBoundingClientRect().bottom || 0) - form.getBoundingClientRect().bottom;
+          if (cutOff > 0) form.scrollBy({ top: cutOff + 4, behavior: "instant" });
+        });
+      });
     }
 
     function clearResults() {
+      clearFocusedStop();
+      const hadRoute = Boolean(selectedRoute);
       results.replaceChildren(); details.replaceChildren(); attribution.replaceChildren();
-      selectedRoute = null; chip.hidden = true;
+      selectedRoute = null; routePoints = null; chip.hidden = true; fit.hidden = true; panel.classList.remove("has-route");
       if (source && map.getSource(SOURCE) === source) source.setData(empty());
       updateDraftMarkers();
+      if (hadRoute) options.onRouteChange?.(false);
     }
 
     form.addEventListener("submit", async event => {
-      event.preventDefault(); abort(); search.cancel(); suggestions.replaceChildren(); clearResults();
+      event.preventDefault(); if (active) return;
+      abort(); stopSearch();
       const destination = coordinates(toPlace);
-      if (!destination) { status.textContent = "Выберите пункт назначения из результатов поиска"; inputs.to.focus(); return; }
-      if (!useLocation && !coordinates(fromPlace)) { status.textContent = "Выберите начало маршрута из результатов поиска"; inputs.from.focus(); return; }
+      if (!destination) {
+        setStatus("Выберите, куда ехать: из поиска или на карте.", "invalid", "to"); inputs.to.focus(); return;
+      }
+      if (!useLocation && !coordinates(fromPlace)) {
+        setStatus("Укажите начало маршрута из поиска, с карты или по GPS.", "invalid", "from"); inputs.from.focus(); return;
+      }
       const chosenTypes = [...transportChoices].filter(([, input]) => input.checked).map(([type]) => type);
       if (mode === "transit" && !chosenTypes.length) {
-        status.textContent = "Выберите хотя бы один вид транспорта"; parameters.open = true;
+        setStatus("Выберите хотя бы один вид транспорта", "invalid"); parameters.open = true;
         transportChoices.get("bus").focus(); return;
       }
+      if (Object.values(inputs).includes(document.activeElement)) document.activeElement.blur();
+      // A new route takes ownership of the camera until the user moves the map.
       const request = active = new AbortController(), current = generation;
       fitOnReady = true;
+      fitCamera = cameraPosition();
       const requestMode = mode, preferences = { directOnly: mode === "transit" && directOnly.checked };
-      if (mode === "transit") preferences.transportTypes = chosenTypes;
-      submit.disabled = true; cancel.hidden = false; status.textContent = useLocation ? "Определяю местоположение…" : "Строю маршрут…";
+      if (mode === "transit") {
+        refreshDeparture();
+        preferences.transportTypes = chosenTypes;
+        if (departure.value) preferences.departureTime = departure.value;
+      }
+      submit.disabled = true; cancel.hidden = false; setStatus(useLocation ? "Определяем местоположение…" : "Строю маршрут…", "pending");
+      let locating = useLocation;
       try {
         let origin = coordinates(fromPlace);
         if (useLocation) {
@@ -464,57 +797,101 @@
           origin = coordinates(position?.coords ? [position.coords.longitude, position.coords.latitude] : position);
           if (!origin) throw new Error("Не удалось определить местоположение");
         }
-        status.textContent = "Строю маршрут…";
+        locating = false;
+        if (samePoint(origin, destination)) {
+          setStatus("Начало и конец совпадают. Выберите другую точку.", "invalid", useLocation ? "from" : "to");
+          return;
+        }
+        setStatus("Строю маршрут…", "pending");
         const routes = await root.SloiRouting.plan({ from: origin, to: destination, mode: requestMode, preferences, signal: request.signal });
         if (disposed || !opened || request.signal.aborted || current !== generation) return;
-        renderRoutes(routes, origin, destination); status.textContent = "";
+        active = null; renderRoutes(routes, origin, destination); setStatus();
       } catch (error) {
-        if (current === generation && !request.signal.aborted) status.textContent = error.message || "Не удалось построить маршрут";
+        if (current === generation && !request.signal.aborted) {
+          const message = error?.message || "Не удалось построить маршрут";
+          if (locating) {
+            setStatus(`${message.replace(/[.!?]+$/, "")}. Можно выбрать начало на карте.`, "failure", "from");
+          } else {
+            setStatus(message, "failure");
+          }
+        }
       } finally {
         if (current === generation) { active = null; submit.disabled = false; cancel.hidden = true; }
       }
     });
-    cancel.addEventListener("click", () => { abort(); status.textContent = ""; });
+    cancel.addEventListener("click", () => { abort(); setStatus(); submit.focus({ preventScroll: true }); });
 
     function closePanel() {
       if (!opened && !picking) return;
-      abort(); cancelPlaceName("from"); cancelPlaceName("to"); search.cancel(); picking = null; opened = false; panel.hidden = true; picker.hidden = true; target.hidden = true; suggestions.replaceChildren();
-      document.body.classList.remove("is-picking-route");
+      clearFocusedStop();
+      const wasPending = Boolean(active);
+      abort(); cancelPlaceName("from"); cancelPlaceName("to"); stopSearch(); hidePicker(); opened = false; panel.hidden = true; positionPanel();
+      if (wasPending) setStatus();
       chip.hidden = !selectedRoute; updateDraftMarkers();
-      options.onClose?.(); opener?.focus?.({ preventScroll: true });
+      options.onClose?.();
+      opener?.focus?.({ preventScroll: true });
+    }
+    function destinationFromMap() {
+      const destination = options.getDestination?.();
+      const point = coordinates(destination);
+      return { place: point ? destination : null, key: point ? `${point.join(",")}:${placeName(destination)}` : null };
+    }
+    function openPanel(focus) {
+      if (!opened) {
+        opener = document.activeElement;
+        options.onOpen?.();
+      }
+      hidePicker(); stopSearch();
+      if (mode === "transit") refreshDeparture();
+      if (!fromPlace && useLocation) inputs.from.value = "Моё место";
+      opened = true; panel.hidden = false; chip.hidden = true; updateDraftMarkers();
+      focus?.focus({ preventScroll: true });
     }
     function open() {
       if (disposed || opened || picking) return;
-      options.onOpen?.(); opener = document.activeElement;
-      const destination = options.getDestination?.();
-      const destinationCoordinates = coordinates(destination);
-      const destinationKey = destinationCoordinates ? `${destinationCoordinates.join(",")}:${destination.name || ""}` : null;
-      if (destinationKey !== null && destinationKey !== externalDestinationKey) {
-        cancelPlaceName("to"); clearResults();
-        toPlace = destination; inputs.to.value = destination.name || "Выбранное место";
-      }
-      externalDestinationKey = destinationKey;
-      if (!fromPlace && useLocation) inputs.from.value = "Моё место";
-      opened = true; panel.hidden = false; chip.hidden = true; updateDraftMarkers();
-      (toPlace ? submit : inputs.to).focus({ preventScroll: true });
+      const destination = destinationFromMap();
+      if (destination.place && destination.key !== externalDestinationKey) setEndpoint("to", destination.place);
+      externalDestinationKey = destination.key;
+      openPanel(selectedRoute ? title : toPlace ? submit : inputs.to);
+    }
+    function openForPlace(place, key = "to") {
+      if (disposed || !Object.hasOwn(inputs, key) || !setEndpoint(key, place)) return false;
+      externalDestinationKey = destinationFromMap().key;
+      form.scrollTop = 0;
+      openPanel(title);
+      return true;
     }
     function clear() {
-      abort(); clearResults();
+      abort(); clearResults(); setStatus();
     }
     function keydown(event) {
       if (!opened && !picking) return;
-      if (event.key === "Escape") { event.preventDefault(); event.stopImmediatePropagation(); back(); }
+      if (event.key === "Escape" && !event.isComposing) { event.preventDefault(); event.stopImmediatePropagation(); back(); }
     }
     function back() {
       if (picking) { finishPicking(false); return true; }
-      if (opened) { closePanel(); return true; }
-      return false;
+      if (!opened) return false;
+      if (searchField && document.activeElement === inputs[searchField]) title.focus({ preventScroll: true });
+      else closePanel();
+      return true;
     }
     close.addEventListener("click", closePanel);
-    resume.addEventListener("click", open); clearButton.addEventListener("click", clear);
+    resume.addEventListener("click", () => { if (!disposed && !opened && !picking) openPanel(title); });
+    clearButton.addEventListener("click", clear);
     document.addEventListener("keydown", keydown, true);
-    const manualMove = event => { if (active && event.originalEvent?.isTrusted) fitOnReady = false; };
-    map.on("movestart", manualMove);
+    const manualMove = () => { if (active) fitOnReady = false; };
+    function cameraMoved(event) {
+      // A keyboard or orientation resize emits a move event even when the
+      // camera is unchanged. Preserve fitting when only the canvas size moved.
+      if (!active || !fitOnReady) return;
+      const current = cameraPosition();
+      if (event.sloiRouteFit) fitCamera = current;
+      else if (current.some((value, index) => Math.abs(value - fitCamera[index]) > 1e-8)) manualMove();
+    }
+    map.on("move", cameraMoved);
+    const canvas = map.getCanvas();
+    canvas.addEventListener("pointerdown", manualMove, { passive: true });
+    canvas.addEventListener("wheel", manualMove, { passive: true });
     function dispose(mapRemoved = false) {
       if (disposed) return;
       closePanel(); disposed = true; abort(); search.dispose();
@@ -525,15 +902,20 @@
         if (source && map.getSource(SOURCE) === source) map.removeSource(SOURCE);
       }
       document.removeEventListener("keydown", keydown, true); map.off("remove", onRemove);
-      map.off("movestart", manualMove); map.off("resize", positionTarget);
+      map.off("move", cameraMoved); map.off("resize", positionTarget);
+      canvas.removeEventListener("pointerdown", manualMove); canvas.removeEventListener("wheel", manualMove);
+      viewport?.removeEventListener("resize", positionPanel); viewport?.removeEventListener("scroll", positionPanel);
       panel.remove(); chip.remove(); picker.remove(); target.remove();
+      if (selectedRoute) { selectedRoute = null; options.onRouteChange?.(false); }
     }
     const onRemove = () => dispose(true); map.on("remove", onRemove);
     function invalidateSearchData() {
-      search.cancel(); suggestions.replaceChildren();
-      if (opened && Object.values(inputs).includes(document.activeElement)) search.input(document.activeElement.value);
+      if (!opened || !searchField) return;
+      remotePlaces = []; searchError = false; search.input(searchQuery);
     }
-    return Object.freeze({ open, isOpen: () => opened || picking !== null, isPicking: () => picking !== null, back, close: closePanel, clear, dispose, invalidateSearchData });
+    const isOpen = () => opened || picking !== null;
+    const isActive = () => isOpen() || selectedRoute !== null;
+    return Object.freeze({ open, openForPlace, isOpen, isActive, isPicking: () => picking !== null, back, close: closePanel, clear, dispose, invalidateSearchData, updateTheme });
   }
   root.SloiRoutingUI = Object.freeze({ install, duration, distance });
 })(typeof window !== "undefined" ? window : globalThis);

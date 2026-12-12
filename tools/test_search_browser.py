@@ -1,12 +1,13 @@
 """Integrated search UI: real controller, mocked native/provider responses; no live network."""
 import argparse
+from datetime import datetime, timezone
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
 import json
 from urllib.parse import parse_qs, urlparse
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error, sync_playwright
 from test_browser import QuietHandler, open_extension, open_panel, wait_for_map
 
 
@@ -34,12 +35,18 @@ def main():
                   },cancelPlaceSearch:()=>cancelSearchCalls++
                 };
             })()""")
+            delayed_routes, catalog_requests = [], []
+
             def route(request):
                 url = request.request.url
                 if url.startswith(origin):
                     request.continue_()
                 elif "/api/visary/content/search" in url:
                     query = parse_qs(urlparse(url).query)['text'][0]
+                    catalog_requests.append(query)
+                    if query == "26" and catalog_requests.count("26") == 1:
+                        request.abort()
+                        return
                     rows = [(26, '26', 'bus'), (3, '3', 'bus')]
                     if query == '45':
                         # Exact matches must survive many prefix suggestions,
@@ -51,9 +58,31 @@ def main():
                         for id, number, kind in rows])
                 elif "/api/visary/stop/byRoute" in url:
                     id = parse_qs(urlparse(url).query)['routeId'][0]
-                    request.fulfill(json={'RouteId':id, 'Number':'45' if id=='1135' else id,
-                        'TransportType':'tram' if id=='1135' else 'bus',
-                        "Directions": [{"Direction": 1, "Items": [{"Order": 1, "Shape": "30.3 59.9,30.32 59.92"}]}]})
+                    if id == '1680':
+                        delayed_routes.append(request)
+                        return
+                    outbound = {"Order": 1, "Shape": "30.3 59.9,30.32 59.92",
+                        "StartStopId": 16267, "StartStopName": "Купчино",
+                        "StartStopLongitude": 30.3, "StartStopLatitude": 59.9,
+                        "FinishStopId": 17004, "FinishStopName": "Проспект Юрия Гагарина",
+                        "FinishStopLongitude": 30.32, "FinishStopLatitude": 59.92}
+                    backward = {**outbound, "Shape": "30.32 59.92,30.3 59.9",
+                        "StartStopId": 17004, "StartStopName": "Проспект Юрия Гагарина",
+                        "StartStopLongitude": 30.32, "StartStopLatitude": 59.92,
+                        "FinishStopId": 16267, "FinishStopName": "Купчино",
+                        "FinishStopLongitude": 30.3, "FinishStopLatitude": 59.9}
+                    directions = [{"Direction": 1, "Items": [outbound]}]
+                    if id == "1135":
+                        directions.append({"Direction": 2, "Items": [backward]})
+                    request.fulfill(json={'RouteId': id, 'Number': '45' if id == '1135' else id,
+                        'TransportType': 'tram' if id == '1135' else 'bus', 'Directions': directions})
+                elif "/api/visary/geometry/vehicle?" in url:
+                    date = datetime.now(timezone.utc).isoformat()
+                    request.fulfill(json=[{"VehicleId": 100 + index, "RouteId": id, "TransportType": kind,
+                        "Location": {"Longitude": longitude, "Latitude": 59.91},
+                        "RouteShortName": number, "RouteDirection": 1, "DateTime": date}
+                        for index, (id, kind, number, longitude) in enumerate([
+                            (26, "bus", "26", 30.309), (1135, "tram", "45", 30.31), (999, "tram", "45", 30.311)])])
                 else:
                     request.abort()
             context.route("**/*", route)
@@ -109,15 +138,34 @@ def main():
             # Installed transport provider is searchable while its map layer is off.
             assert not page.evaluate("moduleHost.get('spb-bus').enabled")
             field.fill("26")
+            # A transport timeout used to be masked by successful geocoding.
+            page.locator("#place-results").get_by_text("26 · результат", exact=True).wait_for()
+            page.locator("#place-status").get_by_role("button", name="Повторить").click()
             route_button = page.get_by_role("button", name="Автобус 26", exact=True)
             route_button.wait_for()
+            assert catalog_requests.count("26") == 2
+            assert page.evaluate("searchRequests.filter(r=>r.query==='26').length") == 1
+            assert not page.locator("#place-status button").count()
             assert page.locator("#place-results").inner_text().find("Транспорт") >= 0
             selected_before = page.evaluate("selectedPlace")
             route_button.click()
             page.wait_for_function("moduleHost.get('spb-bus').status==='ready'")
-            assert page.evaluate("moduleHost.get('spb-bus').settings.route") == "26"
+            panel = page.locator('#transport-route-panel')
+            assert panel.locator('.transport-route-title').inner_text() == 'Автобус 26'
+            assert page.evaluate("moduleHost.get('spb-bus').settings.route") == '3'
+            assert not page.evaluate("moduleHost.get('spb-bus').enabled")
             assert page.evaluate("selectedPlace") == selected_before
             assert page.locator("#layers-sheet").evaluate("node=>node.inert")
+            panel.locator('[data-route-close]').click()
+            assert not page.evaluate("map.getSource('module-spb-bus:route-source')")
+            assert not page.evaluate("map.getSource('module-spb-live:bus-source')")
+
+            preset_id = page.evaluate("""async () => {
+                await moduleHost.configure('spb-live',{bus:true,tram:false,trolley:false});
+                const preset = transportPresets.save({name:'Утром',routes:[{type:'bus',number:'26',color:'#346156'}]});
+                await transportPresets.select(preset.id);
+                return preset.id;
+            }""")
 
             open_panel(page, "search")
             field.fill("3")
@@ -131,18 +179,83 @@ def main():
             assert page.locator('#place-results button').first.get_attribute('data-search-result').startswith('transport:'), 'Transport appears above place results'
             assert tram.locator('svg path').first.get_attribute('d') == page.evaluate("SloiTransportSymbols.get('tram').paths[0].d")
             tram.click()
-            page.wait_for_function("moduleHost.get('spb-bus').status==='ready' && moduleHost.get('spb-bus').settings.routeId==='1135'")
-            page.wait_for_function("moduleHost.get('spb-live').settings.route==='45' && moduleHost.get('spb-live').settings.tram")
-            assert page.evaluate("JSON.parse(moduleHost.get('spb-live').settings.routes)[0].type") == 'tram'
-            assert page.evaluate("['bus','tram','trolley'].every(type=>moduleHost.get('spb-live').settings[type])"), 'Search must preserve general-mode type choices'
-            page.evaluate("transportPresets.select(null)")
-            page.wait_for_function("moduleHost.get('spb-live').settings.routes==='' && moduleHost.get('spb-live').settings.route===''")
-            assert page.evaluate("['bus','tram','trolley'].every(type=>moduleHost.get('spb-live').settings[type])"), 'All routes must restore all previously chosen types'
+            page.wait_for_function("moduleHost.get('spb-bus').status==='ready' && !map.isMoving()")
+            assert panel.locator('.transport-route-title').inner_text() == 'Трамвай 45'
+            project_y = page.evaluate("[[30.3,59.9],[30.32,59.92]].map(point=>map.project(point).y)")
+            assert all(0 < y < panel.bounding_box()['y'] for y in project_y), project_y
+            page.wait_for_function("""map.getSource('module-spb-live:tram-source')?._data.features
+                .some(vehicle=>vehicle.properties.routeId==='1135')""")
+            assert page.evaluate("""map.getSource('module-spb-live:tram-source')._data.features
+                .map(vehicle=>vehicle.properties.routeId)""") == ['1135']
+            assert page.evaluate("transportPresets.activeId()") == preset_id
+            assert page.evaluate("moduleHost.get('spb-live').settings.tram") is False
+            assert page.evaluate("JSON.parse(moduleHost.get('spb-live').settings.routes)[0].number") == '26'
             assert page.evaluate("map.getLayoutProperty('module-spb-bus:route-line','line-join')") == 'round'
             assert page.evaluate("map.getStyle().sources['module-spb-bus:route-source'].tolerance") == 0
+            assert panel.locator('[data-route-stop]').all_text_contents() == ['Купчино', 'Проспект Юрия Гагарина']
+            point = page.evaluate("""() => {
+                map.jumpTo({ center:[30.31,59.91], zoom:16, pitch:0, bearing:0 });
+                return map.project([30.31,59.91]);
+            }""")
+            page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-live:tram-vehicle-icon']})
+                .some(vehicle=>vehicle.properties.routeId==='1135')""")
+            # The GPS feed can advance between press and release. Hold the
+            # stationary pointer at the old coordinate until the icon moves.
+            page.mouse.move(point['x'], point['y'])
+            page.mouse.down()
+            page.evaluate("""() => {
+                const source=map.getSource('module-spb-live:tram-source');
+                const updated=structuredClone(source._data);
+                updated.features[0].geometry.coordinates=[30.312,59.911];
+                source.setData(updated);
+            }""")
+            page.wait_for_function("""p => !map.queryRenderedFeatures([p.x,p.y],{layers:['module-spb-live:tram-vehicle-icon']})
+                .some(f=>f.properties.routeId==='1135')""", arg=point)
+            page.mouse.up()
+            before_catalog = catalog_requests.copy()
+            page.locator('.maplibregl-popup [data-open-route="1135"]').click()
+            page.wait_for_function("!map.isMoving() && moduleHost.get('spb-bus').status==='ready'")
+            assert panel.locator('[data-route-direction="2"]').get_attribute('aria-pressed') == 'true'
+            assert catalog_requests == before_catalog, 'The vehicle chooses the route and direction directly'
+            panel.locator('[data-route-direction="1"]').click()
+            assert panel.locator('[data-route-stop]').all_text_contents() == ['Купчино', 'Проспект Юрия Гагарина']
+            panel.locator('[data-route-direction="2"]').click()
+            assert panel.locator('[data-route-stop]').all_text_contents() == ['Проспект Юрия Гагарина', 'Купчино']
+            page.wait_for_function("""map.getSource('module-spb-bus:route-source')?._data.features[0]
+                ?.geometry.coordinates[0][0]===30.32""")
+            panel.locator('[data-route-stop="16267"]').click()
+            page.locator('.transport-route-stop-pin').wait_for()
+            page.wait_for_function("!map.isMoving()")
+            stop_y = page.evaluate("map.project([30.3,59.9]).y")
+            assert 0 < stop_y < panel.bounding_box()['y'], stop_y
+            page.keyboard.press("Escape")
+            assert panel.locator('[data-route-summary]').get_attribute('aria-expanded') == 'false'
+            assert page.evaluate("Boolean(map.getSource('module-spb-bus:route-source'))")
+            panel.locator('[data-route-summary]').click()
+            assert panel.locator('[data-route-direction="2"]').get_attribute('aria-pressed') == 'true'
+            panel.locator('[data-route-close]').click()
+            assert panel.is_hidden()
+            assert page.locator('.transport-route-stop-pin').count() == 0
+            assert page.evaluate("transportPresets.activeId()") == preset_id
+            assert not page.evaluate("map.getSource('module-spb-bus:route-source')")
+
+            # A canceled exact-route response must neither replace the current map nor reopen its card.
+            with page.expect_request("**/byRoute?routeId=1680"):
+                page.evaluate("void transportUI.openRoute({ type:'bus', number:'45', id:'1680' })")
+            assert panel.get_by_role('status').inner_text() == 'Загрузка маршрута…'
+            panel.locator('[data-route-close]').click()
+            for delayed in delayed_routes:
+                try:
+                    delayed.fulfill(json={'RouteId': 1680, 'Number': '45', 'TransportType': 'bus',
+                        'Directions': [{'Direction': 1, 'Items': [{'Order': 1, 'Shape': '30.3 59.9,30.32 59.92'}]}]})
+                except Error:
+                    pass
+            assert panel.is_hidden()
+            assert not page.evaluate("map.getSource('module-spb-bus:route-source')")
+            assert page.evaluate("transportPresets.activeId()") == preset_id
             # Editing a selected route must clear its old provider ID so the
             # next activation does not first fetch the unrelated old route.
-            page.evaluate("moduleHost.disable('spb-bus')")
+            page.evaluate("moduleHost.configure('spb-bus',{route:'45',routeId:'1135',transportType:'tram'})")
             settings = open_extension(page, 'spb-bus')
             settings.get_by_label('Маршруты Петербурга: Вид транспорта').select_option('bus')
             settings.get_by_label('Маршруты Петербурга: Номер маршрута').fill('26')

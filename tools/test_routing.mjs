@@ -52,6 +52,19 @@ assert.deepEqual(plain(travelled[0].geometry.coordinates[1][0]), [30.321, 59.851
 assert.equal(travelled[0].legs[1].stops[0].name, "Начальная");
 assert.equal(travelled[0].transfers, 0);
 assert.equal(routing.petersburgTime(new Date("2026-11-16T23:30:00Z")), "2026-11-17T02:30:00+03:00");
+const late = new Date("2026-12-31T20:41:23Z");
+assert.deepEqual(plain(routing.departureInfo("03:15", late)), { tomorrow: true, startTime: "2027-01-01T03:15:00+03:00" });
+assert.deepEqual(plain(routing.departureInfo("23:50", late)), { tomorrow: false, startTime: "2026-12-31T23:50:00+03:00" });
+assert.equal(routing.departureInfo("23:41", late).startTime, routing.petersburgTime(late));
+for (const departureTime of ["24:00", "9:15", "01:15:30", "14:62", 1100, "2026-01-22T21:45:00Z"]) {
+  await assert.rejects(routing.plan({ from, to, mode: "transit", preferences: { departureTime } }), /формате/);
+}
+replies.push(() => json(transit));
+await routing.plan({ from, to, mode: "transit", preferences: { departureTime: "09:30" } });
+assert.match(new URL(calls.at(-1).url).searchParams.get("startTime"), /T09:30:\d\d\+03:00$/);
+context.navigator = { onLine: false };
+await assert.rejects(routing.plan({ from, to, mode: "transit" }), /нужен интернет/);
+context.navigator.onLine = true;
 
 // Surface stages can include a short out-and-back link from the road to an
 // intermediate platform. Clean its display while retaining every real stop,

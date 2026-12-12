@@ -5,11 +5,14 @@ import org.json.JSONObject;
 import org.json.JSONTokener;
 
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 
 /** Bounded, durable state for bundled extensions; never an arbitrary preference bridge. */
 public final class ExtensionStateStore {
     public static final String MODULES_KEY = "sloi-modules-state";
     public static final String PRESETS_KEY = "sloi-transport-presets";
+    public static final String PLACES_KEY = "sloi-saved-places";
+    public static final int PLACES_MAX_BYTES = 256 * 1024;
     public static final int MODULES_MAX_BYTES = 512 * 1024;
     public static final int PRESETS_MAX_BYTES = 64 * 1024;
 
@@ -46,6 +49,7 @@ public final class ExtensionStateStore {
     private static int limit(String key) {
         if (MODULES_KEY.equals(key)) return MODULES_MAX_BYTES;
         if (PRESETS_KEY.equals(key)) return PRESETS_MAX_BYTES;
+        if (PLACES_KEY.equals(key)) return PLACES_MAX_BYTES;
         throw new IllegalArgumentException("Неизвестное хранилище расширений");
     }
 
@@ -64,6 +68,7 @@ public final class ExtensionStateStore {
             Object version = root.opt("version");
             if (!(version instanceof Number) || ((Number) version).doubleValue() != 1) throw new IllegalArgumentException();
             if (MODULES_KEY.equals(key)) validateModules(root);
+            else if (PLACES_KEY.equals(key)) validatePlaces(root);
             else validatePresets(root);
         } catch (Exception error) {
             throw new IllegalArgumentException("Повреждено состояние расширений", error);
@@ -87,6 +92,30 @@ public final class ExtensionStateStore {
                 String setting = names.next();
                 Object item = settings.opt(setting);
                 if (item != JSONObject.NULL && !(item instanceof String) && !(item instanceof Number) && !(item instanceof Boolean)) throw new IllegalArgumentException();
+            }
+        }
+    }
+
+    private static void validatePlaces(JSONObject root) {
+        Object value = root.opt("places");
+        if (!(value instanceof JSONArray) || ((JSONArray) value).length() > 200) throw new IllegalArgumentException();
+        JSONArray places = (JSONArray) value;
+        HashSet<String> ids = new HashSet<>();
+        HashSet<String> roles = new HashSet<>();
+        for (int i = 0; i < places.length(); i++) {
+            JSONObject place = places.optJSONObject(i);
+            if (place == null || !(place.opt("id") instanceof String)
+                    || !place.optString("id").matches("[a-zA-Z0-9_-]{1,48}") || !ids.add(place.optString("id"))
+                    || !(place.opt("name") instanceof String) || place.optString("name").trim().isEmpty()
+                    || place.optString("name").length() > 80
+                    || !(place.opt("address") instanceof String) || place.optString("address").length() > 240
+                    || !(place.opt("latitude") instanceof Number) || !(Math.abs(place.optDouble("latitude")) <= 85)
+                    || !(place.opt("longitude") instanceof Number) || !(Math.abs(place.optDouble("longitude")) <= 180)) {
+                throw new IllegalArgumentException();
+            }
+            String role = place.optString("role");
+            if (!"favorite".equals(role) && (!("home".equals(role) || "work".equals(role)) || !roles.add(role))) {
+                throw new IllegalArgumentException();
             }
         }
     }

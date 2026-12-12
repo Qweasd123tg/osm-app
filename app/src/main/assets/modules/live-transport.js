@@ -3,7 +3,7 @@
 
   const ORIGIN = "https://transport.orgp.spb.ru";
   const POLL_MS = 16000, MAX_BYTES = 2 * 1024 * 1024, MAX_ROWS = 5000;
-  const MIN_ZOOM = 12, MAX_AGE_MS = 5 * 60 * 1000, MAX_PRESET_ROUTES = 20, MAX_ROUTES_SETTING = 8192;
+  const MIN_ZOOM = 12, PREVIEW_MIN_ZOOM = 11, MAX_AGE_MS = 5 * 60 * 1000, MAX_PRESET_ROUTES = 20, MAX_ROUTES_SETTING = 8192;
   const TYPES = Object.freeze({
     bus: { name: "Автобус", prefix: "А", color: "#1a73f0", labelColor: "#436abd" },
     tram: { name: "Трамвай", prefix: "Т", color: "#eb5a2b", labelColor: "#eb5a2b" },
@@ -20,6 +20,7 @@
   const inside = (point, box) => point[0] >= box[0][0] && point[0] <= box[1][0] && point[1] >= box[0][1] && point[1] <= box[1][1];
   const hidden = () => root.document?.hidden === true;
   const routeKey = (type, route) => `${type}:${route.toLocaleLowerCase("ru")}`;
+  const portalRouteId = value => /^[1-9]\d{0,15}$/u.test(String(value ?? "")) ? String(value) : "";
   const clockFormatter = new Intl.DateTimeFormat("ru-RU", { timeZone: "Europe/Moscow", hour: "2-digit", minute: "2-digit", second: "2-digit" });
   const retryMessage = "Не удалось обновить транспорт. Повторим автоматически.";
   class RetryableFeedError extends Error {}
@@ -52,9 +53,9 @@
     if (routes === null) throw new Error("Набор маршрутов повреждён");
     return normalizeRoutes(routes);
   }
-  function viewport(view) {
+  function viewport(view, minZoom = MIN_ZOOM) {
     const bounds = view?.bounds;
-    if (!Number.isFinite(view?.zoom) || view.zoom < MIN_ZOOM || !Array.isArray(bounds) || bounds.length !== 2) return null;
+    if (!Number.isFinite(view?.zoom) || view.zoom < minZoom || !Array.isArray(bounds) || bounds.length !== 2) return null;
     const southWest = position(bounds[0]?.[0], bounds[0]?.[1]), northEast = position(bounds[1]?.[0], bounds[1]?.[1]);
     if (!southWest || !northEast || southWest[0] >= northEast[0] || southWest[1] >= northEast[1]) return null;
     // The municipal feed covers Petersburg. Never request the whole world or
@@ -62,8 +63,8 @@
     const box = [[Math.max(29.3, southWest[0]), Math.max(59.45, southWest[1])], [Math.min(31.4, northEast[0]), Math.min(60.45, northEast[1])]];
     return box[0][0] < box[1][0] && box[0][1] < box[1][1] ? box : null;
   }
-  function key(view) {
-    const bounds = viewport(view);
+  function key(view, minZoom) {
+    const bounds = viewport(view, minZoom);
     return bounds ? bounds.flat().map(value => value.toFixed(4)).join(",") : "";
   }
 
@@ -129,16 +130,22 @@
     const date = new Date(ms);
     return Number.isFinite(date.getTime()) ? clockFormatter.format(date) : "Invalid Date";
   }
-  function normalizeVehicles(payload, { bounds, types, route = "", routes = null, receivedAt, referenceTime = receivedAt }) {
+  function normalizeVehicles(payload, { bounds, types, route = "", routes = null, routeId = "", receivedAt, referenceTime = receivedAt, onStale }) {
     if (!Array.isArray(payload) || payload.length > MAX_ROWS) throw new Error("Источник транспорта вернул несовместимый список");
     const selection = normalizeRoutes(routes), selected = selection === null ? null : new Map(selection.map(item => [routeKey(item.type, item.number), item]));
+    const previewColor = routeId && selection?.length === 1 ? selection[0].color : "";
     const parsedTimes = payload.map(item => Date.parse(typeof item?.DateTime === "string" ? item.DateTime : "")).filter(Number.isFinite);
-    const maxTime = parsedTimes.length ? Math.max(...parsedTimes) : NaN;
-    // In the verified municipal response Moscow wall time is labelled "Z".
-    // Detect that response-level anomaly only to reject clearly old positions.
-    // The feature details show when the source timestamp is unconfirmed.
-    const difference = maxTime - referenceTime;
-    const inferredOffset = difference > 2.8 * 3600000 && difference < 3.2 * 3600000 ? 3 * 3600000 : 0;
+    // The portal sometimes tags Moscow wall time as UTC. Infer one clock
+    // for the response from *recent* samples only. A stale night feed may
+    // lead UTC by 1–2 hours, without containing a single current vehicle.
+    const moscowOffset = 3 * 3600000;
+    const fresh = age => age >= -60000 && age <= MAX_AGE_MS;
+    let local = 0, utc = 0;
+    for (const time of parsedTimes) {
+      if (fresh(referenceTime - time)) utc++;
+      else if (fresh(referenceTime - time + moscowOffset)) local++;
+    }
+    const inferredOffset = local > utc ? moscowOffset : 0;
     const result = Object.fromEntries(Object.keys(TYPES).map(type => [type, EMPTY()]));
     const seen = new Set(), wanted = text(route, 12).toLocaleLowerCase("ru");
     let receivedTime;
@@ -147,25 +154,28 @@
       if (!Object.hasOwn(TYPES, type) || !types.includes(type)) continue;
       const point = position(item.Location?.Longitude, item.Location?.Latitude);
       const id = text(item.VehicleId, 64), routeName = text(item.RouteShortName, 12);
-      if (!point || !inside(point, bounds) || !id || !routeName || seen.has(`${type}:${id}`)) continue;
+      const reportedRoute = portalRouteId(item.RouteId);
+      if (!point || !inside(point, bounds) || !id || !routeName || seen.has(`${type}:${id}`) || routeId && reportedRoute !== routeId) continue;
       const chosen = selected?.get(routeKey(type, routeName));
-      if (selected !== null ? !chosen : wanted && routeName.toLocaleLowerCase("ru") !== wanted) continue;
+      if (!routeId && (selected !== null ? !chosen : wanted && routeName.toLocaleLowerCase("ru") !== wanted)) continue;
       const rawTimestamp = typeof item.DateTime === "string" ? item.DateTime.slice(0, 40) : "";
       const observed = Date.parse(rawTimestamp), adjusted = observed - inferredOffset, age = referenceTime - adjusted;
-      const validTime = Number.isFinite(observed) && age >= -60000;
-      if (validTime && age > MAX_AGE_MS) continue;
-      const confirmed = validTime && !inferredOffset;
+      if (!Number.isFinite(observed) || !fresh(age)) { onStale?.(); continue; }
+      const confirmed = !inferredOffset;
       const timeStatus = confirmed ? `Позиция от ${clock(observed)}`
         : `Время позиции не подтверждено${rawTimestamp ? ` (источник: ${rawTimestamp.slice(11, 19)})` : ""}`;
       const direction = number(item.Direction);
       const heading = direction !== null && direction >= 0 && direction < 360 ? direction : null;
+      // The portal maps GPS 0/1 to forward/backward geometry directions 1/2.
+      const routeDirection = number(item.RouteDirection);
       receivedTime ??= clock(receivedAt);
-      const ageStatus = validTime && age > 60000 ? " · Позиция могла устареть" : "";
+      const ageStatus = age > 60000 ? " · Позиция могла устареть" : "";
       const statusText = `${timeStatus} · Получено ${receivedTime}${ageStatus}${heading === null ? "" : ` · Курс ${Math.round(heading)}°`}`;
       result[type].features.push({ type: "Feature", id: `${type}:${id}`, properties: {
         kind: "vehicle", name: `${routeName} · ${TYPES[type].name}`, label: routeName, statusText,
-        color: chosen?.color || TYPES[type].color, labelColor: chosen?.color || TYPES[type].labelColor, vehicleType: type,
-        heading, rawTimestamp, observationTime: validTime ? new Date(adjusted).toISOString() : "", receivedAt, timeConfirmed: confirmed, route: routeName, vehicleId: id,
+        color: previewColor || chosen?.color || TYPES[type].color, labelColor: previewColor || chosen?.color || TYPES[type].labelColor, vehicleType: type,
+        heading, rawTimestamp, observationTime: new Date(adjusted).toISOString(), receivedAt, timeConfirmed: confirmed, route: routeName, vehicleId: id, routeId: reportedRoute,
+        ...(routeDirection === 0 || routeDirection === 1 ? { routeDirection: routeDirection + 1 } : {}),
       }, geometry: { type: "Point", coordinates: point } });
       seen.add(`${type}:${id}`);
     }
@@ -174,13 +184,16 @@
 
   async function activateVehicles(ctx) {
     const routes = parseRoutes(ctx.settings.routes);
+    const routeId = portalRouteId(ctx.settings.previewRouteId);
+    if (ctx.settings.previewRouteId && !routeId) throw new Error("Маршрут не указан");
+    const minZoom = routeId ? PREVIEW_MIN_ZOOM : MIN_ZOOM;
     const types = Object.keys(TYPES).filter(type => routes === null ? ctx.settings[type] === true : routes.some(route => route.type === type));
     const route = routes === null ? text(ctx.settings.route, 12) : "";
     if (routes === null && (typeof ctx.settings.route !== "string" || ctx.settings.route.trim().length > 12)) throw new Error("Номер маршрута не должен быть длиннее 12 символов");
     let generation = 0, request = null, timer = null, disposed = false;
     const render = data => {
       for (const type of Object.keys(TYPES)) ctx.setGeoJson(type, data[type], {
-        color: TYPES[type].color, colorProperty: "color", opacity: 1, pointMinZoom: MIN_ZOOM, pointLabelMinZoom: MIN_ZOOM + 1,
+        color: TYPES[type].color, colorProperty: "color", opacity: 1, pointMinZoom: minZoom, pointLabelMinZoom: minZoom + 1,
         pointRadius: 7, pointMarker: "vehicle", pointTransitionMs: POLL_MS, pointHeading: "heading", pointType: "vehicleType",
         pointLabel: "label", pointLabelStyle: "vehicle", pointLabelColorProperty: "labelColor",
       });
@@ -194,10 +207,10 @@
     async function refresh(view = ctx.getView()) {
       invalidate();
       if (disposed || ctx.signal.aborted) return;
-      const current = generation, bounds = viewport(view), viewKey = key(view);
-      if (hidden() || !bounds || !types.length) {
+      const current = generation, bounds = viewport(view, minZoom), viewKey = key(view, minZoom);
+      if (hidden() || !bounds || !types.length || root.navigator?.onLine === false) {
         clear();
-        ctx.reportWarning(null);
+        ctx.reportWarning(!hidden() && bounds && types.length && root.navigator?.onLine === false ? "Нет сети для обновления позиций" : null);
         return;
       }
       const controller = new AbortController(); request = controller;
@@ -209,16 +222,19 @@
           response = await requestJson(`/api/visary/geometry/vehicle?${new URLSearchParams({ transport: types.join(","), bbox })}`, controller.signal);
         } catch (error) {
           if (!isCurrent() || controller.signal.aborted) return;
-          if (key(ctx.getView()) !== viewKey) return;
+          if (key(ctx.getView(), minZoom) !== viewKey) return;
           if (!(error instanceof RetryableFeedError)) throw error;
           clear();
           ctx.reportWarning(retryMessage);
           return;
         }
         if (!isCurrent()) return;
-        if (key(ctx.getView()) !== viewKey) { await refresh(); return; }
-        render(normalizeVehicles(response.data, { bounds, types, route, routes, receivedAt: response.receivedAt, referenceTime: response.referenceTime }));
-        ctx.reportWarning(null);
+        if (key(ctx.getView(), minZoom) !== viewKey) { await refresh(); return; }
+        let stale = false;
+        const data = normalizeVehicles(response.data, { bounds, types, route, routes, routeId,
+          receivedAt: response.receivedAt, referenceTime: response.referenceTime, onStale: () => { stale = true; } });
+        render(data);
+        ctx.reportWarning(stale && !types.some(type => data[type].features.length) ? "Нет свежих позиций в этой области" : null);
       } finally {
         if (isCurrent()) {
           request = null; timer = setTimeout(() => { timer = null; refresh().catch(fail); }, POLL_MS);
@@ -228,10 +244,14 @@
     const unsubscribe = ctx.onMove(view => refresh(view));
     const visibility = () => refresh().catch(fail);
     root.document?.addEventListener("visibilitychange", visibility);
+    root.addEventListener?.("online", visibility);
+    root.addEventListener?.("offline", visibility);
     function cleanup() {
       if (disposed) return;
       disposed = true; invalidate(); unsubscribe?.();
       root.document?.removeEventListener("visibilitychange", visibility);
+      root.removeEventListener?.("online", visibility);
+      root.removeEventListener?.("offline", visibility);
       ctx.signal.removeEventListener("abort", cleanup);
     }
     ctx.signal.addEventListener("abort", cleanup, { once: true });
@@ -241,7 +261,11 @@
   }
 
   function register(host) {
-    host.register({ id: "spb-live", apiVersion: 1, version: "1.3.1", title: "Транспорт сейчас", description: "Позиции автобусов, трамваев и троллейбусов Петербурга. Обновление каждые 16 секунд в видимой области от масштаба 12.", capabilities: ["geojson"], defaults: { bus: true, tram: true, trolley: true, route: "", routes: "" } }, activateVehicles);
+    host.register({ id: "spb-live", apiVersion: 1, version: "1.3.1", title: "Транспорт сейчас",
+      description: "Позиции автобусов, трамваев и троллейбусов Петербурга. Обновление каждые 16 секунд в видимой области от масштаба 12.",
+      capabilities: ["geojson"], defaults: { bus: true, tram: true, trolley: true, route: "", routes: "", previewRouteId: "" },
+      transientSettings: ["previewRouteId"],
+    }, activateVehicles);
   }
   const controls = Object.freeze({
     "spb-live": Object.freeze([

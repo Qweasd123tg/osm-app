@@ -9,8 +9,9 @@ from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
+from urllib.parse import parse_qs, urlparse
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error, expect, sync_playwright
 from test_browser import QuietHandler, open_panel, wait_for_map
 from test_map_gestures_browser import camera, gesture
 
@@ -21,6 +22,18 @@ LOCATION_STUB = """(() => {
         getCurrentPosition(success,error){locationCallbacks.push({success,error})}
     }});
 })()"""
+TRANSPORT = "https://transport.orgp.spb.ru/api/visary/"
+ROUTE_IDS = {"26": "6026", "27": "6027"}
+ROUTE_SHAPE = {
+    "RouteId": 6026, "Number": "26", "TransportType": "bus",
+    "Directions": [{"Direction": 1, "Items": [{
+        "Order": 1, "Shape": "30.30 59.84,30.34 59.86",
+        "StartStopId": 1001, "StartStopName": "Первая",
+        "StartStopLongitude": 30.30, "StartStopLatitude": 59.84,
+        "FinishStopId": 1002, "FinishStopName": "Вторая",
+        "FinishStopLongitude": 30.34, "FinishStopLatitude": 59.86,
+    }]}],
+}
 
 
 def assert_camera_equal(expected, actual):
@@ -63,14 +76,23 @@ def main():
             context = browser.new_context(viewport={"width": 390, "height": 844},
                 is_mobile=True, has_touch=True)
             context.add_init_script(LOCATION_STUB)
-            delayed_demo = []
+            delayed_route = {}
+            routes_to_hold = set(ROUTE_IDS.values())
 
             def route_request(route):
                 url = route.request.url
-                if url == origin + "/map-data.js":
-                    delayed_demo.append(route)
-                elif url.startswith(origin):
+                if url.startswith(origin):
                     route.continue_()
+                elif url.startswith(TRANSPORT + "content/search?"):
+                    query = parse_qs(urlparse(url).query).get("text", [""])[0]
+                    route.fulfill(json=[{"Id": ROUTE_IDS[query], "Entity": "route", "Title": query,
+                        "Data": '{"LongName":"Первая — Вторая","TransportType":"bus"}'}] if query in ROUTE_IDS else [])
+                elif url.startswith(TRANSPORT + "stop/byRoute?"):
+                    route_id = parse_qs(urlparse(url).query)["routeId"][0]
+                    if route_id in routes_to_hold:
+                        delayed_route[route_id] = route
+                    else:
+                        route.fulfill(json=ROUTE_SHAPE)
                 else:
                     route.abort()
 
@@ -90,7 +112,7 @@ def main():
             cdp = context.new_cdp_session(page)
 
             # A delayed fix must not reclaim the map after a real user's pan.
-            page.evaluate("void locateOnMap()")
+            page.locator("#locate").click()
             page.wait_for_function("locationCallbacks.length===1")
             assert page.locator("#place-status").text_content() == "Определяю местоположение…"
             pin = page.evaluate("selectedPlace")
@@ -108,7 +130,7 @@ def main():
             assert page.locator("#place-status").evaluate("node=>node.classList.contains('is-error')")
 
             # A new explicit location request still navigates when the user waits.
-            page.evaluate("void locateOnMap()")
+            page.locator("#locate").click()
             page.wait_for_function("locationCallbacks.length===2")
             deliver_location(page, 1, 59.91, 30.35)
             center = camera(page)["center"]
@@ -116,60 +138,142 @@ def main():
             assert page.evaluate("selectedPlace.name") == "Рядом со мной"
 
             # Programmatic camera work must not count as a user's cancellation.
-            page.evaluate("void locateOnMap();map.zoomTo(14,{duration:120})")
+            page.locator("#locate").click()
+            page.evaluate("map.zoomTo(14,{duration:120})")
             page.wait_for_function("locationCallbacks.length===3 && !map.isMoving()")
             deliver_location(page, 2, 59.92, 30.36)
             center = camera(page)["center"]
             assert abs(center[0] - 30.36) < 1e-6 and abs(center[1] - 59.92) < 1e-6, center
 
-            # Lazy demo data is another asynchronous camera owner. The old
-            # Moskovskaya example must not pull the map back after manual input.
             pin = page.evaluate("JSON.stringify(selectedPlace)")
-            page.evaluate("window.demoFinished=false;void loadDemoScene().then(value=>{window.demoResult=value;demoFinished=true})")
-            page.wait_for_function("!!document.querySelector('script[src=\"map-data.js\"]')")
-            page.wait_for_timeout(50)
-            assert len(delayed_demo) == 1
+            # A late route can draw its line but may not reclaim the camera
+            # after the user has panned with its preview still open.
+            open_panel(page, "search")
+            page.locator("#place-query").fill("26")
+            with page.expect_request(TRANSPORT + "stop/byRoute?routeId=6026"):
+                page.get_by_role("button", name="Автобус 26", exact=True).click()
+            preview = page.locator("#transport-route-panel")
+            search = page.locator("#search-sheet")
+            layers = page.locator("#layers-sheet")
+            expect(preview.get_by_role("status")).to_have_text("Загрузка маршрута…")
+            expect(search).to_have_attribute("aria-hidden", "true")
             dragged = trusted_pan(page, cdp)
-            delayed_demo.pop().fulfill(body=(assets / "map-data.js").read_text(), content_type="application/javascript")
-            page.wait_for_function("demoFinished && !map.isMoving()")
-            assert page.evaluate("demoResult") is False
+            routes_to_hold.remove(ROUTE_IDS["26"])
+            delayed_route.pop(ROUTE_IDS["26"]).fulfill(json=ROUTE_SHAPE)
+            page.wait_for_function("moduleHost.get('spb-bus').status==='ready' && !map.isMoving()")
             assert_camera_equal(dragged, camera(page))
             assert page.evaluate("JSON.stringify(selectedPlace)") == pin
+            expect(preview.locator("[data-route-stop]")).to_have_count(2)
+            assert page.evaluate("Boolean(map.getSource('module-spb-bus:route-source'))")
+            preview.locator("[data-route-close]").click()
 
-            # A route lookup selected earlier may finish after the search panel
-            # is closed and the user starts exploring a different neighbourhood.
+            # Dismissing a different preview before its request settles also
+            # keeps any late reply from restoring the line or its card.
             open_panel(page, "search")
-            page.evaluate("""() => {
-                window.savedModuleConfigure=moduleHost.configure.bind(moduleHost);
-                window.savedModuleGet=moduleHost.get.bind(moduleHost);
-                moduleHost.configure=(id,settings)=>new Promise(resolve=>{
-                    window.resolveTransport=()=>resolve({enabled:true,status:'ready'});
-                });
-                moduleHost.get=id=>id==='spb-bus'
-                    ? {...savedModuleGet(id),bounds:[[30.30,59.84],[30.34,59.86]]}
-                    : savedModuleGet(id);
-                renderSearchResults({query:'26',places:[],transport:[{
-                    id:'camera-test-26',title:'Автобус 26',moduleId:'spb-bus',
-                    settings:{route:'26',direction:1}
-                }]});
-            }""")
-            page.get_by_role("button", name="Автобус 26", exact=True).click()
-            page.wait_for_function("typeof resolveTransport==='function'")
-            page.locator("#close-search").click()
+            page.locator("#place-query").fill("27")
+            with page.expect_request(TRANSPORT + "stop/byRoute?routeId=6027"):
+                page.get_by_role("button", name="Автобус 27", exact=True).click()
+            expect(preview.get_by_role("status")).to_have_text("Загрузка маршрута…")
+            preview.locator("[data-route-close]").click()
             dragged = trusted_pan(page, cdp)
-            page.evaluate("resolveTransport()")
+            routes_to_hold.remove(ROUTE_IDS["27"])
+            try:
+                delayed_route.pop(ROUTE_IDS["27"]).fulfill(json={**ROUTE_SHAPE, "RouteId": 6027, "Number": "27"})
+            except Error:
+                # An intercepted request can already be gone after its signal aborts.
+                pass
             page.wait_for_timeout(550)  # Exceed the stale fitBounds animation duration.
             page.wait_for_function("!map.isMoving()")
             assert_camera_equal(dragged, camera(page))
             assert page.evaluate("JSON.stringify(selectedPlace)") == pin
-            page.evaluate("() => {moduleHost.configure=savedModuleConfigure;moduleHost.get=savedModuleGet}")
-            assert page.evaluate("trustedMapStarts") >= 3
+            expect(preview).to_be_hidden()
+            assert not page.evaluate("Boolean(map.getSource('module-spb-bus:route-source'))")
+
+            # Reopen the saved route without starting another query after GPS.
+            # The route takes ownership while a location permission/fix is pending.
+            open_panel(page, "search")
+            page.locator("#my-location").click()
+            page.wait_for_function("locationCallbacks.length===4")
+            page.locator("#search-history-tab").click()
+            page.locator("#search-history-panel").get_by_role("button", name="Автобус 26", exact=True).click()
+            page.wait_for_function("moduleHost.get('spb-bus').status==='ready' && !map.isMoving()")
+            expect(preview.locator(".transport-route-title")).to_have_text("Автобус 26")
+            route_camera = camera(page)
+            deliver_location(page, 3, 59.95, 30.4)
+            assert_camera_equal(route_camera, camera(page))
+            assert page.evaluate("JSON.stringify(selectedPlace)") == pin
+            assert page.evaluate("Boolean(map.getSource('module-spb-bus:route-source'))")
+            expect(preview).to_be_visible()
+            expect(search).to_have_attribute("aria-hidden", "true")
+            preview.locator("[data-route-close]").click()
+
+            # The trip planner is another entry point that takes camera ownership.
+            page.locator("#locate").click()
+            page.wait_for_function("locationCallbacks.length===5")
+            page.locator("#route-open").click()
+            planner = page.locator("#routing-panel")
+            expect(planner).to_be_visible()
+            planner_camera = camera(page)
+            deliver_location(page, 4, 59.95, 30.4)
+            assert_camera_equal(planner_camera, camera(page))
+            assert page.evaluate("JSON.stringify(selectedPlace)") == pin
+            expect(planner).to_be_visible()
+            expect(search).to_have_attribute("aria-hidden", "true")
+            planner.get_by_role("button", name="Закрыть маршрут").click()
+
+            # A late fix or rejection must not steal the open Layers sheet.
+            for index in (5, 6):
+                open_panel(page, "search")
+                page.locator("#my-location").click()
+                page.wait_for_function("length => locationCallbacks.length===length", arg=index + 1)
+                page.locator("#close-search").click()
+                open_panel(page, "layers")
+                before_fix = camera(page)
+                if index == 5:
+                    deliver_location(page, index, 59.95, 30.4)
+                else:
+                    page.evaluate("index => locationCallbacks[index].error({code:1})", index)
+                assert_camera_equal(before_fix, camera(page))
+                assert page.evaluate("JSON.stringify(selectedPlace)") == pin
+                expect(layers).to_have_attribute("aria-hidden", "false")
+                expect(search).to_have_attribute("aria-hidden", "true")
+                expect(preview).to_be_hidden()
+                assert page.locator("#place-status").text_content() == ""
+                assert page.locator("#locate").get_attribute("aria-busy") is None
+                page.locator("#close-sheet").click()
+
+            # The user can pan while the native engine calculates shadows.
+            # Accept the requested result without fitting its old viewport.
+            page.evaluate("""() => {
+                map.jumpTo({zoom: 16, pitch: 0});
+                window.AndroidHost = {
+                    requestScene: text => { window.sceneRequest = JSON.parse(text); },
+                    acceptScene: id => { window.acceptedScene = id; },
+                };
+                void loadViewportScene("Расчёт до сдвига", {background: false});
+            }""")
+            request = page.evaluate("sceneRequest")
+            bundle = {
+                "schemaVersion": 1, "sceneId": "s-1111111111111111", "source": "night",
+                "region": {"center": camera(page)["center"], "bounds": request["displayBounds"]},
+                "buildings": {"type": "FeatureCollection", "features": []},
+                "layers": {"shadows": {"frames": [
+                    {"label": "00:00", "altitude": -10, "shadow_bearing": 0, "geometry": None},
+                ]}},
+            }
+            dragged = trusted_pan(page, cdp)
+            page.route("**/generated/late.json", lambda route: route.fulfill(json=bundle))
+            page.evaluate("id => SloiApp.onSceneReady(id, '/generated/late.json')", request["requestId"])
+            page.wait_for_function("!map.isMoving()")
+            assert page.evaluate("acceptedScene") == bundle["sceneId"]
+            assert_camera_equal(dragged, camera(page))
+            assert page.evaluate("trustedMapStarts") >= 4
             assert not errors, errors
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
-    print("Camera ownership OK: trusted pan suppresses late location/demo/transport navigation; fresh and programmatic location flows remain valid")
+    print("Camera ownership OK: trusted pan suppresses late GPS, shadow and transport navigation; route and Layers keep ownership after late GPS; fresh fixes still work")
 
 
 if __name__ == "__main__":

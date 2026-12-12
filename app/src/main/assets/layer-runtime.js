@@ -329,19 +329,15 @@
     }
 
     orderIsCurrent(physicalOrder, anchor) {
-      if (typeof this.map.getStyle !== "function") return false;
-      const style = this.map.getStyle();
-      if (!style || !Array.isArray(style.layers)) return false;
-      const wanted = new Set(physicalOrder);
-      const actual = style.layers
-        .map((layer) => layer && layer.id)
-        .filter((id) => wanted.has(id));
-      if (actual.length !== physicalOrder.length
-        || actual.some((id, index) => id !== physicalOrder[index])) return false;
-      const anchorIndex = style.layers.findIndex((layer) => layer && layer.id === anchor);
-      if (anchorIndex < 0) return true;
-      return physicalOrder.every((id) =>
-        style.layers.findIndex((layer) => layer && layer.id === id) < anchorIndex);
+      // getStyle also serializes GeoJSON sources. Here only IDs matter.
+      const layers = this.map.getLayersOrder?.() ?? this.map.getStyle?.()?.layers?.map(layer => layer?.id);
+      if (!Array.isArray(layers)) return false;
+      let matched = 0;
+      for (const id of layers) {
+        if (id === anchor || matched === physicalOrder.length) break;
+        if (id === physicalOrder[matched]) matched++;
+      }
+      return matched === physicalOrder.length;
     }
 
     apply(state, order, options) {

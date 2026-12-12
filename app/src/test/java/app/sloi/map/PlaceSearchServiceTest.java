@@ -56,6 +56,37 @@ public class PlaceSearchServiceTest {
         } finally { service.close(); }
     }
 
+    @Test public void savedPetersburgAddressesDoNotHideOnlineResultsForAnotherCity() throws Exception {
+        AtomicInteger requests = new AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean online = new java.util.concurrent.atomic.AtomicBoolean(true);
+        String saved = "[{\"name\":\"Садовая улица 12\",\"latitude\":59.9,\"longitude\":30.3}]";
+        String moscow = FEATURE.replace("Невский", "Садовая").replace("Петербург", "Москва")
+            .replace("[30.3,59.9]", "[37.6,55.75]");
+        PlaceSearchService service = new PlaceSearchService(url -> {
+            requests.incrementAndGet();
+            return new FakeConnection(url, "{\"features\":[" + moscow + "]}");
+        }, (query, limit, lat, lon) -> saved, (lat, lon) -> lat > 59, online::get);
+        try {
+            assertEquals(saved, service.search("Садовая", 6, 59.9, 30.3, 15));
+            assertEquals(0, requests.get());
+            String found = service.search("Садовая", 6, 55.75, 37.6, 15);
+            assertTrue(found.contains("Москва"));
+            assertEquals(1, requests.get());
+            online.set(false);
+            assertEquals(saved, service.search("Садовая", 6, 55.75, 37.6, 15));
+            assertEquals(1, requests.get());
+        } finally { service.close(); }
+    }
+
+    @Test public void unreachableProviderStillReturnsAnAvailableLocalMatch() throws Exception {
+        String saved = "[{\"name\":\"Садовая улица 12\"}]";
+        PlaceSearchService service = new PlaceSearchService(url -> {
+            throw new IOException("DNS lookup timed out");
+        }, (query, limit, lat, lon) -> saved, (lat, lon) -> false, () -> true);
+        try { assertEquals(saved, service.search("Садовая", 6, 55.75, 37.6, 15)); }
+        finally { service.close(); }
+    }
+
     @Test public void normalizesAddressAndSkipsInvalidCoordinatesAndDuplicates() throws Exception {
         String invalid = FEATURE.replace("[30.3,59.9]", "[null,59.9]");
         JSONArray places = new JSONArray(PlaceSearchService.normalize("{\"features\":[" + FEATURE + "," + FEATURE + "," + invalid + "]}", 6));

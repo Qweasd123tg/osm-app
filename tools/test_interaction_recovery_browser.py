@@ -1,13 +1,14 @@
-"""Regressions for cancelled work, visible errors, drafts and stable progress UI."""
+"""Regressions for cancelled work, drafts and stable progress UI."""
 
 import argparse
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
+from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
-from test_browser import QuietHandler, open_examples, open_extension, open_panel, reveal_control, wait_for_map
+from test_browser import QuietHandler, open_extension, open_panel, wait_for_map
 
 
 BRIDGE = """(() => {
@@ -54,7 +55,7 @@ def main():
     demo_requests = []
 
     def network(route):
-        if route.request.url.endswith("/map-data.js"):
+        if urlsplit(route.request.url).path.endswith("/map-data.js"):
             demo_requests.append(route.request.url)
             route.abort()
         elif route.request.url.startswith(origin):
@@ -96,18 +97,13 @@ def main():
             assert page.evaluate("sceneRequests.length") == 0
             assert page.evaluate("sceneCancellations.length") == 0
 
-            # Removed developer examples stay hidden; a failed fixture load is isolated.
+            # Settings must contain no legacy entry point, even a hidden one.
             open_panel(page, "settings")
-            assert page.locator("#demo-scenes").is_hidden()
-            page.evaluate("loadDemoScene()")
-            page.wait_for_function("document.getElementById('demo-status').classList.contains('is-error')")
-            assert page.locator("#load-demo").is_enabled()
-            assert page.locator("#demo-status").is_hidden()
-            assert "Пример недоступен" in page.locator("#demo-status").text_content()
+            assert page.locator("#demo-scenes, #load-demo, #demo-status").count() == 0
             assert page.locator("#panel-settings").is_visible()
             assert page.locator("#search-sheet").get_attribute("aria-hidden") == "true"
-            assert len(demo_requests) == 1
-            assert page.evaluate("mapReady && data===null && fallbackData===null")
+            assert not demo_requests, demo_requests
+            assert page.evaluate("mapReady && data===null && typeof loadDemoScene==='undefined'")
             assert not page.locator("#fatal").evaluate("node=>node.classList.contains('is-visible')")
 
             # Uncommitted fields survive notifications from a different module.
@@ -187,12 +183,13 @@ def main():
                 assert cancel.is_enabled()
             cancel.click()
             assert page.evaluate("cityCancellations") == ["fixture-city"]
+            assert not demo_requests, demo_requests
             assert not errors, errors
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
-    print("Interaction recovery OK: cancelled geolocation, visible demo error, module drafts, independent geolocation, stale search, stable city progress controls")
+    print("Interaction recovery OK: cancelled geolocation, no example controls, module drafts, independent geolocation, stale search, stable city progress controls")
 
 
 if __name__ == "__main__":

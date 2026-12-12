@@ -32,7 +32,7 @@
   function registerProvider(provider) {
     if (!provider || typeof provider.id !== "string" || !Array.isArray(provider.modes)
       || !provider.modes.length || provider.modes.some(mode => !["walk", "bicycle", "transit"].includes(mode))
-      || (provider.preferences != null && (!Array.isArray(provider.preferences) || provider.preferences.some(value => !["directOnly", "transportTypes"].includes(value))))
+      || (provider.preferences != null && (!Array.isArray(provider.preferences) || provider.preferences.some(value => !["directOnly", "transportTypes", "departureTime"].includes(value))))
       || typeof provider.plan !== "function" || providers.has(provider.id)) throw new Error("Некорректный источник маршрутов");
     providers.set(provider.id, Object.freeze({ ...provider, modes: Object.freeze([...provider.modes]), preferences: Object.freeze([...(provider.preferences || [])]) }));
   }
@@ -216,10 +216,22 @@
     return `${field("year")}-${field("month")}-${field("day")}T${field("hour")}:${field("minute")}:${field("second")}+03:00`;
   }
 
+  function departureInfo(value, now = new Date()) {
+    const current = petersburgTime(now);
+    if (value == null || value === "") return { startTime: current, tomorrow: false };
+    if (typeof value !== "string" || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value)) throw new Error("Укажите время отправления в формате ЧЧ:ММ");
+    const minute = current.slice(11, 16);
+    if (value === minute) return { startTime: current, tomorrow: false };
+    const tomorrow = value < minute;
+    const date = tomorrow ? petersburgTime(new Date(now.getTime() + 86400000)) : current;
+    return { startTime: date.slice(0, 11) + value + ":00+03:00", tomorrow };
+  }
+
   async function transitPlan({ from, to, signal, preferences }) {
+    if (root.navigator?.onLine === false) throw new Error("Для расчёта поездки на транспорте нужен интернет");
     const url = new URL("https://transport.orgp.spb.ru/transit-api-otp/routes");
     url.search = new URLSearchParams({ fromLat: from[1], fromLon: from[0], toLat: to[1], toLon: to[0],
-      transports: transportTypes(preferences?.transportTypes).join(","), startTime: petersburgTime() }).toString();
+      transports: transportTypes(preferences?.transportTypes).join(","), startTime: departureInfo(preferences?.departureTime).startTime }).toString();
     // The city wrapper exposes transports/time, not OTP's generic maxTransfers.
     // Enforce the selected constraint against all returned journeys instead of
     // sending an unsupported query argument that the wrapper could ignore.
@@ -234,6 +246,10 @@
     if (!provider) throw new Error("Этот способ передвижения недоступен");
     const preferences = { directOnly: request.mode === "transit" && request.preferences?.directOnly === true };
     if (request.mode === "transit") preferences.transportTypes = transportTypes(request.preferences?.transportTypes);
+    if (request.mode === "transit" && request.preferences?.departureTime != null) {
+      if (!provider.preferences.includes("departureTime")) throw new Error("Источник маршрутов не поддерживает выбор времени");
+      preferences.departureTime = request.preferences.departureTime;
+    }
     if (preferences.directOnly && !provider.preferences?.includes("directOnly")) throw new Error("Источник маршрутов не поддерживает поездки без пересадок");
     if (request.mode === "transit" && preferences.transportTypes.length !== TRANSPORT_TYPES.length && !provider.preferences?.includes("transportTypes")) throw new Error("Источник маршрутов не поддерживает выбор вида транспорта");
     const result = await provider.plan({ ...request, preferences, from: [...request.from], to: [...request.to] });
@@ -242,7 +258,8 @@
     return result;
   }
 
-  registerProvider({ id: "osrm", modes: ["walk", "bicycle"], plan: roadPlan });
-  registerProvider({ id: "spb-transit", modes: ["transit"], preferences: ["directOnly", "transportTypes"], plan: transitPlan });
-  root.SloiRouting = Object.freeze({ plan, registerProvider, listProviders: () => [...providers.values()].map(({ id, modes }) => ({ id, modes: [...modes] })), normalizeTransit, petersburgTime });
+  registerProvider({ id: "osrm", modes: ["walk", "bicycle"],
+    plan: request => root.SloiLocalRouting ? root.SloiLocalRouting.plan(request, roadPlan) : roadPlan(request) });
+  registerProvider({ id: "spb-transit", modes: ["transit"], preferences: ["directOnly", "transportTypes", "departureTime"], plan: transitPlan });
+  root.SloiRouting = Object.freeze({ plan, registerProvider, listProviders: () => [...providers.values()].map(({ id, modes }) => ({ id, modes: [...modes] })), normalizeTransit, petersburgTime, departureInfo });
 })(typeof window !== "undefined" ? window : globalThis);

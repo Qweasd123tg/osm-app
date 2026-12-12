@@ -6,13 +6,16 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const assets = path.join(root, "app", "src", "main", "assets");
 const htmlPath = path.join(assets, "index.html");
-const dataPath = path.join(assets, "map-data.js");
+const dataPath = path.join(root, "tools", "fixtures", "map-data.js");
 const activityPath = path.join(root, "app", "src", "main", "java", "app", "sloi", "map", "MainActivity.java");
 const cityPackStorePath = path.join(root, "app", "src", "main", "java", "app", "sloi", "map", "CityPackStore.java");
 const manifestPath = path.join(root, "app", "src", "main", "AndroidManifest.xml");
 const html = fs.readFileSync(htmlPath, "utf8");
 const appSource = fs.readFileSync(path.join(assets, "app.js"), "utf8");
 const webSource = html + "\n" + appSource;
+if (fs.existsSync(path.join(assets, "map-data.js")) || /loadDemoScene|SLOI_MAP_DATA|load-demo|map-data\.js/.test(webSource)) {
+  throw new Error("The test district must stay out of the app");
+}
 const dataSource = fs.readFileSync(dataPath, "utf8");
 const activitySource = fs.readFileSync(activityPath, "utf8");
 const cityPackStoreSource = fs.readFileSync(cityPackStorePath, "utf8");
@@ -51,9 +54,22 @@ if (duplicates.length) {
 for (const relative of [
   "vendor/maplibre-gl.css",
   "vendor/maplibre-gl.js",
-  "map-data.js",
   "map-camera.js",
   "map-gestures.js",
+  "map-selection.js",
+  "sheet-motion.js",
+  "world-overview.js",
+  "vendor/world-land.geojson",
+  "vendor/neva.gpb",
+  "route-cache.js",
+  "saved-places.js",
+  "ui-icons.js",
+  "places-ui.js",
+  "places.css",
+  "search-history.js",
+  "transit-search.js",
+  "data-extension.js",
+  "catalog/spb-drinking-water.sloi.json",
   "shadow-viewport.js",
   "building-info.js",
   "basemap.js",
@@ -76,6 +92,7 @@ for (const relative of [
   "transport-ui.js",
   "transport.css",
   "modules/native-shadows.js",
+  "local-routing.js",
   "modules/routing.js",
   "routing-ui.js",
   "animated-disclosure.js",
@@ -90,7 +107,7 @@ for (const relative of [
   }
   if (relative.endsWith(".js")) {
     new vm.Script(fs.readFileSync(path.join(assets, relative), "utf8"), { filename: relative });
-    if (relative !== "map-data.js" && !html.includes(`src="${relative}"`)) {
+    if (relative !== "route-cache.js" && !html.includes(`src="${relative}"`)) {
       throw new Error(`Required runtime script is not loaded by index.html: ${relative}`);
     }
   }
@@ -131,15 +148,18 @@ for (const marker of [
   "function parseViewportTileId(tileId)",
   "function viewportTileCenterDistance(tile, center)",
   "const viewportMaxTiles = 96",
-  'const viewportInsertBeforeLayer = "wind-line"',
+  "function viewportInsertBeforeLayer()",
+  'const after = previous ? viewportLayerIds(previous).extrusion : "buildings-3d"',
   "filter((tile) => !viewport.loaded.has(tile.id))",
   ".sort((left, right) => viewportTileCenterDistance(left, center)",
-  "}, viewportInsertBeforeLayer);",
+  "const before = viewportInsertBeforeLayer();",
+  "}, before);",
   "revision: typeof record.revision === \"string\" && record.revision ? record.revision : null",
   "Приблизьте карту для 3D-зданий",
   "function readViewportJson(url)",
   'readLocalJson(url, "/viewport/", "viewport-тайлу",',
-  'map.on("moveend", scheduleViewportTiles)',
+  'map.on("moveend", () => { if (!mapTouchActive) finishCameraChange(); })',
+  "if (!active && touchMoved) { touchMoved = false; finishCameraChange(); }",
   "elements.dataStatus.textContent = sceneDataStatus",
 ]) {
   if (!webSource.includes(marker)) {
@@ -193,8 +213,8 @@ for (const marker of [
 
 for (const marker of [
   "SanktPetersburg.osm.geopackage.zip",
-  "KNOWN_DOWNLOAD_BYTES = 96_097_314L",
-  "KNOWN_INSTALLED_BYTES = 248_946_688L",
+  "KNOWN_DOWNLOAD_BYTES = 97_586_660L",
+  "KNOWN_INSTALLED_BYTES = 439_130_016L",
   "sloi_city_rtree",
   "SQLiteDatabase",
 ]) {
@@ -209,6 +229,6 @@ if (!manifestSource.includes("android.permission.ACCESS_COARSE_LOCATION")
 }
 
 console.log(
-  `Assets OK: ${data.buildings.features.length} buildings, ` +
-    `${data.shadeFrames.length} shadow frames, ${ids.length} unique ids`,
+  `Assets OK: ${ids.length} unique ids. Separate test fixture: ` +
+    `${data.buildings.features.length} buildings, ${data.shadeFrames.length} shadow frames`,
 );

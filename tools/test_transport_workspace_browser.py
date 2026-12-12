@@ -22,7 +22,7 @@ FIXTURE = """<!doctype html><html lang="ru"><meta charset="utf-8">
 <script src="/transport-symbols.js"></script><script src="/modules/live-transport.js"></script><script src="/transport-presets.js"></script><script src="/transport-ui.js"></script>
 <script>
 window.mapClicks=0;window.cameraCalls=[];window.events=new Map();
-window.map={getZoom:()=>15,on:(type,fn)=>events.set(type,fn),off:(type,fn)=>events.get(type)===fn&&events.delete(type),
+window.map={getZoom:()=>15,getBearing:()=>27,getPitch:()=>39,on:(type,fn)=>events.set(type,fn),off:(type,fn)=>events.get(type)===fn&&events.delete(type),
  fitBounds:(bounds,options)=>cameraCalls.push({kind:'fit',bounds,options}),easeTo:options=>cameraCalls.push({kind:'station',options})};
 window.snapshots={
  'spb-live':{enabled:false,status:'disabled',settings:{routes:''},error:null},
@@ -121,6 +121,7 @@ def check_view(browser, origin, width, height):
     assert page.locator('[data-metro-line]').count() == 7
     page.locator('[data-metro-line="2"]').click()
     page.wait_for_function("snapshots['spb-metro'].enabled && cameraCalls.length===1")
+    assert page.evaluate('({bearing: cameraCalls[0].options.bearing, pitch: cameraCalls[0].options.pitch})') == {'bearing': 27, 'pitch': 39}
     assert page.locator('[data-metro-line="2"]').get_attribute('aria-pressed') == 'true'
     assert page.locator('.transport-line-title').inner_text() == 'Линия 2'
     page.locator('[data-metro-station="2-a"]').click()

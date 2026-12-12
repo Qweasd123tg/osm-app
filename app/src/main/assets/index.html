@@ -6,12 +6,13 @@
       name="viewport"
       content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover"
     >
-    <meta name="theme-color" content="#f6f5f0">
+    <meta name="theme-color" content="#f7f9fd">
     <title>Слои</title>
     <link rel="stylesheet" href="vendor/maplibre-gl.css">
     <link rel="stylesheet" href="app.css">
     <link rel="stylesheet" href="routing.css">
     <link rel="stylesheet" href="transport.css">
+    <link rel="stylesheet" href="places.css">
 
   </head>
   <body>
@@ -21,7 +22,6 @@
       <div>
         <div class="loader-mark" aria-hidden="true"></div>
         <strong>Открываем карту</strong>
-        <span>Карта OpenStreetMap и ваши слои</span>
       </div>
     </div>
 
@@ -30,6 +30,7 @@
         <div class="loader-mark" aria-hidden="true"></div>
         <strong>Карта не открылась</strong>
         <span id="fatal-message">Неизвестная ошибка</span>
+        <button id="retry-map" class="primary-button" type="button">Повторить</button>
       </div>
     </div>
 
@@ -41,9 +42,37 @@
       <button id="route-open" class="route-launch" type="button" aria-haspopup="dialog">Маршрут</button>
       <button id="transport-open" class="route-launch transport-launch" type="button" aria-label="Транспорт и метро" aria-controls="transport-panel" aria-expanded="false"></button>
     </header>
-    <div class="map-toolbar" hidden></div>
+    <section id="place-card" class="place-card" aria-labelledby="place-title" hidden>
+      <div class="place-card-header">
+        <div class="place-heading">
+          <h2 id="place-title" dir="auto"></h2>
+          <div id="place-subtitle" dir="auto" hidden></div>
+        </div>
+        <button type="button" id="place-dismiss" class="icon-button" aria-label="Закрыть место"></button>
+      </div>
+      <button id="place-coordinates" type="button" aria-label="Скопировать координаты"></button>
+      <div id="place-feedback" role="status"></div>
+      <div id="place-entrances" hidden aria-label="Входы и выходы"></div>
+      <div id="place-actions" class="place-actions"></div>
+      <form id="save-place-form" hidden>
+        <div class="segment" id="save-place-roles" role="group" aria-label="Куда сохранить"></div>
+        <input id="save-place-name" type="text" maxlength="80" autocomplete="off" aria-label="Название места" placeholder="Название места" enterkeyhint="done" required>
+        <div id="save-place-info" hidden></div>
+        <div class="save-place-buttons">
+          <button id="remove-place" type="button" hidden>Удалить</button>
+          <button id="submit-place" class="primary-button" type="submit">Сохранить</button>
+        </div>
+      </form>
+    </section>
+    <div id="point-picker" hidden>
+      <div class="picker-mark" aria-hidden="true"></div>
+      <div class="picker-controls">
+        <button id="picker-cancel" class="icon-button" type="button" aria-label="Отменить выбор"></button>
+        <button id="picker-confirm" class="primary-button" type="button">Выбрать точку</button>
+      </div>
+    </div>
 
-    <div id="connection" class="connection" role="status">Нет подложки</div>
+    <div id="connection" class="connection" role="status"></div>
 
     <div class="map-actions">
     <button id="recenter" class="recenter glass" type="button" aria-label="Вернуть к выбранному месту" hidden>
@@ -96,19 +125,17 @@
     <section id="search-sheet" class="sheet search-sheet" role="dialog" aria-modal="true" aria-label="Поиск" aria-hidden="true" inert>
       <div id="panel-search" class="search-panel">
         <div class="search-header">
+          <button id="close-search" class="icon-button" type="button" aria-label="Закрыть поиск"></button>
           <form id="place-form" class="place-form">
-            <input id="place-query" type="search" maxlength="120" autocomplete="off" placeholder="Поиск" aria-label="Поиск места">
-            <button id="place-submit" type="submit" aria-label="Найти">
-              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="2"/><path d="m16 16 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-            </button>
+            <button id="place-submit" type="submit" aria-label="Найти"></button>
+            <input id="place-query" type="search" maxlength="240" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" placeholder="Поиск" aria-label="Поиск места">
+            <button id="clear-query" type="button" aria-label="Очистить поиск" hidden></button>
           </form>
-          <button id="my-location" class="search-location" type="button" aria-label="Моё место" title="Моё место">
-            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 21s6-5.2 6-11a6 6 0 1 0-12 0c0 5.8 6 11 6 11Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="12" cy="10" r="2.2" stroke="currentColor" stroke-width="1.8"/></svg>
-          </button>
-          <button id="close-search" class="close-button" type="button" aria-label="Закрыть поиск">×</button>
+          <button id="my-location" class="icon-button" type="button" aria-label="Моё место" title="Моё место"></button>
         </div>
         <div id="search-tabs" class="search-tabs" role="tablist" aria-label="Раздел поиска">
           <button id="search-results-tab" type="button" role="tab" aria-controls="search-results-panel" aria-selected="true">Поиск</button>
+          <button id="search-saved-tab" type="button" role="tab" aria-controls="search-saved-panel" aria-selected="false" tabindex="-1">Избранное</button>
           <button id="search-history-tab" type="button" role="tab" aria-controls="search-history-panel" aria-selected="false" tabindex="-1">История</button>
         </div>
         <div id="search-results-panel" class="search-body" role="tabpanel" aria-labelledby="search-results-tab">
@@ -117,7 +144,14 @@
           <button id="cancel-scene" class="secondary-button" type="button" hidden>Отменить расчёт</button>
           <button id="clear-scene" class="secondary-button" type="button" hidden>Убрать расчёт</button>
           <button id="location-settings" class="secondary-button" type="button" hidden>Настройки геолокации</button>
+          <div id="search-start">
+            <div id="search-shortcuts"></div>
+            <div id="search-recent"></div>
+          </div>
           <div id="place-results" class="place-results"></div>
+        </div>
+        <div id="search-saved-panel" class="search-body" role="tabpanel" aria-labelledby="search-saved-tab" hidden>
+          <div id="saved-places-list"></div>
         </div>
         <div id="search-history-panel" class="search-body" role="tabpanel" aria-labelledby="search-history-tab" hidden>
           <button id="clear-search-history" type="button" hidden>Очистить историю</button>
@@ -218,7 +252,7 @@
       <details class="advanced-layer-tools">
         <summary>Свои данные и наборы</summary>
       <div class="section-label">Собственные слои</div>
-      <button id="import-layer" class="primary-button" type="button">GeoJSON · до 2 МБ</button>
+      <button id="import-layer" class="secondary-button" type="button">Из файла · GeoJSON или .sloi.json</button>
       <input id="layer-file" type="file" accept=".geojson,.json,application/geo+json,application/json" hidden>
       <div id="import-status" class="preset-status" role="status"></div>
 
@@ -238,7 +272,6 @@
       </div>
       <div class="sheet-foot">
         <span id="data-status">OpenStreetMap</span>
-        <span>0.6.16</span>
       </div>
     </section>
 
@@ -253,13 +286,17 @@
       <div class="section-label">Карта</div>
       <div id="offline-basemap" class="offline-basemap">
         <span id="offline-basemap-status" class="offline-basemap-status" role="status">Проверяю сохранённую карту…</span>
+        <span id="offline-coverage" class="control-note" hidden></span>
+        <input id="area-name" type="text" autocomplete="off" enterkeyhint="done" maxlength="52" placeholder="Название области" aria-label="Название области" hidden>
         <div class="offline-basemap-actions">
           <button id="offline-basemap-download" class="primary-button" type="button">Скачать область на экране</button>
+          <button id="offline-basemap-locate" class="secondary-button" type="button" hidden>На карте</button>
           <button id="offline-basemap-delete" class="secondary-button" type="button" hidden>Удалить</button>
         </div>
         <progress id="offline-basemap-progress" aria-label="Загрузка карты"></progress>
       </div>
-      <div class="section-label">Данные города</div>
+      <div id="offline-areas" aria-label="Скачанные области"></div>
+      <div class="section-label">Пакет города</div>
       <div id="city-pack-list" class="city-pack-list">
         <div class="city-pack">
           <div class="city-pack-copy"><strong>Проверяю доступные пакеты…</strong></div>
@@ -268,6 +305,18 @@
 
       <p id="offline-place-status" class="control-note" role="status" hidden></p>
       <button id="offline-place-retry" class="secondary-button" type="button" hidden>Повторить подготовку поиска</button>
+      <p id="street-map-status" class="control-note" role="status" hidden></p>
+      <p id="offline-route-status" class="control-note" role="status" hidden></p>
+      <button id="offline-route-retry" class="secondary-button" type="button" hidden>Повторить подготовку маршрутов</button>
+      <button id="street-map-open" class="secondary-button" type="button" hidden>Показать город</button>
+      <button id="street-map-retry" class="secondary-button" type="button" hidden>Повторить подготовку улиц</button>
+      <section id="saved-schemes" hidden>
+        <div class="section-label">Общественный транспорт</div>
+        <div class="saved-scheme-card">
+          <div class="city-pack-copy"><strong>Сохранённые схемы</strong><span id="saved-scheme-count" role="status"></span></div>
+          <div class="city-pack-actions"><button type="button" id="clear-schemes" class="secondary-button">Очистить</button></div>
+        </div>
+      </section>
 
       </div>
       <div id="panel-settings" class="settings-panel" hidden>
@@ -287,18 +336,26 @@
         <button id="base-light" type="button" aria-pressed="true">Светлая</button>
         <button id="base-dark" type="button" aria-pressed="false">Тёмная</button>
       </div>
-      <label class="height-filter"><input id="economy-mode" type="checkbox">Режим экономии</label>
+      <div class="economy-option">
+        <label for="economy-mode">Режим экономии</label>
+        <label class="switch"><input id="economy-mode" type="checkbox"><span></span></label>
+      </div>
 
-      <details id="demo-scenes" class="experiments" hidden>
-        <summary>Примеры</summary>
-        <div id="example-module-list" class="module-list"></div>
-        <button id="load-demo" class="secondary-button" type="button">Тени · Петербург, 17.07.2026</button>
-        <div id="demo-status" class="preset-status" role="status"></div>
-      </details>
+      <div class="app-version">Слои · 0.7.0</div>
 
       </div>
       <div id="panel-module-settings" class="settings-panel" hidden>
+        <div class="section-label">Установлены</div>
         <div id="module-settings-list"></div>
+        <div id="installed-data-layers"></div>
+        <section id="extension-catalog" aria-label="Доступные расширения">
+          <div class="section-label">Доступно</div>
+          <div class="catalog-item">
+            <div class="catalog-heading"><strong>Питьевая вода · Петербург</strong><span>179 точек из OpenStreetMap</span></div>
+            <button id="install-water" type="button" class="secondary-button" disabled>Установить</button>
+          </div>
+          <p id="catalog-status" class="module-status" role="status" hidden></p>
+        </section>
       </div>
       <div id="panel-extension-detail" class="settings-panel" hidden></div>
       <div id="panel-transport-presets" class="settings-panel" hidden>
@@ -309,9 +366,12 @@
     <script src="vendor/maplibre-gl.js"></script>
     <script src="map-camera.js"></script>
     <script src="map-gestures.js"></script>
+    <script src="map-selection.js"></script>
+    <script src="sheet-motion.js"></script>
     <script src="shadow-viewport.js"></script>
     <script src="layer-settings.js"></script>
     <script src="layer-runtime.js"></script>
+    <script src="data-extension.js"></script>
     <script src="layer-library.js"></script>
     <script src="extension-storage.js"></script>
     <script src="transport-symbols.js"></script>
@@ -330,9 +390,15 @@
     <script src="basemap.js"></script>
     <script src="basemap-recovery.js"></script>
     <script src="offline-basemap.js"></script>
+    <script src="world-overview.js"></script>
+    <script src="ui-icons.js"></script>
+    <script src="saved-places.js"></script>
+    <script src="places-ui.js"></script>
+    <script src="transit-search.js"></script>
     <script src="search-history.js"></script>
     <script src="search-controller.js"></script>
     <script src="place-names.js"></script>
+    <script src="local-routing.js"></script>
     <script src="modules/routing.js"></script>
     <script src="routing-ui.js"></script>
     <script src="animated-disclosure.js"></script>

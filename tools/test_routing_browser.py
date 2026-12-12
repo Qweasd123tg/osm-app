@@ -7,7 +7,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
 from urllib.parse import urlparse, parse_qs
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 from test_browser import QuietHandler, wait_for_map
 from test_map_gestures_browser import camera, gesture
 
@@ -18,7 +18,9 @@ ROAD = {"code": "Ok", "routes": [{"duration": 615, "distance": 1500,
 TRANSIT = {"success": True, "result": [{"sumTime": 1200, "sumDistance": 4200, "numTransfers": 0, "startTime": "2026-11-18T10:00:00", "endTime": "2026-11-18T10:20:00", "stages": [
     {"type": "walk", "time": 120, "distance": 100, "path": [{"longitude": 30.32, "latitude": 59.85}, {"longitude": 30.312, "latitude": 59.845}, {"longitude": 30.321, "latitude": 59.851}]},
     {"type": "bus", "routeNumber": "26", "time": 1080, "distance": 4100,
-     "stops": [{"stopName": "Начальная", "stopLongitude": 30.321, "stopLatitude": 59.851}, {"stopName": "Конечная", "stopLongitude": 30.33, "stopLatitude": 59.86}],
+     "stops": [{"stopName": "Начальная", "stopLongitude": 30.321, "stopLatitude": 59.851},
+               {"stopName": "Промежуточная", "stopLongitude": 30.3255, "stopLatitude": 59.8555},
+               {"stopName": "Конечная", "stopLongitude": 30.33, "stopLatitude": 59.86}],
      "path": [{"longitude": 30.321, "latitude": 59.851}, {"longitude": 30.33, "latitude": 59.86}]}]}]}
 TRANSFER = deepcopy(TRANSIT["result"][0])
 TRANSFER["stages"].append({**deepcopy(TRANSFER["stages"][1]), "type": "subway", "routeNumber": "2"})
@@ -59,7 +61,16 @@ def assert_vehicle_layer_order(page):
         for layer in ["point", "vehicle-icon", "label"]
     ]
     assert max(route_lines) < min(vehicles), "Every route line must be under the vehicles and their numbers"
+    for label in ["base-dark:highway_name_other", "base-light:highway-name-major"]:
+        assert max(route_lines) < order.index(label) < min(vehicles)
+    assert max(route_lines) < order.index("route-plan-metro-stops") < min(vehicles)
+    assert max(route_lines) < order.index("route-plan-metro-labels") < min(vehicles)
     assert max(vehicles) < order.index("route-plan-stops") < order.index("route-plan-endpoints") < order.index("selected-location")
+    assert page.evaluate("""() => {
+      const id = 'route-plan-endpoints';
+      return map.getLayer(id).type === 'symbol' && map.getLayoutProperty(id, 'text-ignore-placement') === false
+        && map.getLayoutProperty(id, 'text-padding') >= 10;
+    }"""), "Station names must avoid both endpoint badges"
 
 
 def assert_cards_visible(page):
@@ -77,8 +88,150 @@ def assert_cards_visible(page):
     assert all(visible[key] for key in ["inside", "inForm", "children", "modes", "endpoints"]), visible
 
 
+def wait_for_pending_route(page, pending):
+    # The UI shows "Строю маршрут…" before the intercepted fetch arrives.
+    for _ in range(100):
+        if pending:
+            return
+        page.wait_for_timeout(50)
+    raise AssertionError("No routing request reached the delayed provider")
+
+
+def assert_place_inputs(page, requested, pending, block, editor_screenshot):
+    page.evaluate("""() => {
+      const saved = [
+        {id:'h',name:'Дом',address:'Варшавская улица, 71',role:'home',longitude:30.32,latitude:59.85},
+        {id:'w',name:'Работа',address:'Московский проспект, 185',role:'work',longitude:30.34,latitude:59.86},
+        {id:'f',name:'Библиотека',address:'Невский проспект, 20',role:'favorite',longitude:30.33,latitude:59.87},
+      ];
+      window.routeAvailability = [];
+      window.routingTestUI = SloiRoutingUI.install({
+        map, getCurrentPosition, getDestination: () => selectedPlace,
+        searchPlaces: queryPlaceSuggestions, getSavedPlaces: () => saved.map(value=>({...value})),
+        placeProviders: [{moduleId:'test-local-stops', search: async query => query.startsWith('Мо') ? [
+          {kind:'metro_station',name:'Московская',display_name:'Московская, линия 2',longitude:30.33,latitude:59.86},
+        ] : []}],
+        onRouteChange: value => routeAvailability.push(value),
+      });
+    }""")
+    start, end = page.locator("#routing-from"), page.locator("#routing-to")
+    gps_before = page.evaluate("locationCalls")
+    assert page.evaluate("routingTestUI.openForPlace({name:'Нет координат',longitude:'',latitude:59.86})") is False
+    assert not page.evaluate("routingTestUI.isActive()")
+    assert page.evaluate("routingTestUI.openForPlace({name:'Парк',longitude:30.33,latitude:59.86})") is True
+    assert start.input_value() == "Моё место" and end.input_value() == "Парк"
+    assert page.evaluate("locationCalls") == gps_before
+
+    # WebView's adjustResize cuts the layout viewport above the Android IME.
+    page.set_viewport_size({"width": 320, "height": 345})
+    start.tap()
+    expect(page.locator(".routing-suggestion")).to_have_count(3)
+    visible = page.evaluate("""() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect().toJSON();
+      return { panel: box('#routing-panel'), form: box('.routing-form'), list: box('.routing-suggestions'),
+        last: box('.routing-suggestion:last-child'), viewportHeight: innerHeight, focused: document.activeElement.id };
+    }""")
+    if editor_screenshot:
+        page.locator("#routing-panel").evaluate("node=>Promise.all(node.getAnimations().map(a=>a.finished))")
+        page.screenshot(path=editor_screenshot)
+    assert visible["panel"]["bottom"] <= visible["viewportHeight"], visible
+    assert visible["list"]["top"] >= visible["form"]["top"] - .1, visible
+    assert visible["last"]["bottom"] <= min(visible["list"]["bottom"], visible["form"]["bottom"]) + .1, visible
+    page.keyboard.press("ArrowDown")
+    assert start.get_attribute("aria-activedescendant") == "routing-match-0"
+    page.keyboard.press("Enter")
+    assert start.input_value() == "Дом" and end.input_value() == "Парк"
+    assert page.evaluate("locationCalls") == gps_before
+    page.set_viewport_size({"width": 390, "height": 844})
+
+    page.locator(".routing-swap").click()
+    assert start.input_value() == "Парк" and end.input_value() == "Дом"
+    page.locator(".routing-swap").click()
+    end.fill("Мос")
+    expect(page.locator(".routing-suggestion strong").first).to_have_text("Работа")
+    local_metro = page.get_by_role("option", name="Московская линия 2", exact=True)
+    local_metro.wait_for()
+    assert local_metro.locator("svg path").first.get_attribute("d") == page.evaluate("SloiTransportSymbols.get('metro-plain').paths[0].d")
+    local_metro.tap()
+    assert start.input_value() == "Дом" and end.input_value() == "Московская"
+
+    # An external action replacing A with B must keep the requested A and
+    # clear B. Clearing A in the inverse operation falls back to optional GPS.
+    assert page.evaluate("routingTestUI.openForPlace({name:'Московская',longitude:30.33,latitude:59.86}, 'from')")
+    assert start.input_value() == "Московская" and end.input_value() == ""
+    assert page.locator(".routing-draft-marker").count() == 1
+    assert page.evaluate("routingTestUI.openForPlace({name:'Московская',longitude:30.33,latitude:59.86})")
+    assert start.input_value() == "Моё место" and end.input_value() == "Московская"
+    assert page.locator(".routing-draft-marker").count() == 1
+    assert page.evaluate("locationCalls") == gps_before
+
+    requests_before = len(requested)
+    page.evaluate("window.locationFailure=1")
+    page.locator(".routing-submit").click()
+    expect(page.locator(".routing-status")).to_contain_text("Разрешите приложению доступ")
+    assert page.locator(".routing-submit").inner_text() == "Повторить"
+    assert start.get_attribute("aria-invalid") == "true"
+    assert len(requested) == requests_before and page.evaluate("locationCalls") == gps_before + 1
+    page.evaluate("window.locationFailure=0")
+    page.evaluate("routingTestUI.openForPlace({name:'Дом',longitude:30.32,latitude:59.85}, 'from')")
+    expect(page.locator(".routing-status")).to_be_hidden()
+    block["value"] = True
+    page.locator(".routing-submit").click()
+    page.wait_for_function("document.querySelector('.routing-status').textContent==='Строю маршрут…'")
+    wait_for_pending_route(page, pending)
+    page.set_viewport_size({"width": 320, "height": 568})
+    for route in pending:
+        route.fulfill(json=ROAD)
+    pending.clear()
+    block["value"] = False
+    expect(page.locator(".routing-option")).to_have_count(2)
+    assert_route_in_view(page)
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert page.evaluate("locationCalls") == gps_before + 1
+    assert page.evaluate("routeAvailability") == [True]
+
+    old_geometry = page.evaluate("JSON.stringify(map.getSource('route-plan-source')._data)")
+    block["value"] = True
+    page.locator(".routing-submit").click()
+    page.wait_for_function("document.querySelector('.routing-status').textContent==='Строю маршрут…'")
+    wait_for_pending_route(page, pending)
+    for route in pending:
+        route.fulfill(status=503, body="")
+    pending.clear()
+    expect(page.locator(".routing-submit")).to_have_text("Повторить")
+    assert page.evaluate("JSON.stringify(map.getSource('route-plan-source')._data)") == old_geometry
+    assert page.locator(".routing-option").count() == 2
+
+    # Editing an endpoint from the place card invalidates in-flight
+    # refreshes and the old line, independently of the selected map pin.
+    page.locator(".routing-submit").click()
+    page.wait_for_function("document.querySelector('.routing-status').textContent==='Строю маршрут…'")
+    wait_for_pending_route(page, pending)
+    page.evaluate("selectedPlace={name:'Устаревший маркер',longitude:31,latitude:60}")
+    assert page.evaluate("routingTestUI.openForPlace({name:'Работа',longitude:30.34,latitude:59.86}, 'from')")
+    for route in pending:
+        try:
+            route.fulfill(json=ROAD)
+        except Exception:
+            pass
+    pending.clear()
+    block["value"] = False
+    assert page.evaluate("routeAvailability") == [True, False]
+    assert page.locator(".routing-option").count() == 0
+    assert start.input_value() == "Работа" and end.input_value() == "Московская"
+    page.locator(".routing-close").click()
+    assert not page.evaluate("routingTestUI.isActive()")
+    page.evaluate("routingTestUI.open()")
+    assert end.input_value() == "Московская"
+    page.evaluate("routingTestUI.dispose()")
+
+
 def main():
-    parser = argparse.ArgumentParser(); parser.add_argument("--chromium"); parser.add_argument("--screenshot"); args = parser.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--chromium")
+    parser.add_argument("--screenshot")
+    parser.add_argument("--editor-screenshot")
+    args = parser.parse_args()
     assets = Path(__file__).resolve().parents[1] / "app/src/main/assets"
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(assets)))
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -90,11 +243,13 @@ def main():
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path=args.chromium,
                 args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
-            context = browser.new_context(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+            device = {**playwright.devices["Pixel 7"], "viewport": {"width": 390, "height": 844}}
+            context = browser.new_context(**device)
             context.add_init_script("""(() => {
               window.locationCalls=0;
-              Object.defineProperty(navigator,'geolocation',{configurable:true,value:{getCurrentPosition(resolve){
-                locationCalls++;queueMicrotask(()=>resolve({coords:{longitude:30.32,latitude:59.85}}));
+              Object.defineProperty(navigator,'geolocation',{configurable:true,value:{getCurrentPosition(resolve,reject){
+                locationCalls++;queueMicrotask(() => window.locationFailure ? reject({code:window.locationFailure})
+                  : resolve({coords:{longitude:30.32,latitude:59.85}}));
               }}});
             })()""")
             def handle(route):
@@ -218,6 +373,21 @@ def main():
             assert "1 пересадка" in page.locator(".routing-option").nth(1).inner_text()
             assert "К 10:20" in page.locator(".routing-option").first.inner_text()
             assert page.locator(".routing-option").nth(1).locator("svg").count() == 3
+            assert page.locator(".routing-option").nth(1).locator(".routing-leg-badge").last.evaluate(
+                "n=>n.style.getPropertyValue('--route-color')") == page.evaluate("SloiMetro.lines[1].color")
+            assert page.locator(".routing-stop").count() == 0
+            page.locator(".routing-stop-list > summary").click()
+            rows = page.locator(".routing-stop")
+            expect(rows).to_have_text(["Начальная", "Промежуточная", "Конечная"])
+            rows.nth(1).click()
+            page.wait_for_function("!map.isMoving() && map.getZoom() >= 16")
+            assert rows.nth(1).get_attribute("aria-pressed") == "true"
+            stop_pin = page.locator(".routing-stop-pin").bounding_box()
+            assert stop_pin["y"] > 0 and stop_pin["y"] < page.locator("#routing-panel").bounding_box()["y"]
+            page.locator(".routing-fit").click()
+            assert_route_in_view(page)
+            assert not page.locator(".routing-stop-pin").count()
+            assert rows.nth(1).get_attribute("aria-pressed") == "false"
             page.locator(".routing-itinerary > summary").click()
             page.locator(".routing-form").evaluate("node=>{node.scrollTop=0}")
             # Cards must be visible in full, not merely present under a clipped
@@ -239,14 +409,20 @@ def main():
             assert not geometry_failures, geometry_failures
             if args.screenshot:
                 page.wait_for_function("!map.isMoving()")
+                page.locator("#routing-panel").evaluate("node=>Promise.all(node.getAnimations().map(a=>a.finished))")
                 page.screenshot(path=args.screenshot)
             page.locator(".routing-parameters > summary").click()
+            assert page.locator(".routing-now").get_attribute("aria-pressed") == "true"
+            page.locator("#routing-departure").fill("07:40")
+            assert "07:40" in page.locator(".routing-parameters > summary").inner_text()
+            assert page.locator(".routing-now").get_attribute("aria-pressed") == "false"
             assert page.locator('.routing-transport-options input:checked').count() == 4
             assert page.locator('.routing-transport-type svg').count() == 4
             assert page.locator('.routing-transport-type:has(#routing-transport-subway) svg path').get_attribute('d') == page.evaluate("SloiTransportSymbols.get('metro-plain').paths[0].d")
             page.locator("#routing-direct-only").check()
             page.locator(".routing-submit").click()
             page.locator(".routing-option").wait_for()
+            assert "T07:40:" in parse_qs(urlparse(requested[-1]).query)["startTime"][0]
             assert page.locator(".routing-option").count() == 1
             assert_cards_visible(page)
             assert page.locator(".routing-option").get_attribute("aria-pressed") == "true"
@@ -265,6 +441,9 @@ def main():
             assert page.locator(".routing-option").count() == 0
             assert page.evaluate("map.getSource('route-plan-source')._data.features.length") == 0
             transit_reply["value"] = TRANSIT
+            page.locator(".routing-now").click()
+            assert page.locator("#routing-departure").input_value() == ""
+            assert page.locator(".routing-parameters > summary").inner_text() == "Параметры"
             page.locator("#routing-direct-only").uncheck()
 
             # Vehicle choices are sent using the official transports argument;
@@ -297,7 +476,7 @@ def main():
             page.wait_for_function("document.querySelector('.routing-cancel').hidden===false")
             page.wait_for_function("document.querySelector('.routing-status').textContent==='Строю маршрут…'")
             page.locator(".routing-cancel").is_visible()
-            assert pending
+            wait_for_pending_route(page, pending)
             cdp = context.new_cdp_session(page)
             before_pan = camera(page)
             gesture(page, cdp, [(120, 180)], [(220, 205)])
@@ -309,10 +488,13 @@ def main():
             page.locator(".routing-option").first.wait_for()
             assert camera(page) == manually_moved
 
+            page.locator(".routing-option").nth(1).click()
+            page.wait_for_function("!map.isMoving()")
+            old_route_data = page.evaluate("JSON.stringify(map.getSource('route-plan-source')._data)")
             block["value"] = True
             page.locator(".routing-submit").click()
             page.wait_for_function("document.querySelector('.routing-status').textContent==='Строю маршрут…'")
-            assert pending
+            wait_for_pending_route(page, pending)
             camera_before_close = camera(page)
             page.locator(".routing-close").click()
             for route in pending:
@@ -321,13 +503,16 @@ def main():
             pending.clear(); block["value"] = False
             page.wait_for_timeout(500)
             assert not page.evaluate("routingTestUI.isOpen()")
-            assert page.locator(".routing-option").count() == 0
+            assert page.evaluate("routingTestUI.isActive()")
+            assert page.locator(".routing-option").nth(1).get_attribute("aria-pressed") == "true"
+            assert page.evaluate("JSON.stringify(map.getSource('route-plan-source')._data)") == old_route_data
             assert camera(page) == camera_before_close, "A late response cannot move a closed route panel's map"
-            page.locator("#route-open").click()
+            page.locator(".routing-resume").click()
+            assert page.locator(".routing-option").nth(1).get_attribute("aria-pressed") == "true"
 
             # Editing an endpoint invalidates its coordinates until a live suggestion is selected.
             page.locator("#routing-to").fill("Новая")
-            page.locator(".routing-suggestion").wait_for(); page.locator(".routing-suggestion").click()
+            page.get_by_role("option", name="Новая выбран Петербург", exact=True).click()
             assert page.locator("#routing-to").input_value() == "Новая выбран"
             block["value"] = True
             page.locator(".routing-submit").click()
@@ -452,11 +637,12 @@ def main():
             page.evaluate("routingTestUI.dispose()")
             assert page.locator("#routing-panel").count() == 0
             assert not page.evaluate("Boolean(map.getSource('route-plan-source'))")
+            assert_place_inputs(page, requested, pending, block, args.editor_screenshot)
             assert not errors, errors
             browser.close()
     finally:
         server.shutdown(); server.server_close()
-    print("Routing browser OK: vehicle filters, route colors and cards, whole-path camera fit above panel, reduced motion, manual pan and closed request guards, draft endpoints and cleanup")
+    print("Routing browser OK: transport filters and cards, route fit and manual pan, draft points, saved places and local metro search, narrow IME-size layout, GPS recovery, and reopen/cancel guards")
 
 
 if __name__ == "__main__": main()

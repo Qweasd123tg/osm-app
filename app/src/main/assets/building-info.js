@@ -1,10 +1,10 @@
 (function (root) {
   "use strict";
 
-  const minZoom = 17;
+  const minZoom = 16;
   const baseNumberLayers = Object.freeze(["base-light:housenumber", "base-dark:housenumber"]);
   const buildingLayers = new Set(["buildings-flat", "buildings-3d", "building-numbers", "base-light:building",
-    "base-dark:building", ...baseNumberLayers]);
+    "base-dark:building", "basemap-volumes", ...baseNumberLayers]);
   const isBuildingLayer = id => buildingLayers.has(id) || id.startsWith("viewport-buildings-") || id.startsWith("viewport-building-numbers-");
   const uses = Object.freeze({
     apartments: "Многоквартирный дом", residential: "Жилой дом", house: "Жилой дом",
@@ -23,9 +23,10 @@
 
   function numberPaint(theme) {
     return {
-      "text-color": theme === "dark" ? "#abb4bf" : "#5b6570",
+      "text-color": theme === "dark" ? "#bfc9d5" : "#4e5866",
       "text-halo-color": theme === "dark" ? "#242b33" : "#f0f2f4",
-      "text-halo-width": .9,
+      "text-halo-width": 1.1,
+      "text-opacity": ["interpolate", ["linear"], ["zoom"], minZoom, .72, 16.65, 1],
     };
   }
 
@@ -36,7 +37,7 @@
       filter: ["all", ["has", field], ["!=", ["to-string", ["get", field]], ""]],
       layout: {
         "text-field": ["to-string", ["get", field]], "text-font": ["Noto Sans Regular"],
-        "text-size": ["interpolate", ["linear"], ["zoom"], minZoom, 11, 19, 13], "text-padding": 3,
+        "text-size": ["interpolate", ["linear"], ["zoom"], minZoom, 11, 17.5, 12.5, 19, 14], "text-padding": 5,
         "text-pitch-alignment": "viewport", "text-rotation-alignment": "viewport", "text-allow-overlap": false,
       },
       paint: numberPaint(theme),

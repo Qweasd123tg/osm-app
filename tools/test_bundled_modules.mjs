@@ -141,6 +141,17 @@ await typedDefinition.factory(selected.ctx);
 assert.deepEqual(identityCalls,['/api/visary/stop/byRoute?routeId=1135'],'Selected route opens directly by its verified ID');
 assert.equal(selected.rendered[0][1].features[0].properties.name,'Трамвай 45');
 assert.equal(selected.rendered[0][2].color,'#eb5a2b');
+const tramRoute = await typed.api.loadRoute({id:1135,number:'45',type:'tram'});
+assert.equal(tramRoute.id,'1135');
+assert.deepEqual(JSON.parse(JSON.stringify(tramRoute.directions.map(item=>[item.id,item.stops.map(stop=>stop.id)]))),
+  [[1,['a','b','c']],[2,['a','b']]],'Direction stop order is stable and consecutive handoffs appear once');
+await assert.rejects(typed.api.loadRoute({id:1135,number:'45',type:'bus'}),/другой маршрут/);
+assert.deepEqual(identityCalls,['/api/visary/stop/byRoute?routeId=1135'],'Preview never falls back to a different same-number route');
+const loop = load(async()=>jsonResponse({RouteId:1680,Number:'45',TransportType:'bus',Circular:true,
+  Directions:[{Direction:1,Items:[segment(2,'30.4 59.95,30.3 59.9','b','a'),segment(1,'30.3 59.9,30.4 59.95')]}]}));
+const circularRoute = await loop.api.loadRoute({id:'1680',number:'45',type:'bus'});
+assert.equal(circularRoute.circular,true);
+assert.deepEqual(Array.from(circularRoute.directions[0].stops,stop=>stop.id),['a','b','a'],'A loop preserves its return to the start');
 const switchedType=context(typedDefinition,{route:'45',routeId:'1135',transportType:'trolley'});
 await typedDefinition.factory(switchedType.ctx);
 assert.deepEqual(identityCalls.slice(-2),['/api/visary/content/search?text=45','/api/visary/stop/byRoute?routeId=1103'],'The same number with a changed type must not reopen the saved tram');

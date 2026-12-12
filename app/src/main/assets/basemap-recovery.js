@@ -3,7 +3,7 @@
 
   const SOURCE_ID = "openmaptiles";
   const ONLINE_URL = "https://tiles.openfreemap.org/planet";
-  const OFFLINE_TILEJSON = /^https:\/\/appassets\.androidplatform\.net\/basemap\/p-[a-f0-9]{32}\/tilejson\.json$/;
+  const OFFLINE_TILEJSON = /^https:\/\/appassets\.androidplatform\.net\/(?:basemap\/p-|city-map\/v1-)[a-f0-9]{32}\/tilejson\.json$/;
   const RETRY_DELAYS = [2000, 6000, 15000];
   const WARNING_DELAY = 1200;
   const UNAVAILABLE = "Подложка недоступна";
@@ -26,7 +26,7 @@
     return /failed to fetch|fetch failed|network\s*error|network request failed|load failed|net::ERR_|request (?:failed|timed out)|timeout/i.test(error.message || "");
   }
 
-  function install({ map, document = root.document, window = root, onStatusChange = () => {} }) {
+  function install({ map, document = root.document, window = root, onStatusChange = () => {}, onMetadataFailure = () => false }) {
     let source = null, timer = null, attempts = 0, failed = false;
     let sourceUrl = "", metadataFailed = false, warningTimer = null, status = "";
     let moving = map.isMoving?.() === true, disposed = false, retrying = false;
@@ -143,7 +143,12 @@
         if (sourceUrl === ONLINE_URL ? !isBasemapUrl(url)
           : typeof url !== "string" || !url.startsWith(sourceUrl.slice(0, -"tilejson.json".length))) return;
       } else if (event.sourceId !== SOURCE_ID) return;
-      if (!event.tile) metadataFailed = true;
+      if (!event.tile) {
+        metadataFailed = true;
+        // During setUrl MapLibre can retain the last offline tile even after
+        // the new TileJSON fails. It cannot supply future online viewports.
+        if (sourceUrl === ONLINE_URL && onMetadataFailure()) return;
+      }
       updateWarning();
       if (sourceUrl === ONLINE_URL && isTransient(event.error)) {
         failed = true;

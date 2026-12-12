@@ -4,6 +4,8 @@ import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -42,7 +44,6 @@ import androidx.webkit.WebViewAssetLoader;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.InputStream;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -59,12 +60,20 @@ public final class MainActivity extends Activity {
     private static final int MAX_GEOJSON_BYTES = 2 * 1024 * 1024;
 
     private WebView webView;
+    private String pendingGeoUri;
     private int navigationInsetPx;
     private ExtensionStateStore extensionStateStore;
     private OnDeviceSceneEngine sceneEngine;
     private CityPackStore cityPackStore;
     private OfflineBasemapStore offlineBasemapStore;
     private OfflinePlaceStore offlinePlaceStore;
+    private CityStreetStore cityStreetStore;
+    private OfflineRouteStore offlineRouteStore;
+    private OfflineCityIndexes offlineIndexes;
+    private ExecutorService localRouteExecutor;
+    private Future<?> localRouteFuture;
+    private long localRouteGeneration;
+    private String localRouteId;
     private ExecutorService engineExecutor;
     private ExecutorService packExecutor;
     private ExecutorService viewportExecutor;
@@ -77,8 +86,6 @@ public final class MainActivity extends Activity {
     private ExecutorService offlinePlaceExecutor;
     private Future<?> offlinePlaceFuture;
     private volatile long offlinePlaceGeneration;
-    private volatile String offlinePlacePhase = "loading", offlinePlaceError;
-    private volatile long offlinePlaceCurrent, offlinePlaceTotal;
     private long offlinePlaceProgressAt;
     private final Object taskLock = new Object();
     private Future<?> sceneFuture;
@@ -111,6 +118,7 @@ public final class MainActivity extends Activity {
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState == null) acceptGeoIntent(getIntent());
 
         SharedPreferences extensionPreferences = getSharedPreferences("extension-state", MODE_PRIVATE);
         extensionStateStore = new ExtensionStateStore(new ExtensionStateStore.Backend() {
@@ -123,7 +131,8 @@ public final class MainActivity extends Activity {
         });
 
         Window window = getWindow();
-        window.setStatusBarColor(Color.rgb(246, 245, 240));
+        int startupColor = getColor(R.color.startup_surface);
+        window.setStatusBarColor(startupColor);
         window.setNavigationBarColor(Color.TRANSPARENT);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.setNavigationBarDividerColor(Color.TRANSPARENT);
@@ -141,7 +150,7 @@ public final class MainActivity extends Activity {
         }
 
         webView = new WebView(this);
-        webView.setBackgroundColor(Color.rgb(235, 238, 235));
+        webView.setBackgroundColor(startupColor);
         // Draw the map under navigation, and reserve the navigation inset for
         // web controls. A docked keyboard still resizes the whole web viewport.
         FrameLayout content = new FrameLayout(this);
@@ -177,12 +186,19 @@ public final class MainActivity extends Activity {
         cityPackStore = new CityPackStore(getFilesDir());
         offlineBasemapStore = new OfflineBasemapStore(getFilesDir());
         offlinePlaceStore = new OfflinePlaceStore(getFilesDir());
-        placeSearch = new PlaceSearchService(offlinePlaceStore::search, this::isSearchNetworkAvailable);
+        cityStreetStore = new CityStreetStore(getFilesDir(), () -> getAssets().open("vendor/neva.gpb"));
+        offlineRouteStore = new OfflineRouteStore(getFilesDir());
+        offlineIndexes = new OfflineCityIndexes(offlinePlaceStore, cityStreetStore, offlineRouteStore);
+        localRouteExecutor = new java.util.concurrent.ThreadPoolExecutor(1, 1, 0,
+            java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(1), runnable ->
+                new Thread(runnable, "sloi-local-route"), new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
+        placeSearch = new PlaceSearchService(offlinePlaceStore::search, offlinePlaceStore::covers, this::isSearchNetworkAvailable);
         sceneEngine = new OnDeviceSceneEngine(
             new File(getFilesDir(), "scene-cache"),
             generatedDir,
             viewportDir,
-            cityPackStore
+            cityPackStore,
+            offlineBasemapStore
         );
         engineExecutor = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "sloi-on-device-engine");
@@ -223,6 +239,14 @@ public final class MainActivity extends Activity {
             new WebViewAssetLoader.InternalStoragePathHandler(this, offlineBasemapStore.directory());
         WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+            .addPathHandler("/city-map/", path -> {
+                InputStream body = cityStreetStore.open(path);
+                if (body == null) return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
+                    java.util.Collections.emptyMap(), null);
+                boolean json = path.endsWith(".json");
+                return new WebResourceResponse(json ? "application/json" : "application/x-protobuf",
+                    json ? "UTF-8" : null, 200, "OK", java.util.Collections.singletonMap("Cache-Control", "no-store"), body);
+            })
             .addPathHandler(
                 "/generated/",
                 new WebViewAssetLoader.InternalStoragePathHandler(this, generatedDir)
@@ -316,7 +340,10 @@ public final class MainActivity extends Activity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageFinished(WebView view, String url) {
-                if (APP_URL.equals(url)) publishNavigationInset();
+                if (APP_URL.equals(url)) {
+                    publishNavigationInset();
+                    deliverGeoIntent();
+                }
             }
 
             @Override
@@ -324,14 +351,6 @@ public final class MainActivity extends Activity {
                 WebView view,
                 WebResourceRequest request
             ) {
-                File font = offlineBasemapStore.cachedFont(request.getUrl().toString());
-                if (font != null) {
-                    try {
-                        WebResourceResponse cached = new WebResourceResponse("application/x-protobuf", null, new FileInputStream(font));
-                        cached.setResponseHeaders(java.util.Collections.singletonMap("Access-Control-Allow-Origin", APP_ORIGIN));
-                        return cached;
-                    } catch (java.io.IOException error) { Log.w(TAG, "Cached basemap font unavailable", error); }
-                }
                 return assetLoader.shouldInterceptRequest(request.getUrl());
             }
 
@@ -368,12 +387,31 @@ public final class MainActivity extends Activity {
             }
         });
 
-        if (savedInstanceState == null) {
+        if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
             webView.loadUrl(APP_URL);
-        } else {
-            webView.restoreState(savedInstanceState);
         }
         onCityDataChangedForSearch();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        acceptGeoIntent(intent);
+        deliverGeoIntent();
+    }
+
+    private void acceptGeoIntent(Intent intent) {
+        if (intent == null || !Intent.ACTION_VIEW.equals(intent.getAction()) || !"geo".equals(intent.getScheme())) return;
+        String uri = intent.getDataString();
+        if (uri != null && uri.length() <= 1024) pendingGeoUri = uri;
+    }
+
+    private void deliverGeoIntent() {
+        if (pendingGeoUri == null || destroyed || webView == null || !APP_URL.equals(webView.getUrl())) return;
+        String uri = pendingGeoUri;
+        webView.evaluateJavascript("Boolean(window.SloiApp?.openGeo?.(" + quoted(uri) + "))", accepted -> {
+            if ("true".equals(accepted) && uri.equals(pendingGeoUri)) pendingGeoUri = null;
+        });
     }
 
     private void updateNavigationInset(int pixels) {
@@ -554,11 +592,13 @@ public final class MainActivity extends Activity {
             backInvokedCallback = null;
         }
         clearPendingLocationRequest(false);
-        sceneEngine.cancelActiveRequests();
+        sceneEngine.close();
         cityPackStore.close();
         placeSearch.close();
         offlinePlaceStore.close();
-        offlineBasemapStore.cancel();
+        cityStreetStore.close();
+        offlineRouteStore.close();
+        offlineBasemapStore.close();
         synchronized (taskLock) {
             importGeneration++;
             geoJsonChooserPending = false;
@@ -566,6 +606,8 @@ public final class MainActivity extends Activity {
             cancel(sceneFuture);
             cancel(frameFuture);
             cancel(searchFuture);
+            localRouteGeneration++;
+            cancel(localRouteFuture);
             cancel(packFuture);
             cancel(packCatalogFuture);
             cancel(viewportFuture);
@@ -585,6 +627,7 @@ public final class MainActivity extends Activity {
         nearestPlaceExecutor.shutdownNow();
         offlineBasemapExecutor.shutdownNow();
         offlinePlaceExecutor.shutdownNow();
+        localRouteExecutor.shutdownNow();
         sceneEngine.clearMemory();
         webView.removeJavascriptInterface("AndroidHost");
         webView.destroy();
@@ -789,7 +832,7 @@ public final class MainActivity extends Activity {
         return error instanceof IllegalArgumentException ? "INVALID_REQUEST" : "BUILD_FAILED";
     }
 
-    @android.annotation.TargetApi(33)
+    @androidx.annotation.RequiresApi(33)
     private static final class Api33Back {
         static Object register(Activity activity, Runnable action) {
             OnBackInvokedCallback callback = action::run;
@@ -816,14 +859,7 @@ public final class MainActivity extends Activity {
         } catch (RuntimeException error) { return true; }
     }
 
-    private JSONObject offlinePlacesState() {
-        JSONObject state = offlinePlaceStore.statusJson();
-        try {
-            state.put("phase", offlinePlacePhase).put("current", offlinePlaceCurrent).put("total", offlinePlaceTotal);
-            if (offlinePlaceError != null) state.put("error", offlinePlaceError);
-            return state;
-        } catch (org.json.JSONException error) { throw new IllegalStateException(error); }
-    }
+    private JSONObject offlinePlacesState() { return offlineIndexes.describe(); }
 
     private void dispatchOfflinePlacesState(long generation, boolean force) {
         if (destroyed || generation != offlinePlaceGeneration) return;
@@ -834,40 +870,82 @@ public final class MainActivity extends Activity {
             "window.SloiApp&&window.SloiApp.onOfflinePlacesState&&window.SloiApp.onOfflinePlacesState(" + offlinePlacesState() + ")");
     }
 
-    /** Derived address data never changes the source GeoPackage or its viewport revision. */
+    /** Build sidecars sequentially without modifying the installed GeoPackage. */
     private void onCityDataChangedForSearch() {
         synchronized (taskLock) {
             if (destroyed) return;
             long generation = ++offlinePlaceGeneration;
-            offlinePlaceStore.cancel();
+            offlineIndexes.cancel();
             cancel(offlinePlaceFuture);
-            offlinePlaceFuture = offlinePlaceExecutor.submit(() -> {
-                try {
-                    java.util.List<OfflinePlaceStore.Source> sources = cityPackStore.installedSearchSources();
-                    offlinePlaceStore.retainSources(sources);
-                    if (generation != offlinePlaceGeneration || destroyed) return;
-                    offlinePlacePhase = "indexing"; offlinePlaceError = null;
-                    offlinePlaceCurrent = 0; offlinePlaceTotal = 0;
-                    dispatchOfflinePlacesState(generation, true);
-                    for (OfflinePlaceStore.Source source : sources) offlinePlaceStore.ensureIndex(source, (phase, current, total) -> {
-                        if (generation != offlinePlaceGeneration || destroyed) return;
-                        offlinePlaceCurrent = current; offlinePlaceTotal = total;
-                        dispatchOfflinePlacesState(generation, false);
-                    });
-                    if (generation != offlinePlaceGeneration || destroyed) return;
-                    offlinePlacePhase = "ready";
-                    dispatchOfflinePlacesState(generation, true);
-                } catch (Throwable error) {
-                    if (generation != offlinePlaceGeneration || destroyed) return;
-                    offlinePlacePhase = "error"; offlinePlaceError = messageOf(error);
-                    Log.w(TAG, "Offline address preparation failed", error);
-                    dispatchOfflinePlacesState(generation, true);
-                }
+            offlinePlaceFuture = offlinePlaceExecutor.submit(() -> offlineIndexes.prepare(
+                cityPackStore.installedSearchSources(),
+                () -> generation == offlinePlaceGeneration && !destroyed,
+                force -> dispatchOfflinePlacesState(generation, force)));
+        }
+    }
+
+    private void localRoute(String requestId, String payload) {
+        if (requestId == null || !requestId.matches("route-[0-9-]{1,48}")) return;
+        synchronized (taskLock) {
+            if (destroyed) return;
+            final long generation = ++localRouteGeneration;
+            cancel(localRouteFuture);
+            localRouteId = requestId;
+            localRouteFuture = localRouteExecutor.submit(() -> {
+                String data = "null", failure = "null";
+                try { data = offlineRouteStore.plan(payload); }
+                catch (Exception error) { failure = quoted(messageOf(error)); }
+                dispatchJavascriptIfCurrent(() -> generation == localRouteGeneration,
+                    "window.SloiLocalRouting&&window.SloiLocalRouting.deliver(" + quoted(requestId) + "," + data + "," + failure + ")");
             });
         }
     }
 
     public final class AndroidBridge {
+        @JavascriptInterface
+        public void planOfflineRoute(String requestId, String payload) { localRoute(requestId, payload); }
+
+        @JavascriptInterface
+        public void cancelOfflineRoute(String requestId) {
+            synchronized (taskLock) {
+                if (requestId == null || !requestId.equals(localRouteId)) return;
+                localRouteId = null;
+                localRouteGeneration++;
+                cancel(localRouteFuture);
+                localRouteFuture = null;
+            }
+        }
+
+        @JavascriptInterface
+        public void sharePlace(String name, double latitude, double longitude) {
+            if (destroyed || name == null || name.length() > 240
+                    || !(Math.abs(latitude) <= 85) || !(Math.abs(longitude) <= 180)) return;
+            String lat = String.format(java.util.Locale.ROOT, "%.6f", latitude);
+            String lon = String.format(java.util.Locale.ROOT, "%.6f", longitude);
+            String link = "https://www.openstreetmap.org/?mlat=" + lat + "&mlon=" + lon + "#map=17/" + lat + "/" + lon;
+            runOnUiThread(() -> {
+                if (destroyed || webView == null || !APP_URL.equals(webView.getUrl())) return;
+                Intent send = new Intent(Intent.ACTION_SEND).setType("text/plain")
+                    .putExtra(Intent.EXTRA_TEXT, name.trim() + "\n" + link);
+                try { startActivity(Intent.createChooser(send, "Поделиться местом")); }
+                catch (ActivityNotFoundException unavailable) { copyPoint(link); }
+            });
+        }
+
+        @JavascriptInterface
+        public void copyCoordinates(double latitude, double longitude) {
+            if (destroyed || !(Math.abs(latitude) <= 85) || !(Math.abs(longitude) <= 180)) return;
+            String text = String.format(java.util.Locale.ROOT, "%.6f, %.6f", latitude, longitude);
+            runOnUiThread(() -> {
+                if (!destroyed && webView != null && APP_URL.equals(webView.getUrl())) copyPoint(text);
+            });
+        }
+
+        private void copyPoint(String text) {
+            ClipboardManager clipboard = getSystemService(ClipboardManager.class);
+            if (clipboard != null) clipboard.setPrimaryClip(ClipData.newPlainText("Место", text));
+        }
+
         @JavascriptInterface
         public String readExtensionState(String key) {
             return destroyed ? null : extensionStateStore.read(key);
@@ -938,16 +1016,27 @@ public final class MainActivity extends Activity {
                 long generation = ++offlineBasemapGeneration;
                 offlineBasemapStore.cancel();
                 cancel(offlineBasemapFuture);
-                offlineBasemapFuture = offlineBasemapExecutor.submit(() -> {
-                    JSONObject record = offlineBasemapStore.record();
-                    dispatchJavascriptIfCurrent(() -> generation == offlineBasemapGeneration,
-                        "window.SloiApp&&window.SloiApp.onOfflineBasemapChanged(" + (record == null ? "null" : record.toString()) + ")");
-                });
+                offlineBasemapFuture = null;
+                // cancel() invalidates the previous generation before returning.
+                // Do not queue the acknowledgement behind a blocked network read.
+                JSONObject record = offlineBasemapStore.record();
+                dispatchJavascriptIfCurrent(() -> generation == offlineBasemapGeneration,
+                    "window.SloiApp&&window.SloiApp.onOfflineBasemapChanged(" + (record == null ? "null" : record.toString()) + ")");
             }
         }
 
         @JavascriptInterface
         public void deleteOfflineBasemap() {
+            deleteStoredMap(null);
+        }
+
+        @JavascriptInterface
+        public void deleteOfflineBasemapArea(String id) {
+            if (id == null || !id.matches("p-[a-f0-9]{32}")) return;
+            deleteStoredMap(id);
+        }
+
+        private void deleteStoredMap(String id) {
             synchronized (taskLock) {
                 if (destroyed) return;
                 long generation = ++offlineBasemapGeneration;
@@ -955,9 +1044,12 @@ public final class MainActivity extends Activity {
                 cancel(offlineBasemapFuture);
                 offlineBasemapFuture = offlineBasemapExecutor.submit(() -> {
                     try {
-                        offlineBasemapStore.delete();
+                        if (id != null) offlineBasemapStore.deleteArea(id);
+                        else offlineBasemapStore.delete();
+                        JSONObject remaining = offlineBasemapStore.record();
                         dispatchJavascriptIfCurrent(() -> generation == offlineBasemapGeneration,
-                            "window.SloiApp&&window.SloiApp.onOfflineBasemapChanged(null)");
+                            "window.SloiApp&&window.SloiApp.onOfflineBasemapChanged("
+                                + (remaining == null ? "null" : remaining.toString()) + ")");
                     } catch (Throwable error) {
                         dispatchJavascriptIfCurrent(() -> generation == offlineBasemapGeneration,
                             "window.SloiApp&&window.SloiApp.onOfflineBasemapError(\"\"," + quoted(messageOf(error)) + ")");
@@ -1003,7 +1095,7 @@ public final class MainActivity extends Activity {
         public void setSystemBarTheme(boolean dark) {
             runOnUiThread(() -> {
                 if (destroyed) return;
-                int color = dark ? Color.rgb(36, 39, 45) : Color.WHITE;
+                int color = dark ? Color.rgb(30, 33, 39) : Color.WHITE;
                 getWindow().setStatusBarColor(color);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     WindowInsetsController controller = getWindow().getInsetsController();
@@ -1134,7 +1226,8 @@ public final class MainActivity extends Activity {
                         dispatchJavascriptIfCurrent(
                             () -> generation == packGeneration,
                             "window.SloiApp&&window.SloiApp.onCityPackError(" +
-                                quoted(id) + "," + quoted(messageOf(error)) + ")"
+                                quoted(id) + "," + quoted(messageOf(error)) + ","
+                                + quoted(cityPackStore.listPacksJson(false)) + ")"
                         );
                     }
                 });
@@ -1143,11 +1236,13 @@ public final class MainActivity extends Activity {
 
         @JavascriptInterface
         public void cancelCityPack(String id) {
+            try { CityPackStore.requireId(id); }
+            catch (IllegalArgumentException invalid) { return; }
             final long generation;
             synchronized (taskLock) {
                 invalidatePackCatalogLocked();
                 generation = ++packGeneration;
-                cityPackStore.cancelActiveRequests();
+                cityPackStore.cancelDownload(id);
                 cancel(packFuture);
                 packFuture = packExecutor.submit(() -> {
                     String payload = cityPackStore.listPacksJson(false);

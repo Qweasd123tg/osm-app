@@ -131,6 +131,14 @@ assert.equal(map.layout.length, 0, "same state must not rewrite visibility");
 assert.equal(map.paint.length, 0, "same state must not rewrite paint");
 assert.equal(map.moves.length, 0, "same order must not move layers");
 
+// Prefer the light-weight layer ID list even on maps with large GeoJSON sources.
+map.getLayersOrder = () => [...map.layers];
+map.getStyle = () => { throw new Error("the full map must not be serialized"); };
+assert.ok(runtime.orderIsCurrent(["shadows", "buildings-flat"], "selected-location"));
+assert.ok(!runtime.orderIsCurrent(["buildings-flat", "shadows"], "selected-location"));
+assert.ok(!runtime.orderIsCurrent(["buildings-flat"], "shadows"));
+assert.ok(!runtime.orderIsCurrent(["missing"], "selected-location"));
+
 runtime.apply({ ...baseState, buildingOpacity: 0.63 }, ["wind", "shadows"]);
 assert.equal(map.layout.length, 0, "opacity-only change must not rewrite visibility");
 assert.deepEqual(map.paint.map(([id, property]) => [id, property]), [

@@ -84,11 +84,21 @@ assert.equal(oldPosition.properties.statusText,'Позиция от 16:21:36 · 
 parsed=h.api.normalizeVehicles([vehicle(1,'bus','4А'),vehicle(2,'bus','49')],{bounds,types,route:'4а',receivedAt:AT});
 assert.equal(parsed.bus.features.length,1);assert.equal(parsed.bus.features[0].properties.route,'4А');
 parsed=h.api.normalizeVehicles([vehicle(1,'bus','49',''),vehicle(2,'bus','49','2026-11-17T18:22:29Z'),vehicle(3,'bus','49','2026-11-17T12:00:00Z')],{bounds,types,receivedAt:AT});
-assert.equal(parsed.bus.features.length,2);assert(parsed.bus.features.every(f=>f.properties.timeConfirmed===false));
+assert.equal(parsed.bus.features.length,0, "Missing, implausibly future and stale positions are not live vehicles");
 const inferred=h.api.normalizeVehicles([vehicle(88,'bus','49',new Date(AT+3*3600000).toISOString())],{bounds,types,receivedAt:AT});
 assert.equal(inferred.bus.features[0].properties.observationTime,new Date(AT).toISOString(),'Motion orders the corrected observation time, not the raw Moscow-as-Z string');
 const badClock=h.api.normalizeVehicles([vehicle(88,'bus','49',new Date(AT+3600000).toISOString())],{bounds,types,receivedAt:AT});
-assert.equal(badClock.bus.features[0].properties.observationTime,'','Untrusted future time cannot poison the interpolation high-water mark');
+assert.equal(badClock.bus.features.length,0,'Untrusted future time cannot poison the interpolation high-water mark');
+const nightTime=Date.parse("2026-12-12T00:06:06Z");
+let ignored=0;
+const night=h.api.normalizeVehicles([vehicle(1,'bus','76','2026-12-12T01:33:12Z'),
+  vehicle(2,'trolley','1','2026-12-12T01:10:09Z')],{bounds,types,receivedAt:nightTime,onStale:()=>ignored++});
+assert.equal(ignored,2);
+assert(!Object.values(night).some(collection=>collection.features.length),'An entirely stale nighttime response does not revive vehicles');
+const outlier=h.api.normalizeVehicles([vehicle(1,'tram','45','2026-12-12T03:05:56Z'),
+  vehicle(2,'tram','45','2026-12-12T14:00:00Z')],{bounds,types,receivedAt:nightTime});
+assert.equal(outlier.tram.features.length,1);
+assert.equal(outlier.tram.features[0].properties.observationTime,'2026-12-12T00:05:56.000Z');
 assert.equal(h.api.viewport({zoom:11,bounds}),null);assert.equal(h.api.viewport({zoom:15,bounds:[[-1,50],[0,51]]}),null);
 assert.throws(()=>h.api.normalizeVehicles({}, {bounds,types,receivedAt:AT}),/несовместимый/);h.host.dispose();
 
@@ -149,6 +159,31 @@ await h.host.configure('spb-live',{routes:'',bus:true,route:'49'});assert.equal(
 assert.equal(h.data().features[0].properties.color,'#1a73f0','Leaving a preset restores transport mode colors');
 await h.host.configure('spb-live',{routes:'null'});assert.equal(h.host.get('spb-live').status,'error');
 assert.equal(h.sources.size,0);assert.equal(h.images.size,0);assert.equal(h.timers.size,0);assert.equal(h.visibility.size,0);h.host.dispose();
+
+h=harness(async()=>response([vehicle(1),{...vehicle(2),RouteId:9999},vehicle(3,'tram','49')]),true);
+await h.host.configure('spb-live',{routes:JSON.stringify([{type:'tram',number:'49',color:'#a22273'}])});
+await h.host.enable('spb-live');
+assert.deepEqual(plain(h.data('tram').features.map(feature=>feature.properties.vehicleId)),['3']);
+await h.host.setPreview('spb-live',{enabled:true,settings:{previewRouteId:'1278',
+  routes:JSON.stringify([{type:'bus',number:'49',color:'#1565c0'}])}});
+assert.deepEqual(plain(h.data().features.map(feature=>feature.properties.vehicleId)),['1'],'Another bus with the same number is outside this route preview');
+assert.equal(h.data().features[0].properties.routeId,'1278');
+assert.equal(h.data().features[0].properties.routeDirection,1);
+assert.equal(h.data().features[0].properties.color,'#1565c0');
+assert.equal(h.data('tram').features.length,0);
+await h.host.setPreview('spb-live',null);
+assert.equal(h.data().features.length,0);
+assert.equal(h.data('tram').features[0].properties.color,'#a22273');
+assert.equal([...h.timers.values()].filter(timer=>timer.delay===16000).length,1);
+h.map.zoom=11.5;
+await h.host.refresh('spb-live');
+assert.equal(h.data('tram').features.length,0);
+const wideRequests=h.requests.length;
+await h.host.setPreview('spb-live',{enabled:true,settings:{previewRouteId:'1278',
+  routes:JSON.stringify([{type:'bus',number:'49',color:'#1565c0'}])}});
+assert.equal(h.requests.length,wideRequests+1,'Only an exact preview polls for vehicles at route overview zoom');
+assert.equal(h.data().features.length,1);
+h.host.dispose();
 
 let resolveOldPreset,oldPresetSignal;
 h=harness(async(_url,options,n)=>{

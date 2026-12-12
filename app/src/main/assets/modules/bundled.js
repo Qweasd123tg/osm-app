@@ -17,6 +17,63 @@
   });
   const lookalikes = Object.freeze(Object.fromEntries([..."ABCEHKMOPTXY"].map((letter, index) => [letter, "АВСЕНКМОРТХУ"[index]])));
   const cache = new Map();
+  const received = new WeakMap();
+  let previewRoute = null, cacheEpoch = 0, worker = null, sequence = 0, idleTimer;
+  const waiting = new Map();
+  function stopWorker() {
+    clearTimeout(idleTimer);
+    worker?.terminate();
+    worker = null;
+    for (const finish of waiting.values()) finish(null);
+  }
+
+  function cacheRequest(action, fields = {}, signal) {
+    if (!root.Worker) return Promise.resolve(null);
+    return new Promise(resolve => {
+      clearTimeout(idleTimer);
+      const request = ++sequence;
+      const timer = setTimeout(stopWorker, 3000);
+      const cancel = () => {
+        waiting.get(request)?.(null);
+        worker?.postMessage({ action: "cancel", request });
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      waiting.set(request, value => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
+        waiting.delete(request);
+        resolve(value);
+      });
+      try {
+        if (!worker) {
+          worker = new root.Worker("route-cache.js");
+          worker.onmessage = ({ data }) => {
+            waiting.get(data.request)?.(data.value);
+            if (!waiting.size) idleTimer = setTimeout(stopWorker, 30000);
+          };
+          worker.onerror = stopWorker;
+        }
+        worker.postMessage({ action, request, ...fields });
+      } catch (_) { stopWorker(); }
+    });
+  }
+
+  async function savedStopRoutes({ id, name, coordinates }, { signal } = {}) {
+    if (signal) aborted(signal);
+    const epoch = cacheEpoch;
+    const result = await cacheRequest("stop", { stop: { id, name, coordinates } }, signal);
+    if (signal) aborted(signal);
+    return result && epoch === cacheEpoch ? result : { kind: "missing" };
+  }
+
+  async function clearRouteCache() {
+    cacheEpoch++;
+    cache.clear();
+    return await cacheRequest("clear") === true;
+  }
+  async function cachedRouteCount() { return (await cacheRequest("list"))?.length ?? 0; }
+  const savedLabel = time => "Схема от " + new Date(time).toLocaleDateString("ru-RU");
+
   const cacheTtl = 5 * 60 * 1000;
   const networkMessage = "Источник транспорта недоступен. Проверьте сеть и доверие к сертификату портала.";
 
@@ -28,6 +85,7 @@
     aborted(signal);
     const url = new URL(path, ORIGIN);
     if (url.protocol !== "https:" || url.origin !== ORIGIN) throw new Error("Недопустимый источник транспорта");
+    const epoch = cacheEpoch;
     const key = url.href + "|" + (body || "");
     const existing = cache.get(key);
     if (existing && Date.now() - existing.time < cacheTtl) {
@@ -35,6 +93,7 @@
       return existing.value;
     }
     cache.delete(key);
+    if (root.navigator?.onLine === false) throw new Error("Нет сети для загрузки транспорта");
     const controller = new AbortController();
     const cancel = () => controller.abort();
     signal.addEventListener("abort", cancel, { once: true });
@@ -80,7 +139,10 @@
       aborted(signal);
       let value;
       try { value = JSON.parse(text); } catch (_) { throw new Error("Источник транспорта вернул повреждённый JSON"); }
-      cache.set(key, { time: Date.now(), value });
+      const time = Date.now();
+      if (url.pathname === GEOMETRY_PATH && value && typeof value === "object") received.set(value, { time, epoch });
+      const rows = url.pathname === GEOMETRY_PATH ? value?.Directions : Array.isArray(value) ? value : value?.Items;
+      if (epoch === cacheEpoch && Array.isArray(rows) && rows.length) cache.set(key, { time, value });
       while (cache.size > 4) cache.delete(cache.keys().next().value);
       return value;
     } finally {
@@ -102,6 +164,26 @@
 
   const samePoint = (a, b) => a[0] === b[0] && a[1] === b[1];
   const stopPosition = (item, prefix) => lonLat(item[`${prefix}Longitude`], item[`${prefix}Latitude`]);
+  const orderedItems = direction => Array.isArray(direction?.Items) ? direction.Items
+    .filter(item => item && numeric(item.Order) !== null)
+    .sort((a, b) => numeric(a.Order) - numeric(b.Order)) : [];
+
+  function directionStops(items) {
+    const stops = [];
+    for (const item of items) {
+      for (const prefix of ["StartStop", "FinishStop"]) {
+        const coordinates = stopPosition(item, prefix);
+        if (!coordinates) continue;
+        const id = routeId(item[`${prefix}Id`]);
+        const previous = stops.at(-1);
+        if (previous && (id && previous.id ? id === previous.id : samePoint(coordinates, previous.coordinates))) continue;
+        const name = typeof item[`${prefix}Name`] === "string"
+          ? item[`${prefix}Name`].trim().replace(/\s+/gu, " ").slice(0, 240) : "";
+        stops.push({ id, name: name || "Остановка", coordinates });
+      }
+    }
+    return stops;
+  }
 
   function isStopHandoff(previous, next, point) {
     const id = routeId(previous.FinishStopId);
@@ -147,8 +229,7 @@
     if (!payload || !Array.isArray(payload.Directions)) throw new Error("Источник транспорта вернул несовместимый маршрут");
     const directions = payload.Directions.filter((item) => item && numeric(item.Direction) === direction);
     if (directions.length !== 1 || !Array.isArray(directions[0].Items)) throw new Error("Выбранное направление маршрута недоступно");
-    const items = directions[0].Items.filter((item) => item && numeric(item.Order) !== null)
-      .slice().sort((a, b) => numeric(a.Order) - numeric(b.Order));
+    const items = orderedItems(directions[0]);
     const parts = [], stops = new Map();
     let part = null, previous = null;
     for (const item of items) {
@@ -250,30 +331,119 @@
     return matches;
   }
 
-  async function searchRoutes(query, { signal } = {}) {
-    const parsed = routeQuery(query);
-    if (!parsed) return [];
-    signal = signal || new AbortController().signal;
-    aborted(signal);
-    const { number, types } = parsed;
-    const matches = await lookupRoutes(number, types, signal);
-    aborted(signal);
+  function suggestions(matches, number) {
     matches.sort((a, b) => Number(b.key === number) - Number(a.key === number) || a.key.localeCompare(b.key, "ru", { numeric: true }));
-    return matches.slice(0, 6).map(({ id, type, name, destination }) => ({
+    return matches.slice(0, 6).map(({ id, type, name, destination, savedAt }) => ({
       id: `${ROUTE_MODULE}:${type}:${id}`, moduleId: ROUTE_MODULE, transportType: type, title: `${TYPES[type].label} ${name}`,
-      subtitle: String(destination).slice(0, 160),
+      subtitle: savedAt ? savedLabel(savedAt) : String(destination).slice(0, 160),
+      ...(savedAt ? { savedAt } : {}),
       settings: { route: name, routeId: id, transportType: type, direction: 1, color: TYPES[type].color },
     }));
   }
 
+  async function searchRoutes(query, { signal, onPartial } = {}) {
+    const parsed = routeQuery(query);
+    if (!parsed) return [];
+    signal ??= new AbortController().signal;
+    aborted(signal);
+    const { number, types } = parsed, epoch = cacheEpoch;
+    const online = root.navigator?.onLine === false ? { error: new Error("Нет сети для поиска маршрутов") }
+      : lookupRoutes(number, types, signal).then(matches => ({ matches }), error => ({ error }));
+    const rows = await cacheRequest("list");
+    aborted(signal);
+    const saved = (rows || []).map(row => ({ ...row, name: row.number, key: normalizeRouteNumber(row.number) }))
+      .filter(row => types.includes(row.type) && row.key.startsWith(number) && epoch === cacheEpoch);
+    if (saved.length) onPartial?.(suggestions(saved, number));
+    const { matches, error } = await online;
+    aborted(signal);
+    if (error) {
+      if (!saved.length || epoch !== cacheEpoch) throw error;
+      if (!onPartial) return suggestions(saved, number);
+      error.hasSavedRoutes = true;
+      throw error;
+    }
+    const fresh = new Set(matches.map(row => row.type + ":" + row.id));
+    const extra = saved.filter(row => epoch === cacheEpoch && !fresh.has(row.type + ":" + row.id));
+    return suggestions(matches.concat(extra), number);
+  }
+
   const fetchRoute = (id, signal) => requestJson(`${GEOMETRY_PATH}?routeId=${encodeURIComponent(id)}`, null, signal);
+
+  function matchRoute(payload, type, number, id) {
+    return !!payload && routeId(payload.RouteId) === id && payload.TransportType === type
+      && normalizeRouteNumber(payload.Number) === number;
+  }
+
+  async function exactRoute(type, number, id, signal) {
+    const payload = await fetchRoute(id, signal);
+    aborted(signal);
+    if (!payload) throw new Error(`Маршрут ${number} недоступен`);
+    if (!matchRoute(payload, type, number, id)) throw new Error("Источник транспорта вернул другой маршрут");
+    return { payload, name: routeNumber(payload.Number) };
+  }
+
+  async function loadRoute(selection, { signal } = {}) {
+    signal ??= new AbortController().signal;
+    const type = selection?.type, id = routeId(selection?.id), number = normalizeRouteNumber(selection?.number);
+    if (!Object.hasOwn(TYPES, type) || !id || !number) throw new Error("Маршрут не указан");
+    const epoch = cacheEpoch;
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    aborted(signal);
+    signal.addEventListener("abort", cancel, { once: true });
+    let timer;
+    try {
+      // Avoid the portal timeout in a tunnel. A fast live response wins,
+      // while a saved scheme can be opened even with a stalled connection.
+      const local = cacheRequest("get", { type, id }).then(row =>
+        row && epoch === cacheEpoch && matchRoute(row.payload, type, number, id) ? row : null);
+      const online = exactRoute(type, number, id, controller.signal)
+        .then(route => ({ route, view: routeView(route.payload, type, id) }))
+        .catch(error => ({ error }));
+      const result = await Promise.race([online, local.then(row => {
+        if (!row || controller.signal.aborted) return online;
+        if (root.navigator?.onLine === false) return { route: row };
+        return new Promise(resolve => { timer = setTimeout(() => resolve({ route: row }), 1200); });
+      })]);
+      aborted(signal);
+      const route = result.route || await local;
+      aborted(signal);
+      if (!route || (route.savedAt && epoch !== cacheEpoch)) throw result.error || new Error("Маршрут недоступен");
+      const view = result.view || routeView(route.payload, type, id);
+      if (route.savedAt) view.savedAt = route.savedAt;
+      else if (root.navigator?.onLine === false) view.savedAt = received.get(route.payload)?.time;
+      previewRoute = { payload: route.payload, name: view.number };
+      return view;
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      cancel();
+    }
+  }
+
+  function routeView(payload, type, id) {
+    const name = routeNumber(payload.Number);
+    if (!Array.isArray(payload.Directions)) throw new Error("Источник транспорта вернул несовместимый маршрут");
+    const directions = [];
+    for (const directionId of [1, 2]) {
+      const matches = payload.Directions.filter(item => numeric(item?.Direction) === directionId);
+      const items = orderedItems(matches.length === 1 ? matches[0] : null);
+      if (items.some(item => shapeCoordinates(item.Shape))) directions.push({ id: directionId, stops: directionStops(items) });
+    }
+    if (!directions.length) {
+      // Do not pin an unusable 200 response across explicit retries.
+      for (const [key, entry] of cache) if (entry.value === payload) cache.delete(key);
+      throw new Error("Направления маршрута недоступны");
+    }
+    return { id, number: name, type, color: TYPES[type].color, circular: payload.Circular === true, directions };
+  }
 
   async function resolveRoute(type, number, savedId, signal) {
     // Search returns a provider ID. Check its identity against the current
     // settings before trusting it, including after a manual edit or restore.
     if (savedId) {
       const payload = await fetchRoute(savedId, signal);
-      if (routeId(payload?.RouteId) === savedId && payload.TransportType === type && normalizeRouteNumber(payload.Number) === number) {
+      if (matchRoute(payload, type, number, savedId)) {
         return { payload, name: routeNumber(payload.Number) };
       }
     }
@@ -298,7 +468,10 @@
       const route = normalizeRouteNumber(ctx.settings.route);
       const { transportType, direction, stops, color } = ctx.settings;
       if (!route || !Object.hasOwn(TYPES, transportType) || ![1, 2].includes(direction)) throw new Error("Укажите номер маршрута, вид транспорта и направление");
-      const { payload, name } = await resolveRoute(transportType, route, routeId(ctx.settings.routeId), ctx.signal);
+      const id = routeId(ctx.settings.routeId);
+      const selected = ctx.preview && matchRoute(previewRoute?.payload, transportType, route, id) ? previewRoute : null;
+      const load = ctx.preview ? exactRoute : resolveRoute;
+      const { payload, name } = selected || await load(transportType, route, id, ctx.signal);
       aborted(ctx.signal);
       const geometry = parseRoute(payload, direction, name, stops, transportType);
       ctx.setGeoJson("route", geometry, {
@@ -306,6 +479,11 @@
         pointMinZoom: 15, pointIcon: transportType, pointIconBackground: "rounded", pointIconSize: .7,
         pointLabel: "label", pointLabelMinZoom: 15.5, pointLabelStyle: "text",
       });
+      const source = received.get(payload);
+      if (selected && source?.epoch === cacheEpoch && !source.saved) {
+        source.saved = true;
+        void cacheRequest("save", { payload, savedAt: source.time }).then(ok => { source.saved = !!ok; });
+      }
     });
     return host;
   }
@@ -319,5 +497,7 @@
     ]),
   });
   const searchProviders = Object.freeze([Object.freeze({ moduleId: ROUTE_MODULE, search: searchRoutes })]);
-  root.SloiBundledModules = Object.freeze({ register, controls, parseRoute, searchProviders, normalizeRouteNumber });
+  function releaseRoute() { previewRoute = null; }
+  root.SloiBundledModules = Object.freeze({ register, controls, parseRoute, loadRoute, searchProviders,
+    normalizeRouteNumber, releaseRoute, clearRouteCache, cachedRouteCount, savedStopRoutes, savedLabel });
 })(typeof window !== "undefined" ? window : globalThis);

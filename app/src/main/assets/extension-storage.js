@@ -1,6 +1,10 @@
 (function (root) {
   "use strict";
-  const limits = Object.freeze({ "sloi-modules-state": 512 * 1024, "sloi-transport-presets": 64 * 1024 });
+  const limits = Object.freeze({
+    "sloi-modules-state": 512 * 1024,
+    "sloi-transport-presets": 64 * 1024,
+    "sloi-saved-places": 256 * 1024,
+  });
   function create({ native, fallback } = {}) {
     const durable = typeof native?.readExtensionState === "function" && typeof native?.writeExtensionState === "function";
     function checkKey(key) { if (!Object.hasOwn(limits, key)) throw new Error("Неизвестное хранилище расширения"); }

@@ -75,8 +75,25 @@ def pure_pinches(page, cdp):
     for start, end in [(65, 112), (113, 68)]:
         set_camera(page)
         before = camera(page)
+        page.evaluate("""() => {
+            window.gestureWork = {moves:0, writes:0, wholeStyle:0, cancels:0};
+            if (window.gestureInstrumentation) return;
+            window.gestureInstrumentation=true;
+            map.on("moveend",()=>gestureWork.moves++);
+            const write = Storage.prototype.setItem;
+            Storage.prototype.setItem = function(key,value) {
+              if (key==='sloi-map-camera'||key==='sloi-pitch-angle') gestureWork.writes++;
+              return write.call(this,key,value);
+            };
+            const apply=applyMapState;
+            applyMapState=(...args)=>{gestureWork.wholeStyle++;return apply(...args)};
+            window.AndroidHost={cancelShadowFrame(){gestureWork.cancels++}};
+        }""")
         gesture(page, cdp, pair_at(start, 37), pair_at(end, 37))
         after = camera(page)
+        work = page.evaluate("gestureWork")
+        assert work["moves"] > 1 and work["writes"] == 2, work
+        assert work["wholeStyle"] == 0 and work["cancels"] == 0, work
         same_center(before, after)
         assert_camera_axes(before, after, "pitch", "bearing")
         # The SDK may discard a small span change before activating pinch.

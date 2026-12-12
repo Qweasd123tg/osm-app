@@ -9,12 +9,18 @@ import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.io.WKBReader;
 
 import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.ProtocolException;
+import java.net.SocketTimeoutException;
 import java.net.URL;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.MessageDigest;
@@ -35,18 +41,21 @@ import java.util.zip.ZipFile;
 import java.util.zip.CRC32;
 
 import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLException;
 
 /**
  * Small, deliberately UI-free store for BBBike GeoPackage city extracts.  All data is retained
  * locally; the only network operations are an explicit metadata refresh and a requested download.
  */
 final class CityPackStore {
-    private static final String ID = "saint-petersburg";
+    static final String ID = "saint-petersburg";
     private static final String NAME = "Санкт-Петербург";
-    private static final String ZIP_URL = "https://download.bbbike.org/osm/bbbike/SanktPetersburg/SanktPetersburg.osm.geopackage.zip";
+    private static final String ZIP_NAME = "SanktPetersburg.osm.geopackage.zip";
+    private static final String ZIP_URL = "https://download.bbbike.org/osm/bbbike/SanktPetersburg/" + ZIP_NAME;
     private static final String CHECKSUM_URL = "https://download.bbbike.org/osm/bbbike/SanktPetersburg/CHECKSUM.txt";
-    private static final long KNOWN_DOWNLOAD_BYTES = 96_097_314L;
-    private static final long KNOWN_INSTALLED_BYTES = 248_946_688L;
+    private static final long KNOWN_DOWNLOAD_BYTES = 97_586_660L;
+    // Measured GeoPackage + address index + street tiles index + walking/cycling graph.
+    private static final long KNOWN_INSTALLED_BYTES = 439_130_016L;
     private static final long MAX_DOWNLOAD_BYTES = 180L * 1024L * 1024L;
     private static final long MAX_UNCOMPRESSED_BYTES = 512L * 1024L * 1024L;
     private static final int MAX_QUERY_ROWS = 5_000;
@@ -76,7 +85,7 @@ final class CityPackStore {
         disconnectExecutor.allowCoreThreadTimeOut(true);
         try { recoverImportedPair(packsDir); }
         catch (IOException error) { throw new IllegalStateException("Cannot recover imported city pack", error); }
-        cleanupPartFiles(stagingDir);
+        cleanupPartFiles(stagingDir, resumableArchive());
     }
 
     interface ProgressListener { void onProgress(String phase, long current, long total); }
@@ -117,12 +126,14 @@ final class CityPackStore {
         File metadata = metadataFile(ID);
         PackMeta local = readMeta(metadata);
         String status = installed.isFile() && local != null ? "installed" : "not_installed";
-        long downloadBytes = info.length > 0 ? info.length : KNOWN_DOWNLOAD_BYTES;
+        CityArchiveDownloader.Resume resume = CityArchiveDownloader.getResume(archivePart(), MAX_DOWNLOAD_BYTES);
+        long downloadBytes = resume != null ? resume.total : info.length > 0 ? info.length : KNOWN_DOWNLOAD_BYTES;
         long installedBytes = installed.isFile() ? installed.length() : 0L;
         String updatedAt = local != null && local.date != null ? local.date : info.lastModified;
         String revision = "installed".equals(status) ? revision(installed, local) : null;
         return "{\"packs\":[{\"id\":\"" + ID + "\",\"name\":\"" + NAME + "\",\"bounds\":{\"south\":59.796,\"west\":30.042,\"north\":60.071,\"east\":30.63},"
             + "\"status\":\"" + status + "\",\"downloadBytes\":" + downloadBytes + ",\"installedBytes\":" + installedBytes
+            + ",\"resumeBytes\":" + (resume == null ? 0 : resume.offset)
             + ",\"expectedInstalledBytes\":" + KNOWN_INSTALLED_BYTES + ",\"date\":" + jsonString(updatedAt) + ",\"updatedAt\":" + jsonString(updatedAt)
             + ",\"revision\":" + jsonString(revision)
             + ",\"validation\":" + jsonString(local == null ? null : local.validation)
@@ -180,6 +191,7 @@ final class CityPackStore {
             synchronized (ioLock) {
                 checkInstallCurrent(generation);
                 installImportedPair(prepared, preparedMeta, packsDir);
+                discardArchive();
                 deleteQuietly(readyFile(id)); deleteSqliteSidecars(readyFile(id));
             }
             progress(progress, "ready", 1, 1);
@@ -193,7 +205,7 @@ final class CityPackStore {
     private void checkInstallCurrent(long generation) throws IOException {
         checkCancelled();
         synchronized (ioLock) {
-            if (generation != installGeneration) throw new IOException("Импорт отменён");
+            if (generation != installGeneration) throw new IOException("Установка отменена");
         }
     }
 
@@ -236,61 +248,72 @@ final class CityPackStore {
         requireId(id); final long generation; synchronized (ioLock) { generation = installGeneration; }
         listener = new ThrottledProgress(listener, System::nanoTime);
         downloadInProgress = true;
-        File zipPart = new File(stagingDir, ID + ".zip.part");
+        File zipPart = archivePart();
         File gpkgTmp = new File(stagingDir, ID + ".gpkg.tmp");
         File ready = readyFile(ID);
+        File preparedMeta = new File(stagingDir, ID + ".download-meta.tmp");
         try {
-            cleanupPartFiles(stagingDir); progress(listener, "metadata", 0, 1);
-            try {
-                RemoteInfo remote = null;
-                if (ready.isFile()) {
-                    try {
-                        validateGeoPackage(ready);
-                        progress(listener, "metadata", 1, 1);
-                    } catch (IOException invalidReady) {
-                        deleteQuietly(ready);
-                        deleteSqliteSidecars(ready);
-                    }
+            cleanupPartFiles(stagingDir, resumableArchive());
+            progress(listener, "metadata", 0, 1);
+            if (ready.isFile()) {
+                try { validateGeoPackage(ready); }
+                catch (IOException invalidReady) {
+                    deleteQuietly(ready);
+                    deleteSqliteSidecars(ready);
                 }
-                if (!ready.isFile()) {
-                    remote = headRemote();
-                    long expected = remote.length > 0 ? remote.length : KNOWN_DOWNLOAD_BYTES;
-                    if (expected <= 0 || expected > MAX_DOWNLOAD_BYTES) throw new IOException("BBBike archive exceeds the on-device safety limit");
-                    String expectedMd5 = fetchChecksum();
-                    if (expectedMd5 == null) throw new IOException("BBBike CHECKSUM.txt is unavailable; refusing an unverified city pack");
-                    progress(listener, "metadata", 1, 1);
-                    deleteQuietly(zipPart); deleteQuietly(gpkgTmp);
-                    downloadArchive(zipPart, expected, listener);
-                    if (!expectedMd5.equalsIgnoreCase(md5(zipPart))) throw new IOException("BBBike CHECKSUM.txt MD5 mismatch");
-                    progress(listener, "extract", 0, KNOWN_INSTALLED_BYTES);
+            }
+            String updatedAt = null;
+            if (!ready.isFile()) {
+                String expectedMd5 = fetchChecksum(generation, connections(CHECKSUM_URL, "text/plain", generation));
+                checkInstallCurrent(generation);
+                progress(listener, "metadata", 1, 1);
+                updatedAt = downloadArchive(zipPart, expectedMd5, generation, listener);
+                try {
+                    if (!expectedMd5.equalsIgnoreCase(md5(zipPart)))
+                        throw new IOException("Архив BBBike изменился во время загрузки. Повторите загрузку.");
                     extractGeoPackage(zipPart, gpkgTmp, listener);
                     validateGeoPackage(gpkgTmp);
-                    atomicReplace(gpkgTmp, ready);
+                    synchronized (ioLock) {
+                        checkInstallCurrent(generation);
+                        atomicReplace(gpkgTmp, ready);
+                        discardArchive();
+                    }
+                } catch (IOException | RuntimeException error) {
+                    synchronized (ioLock) {
+                        if (generation == installGeneration && !Thread.currentThread().isInterrupted()) discardArchive();
+                    }
+                    throw error;
                 }
+            }
             progress(listener, "index", 0, 1);
             buildIndex(ready);
             progress(listener, "index", 1, 1);
-            checkCancelled();
+            checkInstallCurrent(generation);
+            if (updatedAt == null) updatedAt = java.time.Instant.ofEpochMilli(ready.lastModified()).toString();
+            writeMeta(preparedMeta, new PackMeta(ready.length(), updatedAt, "MD5 + ZIP CRC + GeoPackage EPSG/schema"));
             synchronized (ioLock) {
-                if (generation != installGeneration) throw new IOException("Install was cancelled by deletion");
-                File finalFile = installedFile(ID);
-                atomicReplace(ready, finalFile);
-                String updatedAt = remote == null ? String.valueOf(finalFile.lastModified()) : remote.lastModified;
-                writeMeta(metadataFile(ID), new PackMeta(finalFile.length(), updatedAt, "MD5 + ZIP CRC + GeoPackage EPSG/schema"));
+                checkInstallCurrent(generation);
+                installImportedPair(ready, preparedMeta, packsDir);
+                discardArchive();
             }
             progress(listener, "ready", 1, 1);
-            } catch (IOException | RuntimeException e) {
-                deleteQuietly(gpkgTmp);
-                throw e;
-            } finally { deleteQuietly(zipPart); deleteQuietly(gpkgTmp); deleteSqliteSidecars(gpkgTmp); }
-        } finally { downloadInProgress = false; }
+        } finally {
+            if (CityArchiveDownloader.getResume(zipPart, MAX_DOWNLOAD_BYTES) == null) deleteQuietly(zipPart);
+            deleteQuietly(gpkgTmp);
+            deleteSqliteSidecars(gpkgTmp);
+            deleteQuietly(preparedMeta);
+            downloadInProgress = false;
+        }
     }
 
     /** Cancels visibility immediately; Android disconnect may block and must not hold JS/task locks. */
     void cancelActiveRequests() {
         synchronized (ioLock) { installGeneration++; }
         HttpsURLConnection[] snapshot;
-        synchronized (activeConnections) { snapshot = activeConnections.toArray(new HttpsURLConnection[0]); }
+        synchronized (activeConnections) {
+            snapshot = activeConnections.toArray(new HttpsURLConnection[0]);
+            activeConnections.clear();
+        }
         for (HttpsURLConnection connection : snapshot) disconnectExecutor.execute(() -> {
             try { connection.disconnect(); } catch (RuntimeException ignored) { /* Socket already timed out/closed. */ }
         });
@@ -298,13 +321,21 @@ final class CityPackStore {
 
     void close() { cancelActiveRequests(); disconnectExecutor.shutdown(); }
 
-    void delete(String id) {
+    void cancelDownload(String id) {
         requireId(id);
         cancelActiveRequests();
         synchronized (ioLock) {
-            installGeneration++;
+            discardArchive();
+            deleteQuietly(readyFile(id));
+            deleteSqliteSidecars(readyFile(id));
+        }
+    }
+
+    void delete(String id) {
+        cancelDownload(id);
+        synchronized (ioLock) {
             deleteQuietly(installedFile(id)); deleteQuietly(metadataFile(id));
-            if (!downloadInProgress) { cleanupPartFiles(stagingDir); deleteQuietly(readyFile(id)); deleteSqliteSidecars(readyFile(id)); }
+            if (!downloadInProgress) cleanupPartFiles(stagingDir, null);
         }
     }
 
@@ -510,16 +541,24 @@ final class CityPackStore {
         return out;
     }
 
-    private void downloadArchive(File target, long expected, ProgressListener listener) throws IOException {
-        CityArchiveDownloader.download(target, expected, MAX_DOWNLOAD_BYTES,
-            new CityArchiveDownloader.Connections() {
-                @Override public java.net.HttpURLConnection open() throws IOException {
-                    return CityPackStore.this.open(ZIP_URL, "application/zip");
-                }
-                @Override public void close(java.net.HttpURLConnection connection) {
-                    CityPackStore.this.close((HttpsURLConnection) connection);
-                }
-            }, (current, total) -> progress(listener, "download", current, total));
+    private String downloadArchive(File target, String checksum, long generation, ProgressListener listener) throws IOException {
+        try {
+            // The live body declares its size. The catalogue estimate and a
+            // separate HEAD can both lag the extract on this rotating URL.
+            return CityArchiveDownloader.download(target, 0, MAX_DOWNLOAD_BYTES,
+                connections(ZIP_URL, "application/zip", generation), new CityArchiveDownloader.Progress() {
+                    @Override public void update(long current, long total) { progress(listener, "download", current, total); }
+                    @Override public void retry(int attempt, int total) { progress(listener, "retry", attempt, total); }
+                }, checksum, action -> {
+                    synchronized (ioLock) {
+                        checkInstallCurrent(generation);
+                        action.run();
+                    }
+                });
+        } catch (IOException error) {
+            checkInstallCurrent(generation);
+            throw new IOException("Загрузка с BBBike прервалась. Повторите попытку или установите пакет из файла.", error);
+        }
     }
 
     static void extractGeoPackage(File zip, File target, ProgressListener listener) throws IOException {
@@ -587,7 +626,7 @@ final class CityPackStore {
         try {
             if (hadData && !installed.renameTo(oldData)) throw new IOException("Не удалось сохранить предыдущий пакет");
             if (hadMeta && !metadata.renameTo(oldMeta)) throw new IOException("Не удалось сохранить описание предыдущего пакета");
-            if (!prepared.renameTo(installed)) throw new IOException("Не удалось установить импортированный пакет");
+            if (!prepared.renameTo(installed)) throw new IOException("Не удалось установить пакет города");
             if (!preparedMeta.renameTo(metadata)) throw new IOException("Не удалось установить описание пакета");
             // Once this marker is removed both complete files are authoritative.
             if (!journal.delete()) throw new IOException("Не удалось завершить установку пакета");
@@ -662,9 +701,111 @@ final class CityPackStore {
     }
 
     private RemoteInfo headRemote() { HttpsURLConnection c=null; try { c=open(ZIP_URL,"application/zip"); c.setRequestMethod("HEAD"); int status=c.getResponseCode(); if(status>=200&&status<300) { long l=c.getContentLengthLong(); return new RemoteInfo(l>0&&l<=MAX_DOWNLOAD_BYTES?l:KNOWN_DOWNLOAD_BYTES,c.getHeaderField("Last-Modified"),true); } } catch(Exception ignored) {} finally { if(c!=null)close(c); } return new RemoteInfo(KNOWN_DOWNLOAD_BYTES,null,false); }
-    private String fetchChecksum() { HttpsURLConnection c=null; try { c=open(CHECKSUM_URL,"text/plain"); if(c.getResponseCode()<200||c.getResponseCode()>=300)return null; String body=readSmall(c.getInputStream(),128*1024); String needle="SanktPetersburg.osm.geopackage.zip"; for(String line:body.split("\\r?\\n"))if(line.contains(needle)){String[] p=line.trim().split("\\s+"); if(p.length>0&&p[0].matches("[a-fA-F0-9]{32}"))return p[0];} }catch(Exception ignored){}finally{if(c!=null)close(c);}return null; }
-    private HttpsURLConnection open(String address,String accept) throws IOException { checkCancelled(); HttpsURLConnection c=(HttpsURLConnection)new URL(address).openConnection(); activeConnections.add(c); c.setConnectTimeout(15000);c.setReadTimeout(30000);c.setUseCaches(false);c.setRequestProperty("User-Agent","SloiMap/0.4");c.setRequestProperty("Accept",accept);c.setRequestProperty("Connection","close");return c; }
-    private void close(HttpsURLConnection c){activeConnections.remove(c);c.disconnect();}
+    private CityArchiveDownloader.Connections connections(String address, String accept, long generation) {
+        return new CityArchiveDownloader.Connections() {
+            @Override public HttpURLConnection open() throws IOException {
+                checkInstallCurrent(generation);
+                HttpsURLConnection connection = CityPackStore.this.open(address, accept);
+                try {
+                    // Cancellation may have raced registration in activeConnections.
+                    checkInstallCurrent(generation);
+                    return connection;
+                } catch (IOException cancelled) {
+                    close(connection);
+                    throw cancelled;
+                }
+            }
+            @Override public void close(HttpURLConnection connection) {
+                CityPackStore.this.close((HttpsURLConnection) connection);
+            }
+        };
+    }
+
+    String fetchChecksum(long generation, CityArchiveDownloader.Connections connections) throws IOException {
+        for (int attempt = 0; ; attempt++) {
+            checkInstallCurrent(generation);
+            HttpURLConnection connection = null;
+            int status = 0;
+            String checksum = null;
+            try {
+                connection = connections.open();
+                connection.setConnectTimeout(10_000);
+                connection.setReadTimeout(10_000);
+                checkInstallCurrent(generation);
+                status = connection.getResponseCode();
+                checkInstallCurrent(generation);
+                if (status != HttpURLConnection.HTTP_OK) {
+                    throw new IOException("Не удалось получить контрольную сумму BBBike (HTTP " + status + ").");
+                }
+                checksum = readChecksum(connection.getInputStream(), generation);
+            } catch (IOException error) {
+                checkInstallCurrent(generation);
+                if (status != 0 && status != HttpURLConnection.HTTP_OK) {
+                    boolean temporary = status == 500 || status == 502 || status == 503 || status == 504;
+                    if (!temporary || attempt > 0) throw error;
+                } else if (error instanceof SSLException) {
+                    throw new IOException("Не удалось установить защищённое соединение с BBBike (TLS).", error);
+                } else if (error instanceof ProtocolException) {
+                    throw new IOException("BBBike вернул некорректный список контрольных сумм.", error);
+                } else if (attempt > 0) {
+                    if (error instanceof SocketTimeoutException)
+                        throw new IOException("Истекло время ожидания контрольной суммы от BBBike.", error);
+                    if (error instanceof UnknownHostException)
+                        throw new IOException("Не удалось определить адрес сервера BBBike (DNS).", error);
+                    throw new IOException("Ошибка сети при получении контрольной суммы от BBBike.", error);
+                }
+            } finally {
+                if (connection != null) connections.close(connection);
+            }
+            checkInstallCurrent(generation);
+            if (checksum != null) return checksum;
+            try { Thread.sleep(350); }
+            catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IOException("Установка отменена", interrupted);
+            }
+        }
+    }
+
+    private String readChecksum(InputStream stream, long generation) throws IOException {
+        ByteArrayOutputStream body = new ByteArrayOutputStream();
+        try (InputStream input = stream) {
+            byte[] buffer = new byte[4096];
+            while (true) {
+                checkInstallCurrent(generation);
+                int count = input.read(buffer);
+                if (count == -1) break;
+                if (body.size() + count > 128 * 1024) throw new ProtocolException("CHECKSUM.txt too large");
+                body.write(buffer, 0, count);
+            }
+        }
+        checkInstallCurrent(generation);
+        String checksum = null;
+        for (String line : new String(body.toByteArray(), StandardCharsets.UTF_8).split("\\r?\\n")) {
+            if (!line.contains(ZIP_NAME)) continue;
+            String[] fields = line.trim().split("\\s+", 2);
+            if (fields.length != 2 || (!ZIP_NAME.equals(fields[1]) && !("*" + ZIP_NAME).equals(fields[1]))) continue;
+            if (checksum != null || !fields[0].matches("[a-fA-F0-9]{32}"))
+                throw new ProtocolException("Invalid or duplicate archive checksum");
+            checksum = fields[0];
+        }
+        if (checksum == null) throw new ProtocolException("Missing archive checksum");
+        return checksum;
+    }
+
+    private HttpsURLConnection open(String address, String accept) throws IOException {
+        checkCancelled();
+        HttpsURLConnection connection = (HttpsURLConnection) new URL(address).openConnection();
+        connection.setConnectTimeout(15_000);
+        connection.setReadTimeout(30_000);
+        connection.setUseCaches(false);
+        connection.setRequestProperty("User-Agent", "SloiMap/" + BuildConfig.VERSION_NAME);
+        connection.setRequestProperty("Accept", accept);
+        connection.setRequestProperty("Connection", "close");
+        activeConnections.add(connection);
+        return connection;
+    }
+    private void close(HttpsURLConnection c){if(activeConnections.remove(c))c.disconnect();}
     private static void checkCancelled() throws IOException { if(Thread.currentThread().isInterrupted())throw new IOException("Cancelled"); }
     private static String md5(File file)throws IOException { try(InputStream in=new FileInputStream(file)){MessageDigest d=MessageDigest.getInstance("MD5");byte[]b=new byte[32768];for(int n;(n=in.read(b))>=0;){checkCancelled();d.update(b,0,n);}StringBuilder out=new StringBuilder();for(byte v:d.digest())out.append(String.format(Locale.US,"%02x",v&255));return out.toString();}catch(Exception e){throw new IOException("Cannot hash archive",e);} }
     private static String readSmall(InputStream in,int max)throws IOException {try(InputStream input=in){byte[]b=new byte[4096];StringBuilder out=new StringBuilder();for(int n;(n=input.read(b))>=0;){if(out.length()+n>max)throw new IOException("Response too large");out.append(new String(b,0,n,java.nio.charset.StandardCharsets.UTF_8));}return out.toString();}}
@@ -681,9 +822,27 @@ final class CityPackStore {
     private static String revision(File file, PackMeta meta) { return (meta.date == null ? "unknown" : meta.date) + "-" + file.length() + "-" + file.lastModified(); }
     private static File requireDirectory(File d){if(!d.isDirectory()&&!d.mkdirs())throw new IllegalStateException("Cannot create "+d);return d;}
     private File installedFile(String id){return new File(packsDir,id+".gpkg");} private File metadataFile(String id){return new File(packsDir,id+".meta");} private File readyFile(String id){return new File(stagingDir,id+".gpkg.ready");}
+    private File archivePart() { return new File(stagingDir, ID + ".zip.part"); }
+    private File resumableArchive() {
+        File archive = archivePart();
+        return CityArchiveDownloader.getResume(archive, MAX_DOWNLOAD_BYTES) == null ? null : archive;
+    }
+    private void discardArchive() {
+        File archive = archivePart();
+        deleteQuietly(CityArchiveDownloader.resumeMarker(archive));
+        deleteQuietly(archive);
+    }
     private static void deleteQuietly(File f){if(f!=null&&f.exists())f.delete();}
-    static boolean isStagingJunkName(String name){return name.endsWith(".part")||name.endsWith(".tmp")||name.endsWith(".part-wal")||name.endsWith(".part-shm")||name.endsWith(".part-journal")||name.endsWith(".tmp-wal")||name.endsWith(".tmp-shm")||name.endsWith(".tmp-journal");}
-    private static void cleanupPartFiles(File d){File[]fs=d.listFiles();if(fs!=null)for(File f:fs)if(isStagingJunkName(f.getName()))deleteQuietly(f);}
+    static boolean isStagingJunkName(String name){return name.endsWith(".part")||name.endsWith(".resume")||name.endsWith(".tmp")||name.endsWith(".part-wal")||name.endsWith(".part-shm")||name.endsWith(".part-journal")||name.endsWith(".tmp-wal")||name.endsWith(".tmp-shm")||name.endsWith(".tmp-journal");}
+    private static void cleanupPartFiles(File directory, File keepArchive) {
+        File[] files = directory.listFiles();
+        if (files == null) return;
+        File keepMarker = keepArchive == null ? null : CityArchiveDownloader.resumeMarker(keepArchive);
+        for (File file : files) {
+            if (file.equals(keepArchive) || file.equals(keepMarker)) continue;
+            if (isStagingJunkName(file.getName())) deleteQuietly(file);
+        }
+    }
     private static void deleteSqliteSidecars(File f){deleteQuietly(new File(f.getPath()+"-wal"));deleteQuietly(new File(f.getPath()+"-shm"));deleteQuietly(new File(f.getPath()+"-journal"));}
     private static void atomicReplace(File from,File to)throws IOException{deleteSqliteSidecars(from);deleteSqliteSidecars(to);File old=new File(to.getParentFile(),to.getName()+".old");deleteQuietly(old);deleteSqliteSidecars(old);if(to.exists()&&!to.renameTo(old))throw new IOException("Cannot replace old city pack");if(!from.renameTo(to)){if(old.exists())old.renameTo(to);throw new IOException("Cannot atomically install city pack");}deleteQuietly(old);deleteSqliteSidecars(old);}
     static void requireId(String id){if(!ID.equals(id))throw new IllegalArgumentException("Unknown city pack: "+id);}

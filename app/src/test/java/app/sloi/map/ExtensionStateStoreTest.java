@@ -27,7 +27,26 @@ public final class ExtensionStateStoreTest {
         }
     }
 
-    @Test public void committedStateSurvivesStoreRecreationForBothAllowedKeys() {
+    @Test public void savedPlacesRetainLastValidSnapshotAndRejectBrokenRolesAndLocations() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.PLACES_KEY;
+        String entry = "{\"id\":\"fav-1\",\"role\":\"home\",\"name\":\"Дом\",\"address\":\"Невский, 20\",\"latitude\":59.9,\"longitude\":30.3}";
+        String root = "{\"version\":1,\"places\":[" + entry + "]}";
+        assertTrue(store.write(key, root));
+        for (String invalid : new String[] {
+            root.replace("59.9", "85.1"), root.replace("30.3", "181"),
+            root.replace("30.3", "\"30\""), root.replace("home", "invalid"),
+            root.replace("Дом", ""), root.replace(entry, entry + "," + entry.replace("fav-1", "fav-2")),
+            root.replace(entry, entry + "," + entry.replace("home", "work")), root.replace("fav-1", "../file"),
+            root.replace("1,\"places\"", "2,\"places\""), root + repeat(" ", ExtensionStateStore.PLACES_MAX_BYTES)
+        }) assertFalse(store.write(key, invalid));
+        assertEquals(root, new ExtensionStateStore(memory).read(key));
+        assertTrue(store.write(key, "{\"version\":1,\"places\":[]}"));
+        assertEquals(2, memory.writes);
+    }
+
+    @Test public void committedStateSurvivesStoreRecreationForModulesAndPresets() {
         Memory memory = new Memory();
         ExtensionStateStore store = new ExtensionStateStore(memory);
         assertNull(store.read(ExtensionStateStore.MODULES_KEY));

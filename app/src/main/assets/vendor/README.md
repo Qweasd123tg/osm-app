@@ -42,18 +42,40 @@ switching themes does not replace the map or custom overlays. Labels prefer
 Russian names and business POI layers are omitted.
 
 Sprite files `ofm-sprite.json`, `ofm-sprite.png` and their `@2x` variants are
-vendored locally. Unsaved vector tiles and font glyphs require HTTPS access to
-OpenFreeMap; installed areas use the local package. No registration or API key is required; see the official
+vendored locally. Remote vector tiles and glyphs outside the bundled subsets
+use OpenFreeMap over HTTPS. No registration or API key is required. See the
 [Quick Start](https://openfreemap.org/quick_start/) and
 [Terms of Service](https://openfreemap.org/tos/).
 
-OpenFreeMap's current offline allowance is up to 3,000 tiles or 50 MB per
-download, at most 4 parallel requests, and a unique application User-Agent.
-The app installs one complete visible area with zoom levels 0–14, sprites,
-styles and Latin/Cyrillic glyphs, bounded by both 3,000 tiles and 50,000,000 bytes.
-It uses saved tiles only when their complete bounds at the current zoom cover
-the viewport. BBBike city packages contain addresses, places and buildings
-and are a separate data path; see
+The APK includes 15 MapLibre glyph blocks from **Noto Sans 2.008** (Regular,
+Bold and Italic), covering selected Latin, Cyrillic and punctuation ranges.
+Keep [the source notice](map-fonts/NOTICE.txt) and [SIL OFL 1.1](map-fonts/OFL.txt)
+with the files. Run `node tools/prepare_map_fonts.mjs --check` from the
+repository root to verify the bundled files offline. Omit `--check` to rebuild.
+
+`world-land.geojson` is derived from [Natural Earth Land, 1:110m](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/)
+([public domain](https://www.naturalearthdata.com/about/terms-of-use/)).
+Rebuild with `uv run tools/prepare_world_land.py`. The simplified outline
+appears below zoom 8 when no basemap tiles are available.
+
+`neva.gpb` contains the [Neva water polygon](https://www.openstreetmap.org/relation/2599821)
+clipped to the Petersburg extract, © OpenStreetMap contributors, [ODbL 1.0](https://www.openstreetmap.org/copyright).
+The river extends outside the extract and some exports omit its entire
+multipolygon. We check for water at three points in the main channel before
+adding this geometry to the street index. See [the script](../../../../../tools/prepare_neva.py)
+for the Overpass query and reproducible conversion.
+
+The app downloads one visible area per request and stores up to 32 named
+areas independently. Each download includes zoom levels 0–14 and metadata.
+The app limits each download to 3,000 tiles and 50,000,000 bytes and sends
+requests sequentially with its own User-Agent.
+
+When online, the app prefers a saved area whose tiles cover the viewport
+at the current zoom. Offline, it can display the available portion of one
+area at its edge. Adjacent downloads are not stitched together. Saved z14
+building tiles also support local shadow calculations. The separate BBBike
+GeoPackage provides addresses, places, building geometry, a fallback street
+map and a local walking and cycling graph within the city extract. See
 [`docs/OFFLINE-CITIES.md`](../../../../../docs/OFFLINE-CITIES.md).
 
 The previous CARTO endpoint returned HTTP 200 with an `API KEY REQUIRED` image;

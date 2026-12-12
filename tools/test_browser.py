@@ -1,7 +1,7 @@
 """Browser regression smoke. Requires Python playwright and a Chromium installation.
 
 Run: python3 tools/test_browser.py --chromium /usr/bin/google-chrome
-Uses only local APK assets; external map tile requests are blocked.
+Uses local APK assets and a test-only scene fixture; external map tile requests are blocked.
 """
 
 import argparse
@@ -85,16 +85,25 @@ def open_advanced(page):
     reveal_control(page, "#preset-name")
 
 
-def open_examples(page):
-    open_panel(page, "settings")
-    reveal_control(page, "#load-demo")
-
-
-def load_demo(page):
-    """Scene-specific regressions opt in to the bundled example."""
+def load_scene_fixture(page):
+    """Inject test geometry from outside the APK through the normal bundle renderer."""
     page.wait_for_function("libraryLoaded")
-    page.evaluate("loadDemoScene()")
+    page.add_script_tag(path=Path(__file__).resolve().parent / "fixtures/map-data.js")
+    page.evaluate("""() => {
+        const {region, buildings, shadeFrames} = window.SLOI_MAP_DATA;
+        delete window.SLOI_MAP_DATA;
+        state.mode = "3d";
+        applyBundle({
+            schemaVersion: 1, source: "city-pack:fixture", region: {...region, id: ""}, buildings,
+            layers: {shadows: {
+                frames: shadeFrames,
+                initialFrameIndex: shadeFrames.findIndex(frame => frame.label === "15:00"),
+            }},
+        }, region.name);
+    }""")
     page.wait_for_function("!map.isMoving()")
+    assert page.evaluate("activeSceneId === null && data.buildings.features.length > 0 && frames.length > 0")
+    assert page.evaluate("map.getLayoutProperty('buildings-3d', 'visibility') !== 'none'")
 
 
 def main():
@@ -120,7 +129,7 @@ def main():
             page.on("pageerror", lambda error: (errors.append(str(error)), print(f"Page error: {error}", flush=True)))
             page.goto(origin)
             wait_for_map(page)
-            load_demo(page)
+            load_scene_fixture(page)
             # A fresh profile also enables the bundled stops layer.
             page.wait_for_function("moduleHost.get('spb-stops').status === 'ready'")
             assert page.locator("#active-count").inner_text() == "2"
@@ -170,7 +179,7 @@ def main():
             assert page.evaluate("[map.getBearing(), map.getPitch()]") == camera_before_style
             page.reload()
             wait_for_map(page)
-            load_demo(page)
+            load_scene_fixture(page)
             open_advanced(page)
             assert page.locator(".preset-name").inner_text() == "Вечер <дома>"
             assert page.evaluate("state.buildingOpacity") == .42
@@ -204,7 +213,7 @@ def main():
             broken.add_init_script("Storage.prototype.setItem = function() { throw new Error('quota') }")
             broken.goto(origin)
             wait_for_map(broken)
-            load_demo(broken)
+            load_scene_fixture(broken)
             open_panel(broken)
             open_extension(broken, "buildings", from_layers=True)
             broken.locator("#building-opacity").evaluate("node => {node.value = '55'; node.dispatchEvent(new Event('input'))}")

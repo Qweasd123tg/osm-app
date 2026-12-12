@@ -18,6 +18,14 @@ history.remember({ kind: 'transport', title: 'Трамвай 45', query: 'тра
 assert.equal(history.list()[0].transportType, 'tram');
 const snapshot = history.list(); snapshot[0].title = 'changed';
 assert.equal(history.list()[0].title, 'Трамвай 45');
+history.remember({kind:'query', query:'45'});
+history.remember({kind:'transport',title:'Автобус 45',transportType:'bus',query:'автобус 45',routeId:1680,number:'45'}, '45');
+assert(!history.list().some(item => item.query === '45'), 'A selected route consumes the plain number');
+assert.equal(create({storage}).list()[0].routeId,'1680');
+history.remove(history.list()[0]);
+assert.equal(create({storage}).list()[0].title,'Трамвай 45');
+history.remember({kind:'place',title:'Садовая',query:'м са',placeKind:'metro_station',placeId:'node:92580819',latitude:59.9,longitude:30.3});
+assert.equal(create({storage}).list()[0].placeId,'node:92580819');
 for (let n = 0; n < 35; n++) history.remember({ kind: 'query', query: `Поиск ${n}` });
 assert.equal(history.list().length, 30);
 assert.equal(create({ storage }).list().length, 30);

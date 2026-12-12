@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract the generated shade demo into the Android asset bundle."""
+"""Convert the shade example to a browser test fixture outside the APK."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 
 
-DEFAULT_OUTPUT = Path("app/src/main/assets/map-data.js")
+DEFAULT_OUTPUT = Path("tools/fixtures/map-data.js")
 DEFAULT_SOURCE = Path("shade-engine/examples/3d.html")
 REGION = {
     "name": "Московская, Санкт-Петербург",

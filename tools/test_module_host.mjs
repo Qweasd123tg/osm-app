@@ -116,6 +116,59 @@ await race.enable('move-error');raceMap.move();await new Promise(r=>setTimeout(r
 assert.equal(race.get('move-error').status,'error');assert.equal(raceMap.events.size,0);assert.equal(race.get('switch').status,'ready');
 race.dispose();assert.equal(raceMap.sources.size,0);assert.equal(raceMap.events.size,0);
 
+// A map preview overrides the effective factory settings without becoming the
+// persisted baseline. Closing it cancels late work even if its factory resolved.
+const previewStorage = {value:null,getItem(){return this.value;},setItem(_key,value){this.value=value;}};
+const previewMap = fakeMap(), previewHost = new Host({map:previewMap,storage:previewStorage});
+const previewCalls = [];
+let finishPreview;
+previewHost.register(manifest('layer'),ctx=>{
+  previewCalls.push(ctx);
+  if (ctx.settings.opacity === .15) return new Promise(resolve=>{finishPreview=resolve;});
+  ctx.setGeoJson('data',data,ctx.settings);
+});
+await previewHost.configure('layer',{opacity:.4});
+const beforePreview = previewStorage.value;
+const latePreview = previewHost.setPreview('layer',{enabled:true,settings:{opacity:.15}});
+await Promise.resolve();
+assert.equal(previewCalls.at(-1).preview,true);
+assert.equal(previewHost.get('layer').enabled,false);
+assert.equal(previewHost.get('layer').settings.opacity,.4);
+assert.equal(previewStorage.value,beforePreview);
+const lateContext = previewCalls.at(-1);
+await previewHost.setPreview('layer',{enabled:true,settings:{opacity:.45}});
+assert(lateContext.signal.aborted);
+assert.equal(previewCalls.at(-1).settings.opacity,.45);
+assert.equal(previewMap.sources.size,1);
+await previewHost.setSuspended(true);
+assert.equal(previewMap.sources.size,0);
+await previewHost.setSuspended(false);
+assert.equal(previewMap.sources.size,1,'A preview of a disabled layer resumes with the host');
+await previewHost.configure('layer',{opacity:.55,showStops:false});
+await previewHost.enable('layer');
+assert.equal(previewCalls.at(-1).settings.opacity,.45);
+assert.equal(JSON.parse(previewStorage.value).modules.layer.settings.opacity,.55);
+const reloadedHost = new Host({map:fakeMap(),storage:previewStorage});
+let reloaded;
+reloadedHost.register(manifest('layer'),ctx=>{reloaded=ctx;});
+await reloadedHost.restore();
+assert.equal(reloaded.preview,false);
+assert.equal(reloaded.settings.opacity,.55,'A reload during a preview restores only the saved mode');
+reloadedHost.dispose();
+await previewHost.setPreview('layer',null);
+assert.equal(previewCalls.at(-1).preview,false);
+assert.equal(previewCalls.at(-1).settings.opacity,.55);
+assert.equal(previewCalls.at(-1).settings.showStops,false);
+finishPreview();
+await latePreview;
+assert.equal(previewHost.get('layer').status,'ready');
+await previewHost.setPreview('layer',{enabled:false});
+assert.equal(previewMap.sources.size,0);
+assert.equal(previewHost.get('layer').enabled,true);
+await previewHost.setPreview('layer',null);
+assert.equal(previewMap.sources.size,1);
+previewHost.dispose();
+
 // The boundary between module and local IDs must be unambiguous.
 const namesMap=fakeMap(),names=new Host({map:namesMap});
 names.register(manifest('a-b'),ctx=>{ctx.setGeoJson('c',data);});
@@ -280,3 +333,94 @@ assert.deepEqual(plain(preciseMap.layers.get('module-precision:route-line').layo
 for (const geometryTolerance of [-1,3,NaN,Infinity,'0']) assert.throws(()=>preciseContext.setGeoJson('invalid',routeLine,{geometryTolerance}),/точность/);
 assert.throws(()=>preciseContext.setGeoJson('route',routeLine,{geometryTolerance:.375}),/без перезапуска/);
 assert.equal(preciseHost.get('precision').status,'error');assert.equal(preciseMap.sources.size,0);preciseHost.dispose();
+
+// MapLibre workers can request sprites for an old tile after setData(EMPTY).
+// Simulate a busy map whose next idle is later than several viewport updates.
+{
+  const images = new Map(), idle = new Set(), calls = [];
+  const theme = {theme:'dark'};
+  sandbox.window.document = {documentElement:{dataset:theme},createElement() {
+    const context = new Proxy({measureText:()=>({width:20}),getImageData:()=>({})},{
+      get(target,key) {return target[key] ?? ((...args)=>calls.push([key,...args]));},
+    });
+    return {getContext:()=>context};
+  }};
+  sandbox.window.Path2D = class { constructor(path) {this.path=path;} };
+  for (const file of ['transport-symbols.js','vehicle-markers.js']) vm.runInContext(asset(file),sandbox);
+  const busyMap = Object.assign(fakeMap(), {
+    hasImage:id=>images.has(id),getImage:id=>images.get(id),
+    addImage(id,image) {assert(!images.has(id)); images.set(id,image);},
+    removeImage:id=>images.delete(id),
+    once(type,callback) {assert.equal(type,'idle');idle.add(callback);},
+    off(type,callback) {assert.equal(type,'idle');idle.delete(callback);},
+  });
+  const settle = () => {for (const callback of [...idle]) {idle.delete(callback);callback();}};
+  const spriteHost = new Host({map:busyMap});
+  let ctx;
+  spriteHost.register(manifest('spb-metro'),context=>{ctx=context;});
+  await spriteHost.enable('spb-metro');
+  const stops = (name,count=1) => ({type:'FeatureCollection',features:Array.from({length:count},(_,i)=>({
+    ...data.features[0],properties:{name:name+i},
+  }))});
+  const draw = (collection,source='stops') => ctx.setGeoJson(source,collection,{pointLabel:'name',pointIcon:'bus',pointIconBackground:'rounded'});
+  const empty = stops('',0);
+  draw(stops('A'));
+  const first = [...images];
+  assert.equal(first.length,2);
+  draw(empty);
+  assert.deepEqual([...images],first,'Both the label and the icon survive the worker clear');
+  draw(stops('A'));
+  assert.equal(idle.size,1);
+  settle();
+  assert.deepEqual([...images],first,'Restoring the same view reclaims the exact images before idle');
+  draw(stops('A'),'shared');
+  draw(empty);
+  settle();
+  assert.deepEqual([...images],first,'Another source still uses both images');
+  draw(empty,'shared');
+  settle();
+  assert.equal(images.size,0);
+
+  for (const letter of ['A','B','C','D']) draw(stops(letter,limits.maxPointLabels));
+  assert.equal(idle.size,1);
+  assert.equal(images.size,2*limits.maxPointLabels+1,'Continuous panning has a bounded reserve');
+  settle();
+  assert.equal(images.size,limits.maxPointLabels+1);
+  const latest=busyMap.sources.get('module-spb-metro:stops-source').data.features;
+  assert(latest.every(f=>f.properties.name.startsWith('D') && images.has(f.properties.__moduleLabelImage)),
+    'Only the latest viewport is redrawn when the reserve was exhausted');
+
+  const line={...routeLine.features[0],properties:{kind:'metro_line',color:'#223af0'}};
+  const lines=()=>ctx.setGeoJson('lines',{type:'FeatureCollection',features:[line]},{geometryTolerance:0,colorProperty:'color'});
+  const {sourceId}=lines();
+  const paint=busyMap.layers.get('module-spb-metro:lines-line').paint;
+  assert.equal(paint['line-color'][0],'interpolate');
+  assert.equal(busyMap.sources.get(sourceId).data.features[0].properties.__moduleColor,'#223af0');
+  assert.deepEqual(plain(busyMap.sources.get(sourceId).data.features[0].geometry),line.geometry);
+  const {SloiVehicleMarkers:markers,SloiTransportSymbols:symbols}=sandbox.window;
+  calls.length=0;
+  markers.icon('metro-plain','#326995');
+  const nightM=symbols.getMap('metro-plain','#326995').paths[1].d;
+  assert(calls.some(([op,path])=>op==='clip' && path?.path===nightM));
+  assert(calls.some(([op,path])=>op==='stroke' && path?.path===nightM));
+  calls.length=0;
+  markers.icon('metro-plain','#005da8');
+  assert(!calls.some(([op])=>op==='stroke'));
+  theme.theme='light';
+  lines();
+  assert.equal(paint['line-color'][0],'coalesce');
+
+  draw(empty);
+  const stale=[...idle][0], foreign={}, replaced=latest[0].properties.__moduleLabelImage;
+  images.set(replaced,foreign);
+  spriteHost.disable('spb-metro');
+  assert.equal(idle.size,0);
+  assert.deepEqual([...images],[[replaced,foreign]],'Teardown releases retired sprites but preserves foreign replacements');
+  await spriteHost.enable('spb-metro');
+  draw(stops('new'));
+  stale();
+  assert.equal(images.size,3,'A stale idle event cannot prune the next session');
+  spriteHost.dispose();
+  assert.deepEqual([...images],[[replaced,foreign]]);
+}
+console.log('Module sprites OK: idle release, bounded retries, shared and replaced images, night metro paint and glyphs');

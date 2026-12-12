@@ -80,15 +80,21 @@ def main():
                         "Longitude": BUSY_POINT[0], "Latitude": BUSY_POINT[1],
                         "Routes": [bus(1000 + n, n) for n in range(1, 25)]})
                 elif url.startswith(PORTAL + "stop/byRoute?"):
+                    requests.append("route:" + url.split("routeId=")[-1])
                     route.fulfill(json={"RouteId": 1306, "Number": "11", "TransportType": "bus", "Directions": [
                         {"Direction": 1, "Items": [{"Order": 1, "Shape": "30.3203 59.84093,30.321 59.842",
                             "StartStopId": 41000, "StartStopName": ROUTE_STOP["Name"],
                             "StartStopLongitude": ROUTE_POINT[0], "StartStopLatitude": ROUTE_POINT[1],
                             "FinishStopId": 41001, "FinishStopName": "У края карты",
-                            "FinishStopLongitude": BUSY_POINT[0], "FinishStopLatitude": BUSY_POINT[1]}]}]})
+                            "FinishStopLongitude": BUSY_POINT[0], "FinishStopLatitude": BUSY_POINT[1]}]},
+                        {"Direction": 2, "Items": [{"Order": 1, "Shape": "30.321 59.842,30.319456 59.841115",
+                            "StartStopId": 41001, "StartStopName": "У края карты",
+                            "StartStopLongitude": BUSY_POINT[0], "StartStopLatitude": BUSY_POINT[1],
+                            "FinishStopId": NORTH["Id"], "FinishStopName": NORTH["Name"],
+                            "FinishStopLongitude": NORTH["Longitude"], "FinishStopLatitude": NORTH["Latitude"]}]}]})
                 elif url.startswith(PORTAL + "content/search?"):
-                    route.fulfill(json=[{"Id": 1306, "Title": "11", "Entity": "route",
-                        "Data": '{"TransportType":"bus","LongName":"Маршрут 11"}'}])
+                    requests.append("catalog")
+                    route.fulfill(json=[])
                 else:
                     route.abort()
 
@@ -145,17 +151,48 @@ def main():
             expect(popup.get_by_role("status")).to_have_text("Выберите площадку")
             expect(popup.locator(".stop-platform")).to_have_count(2)
             expect(popup.locator(".transport-route-chip")).to_have_count(0)
+            popup.locator(".stop-platform").last.click()
+            expect(popup.get_by_role("button", name="Автобус 62")).to_be_visible()
+            south = [SOUTH["Longitude"], SOUTH["Latitude"]]
+            assert page.evaluate("popup.getLngLat().toArray()") == south
+            popup.get_by_role("button", name="Сюда", exact=True).click()
+            expect(page.locator("#routing-to")).to_have_value(SOUTH["Name"])
+            page.wait_for_function("""point => {
+                const marker=document.querySelector('.routing-draft-marker[data-endpoint=to]')?.getBoundingClientRect();
+                const target=map.project(point);
+                return marker && Math.hypot(target.x-marker.x-marker.width/2,target.y-marker.y-marker.height/2)<2;
+            }""", arg=south)
+            page.evaluate("routingUI.close()")
+            # Opening the search pin again retains the resolved platform ID.
+            page.evaluate("""point=>choosePlace({kind:'bus_stop',name:'улица Галстяна',
+                longitude:point[0],latitude:point[1]},{move:false})""", NORTH_POINT)
+            expect(popup.locator(".stop-platform")).to_have_count(2)
+            popup.locator(".stop-platform").last.click()
+            expect(popup.get_by_role("button", name="Автобус 62")).to_be_visible()
+            assert page.evaluate("[selectedPlace.longitude,selectedPlace.latitude]") == south
+            page.locator(".maplibregl-popup-close-button").click()
+            page.wait_for_function("map.queryRenderedFeatures({layers:['selected-location']}).length>0")
+            count = len(requests)
+            popup = click_stop(page, south)
+            expect(popup.get_by_role("button", name="Автобус 62")).to_be_visible()
+            assert len(requests) == count, requests
+            page.locator(".maplibregl-popup-close-button").click()
+            page.evaluate("selectedPlace=null;restoreSelectedLocation()")
+            popup = click_stop(page, NORTH_POINT)
+            expect(popup.locator(".stop-platform")).to_have_count(2)
             popup.locator(".stop-platform").first.click()
             expect(popup.get_by_role("button", name="Автобус 11")).to_be_visible()
             popup.get_by_role("button", name="Другие площадки").click()
             expect(popup.locator(".stop-platform")).to_have_count(2)
             popup.locator(".stop-platform").first.click()
+            before_route = requests.copy()
             popup.get_by_role("button", name="Автобус 11").click()
-            expect(page.locator("#place-query")).to_have_value("Автобус 11")
-            expect(page.locator("#search-sheet")).to_have_attribute("aria-hidden", "false")
-            found = page.locator("#place-results").get_by_role("button", name="Автобус 11")
-            expect(found).to_be_visible()
-            found.click()
+            route_panel = page.locator("#transport-route-panel")
+            expect(route_panel.locator(".transport-route-title")).to_have_text("Автобус 11")
+            expect(route_panel.locator('[data-route-direction="2"]')).to_have_attribute("aria-pressed", "true")
+            expect(page.locator("#search-sheet")).to_have_attribute("aria-hidden", "true")
+            assert requests == before_route + ["route:1306"], requests
+            route_panel.locator('[data-route-direction="1"]').click()
             page.wait_for_function("!activePanel && moduleHost.get('spb-bus').status==='ready'")
             page.evaluate("point => map.jumpTo({center:point,zoom:17.5,pitch:0,bearing:0})", ROUTE_POINT)
             page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-bus:route-point-icon']})
@@ -184,7 +221,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Stop cards OK: real markers, distinct platforms, retry, cancellation, route search, direct IDs and popup edge anchoring")
+    print("Stop cards OK: real markers, distinct platforms, retry, cancellation, exact route and direction, direct IDs and popup edge anchoring")
 
 
 if __name__ == "__main__":

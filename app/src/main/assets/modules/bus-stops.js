@@ -42,20 +42,34 @@
     if (!Number.isFinite(view?.zoom) || view.zoom < MIN_ZOOM || !Array.isArray(bounds) || bounds.length !== 2 || !bounds.flat().every(Number.isFinite)) return EMPTY();
     const [[west, south], [east, north]] = bounds;
     const visible = stops.filter(row => row[2] >= west && row[2] <= east && row[3] >= south && row[3] <= north).slice(0, 512);
-    return { type: "FeatureCollection", features: visible.map(([id, name, lon, lat]) => ({ type: "Feature", id: `osm-${id}`,
-      properties: { kind: "bus_stop", name, label: name, statusText: "Автобусная остановка" }, geometry: { type: "Point", coordinates: [lon, lat] } })) };
+    const labels = new Map();
+    const dark = root.document?.documentElement?.dataset?.theme === "dark";
+    const features = visible.map(([id, name, lon, lat]) => {
+      // Keep both platforms tappable. At a distance give opposite platforms
+      // one shared caption, retaining each full stop name in its details.
+      const caption = name.replace(/^станция метро\s+[«"]?(.+?)[»"]?$/iu, "м. $1");
+      const key = caption.toLowerCase();
+      const neighbours = labels.get(key) || [];
+      const repeated = view.zoom < 17 && neighbours.some(([x, y]) => Math.hypot((x - lon) * .5, y - lat) < .0012);
+      if (!repeated) { neighbours.push([lon, lat]); labels.set(key, neighbours); }
+      return { type: "Feature", id: `osm-${id}`,
+        properties: { kind: "bus_stop", name, label: repeated ? "" : caption,
+          labelColor: dark ? "#aac3d6" : "#425f76", statusText: "Автобусная остановка" },
+        geometry: { type: "Point", coordinates: [lon, lat] } };
+    });
+    return { type: "FeatureCollection", features };
   }
   async function activate(ctx) {
     let generation = 0, request = null, disposed = false, renderedIds = null;
     const render = data => {
       // Coordinates and names are immutable in this bundled snapshot. The same
       // ordered IDs need no worker upload, label rasterization or paint writes.
-      const ids = data.features.map(feature => feature.id).join("|");
+      const ids = data.features.map(feature => feature.id + (feature.properties.label ? "+" : "-")).join("|");
       if (ids === renderedIds) return;
       ctx.setGeoJson("stops", data, {
         color: "#64828c", opacity: 1, pointMinZoom: 15, pointLabelMinZoom: 15.5,
-        pointRadius: 4, pointLabel: "label", pointLabelStyle: "text",
-        pointIcon: "bus", pointIconBackground: "rounded", pointIconMinZoom: 15, pointIconSize: .55,
+        pointRadius: 4, pointLabel: "label", pointLabelStyle: "text", pointLabelColorProperty: "labelColor",
+        pointIcon: "bus", pointIconBackground: "rounded", pointIconMinZoom: 15, pointIconSize: .64,
       });
       renderedIds = ids;
     };
@@ -80,5 +94,5 @@
   function register(host) {
     host.register({ id: "spb-stops", apiVersion: 1, version: "1.0.0", title: "Остановки Петербурга", description: "Автобусные остановки на ближнем масштабе. Работают без сети.", capabilities: ["geojson"], defaults: {} }, activate);
   }
-  root.SloiBusStops = Object.freeze({ register, validate, forView });
+  root.SloiBusStops = Object.freeze({ register, validate, forView, catalog: ({ signal }) => load(signal) });
 })(typeof window !== "undefined" ? window : globalThis);

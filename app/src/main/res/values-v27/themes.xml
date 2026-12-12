@@ -3,11 +3,12 @@
     <style name="Theme.SloiMap" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:fontFamily">sans</item>
         <item name="android:windowActionModeOverlay">true</item>
-        <item name="android:colorAccent">#286B52</item>
-        <item name="android:statusBarColor">#F6F5F0</item>
-        <item name="android:navigationBarColor">#F6F5F0</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">@color/sloi_accent</item>
+        <item name="android:windowBackground">@color/startup_surface</item>
+        <item name="android:statusBarColor">@color/startup_surface</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">@bool/light_system_bars</item>
+        <item name="android:windowLightNavigationBar">@bool/light_system_bars</item>
         <item name="android:windowNoTitle">true</item>
     </style>
 </resources>

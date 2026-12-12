@@ -52,6 +52,62 @@
     return Object.fromEntries(Object.entries(settings).filter(([key]) => !manifest.transientSettings.includes(key)));
   }
 
+  const effectiveEnabled = entry => entry.preview?.enabled ?? entry.enabled;
+
+  // setData is asynchronous. A worker can still request a previous tile's
+  // images until the map is idle, even when the newest collection is empty.
+  function imagePool(map, prefix, limit, scheduleRelease) {
+    const active = new Map(), retired = new Map(), sourceKeys = new Map();
+    let nextId = 0, full = false;
+    const owns = item => map.hasImage(item.id) && (!map.getImage || map.getImage(item.id) === item.image);
+    function release(items) {
+      for (const item of items.values()) {
+        try { if (owns(item)) map.removeImage(item.id); } catch (_) { /* Style was removed. */ }
+      }
+      items.clear();
+    }
+    function updateKeys(source, keys) {
+      sourceKeys.set(source, keys);
+      const used = new Set([...sourceKeys.values()].flatMap(set => [...set]));
+      for (const [key, item] of active) if (!used.has(key)) {
+        retired.set(key, item);
+        active.delete(key);
+      }
+      if (retired.size) scheduleRelease();
+    }
+    function image(key, draw) {
+      if (active.has(key)) return active.get(key).id;
+      if (active.size >= limit) return "";
+      const previous = retired.get(key);
+      if (previous) {
+        retired.delete(key);
+        if (owns(previous)) {
+          active.set(key, previous);
+          return previous.id;
+        }
+      }
+      // Reserve one additional generation. Under continuous motion defer
+      // missing sprites instead of evicting a texture a worker may still need.
+      if (active.size + retired.size >= 2 * limit) { full = true; return ""; }
+      for (let attempt = 0; attempt < 128; attempt++) {
+        const id = prefix + nextId++;
+        if (map.hasImage(id)) continue;
+        const pixels = draw();
+        if (!pixels) return "";
+        map.addImage(id, pixels, { pixelRatio: root.SloiVehicleMarkers?.pixelRatio || 2 });
+        active.set(key, { id, image: map.getImage?.(id) });
+        return id;
+      }
+      return "";
+    }
+    return {
+      active, updateKeys, image,
+      takeOverflow() { const result = full; full = false; return result; },
+      releaseRetired() { release(retired); },
+      dispose() { release(retired); release(active); sourceKeys.clear(); },
+    };
+  }
+
   class Host {
     constructor(options) {
       if (!options || !options.map) throw new Error("Карта не задана");
@@ -59,6 +115,7 @@
       this.storage = options.storage;
       this.onChange = typeof options.onChange === "function" ? options.onChange : () => {};
       this.anchor = options.anchor || "selected-location";
+      this.pointAnchor = options.pointAnchor || this.anchor;
       this.vehicleAnchor = options.vehicleAnchor || this.anchor;
       const services = options.services || {};
       if (!services || typeof services !== "object" || Array.isArray(services)
@@ -77,7 +134,7 @@
       if (this.disposed) throw new Error("Host закрыт");
       const manifest = normalizeManifest(input);
       if (this.entries.has(manifest.id) || typeof factory !== "function") throw new Error("Модуль уже зарегистрирован или не имеет фабрики");
-      this.entries.set(manifest.id, { manifest, factory, settings: manifest.defaults, enabled: false, status: "disabled", error: null, warning: null, session: null });
+      this.entries.set(manifest.id, { manifest, factory, settings: manifest.defaults, enabled: false, preview: null, status: "disabled", error: null, warning: null, session: null });
       this.notify();
       return this;
     }
@@ -135,8 +192,8 @@
           entry.settings = settings;
           entry.enabled = record.enabled;
           entry.error = null;
-          entry.status = entry.enabled ? "paused" : "disabled";
-          if (entry.enabled && !this.suspended) work.push(this.start(entry));
+          entry.status = effectiveEnabled(entry) ? "paused" : "disabled";
+          if (effectiveEnabled(entry) && !this.suspended) work.push(this.start(entry));
         } catch (_) { entry.error = "Сохранённые настройки модуля повреждены"; }
       }
       this.notify();
@@ -148,20 +205,17 @@
       const entry = this.entry(id);
       if (entry.enabled && entry.session) return entry.session.promise;
       entry.enabled = true;
-      entry.error = null;
       this.persist();
-      if (this.suspended) { entry.status = "paused"; this.notify(); return this.get(id); }
-      return this.start(entry);
+      if (entry.preview) { this.notify(); return entry.session?.promise || this.get(id); }
+      return this.applyState(entry);
     }
 
     disable(id) {
       const entry = this.entry(id);
       entry.enabled = false;
-      this.stop(entry);
-      entry.status = "disabled";
-      entry.error = null;
       this.persist();
-      this.notify();
+      if (entry.preview) this.notify();
+      else this.applyState(entry);
       return this.get(id);
     }
 
@@ -170,20 +224,44 @@
       const entry = this.entry(id);
       const settings = mergeSettings(entry.manifest.defaults, entry.settings, patch);
       if (JSON.stringify(settings) === JSON.stringify(entry.settings)) return this.get(id);
-      this.stop(entry);
       entry.settings = settings;
-      entry.error = null;
       this.persist();
-      if (entry.enabled && !this.suspended) return this.start(entry);
-      entry.status = entry.enabled ? "paused" : "disabled";
+      return this.applyState(entry);
+    }
+
+    // Map previews temporarily replace the effective settings and visibility.
+    // Saved settings and the user's enabled flag remain editable and durable.
+    async setPreview(id, preview) {
+      if (this.disposed) throw new Error("Host закрыт");
+      const entry = this.entry(id);
+      let next = null;
+      if (preview !== null) {
+        if (typeof preview?.enabled !== "boolean") throw new Error("Укажите видимость предпросмотра");
+        const settings = Object.freeze(settingsObject(preview.settings ?? {}));
+        mergeSettings(entry.manifest.defaults, entry.settings, settings);
+        next = Object.freeze({ enabled: preview.enabled, settings });
+      }
+      if (JSON.stringify(entry.preview) === JSON.stringify(next) && (!next || entry.status !== "error")) {
+        return entry.session?.promise || this.get(id);
+      }
+      entry.preview = next;
+      return this.applyState(entry);
+    }
+
+    applyState(entry) {
+      const enabled = effectiveEnabled(entry);
+      if (enabled && !this.suspended) return this.start(entry);
+      this.stop(entry);
+      entry.error = null;
+      entry.status = enabled ? "paused" : "disabled";
       this.notify();
-      return this.get(id);
+      return this.get(entry.manifest.id);
     }
 
     async refresh(id) {
       if (this.disposed) throw new Error("Host закрыт");
       const entry = this.entry(id);
-      if (entry.enabled && !this.suspended) return this.start(entry);
+      if (effectiveEnabled(entry) && !this.suspended) return this.start(entry);
       return this.get(id);
     }
 
@@ -210,7 +288,7 @@
 
     start(entry) {
       this.stop(entry);
-      const session = { controller: new AbortController(), cleanups: [], sources: new Map(), labelImages: new Map(), labelKeys: new Map(), nextLabelImage: 0, labelCleanup: false, vehicleImages: new Map(), vehicleKeys: new Map(), nextVehicleImage: 0, vehicleCleanup: false, promise: null, shadowsRequested: false };
+      const session = { controller: new AbortController(), cleanups: [], sources: new Map(), promise: null, shadowsRequested: false };
       entry.session = session;
       entry.status = "loading";
       entry.error = null;
@@ -226,31 +304,49 @@
         return Object.freeze({ center: Object.freeze([center.lng, center.lat]), zoom: this.map.getZoom(), bounds: Object.freeze([[bounds.getWest(), bounds.getSouth()], [bounds.getEast(), bounds.getNorth()]].map(Object.freeze)) });
       };
       const labelText = value => typeof value === "string" || typeof value === "number" ? String(value).trim().slice(0, 48) : "";
-      const pruneLabels = () => {
-        const used = new Set([...session.labelKeys.values()].flatMap(keys => [...keys]));
-        for (const [cacheKey, id] of session.labelImages) if (!used.has(cacheKey)) {
-          if (this.map.hasImage(id)) this.map.removeImage(id);
-          session.labelImages.delete(cacheKey);
-        }
+      let waitingForIdle = false;
+      const retry = new Map();
+      const releaseImages = () => {
+        waitingForIdle = false;
+        if (session.controller.signal.aborted) return;
+        labels.releaseRetired();
+        vehicles.releaseRetired();
+        const pending = [...retry.values()];
+        retry.clear();
+        try { for (const args of pending) context.setGeoJson(...args); }
+        catch (error) { this.fail(entry, session, error); }
       };
+      const scheduleRelease = () => {
+        if (waitingForIdle) return;
+        if (typeof this.map.once !== "function") { releaseImages(); return; }
+        waitingForIdle = true;
+        this.map.once("idle", releaseImages);
+      };
+      const labels = imagePool(this.map, `module-${entry.manifest.id}:label-`, limits.maxPointLabels, scheduleRelease);
+      const vehicles = imagePool(this.map, `module-${entry.manifest.id}:vehicle-`, limits.maxVehicleImages, scheduleRelease);
+      session.labelImages = labels.active;
+      session.vehicleImages = vehicles.active;
+      // Cleanups run in reverse order, after removing the layers and sources.
+      session.cleanups.push(() => {
+        if (waitingForIdle) this.map.off("idle", releaseImages);
+        retry.clear();
+        labels.dispose();
+        vehicles.dispose();
+      });
       const labelKey = (text, color, style) => (style === "text" ? `text-${root.document?.documentElement?.dataset?.theme || "light"}|` : `${style}|`) + color + "|" + text;
       const labelImage = (value, color, style) => {
         const text = labelText(value);
         if (!text) return "";
-        const cacheKey = labelKey(text, color, style);
-        if (session.labelImages.has(cacheKey)) return session.labelImages.get(cacheKey);
-        if (session.labelImages.size >= limits.maxPointLabels) return "";
-        const id = `module-${entry.manifest.id}:label-${session.nextLabelImage++}`;
-        // Images belong to this session just like its layers/sources. Never
-        // claim or later remove an image inserted by another owner.
-        if (this.map.hasImage(id)) return "";
+        return labels.image(labelKey(text, color, style), () => drawLabel(text, color, style));
+      };
+      const drawLabel = (text, color, style) => {
         const canvas = root.document.createElement("canvas"), context = canvas.getContext("2d");
         if (!context) return "";
         const font = style === "vehicle" ? "700 12px sans-serif" : "600 12px sans-serif";
         context.font = font;
         const width = Math.min(250, Math.max(style === "vehicle" ? 16 : 20, Math.ceil(context.measureText(text).width) + (style === "badge" ? 10 : 8)));
         const height = style === "vehicle" ? 15 : style === "text" ? 17 : 21;
-        const pixelRatio = style === "vehicle" ? (root.SloiVehicleMarkers?.pixelRatio || 2) : 2;
+        const pixelRatio = root.SloiVehicleMarkers?.pixelRatio || 2;
         canvas.width = width * pixelRatio; canvas.height = height * pixelRatio;
         context.scale(pixelRatio, pixelRatio); context.font = font;
         if (style !== "text") {
@@ -269,50 +365,9 @@
           context.strokeText(text, width / 2, height / 2 + .5, width - 8);
         }
         context.fillText(text, width / 2, height / 2 + .5, width - 8);
-        this.map.addImage(id, context.getImageData(0, 0, canvas.width, canvas.height), { pixelRatio });
-        session.labelImages.set(cacheKey, id);
-        // Layer/source cleanups run first, then the now-unreferenced badges.
-        if (!session.labelCleanup) {
-          session.labelCleanup = true;
-          session.cleanups.unshift(() => {
-            for (const id of session.labelImages.values()) { try { if (this.map.hasImage(id)) this.map.removeImage(id); } catch (_) {} }
-            session.labelImages.clear(); session.labelKeys.clear();
-          });
-        }
-        return id;
+        return context.getImageData(0, 0, canvas.width, canvas.height);
       };
-      const removeVehicleImage = owned => {
-        if (this.map.hasImage(owned.id) && (typeof this.map.getImage !== "function" || this.map.getImage(owned.id) === owned.image)) this.map.removeImage(owned.id);
-      };
-      const pruneVehicleImages = () => {
-        const used = new Set([...session.vehicleKeys.values()].flatMap(keys => [...keys]));
-        for (const [key, owned] of session.vehicleImages) if (!used.has(key)) {
-          removeVehicleImage(owned); session.vehicleImages.delete(key);
-        }
-      };
-      const vehicleImage = (key, draw) => {
-        if (session.vehicleImages.has(key)) return session.vehicleImages.get(key).id;
-        if (session.vehicleImages.size >= limits.maxVehicleImages) return "";
-        let id;
-        // Skip foreign resources instead of claiming them during later cleanup.
-        for (let attempt = 0; attempt < 128; attempt++) {
-          const candidate = `module-${entry.manifest.id}:vehicle-${session.nextVehicleImage++}`;
-          if (!this.map.hasImage(candidate)) { id = candidate; break; }
-        }
-        if (!id) return "";
-        const image = draw();
-        if (!image) return "";
-        this.map.addImage(id, image, { pixelRatio: root.SloiVehicleMarkers.pixelRatio });
-        session.vehicleImages.set(key, { id, image: this.map.getImage?.(id) });
-        if (!session.vehicleCleanup) {
-          session.vehicleCleanup = true;
-          session.cleanups.unshift(() => {
-            for (const owned of session.vehicleImages.values()) { try { removeVehicleImage(owned); } catch (_) {} }
-            session.vehicleImages.clear(); session.vehicleKeys.clear();
-          });
-        }
-        return id;
-      };
+      const vehicleImage = vehicles.image;
       const iconKey = (type, tint, background = "none") => {
         if (type === "metro") return "icon|metro";
         return background === "none" ? `icon|${type}|${tint}` : `icon|${type}|${background}|${tint}`;
@@ -320,7 +375,8 @@
       const iconImage = (type, tint, background = "none") => vehicleImage(iconKey(type, tint, background), () => root.SloiVehicleMarkers.icon(type, tint, background));
       const context = Object.freeze({
         signal: session.controller.signal,
-        settings: entry.settings,
+        settings: entry.preview ? mergeSettings(entry.manifest.defaults, entry.settings, entry.preview.settings) : entry.settings,
+        preview: entry.preview !== null,
         map: Object.freeze({ getView }),
         getView,
         useShadows: async (options) => {
@@ -418,6 +474,10 @@
             for (const feature of safe.features) if (feature?.type === "Feature") feature.properties = { ...feature.properties, __moduleColor: featureColor(feature) };
           }
           const paintColor = colorProperty === null ? color : ["coalesce", ["get", "__moduleColor"], color];
+          // Lighten the night map's line paint only. Selection, interchange
+          // colors and route details keep the original metro palette.
+          const lineColor = entry.manifest.id === "spb-metro" && localId === "lines" && root.document?.documentElement?.dataset?.theme === "dark"
+            ? ["interpolate", ["linear"], .32, 0, ["to-color", paintColor], 1, "#ffffff"] : paintColor;
           const featureLabelColor = feature => pointLabelColorProperty !== null && typeof feature?.properties?.[pointLabelColorProperty] === "string"
             && /^#[0-9a-fA-F]{6}$/.test(feature.properties[pointLabelColorProperty]) ? feature.properties[pointLabelColorProperty].toLowerCase() : featureColor(feature);
           if (pointLabelColorProperty !== null) for (const feature of safe.features || []) {
@@ -445,7 +505,7 @@
               const type = feature.properties?.[pointType];
               if (markerSprites.types.includes(type)) wanted.add(iconKey(type, markerSprites.foreground(featureColor(feature))));
             }
-            session.vehicleKeys.set(localId, wanted); pruneVehicleImages();
+            vehicles.updateKeys(localId, wanted);
             // Reserve each source's default bodies before optional custom colors.
             // An exhausted texture budget must not hide a vehicle entirely.
             const common = points.length ? Object.fromEntries([true, false].map(directed => [String(directed), vehicleImage(bodyKey(neutralColor, directed), () => root.SloiVehicleMarkers.body(neutralColor, directed))])) : {};
@@ -466,9 +526,8 @@
           // server: a failed glyph request must not hide the entire live source.
           const rasterLabels = pointLabel !== null && supportsImages;
           if (rasterLabels && safe?.type === "FeatureCollection" && Array.isArray(safe.features)) {
-            session.labelKeys.set(localId, new Set(safe.features.filter(feature => feature?.geometry?.type === "Point")
+            labels.updateKeys(localId, new Set(safe.features.filter(feature => feature?.geometry?.type === "Point")
               .filter(feature => labelText(feature.properties?.[pointLabel])).map(feature => labelKey(labelText(feature.properties?.[pointLabel]), featureLabelColor(feature), pointLabelStyle))));
-            pruneLabels();
             for (const feature of safe.features) if (feature?.geometry?.type === "Point") {
               feature.properties = { ...feature.properties, __moduleLabelImage: labelImage(feature.properties?.[pointLabel], featureLabelColor(feature), pointLabelStyle) };
             }
@@ -484,8 +543,7 @@
             const colors = points.map(featureColor);
             const useFeatureTint = pointIconBackground === "rounded" || pointIcon === "metro-plain";
             const tints = colors.map(color => useFeatureTint ? color.toLowerCase() : markerSprites.foreground(color));
-            session.vehicleKeys.set(localId, new Set(tints.map(tint => iconKey(pointIcon, tint, pointIconBackground))));
-            pruneVehicleImages();
+            vehicles.updateKeys(localId, new Set(tints.map(tint => iconKey(pointIcon, tint, pointIconBackground))));
             for (const [index, feature] of points.entries()) {
               if (colorProperty !== null) feature.properties.__moduleColor = colors[index];
               feature.properties.__modulePointIconImage = iconImage(pointIcon, tints[index], pointIconBackground);
@@ -522,7 +580,7 @@
               record.ownedSource = this.map.getSource(source);
               const specs = [
                 { id: record.layers[0], type: "fill", source, filter: ["==", ["geometry-type"], "Polygon"], paint: { "fill-color": paintColor, "fill-opacity": opacity * 0.4 } },
-                { id: record.layers[1], type: "line", source, filter: ["match", ["geometry-type"], ["LineString", "Polygon"], true, false], layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": paintColor, "line-opacity": opacity, "line-width": 3 } },
+                { id: record.layers[1], type: "line", source, filter: ["match", ["geometry-type"], ["LineString", "Polygon"], true, false], layout: { "line-cap": "round", "line-join": "round" }, paint: { "line-color": lineColor, "line-opacity": opacity, "line-width": 3 } },
                 vehicleMarkers ? { id: record.layers[2], type: "symbol", source, minzoom: pointMinZoom, maxzoom: pointMaxZoom,
                   filter: ["all", ["==", ["geometry-type"], "Point"], ["!=", ["get", "__moduleVehicleBodyImage"], ""]],
                   layout: { "icon-image": ["get", "__moduleVehicleBodyImage"], "icon-size": .95, "icon-anchor": "center", "icon-rotate": ["get", "__moduleVehicleHeading"],
@@ -540,7 +598,7 @@
                 specs.push(rasterLabels ? { id: record.layers[3], type: "symbol", source, ...zoomRange, ...placement,
                   filter: ["all", ["==", ["geometry-type"], "Point"], ["!=", ["get", "__moduleLabelImage"], ""]],
                   layout: { "icon-image": ["get", "__moduleLabelImage"],
-                    "icon-offset": vehicleBadge ? [-10, -10] : labelRight ? [8, 0] : [0, vehicleMarkers ? 20 : 10],
+                    "icon-offset": vehicleBadge ? [-10, -10] : labelRight ? [8, 0] : [0, vehicleMarkers ? 20 : pointIconBackground === "rounded" ? 16 : 10],
                     "icon-anchor": vehicleBadge ? "bottom-right" : labelRight ? "left" : "top",
                     "icon-padding": pointLabelStyle === "text" ? 0 : 2,
                     "icon-rotation-alignment": "viewport", "icon-pitch-alignment": "viewport", "icon-allow-overlap": false },
@@ -557,15 +615,17 @@
                   id: record.iconLayer, type: "symbol", source, minzoom: vehicleMarkers ? pointMinZoom : pointIconMinZoom, maxzoom: pointMaxZoom,
                   filter: ["all", ["==", ["geometry-type"], "Point"], ["!=", image, ""]],
                   layout: { "icon-image": image, "icon-size": vehicleMarkers ? .95 : pointIconSize, "icon-anchor": "center", "icon-rotate": 0,
-                    "icon-rotation-alignment": "viewport", "icon-pitch-alignment": "viewport", "icon-allow-overlap": true, "icon-ignore-placement": true },
+                    "icon-rotation-alignment": "viewport", "icon-pitch-alignment": "viewport", "icon-allow-overlap": true,
+                    "icon-ignore-placement": vehicleMarkers || pointIconBackground !== "rounded", "icon-padding": 0 },
                   paint: { "icon-opacity": pointAlpha },
                 });
               }
               record.rasterLabels = rasterLabels;
               const before = this.map.getLayer(this.anchor) ? this.anchor : undefined;
-              const beforeVehicle = vehicleMarkers && this.map.getLayer(this.vehicleAnchor) ? this.vehicleAnchor : before;
+              const pointAnchor = vehicleMarkers ? this.vehicleAnchor : this.pointAnchor;
+              const beforePoint = this.map.getLayer(pointAnchor) ? pointAnchor : before;
               for (const spec of specs) {
-                this.map.addLayer(spec, vehicleMarkers && spec.type === "symbol" ? beforeVehicle : before);
+                this.map.addLayer(spec, spec.type === "symbol" || spec.type === "circle" ? beforePoint : before);
                 record.ownedLayers.push({ id: spec.id, layer: this.map.getLayer(spec.id) });
               }
             } catch (error) { this.fail(entry, session, error); throw error; }
@@ -584,7 +644,7 @@
 
               for (const [index, property] of ["fill", "line", "circle"].entries()) {
                 if (index === 2 && vehicleMarkers) continue;
-                this.map.setPaintProperty(record.layers[index], `${property}-color`, paintColor);
+                this.map.setPaintProperty(record.layers[index], `${property}-color`, property === "line" ? lineColor : paintColor);
                 this.map.setPaintProperty(record.layers[index], `${property}-opacity`, index === 0 ? opacity * 0.4 : opacity);
               }
               if (vehicleMarkers) {
@@ -639,6 +699,10 @@
           }
           if (record.motion) record.motion.update(checked.data, pointTransitionMs);
           else if (existingSource) this.map.getSource(record.source).setData(checked.data);
+          // Keep only the newest snapshot per source when uploads outrun idle.
+          const labelsFull = labels.takeOverflow(), vehiclesFull = vehicles.takeOverflow();
+          if (labelsFull || vehiclesFull) retry.set(localId, [localId, json(data, "GeoJSON", limits.maxGeoJsonBytes), { ...options }]);
+          else retry.delete(localId);
           record.bounds = checked.bounds;
           return Object.freeze({ sourceId: record.source, layerIds: Object.freeze([...record.layers]) });
         },
@@ -689,7 +753,7 @@
       this.suspended = suspended;
       const work = [];
       for (const entry of this.entries.values()) {
-        if (!entry.enabled) continue;
+        if (!effectiveEnabled(entry)) continue;
         if (suspended) { this.stop(entry); entry.status = "paused"; }
         else work.push(this.start(entry));
       }

@@ -96,9 +96,11 @@ def main():
             page.goto(origin)
             wait_for_map(page)
             page.locator("#loading").wait_for(state="hidden")
-            page.evaluate("center => {closeSheet(); map.jumpTo({center, zoom: 16, pitch: 0, bearing: 0});}", center)
+            page.evaluate("center => {closeSheet(); map.jumpTo({center, zoom: 15.75, pitch: 0, bearing: 0});}", center)
             page.wait_for_function("map.queryRenderedFeatures({layers:['base-light:building']}).length > 0")
             assert page.evaluate("map.queryRenderedFeatures({layers:['base-light:housenumber']}).length") == 0
+            page.evaluate("map.jumpTo({zoom: 16.25})")
+            page.wait_for_function("map.queryRenderedFeatures({layers:['base-light:housenumber']}).some(f => f.properties.housenumber==='46')")
             page.evaluate("map.jumpTo({zoom: 17.5})")
             page.wait_for_function("map.queryRenderedFeatures({layers:['base-light:housenumber']}).some(f => f.properties.housenumber==='46')")
             page.mouse.click(195, 422)
@@ -178,7 +180,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Building info OK: number visibility at zoom 17+, vector and local details, routing click ownership")
+    print("Building info OK: number visibility at zoom 16+, vector and local details, routing click ownership")
 
 
 if __name__ == "__main__":

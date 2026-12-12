@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 
 from playwright.sync_api import sync_playwright
-from test_browser import QuietHandler, load_demo, open_advanced, open_extension, open_panel, wait_for_map
+from test_browser import QuietHandler, load_scene_fixture, open_advanced, open_extension, open_panel, wait_for_map
 
 
 def main():
@@ -29,7 +29,7 @@ def main():
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(origin)
             wait_for_map(page)
-            load_demo(page)
+            load_scene_fixture(page)
             page.wait_for_function("libraryLoaded")
             # 390 × 844 at DPR 3 still fits the 3-million-pixel framebuffer budget.
             assert page.evaluate("map.getPixelRatio()") == 3
@@ -71,7 +71,7 @@ def main():
             page.locator("#preset-form button").click()
             page.reload()
             wait_for_map(page)
-            load_demo(page)
+            load_scene_fixture(page)
             page.wait_for_function("libraryLoaded && customLayers.size === 1")
             assert page.evaluate("map.getPixelRatio()") == 1
             assert page.evaluate("id => customLayers.get(id).color", layer_id) == "#227755"
@@ -101,9 +101,10 @@ def main():
                     acceptScene: id => accepted.push(id), cancelScene: id => cancellations.push(id),
                     cancelShadowFrame: () => frameCancellations++, haptic() {},
                 };
+                const fixture = data;
                 window.makeBundle = (id,date) => ({schemaVersion:1, sceneId:id,
-                    region:{...fallbackData.region,bounds:pendingScene?.displayBounds || currentViewportBox(),center:map.getCenter().toArray()}, buildings: {type:'FeatureCollection',features:fallbackData.buildings.features.slice(0,2)},
-                    source:'city-pack:test', layers:{shadows:{initialFrameIndex:30, frames:fallbackData.shadeFrames.map(f=>({
+                    region:{...fixture.region,bounds:pendingScene?.displayBounds || currentViewportBox(),center:map.getCenter().toArray()}, buildings: {type:'FeatureCollection',features:fixture.buildings.features.slice(0,2)},
+                    source:'city-pack:test', layers:{shadows:{initialFrameIndex:30, frames:fixture.shadeFrames.map(f=>({
                         ...f, time:date+'T'+f.label+':00+05:45',geometry:null,computed:false}))}}});
                 state.shadows = true; applyMapState(); showFrame(30);
             }""")

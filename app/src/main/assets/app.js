@@ -1,17 +1,30 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-let fallbackData = null;
 let data = null;
 let selectedPlace = null;
 let selectedPlaceNameRequest = null;
-let demoPromise = null;
+let placesUI = null;
+let pendingSaveRole = null;
+let pendingGeo = null;
+let searchSelection = 0;
+let visibleSearchCount = 0;
+let pendingPlaceCenter = null;
+const savedPlacesApi = window.SloiSavedPlaces;
+let fallbackStorage;
+try { fallbackStorage = localStorage; } catch (_) {}
+const appStorage = window.SloiExtensionStorage.create({ native: window.AndroidHost, fallback: fallbackStorage });
+const savedPlaces = savedPlacesApi.create({ storage: appStorage });
+const transitSearch = window.SloiTransitSearch.create({ getCenter: () => map?.getCenter(), getZoom: () => map?.getZoom() });
 let navigationGeneration = 0;
 let cameraInputGeneration = 0;
 let locationGeneration = 0;
 let sceneDataStatus = "OpenStreetMap";
 let map = null;
 let offlineBasemap = null;
+let outsideSavedMap = false;
+let basemapWarning = "";
+let refreshWorldTheme;
 let offlinePlaceState = null;
 let offlinePlaceRevision = "";
 let searchNeedsRefresh = false;
@@ -135,10 +148,20 @@ const elements = {
   economyMode: $("economy-mode"),
   retryFrame: $("retry-frame"),
   timeCard: $("time-card"),
-  demoButton: $("load-demo"),
 };
 
 $("transport-open").replaceChildren(window.SloiTransportSymbols.create("bus"));
+for (const [id, symbol] of Object.entries({
+  "place-submit": "search", "close-search": "back", "clear-query": "close",
+  "my-location": "target", locate: "target", recenter: "place", "close-sheet": "close",
+})) $(id).replaceChildren(window.SloiIcons.create(symbol));
+$("route-open").prepend(window.SloiIcons.create("route"));
+for (const [id, symbol] of [["nav-offline", "download"], ["nav-module-settings", "layers"]]) {
+  $(id).prepend(window.SloiIcons.create(symbol));
+  $(id).lastElementChild.replaceWith(window.SloiIcons.create("next"));
+}
+
+$("retry-map").addEventListener("click", () => location.reload());
 
 function showFatal(message) {
   elements.loading.classList.add("is-hidden");
@@ -148,11 +171,19 @@ function showFatal(message) {
 
 window.SloiApp = {
   showFatal,
+  openGeo(uri) {
+    const request = savedPlacesApi.geoIntent(uri);
+    if (!request) return false;
+    if (mapReady) openGeoRequest(request); else pendingGeo = request;
+    return true;
+  },
   closeTransientUi() {
     if (!$("settings-page").hidden) {
       backSettingsPage();
       return true;
     }
+    if (placesUI?.back()) return true;
+    if (popup) { popup.remove(); popup = null; return true; }
     if (transportUI?.isOpen()) { transportUI.back(); return true; }
     if (routingUI?.isOpen?.()) {
       if (routingUI.back) routingUI.back(); else routingUI.close();
@@ -162,11 +193,6 @@ window.SloiApp = {
       closeSheet();
       return true;
     }
-    if (popup) {
-      popup.remove();
-      popup = null;
-      return true;
-    }
     return false;
   },
 };
@@ -174,6 +200,22 @@ window.SloiApp = {
 offlineBasemap = window.SloiOfflineBasemap.install({
   host: window.AndroidHost, getMap: () => map, document, callbacks: window.SloiApp,
   formatBytes,
+  onUseChange() {
+    if (mapReady) scheduleViewportTiles();
+  },
+  onCoverage(outside) {
+    if (outsideSavedMap === outside) return;
+    outsideSavedMap = outside; showBasemapStatus(basemapWarning);
+  },
+  onAreaChanged() {
+    shadowDataRevision++;
+    if (pendingScene?.background) cancelSceneLoad("");
+    if (mapReady) wakeShadowViewport();
+  },
+  onLocate(bounds) {
+    closeSheet(false); leavePlaceSurface(); cancelPendingLocation();
+    window.SloiMapCamera.fitBounds(map, bounds, { padding: { left: 28, right: 28, top: 60, bottom: 95 }, maxZoom: 18 });
+  },
 });
 
 if (typeof maplibregl === "undefined") {
@@ -217,11 +259,14 @@ function extensionLink(title, detail, directory = false) {
   button.className = directory ? "settings-link" : "extension-row-title";
   button.dataset.extensionOpen = detail.dataset.extensionDetail;
   button.setAttribute("aria-controls", "panel-extension-detail");
-  if (directory) {
-    const caption = document.createElement("span"); caption.textContent = title;
-    const arrow = document.createElement("span"); arrow.textContent = "›"; arrow.setAttribute("aria-hidden", "true");
-    button.append(caption, arrow);
-  } else button.textContent = title;
+  const id = button.dataset.extensionOpen;
+  const glyph = document.createElement("span"); glyph.className = "extension-glyph";
+  const symbols = { "spb-bus": "route", "spb-stops": "stop", buildings: "buildings", shadows: "shadows" };
+  glyph.append(id === "spb-live" || id === "spb-metro" ? window.SloiTransportSymbols.create(id === "spb-live" ? "bus" : "metro")
+    : window.SloiIcons.create(symbols[id] || (id.endsWith("spb-drinking-water") ? "water" : "layers")));
+  const caption = document.createElement("span"); caption.textContent = title;
+  button.append(glyph, caption);
+  if (directory) button.append(window.SloiIcons.create("next"));
   button.addEventListener("click", () => openSettingsPage("extension-detail", {
     detail, opener: button, fromLayers: button.closest("#layers-sheet") !== null,
   }));
@@ -307,7 +352,10 @@ function createLayerControls(layer) {
 }
 
 function customDescriptor(entry) {
-  return { id: entry.id, title: entry.name, source: `Локальный GeoJSON · ${entry.featureCount} объектов`, custom: true, min: .1, max: 1 };
+  const meta = entry.extension;
+  const source = meta ? [meta.description, meta.attribution, meta.license].filter(Boolean).join(" · ")
+    : `Локальный GeoJSON · ${entry.featureCount} объектов`;
+  return { id: entry.id, title: entry.name, source, custom: true, min: .1, max: 1 };
 }
 
 function allLayers() {
@@ -372,11 +420,12 @@ function applyTheme() {
   const themeChanged = document.documentElement.dataset.theme !== (dark ? "dark" : "light");
   document.documentElement.dataset.theme = dark ? "dark" : "light";
   state.basemap = dark ? "dark" : "light";
-  document.querySelector('meta[name="theme-color"]').content = dark ? "#24272d" : "#ffffff";
+  document.querySelector('meta[name="theme-color"]').content = dark ? "#1e2127" : "#ffffff";
   for (const button of document.querySelectorAll("#theme-options button")) button.setAttribute("aria-pressed", String(button.dataset.theme === themePreference));
   try { window.AndroidHost?.setSystemBarTheme?.(dark); } catch (_) {}
   if (mapReady) applyMapState();
   if (mapReady && themeChanged && moduleHost) {
+    routingUI?.updateTheme();
     for (const id of ["spb-metro", "spb-stops"]) if (moduleHost.entries.has(id) && moduleHost.get(id).enabled) {
       // Locally rasterized text halos follow the basemap without moving it.
       moduleHost.refresh(id).catch(error => console.debug("Transit theme refresh", error));
@@ -390,6 +439,7 @@ const moduleCards = new Map();
 function renderModules(snapshots, change) {
   const statuses = { disabled: "Выключен", loading: "Загрузка…", ready: "На карте", paused: "Приостановлен", error: "Не удалось загрузить" };
   for (const module of snapshots) {
+    if (module.example) continue;
     let controls = moduleCards.get(module.id);
     if (!controls) {
       const card = document.createElement("section");
@@ -442,13 +492,13 @@ function renderModules(snapshots, change) {
       retry.addEventListener("click", () => moduleHost.enable(module.id));
       const locate = document.createElement("button"); locate.type = "button"; locate.className = "secondary-button"; locate.textContent = "На карте";
       locate.setAttribute("aria-label", `Показать модуль ${module.title} на карте`);
-      locate.addEventListener("click", () => { const bounds = moduleHost.get(module.id).bounds; if (bounds) { closeSheet(); map.fitBounds(bounds, { padding: 100, maxZoom: 16, duration: 500 }); } });
+      locate.addEventListener("click", () => { const bounds = moduleHost.get(module.id).bounds; if (bounds) { closeSheet(); window.SloiMapCamera.fitBounds(map, bounds, { padding: 100, maxZoom: 16, duration: 500 }); } });
       const actions = document.createElement("div"); actions.className = "extension-actions";
       actions.append(retry, locate);
       detail.append(settingsStatus, form, actions);
-      if (!module.example) $("module-settings-list").append(extensionLink(module.title, detail, true));
+      $("module-settings-list").append(extensionLink(module.title, detail, true));
       card.append(extensionLink(module.title, detail), toggleLabel, status);
-      $(module.example ? "example-module-list" : "module-list").append(card);
+      $("module-list").append(card);
       if (["spb-metro", "spb-live"].includes(module.id)) {
         const browse = document.createElement("button"); browse.type = "button"; browse.className = "secondary-button";
         browse.textContent = module.id === "spb-metro" ? "Линии метро" : "Наборы транспорта";
@@ -480,8 +530,8 @@ function renderModules(snapshots, change) {
     const shadowMessage = liveShadowStatus ? elements.shadowStatus.textContent : "";
     const shadowError = Boolean(shadowMessage && elements.shadowStatus.classList.contains("is-error"));
     const statusError = module.status === "error" || shadowError;
-    const shortStatus = statusError ? statuses.error
-      : module.status === "loading" || (liveShadowStatus && pendingScene?.background) ? statuses.loading : "";
+    const shortStatus = liveShadowStatus ? shortShadowStatus(shadowMessage, shadowError)
+      : statusError ? statuses.error : module.status === "loading" ? statuses.loading : "";
     controls.status.textContent = shortStatus;
     controls.status.hidden = !shortStatus;
     controls.status.classList.toggle("is-error", statusError);
@@ -503,11 +553,9 @@ function renderModules(snapshots, change) {
 }
 
 function initializeModules() {
-  let fallbackStorage;
-  try { fallbackStorage = localStorage; } catch (_) {}
-  const storage = window.SloiExtensionStorage.create({ native: window.AndroidHost, fallback: fallbackStorage });
+  const storage = appStorage;
   moduleHost = new window.SloiModules.Host({ map, storage, onChange: renderModules,
-    anchor: "route-lines-anchor", vehicleAnchor: "route-points-anchor",
+    anchor: "route-lines-anchor", pointAnchor: "transport-icons-anchor", vehicleAnchor: "route-points-anchor",
     services: { shadows: activateShadowExtension } });
   window.SloiBundledModules.register(moduleHost);
   window.SloiLiveTransport?.register(moduleHost);
@@ -523,7 +571,13 @@ function initializeModules() {
     },
   });
   transportUI = window.SloiTransportUI.install({ map, host: moduleHost, presets: transportPresets, editor: $("transport-presets-editor"),
-    onOpen: () => { closeSheet(false); routingUI?.close(); cancelSearch(); $("transport-open").setAttribute("aria-expanded", "true"); },
+    onOpen: () => { leavePlaceSurface(); cancelPendingLocation(); closeSheet(false); routingUI?.close(); cancelSearch(); $("transport-open").setAttribute("aria-expanded", "true"); },
+    onOpenRoute() {
+      leavePlaceSurface(); routingUI?.close(); routingUI?.clear();
+      closeSheet(false); cancelSearch(); invalidateLocation();
+      const stamp = cameraInputGeneration;
+      return () => cameraInputGeneration === stamp;
+    },
     onClose: () => { $("transport-open").setAttribute("aria-expanded", "false"); },
     onEditPresets: () => {
       const liveDetails = moduleCards.get("spb-live")?.detail;
@@ -549,6 +603,8 @@ function setImportStatus(message, isError = false) {
 function setImportBusy(busy) {
   importBusy = busy;
   elements.importButton.disabled = busy || !libraryLoaded || !mapReady;
+  $("install-water").disabled = elements.importButton.disabled;
+  $("extension-catalog").hidden = [...customLayers.values()].some(item => item.extension?.id === "spb-drinking-water");
 }
 
 async function restoreCustomLayers() {
@@ -587,17 +643,16 @@ function attachCustomLayer(entry) {
     mapLayers: () => {
       if (!settingsForLayer(descriptor).enabled) {
         for (const spec of style.layers) {
-          map.off("click", spec.id, showCustomPopup);
           if (map.getLayer(spec.id)) map.removeLayer(spec.id);
         }
         if (map.getSource(style.sourceId)) map.removeSource(style.sourceId);
         return [];
       }
       if (!map.getSource(style.sourceId)) {
-        map.addSource(style.sourceId, { type: "geojson", data: checked.data });
+        map.addSource(style.sourceId, { type: "geojson", data: checked.data,
+          ...(entry.extension ? { attribution: window.SloiDataExtension.attributionHtml(entry.extension) } : {}) });
         for (const spec of style.layers) {
           map.addLayer(spec, "selected-location");
-          map.on("click", spec.id, showCustomPopup);
         }
       }
       return style.bindings;
@@ -605,6 +660,7 @@ function attachCustomLayer(entry) {
     getSettings: () => settingsForLayer(descriptor),
     apply: () => {
       const color = customLayers.get(entry.id).color;
+      window.SloiDataExtension.applyToMap(map, style.layers, record.extension);
       for (const spec of style.layers) {
         const property = { fill: "fill-color", line: "line-color", circle: "circle-color" }[spec.type];
         setPaintIfChanged(spec.id, property, color);
@@ -613,6 +669,17 @@ function attachCustomLayer(entry) {
   });
   const controls = createLayerControls(descriptor);
   layerControls.set(entry.id, controls);
+  const directoryLink = extensionLink(entry.name, controls.detail, true);
+  $("installed-data-layers").append(directoryLink);
+  if (record.extension) {
+    controls.detail.append(window.SloiDataExtension.controls(record.extension, async settings => {
+      await layerLibrary.updateExtensionSettings(entry.id, settings);
+      if (customLayers.get(entry.id) !== record) return;
+      Object.assign(record.extension, settings);
+      detailStatus.hidden = true;
+      applyMapState();
+    }));
+  }
   const actions = document.createElement("div");
   actions.className = "extension-actions";
   const detailStatus = document.createElement("p");
@@ -625,10 +692,18 @@ function attachCustomLayer(entry) {
   locate.textContent = "На карте";
   locate.setAttribute("aria-label", `Показать слой ${entry.name} на карте`);
   locate.addEventListener("click", () => {
+    const center = map.getCenter().toArray();
+    const target = record.extension && window.SloiDataExtension.nearestVisiblePoint(record, center);
+    if (record.extension && !target) {
+      detailStatus.textContent = "С этим фильтром нет объектов";
+      detailStatus.hidden = false;
+      return;
+    }
+    detailStatus.hidden = true;
     state.customLayers[entry.id] = { ...settingsForLayer(descriptor), enabled: true };
     applyMapState();
     closeSheet();
-    map.fitBounds(record.bounds, { padding: 70, maxZoom: 17, duration: 600 });
+    focusDataLayer(record, target);
   });
   const remove = document.createElement("button");
   remove.type = "button";
@@ -641,11 +716,12 @@ function attachCustomLayer(entry) {
       await layerLibrary.remove(entry.id);
       layerRuntime.unregister(entry.id);
       for (const spec of style.layers) {
-        map.off("click", spec.id, showCustomPopup);
         if (map.getLayer(spec.id)) map.removeLayer(spec.id);
       }
       if (map.getSource(style.sourceId)) map.removeSource(style.sourceId);
       customLayers.delete(entry.id);
+      directoryLink.remove();
+      setImportBusy(importBusy);
       controls.card.remove();
       controls.detail.remove();
       layerControls.delete(entry.id);
@@ -667,15 +743,17 @@ function attachCustomLayer(entry) {
 }
 
 function showCustomPopup(event) {
-  if (routingUI?.isPicking?.()) return;
+  if (routingUI?.isPicking?.() || placesUI?.isPicking()) return;
   const feature = event.features?.[0];
   if (!feature) return;
   const properties = feature.properties || {};
   const officialStop = properties.kind === "stop" && feature.source === "module-spb-bus:route-source";
   const isStop = feature.geometry?.type === "Point" && (officialStop
     || (properties.kind === "bus_stop" && feature.source === "module-spb-stops:stops-source"));
+  const isStation = properties.kind === "metro_station" && feature.source === "module-spb-metro:stations-source";
   const content = document.createElement("div");
   content.className = "building-popup";
+  placesUI?.close();
   const heading = document.createElement("strong");
   heading.textContent = String(properties.name || "Объект слоя");
   content.append(heading);
@@ -696,12 +774,48 @@ function showCustomPopup(event) {
     }
   }
   popup?.remove();
-  const opened = popup = new maplibregl.Popup({ offset: 12 }).setLngLat(event.lngLat).setDOMContent(content).addTo(map);
-  const controller = isStop ? new AbortController() : null;
+  const anchor = feature.geometry?.type === "Point" ? feature.geometry.coordinates : event.lngLat;
+  const opened = popup = new maplibregl.Popup({ offset: 12 }).setLngLat(anchor).setDOMContent(content).addTo(map);
+  if (properties.kind === "vehicle" && feature.source?.startsWith("module-spb-live:") && properties.routeId && properties.route) {
+    const link = document.createElement("button");
+    link.className = "primary-button popup-route"; link.type = "button"; link.dataset.openRoute = properties.routeId;
+    link.textContent = "Маршрут " + properties.route;
+    link.addEventListener("click", () => openTransportRoute({
+      id: properties.routeId, type: properties.vehicleType, number: properties.route, direction: properties.routeDirection,
+    }));
+    content.append(link);
+  } else if (feature.geometry?.type === "Point" && properties.kind !== "vehicle") {
+    const [longitude, latitude] = feature.geometry.coordinates;
+    const name = [properties.kind === "metro_entrance" && properties.detail, heading.textContent].filter(Boolean).join(" · ");
+    appendPlaceActions(content, { name, latitude, longitude });
+  }
+  opened.setLngLat(opened.getLngLat());
+  const controller = isStop || isStation ? new AbortController() : null;
   opened.on("close", () => {
     controller?.abort();
     if (popup === opened) popup = null;
   });
+  if (isStation && properties.stationKeys) {
+    // A shared marker may represent several differently named stations.
+    // Resolve the stable local keys instead of guessing from the label.
+    const keys = String(properties.stationKeys).split(",");
+    Promise.all(keys.map(id => transitSearch.station(id, controller.signal))).then(places => {
+      if (controller.signal.aborted || popup !== opened) return;
+      const list = document.createElement("div");
+      list.className = "metro-choices";
+      for (const place of places.filter(Boolean)) {
+        const link = document.createElement("button");
+        link.type = "button";
+        link.textContent = keys.length === 1 && place.entrances.length ? "Входы и выходы" : place.name;
+        link.style.setProperty("--line-color", place.lines[0].color);
+        link.append(window.SloiIcons.create("next"));
+        link.addEventListener("click", () => choosePlace(place, { zoom: 16.4 }));
+        list.append(link);
+      }
+      if (list.childElementCount) content.insertBefore(list, content.querySelector(".place-actions"));
+      opened.setLngLat(anchor);
+    }).catch(() => { /* The basic station card remains available. */ });
+  }
   if (!isStop) return;
 
   const section = document.createElement("div");
@@ -715,6 +829,7 @@ function showCustomPopup(event) {
 
   const { load, types } = window.SloiStopRoutes;
   const location = { id: officialStop ? properties.stopId : undefined, name: properties.name, coordinates: feature.geometry.coordinates };
+  const pinned = event.selectedStop;
   const current = () => popup === opened && !controller.signal.aborted;
   // The answer can grow the popup after MapLibre has chosen its anchor.
   const reposition = () => { if (current()) opened.setLngLat(opened.getLngLat()); };
@@ -727,14 +842,29 @@ function showCustomPopup(event) {
     return button;
   };
 
-  function showPlatforms(platforms) {
+  function selectPlatform(platform) {
+    if (!current() || !validLonLat(platform?.coordinates)) return;
+    const [longitude, latitude] = platform.coordinates;
+    const point = { name: platform.name || location.name, kind: "bus_stop", latitude, longitude, stopId: platform.id };
+    heading.textContent = point.name;
+    opened.setLngLat(platform.coordinates);
+    placesUI.actions(content.querySelector(".place-actions"), point, true);
+    if (pinned && selectedPlace === pinned) {
+      Object.assign(pinned, point);
+      elements.regionName.textContent = point.name;
+      restoreSelectedLocation();
+    }
+  }
+
+  function showPlatforms(platforms, saved) {
     if (!current()) return;
-    status.textContent = "Выберите площадку";
+    selectPlatform(location);
+    status.textContent = saved ? "Площадки из сохранённых схем" : "Выберите площадку";
     const choices = document.createElement("div");
     choices.className = "stop-platforms";
     for (const platform of platforms) {
       const label = `${platform.name} · ${Math.round(platform.distance)} м`;
-      const button = action(label, () => displayRoutes(platform, platforms));
+      const button = action(label, () => displayRoutes(platform, platforms, saved));
       button.classList.add("stop-platform");
       button.setAttribute("aria-label", `${types[platform.type]}, ${label}`);
       button.prepend(window.SloiTransportSymbols.create(platform.type));
@@ -744,69 +874,95 @@ function showCustomPopup(event) {
     reposition();
   }
 
-  async function displayRoutes(stop, alternatives) {
+  async function displayRoutes(stop, alternatives, saved = !navigator.onLine) {
     if (!current()) return;
+    if (alternatives) selectPlatform(stop);
     status.textContent = "Загружаю маршруты…";
     body.replaceChildren();
     reposition();
     try {
-      const result = await load(stop, { signal: controller.signal });
+      const options = { signal: controller.signal };
+      let result;
+      if (!saved) {
+        try { result = await load(stop, options); }
+        catch (failure) {
+          if (!current()) return;
+          result = await window.SloiBundledModules.savedStopRoutes(stop, options);
+          if (result.kind === "missing") throw failure;
+          saved = true;
+        }
+      } else result = await window.SloiBundledModules.savedStopRoutes(stop, options);
       if (!current()) return;
       if (result.kind === "choose") {
-        showPlatforms(result.platforms);
+        showPlatforms(result.platforms, saved);
         return;
       }
+      if (alternatives && result.platform) selectPlatform(result.platform);
       if (result.kind === "missing") {
-        status.textContent = "Площадка не найдена";
+        status.textContent = saved ? "Нет сохранённых маршрутов" : "Площадка не найдена";
+        if (saved) body.append(action("Повторить", () => displayRoutes(stop, alternatives)));
       } else if (!result.routes.length) {
         status.textContent = "Портал не указал маршруты";
       } else {
-        status.textContent = "";
+        status.textContent = saved ? "Сохранённые маршруты" : "";
         const routes = document.createElement("div");
         routes.className = "transport-route-preview stop-route-list";
         const colors = { bus: "#1a73f0", tram: "#eb5a2b", trolley: "#c48900" };
         for (const route of result.routes) {
-          const title = `${types[route.type]} ${route.number}`;
+          const title = `${types[route.type]} ${route.number}` + (route.destination ? " · " + route.destination : "");
           const button = action(route.number, () => {
             if (!current()) return;
-            opened.remove();
-            openSheet("search", { focusSearch: true });
-            elements.placeQuery.value = title;
-            searchPlaces(title);
+            openTransportRoute({ ...route, stopId: result.platform?.id });
           });
           button.className = "transport-route-chip";
+          button.dataset.openRoute = route.id;
+          button.title = title;
           button.style.setProperty("--route-color", colors[route.type]);
           button.setAttribute("aria-label", title);
           button.prepend(window.SloiTransportSymbols.create(route.type));
           routes.append(button);
         }
         body.append(routes);
+        if (saved && navigator.onLine) body.append(action("Запросить все", () => displayRoutes(stop, alternatives)));
       }
     } catch (_) {
       if (!current()) return;
       status.textContent = navigator.onLine ? "Не удалось загрузить маршруты" : "Маршруты недоступны без сети";
       body.append(action("Повторить", () => displayRoutes(stop, alternatives)));
     }
-    if (alternatives) body.append(action("Другие площадки", () => showPlatforms(alternatives)));
+    if (alternatives) body.append(action("Другие площадки", () => showPlatforms(alternatives, saved)));
     reposition();
   }
   displayRoutes(location);
 }
 
+function focusDataLayer(record, target) {
+  const { extension, bounds } = record;
+  if (extension) {
+    // Fitting a citywide collection can land below the minimum display zoom.
+    // Pick the closest visible feature so the action always shows real data.
+    map.flyTo({ center: target, zoom: Math.max(14, extension.minZoom + .2),
+      duration: matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 550 });
+    return;
+  }
+  window.SloiMapCamera.fitBounds(map, bounds, { padding: 70, maxZoom: 17, duration: 600 });
+}
+
+async function installDataLayer(name, text) {
+  const input = window.SloiDataExtension.prepareImport(name, text);
+  const entry = await layerLibrary.put(input);
+  attachCustomLayer(entry);
+  state.customLayers[entry.id] = { enabled: true, opacity: entry.extension ? .95 : .7 };
+  state.layerOrder = [...currentLayerOrder().filter(id => id !== entry.id), entry.id];
+  applyMapState();
+  return entry;
+}
+
 async function importGeoJson(name, text) {
   try {
     setImportStatus("Проверяю и сохраняю слой…");
-    const checked = window.SloiLayerRuntime.validateGeoJson(text);
-    const entry = await layerLibrary.put({
-      id: `custom-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
-      name: String(name || "Мой слой").replace(/\.(geojson|json)$/i, "").slice(0, 60),
-      color: "#7856bd", data: checked.data,
-    });
-    attachCustomLayer(entry);
-    state.customLayers[entry.id] = { enabled: true, opacity: .7 };
-    state.layerOrder = [...currentLayerOrder().filter((id) => id !== entry.id), entry.id];
-    applyMapState();
-    setImportStatus(`Добавлен слой «${entry.name}»: ${checked.featureCount} объектов. Нажмите «На карте», чтобы увидеть его.`);
+    const entry = await installDataLayer(name, text);
+    setImportStatus(`Добавлен слой «${entry.name}» · ${entry.featureCount} объектов`);
   } catch (error) {
     setImportStatus(`Не удалось добавить слой: ${error.message}`, true);
   } finally { setImportBusy(false); }
@@ -939,6 +1095,16 @@ function setPlaceStatus(message, isError = false) {
   elements.placeStatus.classList.toggle("is-error", isError);
 }
 
+function shortShadowStatus(message, error) {
+  if (error) return "Не удалось рассчитать";
+  if (message.startsWith("Приблизьте")) return "Приблизьте карту";
+  if (message.startsWith("Сейчас ночь")) return "Сейчас ночь";
+  if (message.startsWith("Теней здесь")) return "Теней здесь нет";
+  if (message.startsWith("Расчёт отменён")) return "Расчёт отменён";
+  if (message.includes("края")) return "У края области";
+  return pendingScene?.background || message.startsWith("Рассчитываю") ? "Расчёт…" : "";
+}
+
 function setShadowStatus(message, isError = false) {
   elements.shadowStatus.textContent = message;
   elements.shadowStatus.classList.toggle("is-error", isError);
@@ -946,7 +1112,7 @@ function setShadowStatus(message, isError = false) {
   if (controls && shadowExtensionActive) {
     controls.settingsStatus.textContent = message || "На карте";
     controls.settingsStatus.classList.toggle("is-error", isError);
-    const short = isError ? "Не удалось рассчитать" : pendingScene?.background ? "Загрузка…" : "";
+    const short = shortShadowStatus(message, isError);
     controls.status.textContent = short;
     controls.status.hidden = !short;
     controls.status.classList.toggle("is-error", isError);
@@ -972,7 +1138,7 @@ function setPlaceBusy(busy) {
 }
 
 function cancelPlaceOperation() {
-  if (pendingScene) { cancelSceneLoad(); return; }
+  if (pendingScene && !pendingScene.background) { cancelSceneLoad(); return; }
   navigationGeneration++;
   invalidateLocation();
   setPlaceStatus("Поиск местоположения отменён.");
@@ -1031,15 +1197,17 @@ function invalidateFrameRequest() {
   window.clearTimeout(frameDebounceTimer);
   window.clearTimeout(frameWatchdog);
   frameDebounceTimer = null;
+  frameWatchdog = null;
   frameRequestId++;
 }
 
 function showFrameFailure(message) {
   window.clearTimeout(frameWatchdog);
+  frameWatchdog = null;
   stopPlayback();
   elements.retryFrame.hidden = !state.shadows;
   elements.sunValue.textContent = "Не удалось рассчитать тень";
-  setPlaceStatus(`Не удалось рассчитать тень: ${message}`, true);
+  setShadowStatus(`Не удалось рассчитать тень: ${message}`, true);
 }
 
 function armSceneWatchdog(requestId) {
@@ -1056,7 +1224,8 @@ function cancelSceneLoad(message = data ? "Расчёт отменён. Пред
   window.clearTimeout(sceneWatchdog);
   invalidateFrameRequest();
   try { androidHost("cancelScene").cancelScene(current.requestId); } catch (error) { console.warn(error); }
-  setPlaceBusy(false);
+  elements.cancelShadowScene.hidden = true;
+  if (!current.background) setPlaceBusy(false);
   restoreSelectedLocation();
   if (current.background) setShadowStatus(message);
   else setPlaceStatus(message);
@@ -1203,7 +1372,7 @@ function setSelectedLocation(latitude, longitude) {
       type: "FeatureCollection",
       features: [{
         type: "Feature",
-        properties: {},
+        properties: { kind: selectedPlace?.kind === "gps" ? "gps" : "point" },
         geometry: { type: "Point", coordinates: [longitude, latitude] },
       }],
     });
@@ -1213,6 +1382,15 @@ function setSelectedLocation(latitude, longitude) {
 function restoreSelectedLocation() {
   if (selectedPlace) setSelectedLocation(selectedPlace.latitude, selectedPlace.longitude);
   else if (mapReady) map.getSource("selected-location")?.setData({ type: "FeatureCollection", features: [] });
+  updateRecenter();
+}
+
+function updateRecenter() {
+  if (!mapReady || !selectedPlace || selectedPlace.kind === "gps") { elements.recenter.hidden = true; return; }
+  const point = map.project([selectedPlace.longitude, selectedPlace.latitude]);
+  const canvas = map.getCanvas();
+  const close = Math.hypot(point.x - canvas.clientWidth / 2, point.y - canvas.clientHeight / 2) < 56;
+  if (elements.recenter.hidden !== close) elements.recenter.hidden = close;
 }
 
 function saveCamera() {
@@ -1229,6 +1407,10 @@ function invalidateLocation() {
       && elements.placeStatus.textContent === "Определяю местоположение…") setPlaceStatus("");
   elements.locate.removeAttribute("aria-busy");
   if (!pendingScene || pendingScene.background) setPlaceBusy(false);
+}
+
+function cancelPendingLocation() {
+  if (elements.locate.getAttribute("aria-busy") === "true") invalidateLocation();
 }
 
 function clearScene() {
@@ -1261,17 +1443,91 @@ function clearScene() {
   applyMapState();
 }
 
-function selectPlace(latitude, longitude, name = "Выбранное место") {
+function leavePlaceSurface() {
+  searchSelection++;
+  if (placesUI?.isPicking()) setPendingSaveRole(null);
+  placesUI?.close();
+  placesUI?.hidePicker();
+  popup?.remove();
+}
+
+function appendPlaceActions(content, place) {
+  const actions = document.createElement("div");
+  actions.className = "place-actions place-actions-compact";
+  placesUI.actions(actions, place, true);
+  content.append(actions);
+}
+
+function openGeoRequest(request) {
+  setPendingSaveRole(null);
+  leavePlaceSurface(); closeSheet(false); transportUI?.close();
+  routingUI?.close(); routingUI?.clear();
+  if (request.place) choosePlace(request.place);
+  else {
+    openSheet("search");
+    elements.placeQuery.value = request.query;
+    searchPlaces(request.query);
+  }
+}
+
+function pointFromMap(lngLat, deferCamera = false) {
+  const point = lngLat.wrap?.() || lngLat;
+  if (!validLonLat([point.lng, point.lat])) return;
+  haptic();
+  choosePlace({ longitude: point.lng, latitude: point.lat, name: "Точка на карте" },
+    { move: !deferCamera, zoom: map.getZoom(), duration: 230 });
+  if (deferCamera) {
+    const place = selectedPlace, input = cameraInputGeneration;
+    return () => {
+      if (cameraInputGeneration !== input || selectedPlace !== place || !placesUI.isCurrent(place) || map.isMoving()) return;
+      map.easeTo({ center: point, duration: matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 230 });
+    };
+  }
+}
+
+function choosePlace(place, options = {}) {
+  const role = pendingSaveRole;
+  const edit = options.edit || Boolean(role);
+  if (!validLonLat([place.longitude, place.latitude])) return;
+  cancelSearch();
+  setPendingSaveRole(null);
+  leavePlaceSurface();
+  transportUI?.close();
+  if (routingUI?.isOpen()) routingUI.close();
+  setLayerVisibility("selected-location", true);
+  selectPlace(place.latitude, place.longitude, place.name, { ...options, place });
+  if (place.kind === "bus_stop" && !edit) showSelectedStop(selectedPlace);
+  else placesUI.open(selectedPlace, { edit, role });
+}
+
+function showSelectedStop(place) {
+  showCustomPopup({ lngLat: [place.longitude, place.latitude], selectedStop: place, features: [{
+      source: place.stopId ? "module-spb-bus:route-source" : "module-spb-stops:stops-source",
+      properties: { kind: place.stopId ? "stop" : "bus_stop", stopId: place.stopId, name: place.name },
+      geometry: { type: "Point", coordinates: [place.longitude, place.latitude] },
+  }] });
+}
+
+function selectPlace(latitude, longitude, name = "Выбранное место", options = {}) {
   if (!validLonLat([longitude, latitude])) throw new Error("Получены некорректные координаты места");
-  clearScene();
-  selectedPlace = { latitude, longitude, name };
-  if (["Выбранное место", "Точка на карте", "Рядом со мной"].includes(name)) {
+  // Selecting a point does not change an active shadow extension. Its viewport
+  // manager retires the previous area only after the replacement is ready.
+  if (data && !shadowExtensionActive) clearScene();
+  else {
+    selectedPlaceNameRequest?.abort(); selectedPlaceNameRequest = null;
+    navigationGeneration++; invalidateLocation();
+    if (pendingScene && !pendingScene.background) cancelSceneLoad();
+    popup?.remove();
+  }
+  selectedPlace = { ...options.place, latitude, longitude, name };
+  if (["Выбранное место", "Точка на карте", "Рядом со мной"].includes(name) && !selectedPlace.role) {
     const place = selectedPlace, controller = new AbortController();
     selectedPlaceNameRequest = controller;
     window.SloiPlaceNames.resolve(place, { signal: controller.signal }).then((label) => {
-      if (!label || controller.signal.aborted || selectedPlace !== place) return;
+      if (!label || controller.signal.aborted || selectedPlace !== place || place.role) return;
       place.name = label.name;
       elements.regionName.textContent = label.name;
+      if (placesUI?.isCurrent(place)) placesUI.refresh();
     }).catch(() => {}).finally(() => {
       if (selectedPlaceNameRequest === controller) selectedPlaceNameRequest = null;
     });
@@ -1279,59 +1535,40 @@ function selectPlace(latitude, longitude, name = "Выбранное место"
   elements.regionName.textContent = name;
   elements.recenter.hidden = false;
   restoreSelectedLocation();
-  map.flyTo({ center: [longitude, latitude], zoom: Math.max(15, map.getZoom()), duration: 650 });
-  setPlaceStatus("");
+  if (options.move !== false) {
+    const zoom = options.zoom ?? Math.max(15.6, map.getZoom());
+    const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : (options.duration ?? 570);
+    pendingPlaceCenter = { place: selectedPlace, zoom, input: cameraInputGeneration, end: performance.now() + duration,
+      height: map.getCanvas().clientHeight, expires: performance.now() + Math.max(1300, duration * 2) };
+    map.flyTo({ center: [longitude, latitude], zoom, duration });
+  }
+  resetSearchDraft();
   closeSheet();
 }
 
-async function loadDemoScene() {
-  const generation = ++navigationGeneration;
-  searchRequestId++;
-  elements.placeResults.replaceChildren();
-  cancelSceneLoad();
-  invalidateLocation();
-  invalidateFrameRequest();
-  elements.demoButton.disabled = true;
-  $("demo-status").textContent = "Открываю пример теней…";
-  $("demo-status").classList.remove("is-error");
-  setPlaceStatus("Открываю пример теней…");
-  try {
-    if (!fallbackData) {
-      if (!demoPromise) {
-        demoPromise = new Promise((resolve, reject) => {
-          const script = document.createElement("script");
-          script.src = "map-data.js";
-          script.onload = () => {
-            if (window.SLOI_MAP_DATA?.region && Array.isArray(window.SLOI_MAP_DATA.shadeFrames)) resolve(window.SLOI_MAP_DATA);
-            else { script.remove(); demoPromise = null; reject(new Error("Данные примера повреждены")); }
-          };
-          script.onerror = () => { script.remove(); demoPromise = null; reject(new Error("Не удалось загрузить пример")); };
-          document.head.append(script);
-        });
-      }
-      fallbackData = await demoPromise;
-    }
-    if (generation !== navigationGeneration) return false;
-    const bundle = {
-      schemaVersion: 1, source: "demo", region: fallbackData.region, buildings: fallbackData.buildings,
-      layers: { shadows: { frames: fallbackData.shadeFrames, initialFrameIndex: Math.max(0, fallbackData.shadeFrames.findIndex((frame) => frame.label === "15:00")) } },
-    };
-    if (!validateBundle(bundle)) throw new Error("Данные примера несовместимы с картой");
-    state.mode = "3d";
-    applyBundle(bundle, `Пример · ${fallbackData.region.name}`);
-    $("demo-status").textContent = "Пример открыт.";
-    setPlaceStatus("Открыт пример за 17 июля 2026 года. Это сохранённый расчёт, а не текущие тени.");
-    closeSheet();
-    return true;
-  } catch (error) {
-    if (generation === navigationGeneration) {
-      const message = `Пример недоступен: ${error.message}. Можно повторить попытку.`;
-      $("demo-status").textContent = message;
-      $("demo-status").classList.add("is-error");
-      setPlaceStatus(message, true);
-    }
-    return false;
-  } finally { elements.demoButton.disabled = false; }
+function settlePlaceAfterKeyboard(resized = false) {
+  // flyTo uses the dimensions from the first frame. Android may finish
+  // dismissing its keyboard midway through the animation, shifting the pin.
+  const pending = pendingPlaceCenter;
+  if (!pending || (!resized && map.isMoving())) return;
+  if (pending.input !== cameraInputGeneration || selectedPlace !== pending.place || activePanel
+    || performance.now() > pending.expires || routingUI?.isActive() || transportUI?.isOpen()) {
+    pendingPlaceCenter = null; return;
+  }
+  const height = map.getCanvas().clientHeight;
+  if (height - pending.height < 50) return;
+  const { longitude, latitude } = pending.place;
+  const center = { lng: longitude, lat: latitude };
+  if (resized && map.isMoving() && performance.now() < pending.end) {
+    // Continue toward the same target using the new canvas while the keyboard
+    // is closing. A subsequent resize can supersede this easing.
+    pending.height = height;
+    map.easeTo({ center, zoom: pending.zoom, duration: Math.max(0, pending.end - performance.now()) });
+    return;
+  }
+  if (map.isMoving() || Math.abs(map.getZoom() - pending.zoom) > .01) return;
+  pendingPlaceCenter = null;
+  if (map.getCenter().distanceTo(center) > .2) map.jumpTo({ center });
 }
 
 function validLonLat(value) {
@@ -1393,11 +1630,11 @@ function applyBundle(bundle, requestedName, keepCamera = false, background = fal
 
   const previousLabel = frames[state.frame] && frames[state.frame].label;
   stopPlayback();
-  if (popup) {
+  if (!background && popup) {
     popup.remove();
     popup = null;
   }
-  activeSceneId = bundle.source === "demo" ? null : String(bundle.sceneId || region.id || "") || null;
+  activeSceneId = String(bundle.sceneId || region.id || "") || null;
   const normalizedFrames = nextFrames.map((frame) => ({
     ...frame,
     computed: typeof frame.computed === "boolean"
@@ -1408,7 +1645,10 @@ function applyBundle(bundle, requestedName, keepCamera = false, background = fal
     region: { ...region, name: requestedName || region.name || "Выбранный район" },
     buildings,
     shadeFrames: normalizedFrames,
-    demo: bundle.source === "demo",
+    background,
+    source: bundle.source,
+    limitedCoverage: bundle.limitedCoverage === true,
+    receivedAt: Date.now(),
   };
   frames = normalizedFrames;
   retainedFrames.clear();
@@ -1424,10 +1664,10 @@ function applyBundle(bundle, requestedName, keepCamera = false, background = fal
     : defaultFrame;
   elements.timeRange.max = String(frames.length - 1);
   if (!background) elements.regionName.textContent = data.region.name;
-  const delivery = bundle.source === "demo" ? "ПРИМЕР · 17.07.2026" : String(bundle.source || "").startsWith("city-pack:")
-    ? "ОФЛАЙН-ПАКЕТ"
-    : bundle.cacheHit ? "КЭШ" : "ТЕЛЕФОН";
-  elements.dataStatus.textContent = `${buildings.features.length} зданий · ${delivery}`;
+  const delivery = String(bundle.source || "").startsWith("city-pack:")
+    ? "На устройстве" : bundle.cacheHit ? "Кэш" : "OpenStreetMap";
+  elements.dataStatus.textContent = bundle.source === "night" ? "Сейчас ночь"
+    : String(bundle.source).startsWith("basemap:") ? "Сохранённая карта" : `${buildings.features.length} зданий · ${delivery}`;
   map.getSource("buildings")?.setData(buildings);
   updateSceneClock();
   showFrame(state.frame);
@@ -1471,6 +1711,8 @@ function readyShadowStatus() {
   if (!frame) return "";
   if (frame.altitude <= .5) return "Сейчас ночь — теней нет";
   if (!frame.computed || frame.geometry === null) return "Рассчитываю тени…";
+  if (data?.limitedCoverage) return "По сохранённой карте · у края области возможны пропуски";
+  if (String(data?.source).startsWith("basemap:")) return "По высотам сохранённой карты";
   return frame.geometry.type === "GeometryCollection" && !frame.geometry.geometries.length ? "Теней здесь нет" : "На карте";
 }
 
@@ -1488,12 +1730,18 @@ function scheduleShadowViewport() {
     if (!shadowExtensionActive || document.hidden || mapTouchActive || map.isMoving()) return;
     const now = new Date();
     const currentMinutes = now.getHours() * 60 + now.getMinutes();
-    const clockMatches = sceneClock().localDate === localDateString(now)
+    const clockMatches = (data?.source !== "night" || Date.now() - data.receivedAt < 60000)
+      && sceneClock().localDate === localDateString(now)
       && sceneClock().offset === -now.getTimezoneOffset()
       && Math.abs((frames[state.frame]?.minutes ?? Number(frames[state.frame]?.label?.slice(0, 2)) * 60 + Number(frames[state.frame]?.label?.slice(3))) - currentMinutes) <= 15;
     const visible = currentViewportBox();
     let displayBounds;
-    try { displayBounds = window.SloiShadowViewport.plan(visible); }
+    try {
+      displayBounds = window.SloiShadowViewport.plan(visible);
+      if (offlineBasemap.covers(visible) && !offlineBasemap.covers(displayBounds)) {
+        displayBounds = window.SloiShadowViewport.plan(visible, { padding: false });
+      }
+    }
     catch (error) {
       if (pendingScene?.background) cancelSceneLoad("");
       setShadowStatus(error.message);
@@ -1554,6 +1802,7 @@ async function loadViewportScene(name = "Область карты", options = {
     localDate,
     timezoneOffsetMinutes,
     selectedMinutes,
+    currentTimeOnly: background && !options.localDate && options.selectedMinutes === undefined,
     name,
   };
   return new Promise((resolve, reject) => {
@@ -1563,7 +1812,8 @@ async function loadViewportScene(name = "Область карты", options = {
       armSceneWatchdog(requestId);
     } catch (error) {
       pendingScene = null;
-      setPlaceBusy(false);
+      elements.cancelShadowScene.hidden = true;
+      if (!background) setPlaceBusy(false);
       setShadowStatus(`Не удалось запустить расчёт: ${error.message}`, true);
       showFrame(state.frame, false);
       reject(error);
@@ -1588,6 +1838,7 @@ function getCurrentPosition() {
 }
 
 async function locateOnMap() {
+  leavePlaceSurface();
   setSearchTab("results");
   cancelSearch();
   $("location-settings").hidden = true;
@@ -1602,10 +1853,12 @@ async function locateOnMap() {
   setPlaceBusy(true);
   try {
     const position = await getCurrentPosition();
-    if (generation !== navigationGeneration) return;
-    selectPlace(position.coords.latitude, position.coords.longitude, "Рядом со мной");
+    if (generation !== navigationGeneration || locationRequest !== locationGeneration || document.hidden) return;
+    const { latitude, longitude } = position.coords;
+    if (pendingSaveRole) choosePlace({ latitude, longitude, name: "Рядом со мной" });
+    else selectPlace(latitude, longitude, "Рядом со мной", { place: { kind: "gps" } });
   } catch (error) {
-    if (generation === navigationGeneration && error?.name !== "AbortError") {
+    if (generation === navigationGeneration && locationRequest === locationGeneration && !document.hidden && error?.name !== "AbortError") {
       openSheet("search");
       setPlaceStatus(error.message || "Не удалось определить местоположение", true);
       if (window.AndroidHost?.getLocationState) {
@@ -1657,150 +1910,206 @@ const nativePlaceRequests = new Map();
 const searchErrors = new Map();
 let lastSearchResults = { query: "", places: [], transport: [] };
 let searchTab = "results";
-let historyStorage;
-try { historyStorage = localStorage; } catch (_) {}
-const searchHistory = window.SloiSearchHistory.create({ storage: historyStorage });
+const searchHistory = window.SloiSearchHistory.create({ storage: fallbackStorage });
+const searchTabs = ["results", "saved", "history"];
+
+function setPendingSaveRole(role) {
+  pendingSaveRole = role;
+  elements.placeQuery.placeholder = { home: "Адрес дома", work: "Адрес работы", favorite: "Добавить место" }[role] || "Поиск";
+  $("search-shortcuts").classList.toggle("is-assigning", Boolean(role));
+}
+
+function resetSearchDraft() {
+  cancelSearch();
+  setPendingSaveRole(null);
+  elements.placeQuery.value = "";
+  $("clear-query").hidden = true;
+  $("location-settings").hidden = true;
+  searchErrors.clear();
+  searchNeedsRefresh = false;
+  lastSearchResults = { query: "", places: [], transport: [] };
+  elements.placeResults.replaceChildren();
+  visibleSearchCount = 0;
+  $("search-start").hidden = false;
+  setPlaceStatus("");
+}
+
+function openTransportRoute(selection, submittedQuery = "") {
+  if (!transportUI || !selection.id) return;
+  const type = { bus: "Автобус", tram: "Трамвай", trolley: "Троллейбус" }[selection.type];
+  if (!type) return;
+  const title = type + " " + selection.number;
+  rememberSearch({ kind: "transport", title, query: title.toLowerCase(), transportType: selection.type,
+    routeId: selection.id, number: String(selection.number), stopId: selection.stopId, direction: selection.direction }, submittedQuery);
+  resetSearchDraft();
+  return transportUI.openRoute(selection);
+}
+
+async function openHistoryItem(entry) {
+  if (entry.kind === "place") {
+    cancelSearch();
+    const turn = ++searchSelection;
+    rememberSearch(entry);
+    const place = { name: entry.title, latitude: entry.latitude, longitude: entry.longitude, kind: entry.placeKind };
+    if (entry.placeKind === "metro_station") {
+      try { Object.assign(place, await transitSearch.station(entry.placeId, new AbortController().signal)); } catch (_) {}
+    }
+    if (turn === searchSelection && activePanel === "search") choosePlace(place);
+  } else if (entry.kind === "transport" && entry.routeId && !pendingSaveRole) {
+    openTransportRoute({ id: entry.routeId, type: entry.transportType, number: entry.number,
+      direction: entry.direction, stopId: entry.stopId });
+  } else {
+    elements.placeQuery.value = entry.query;
+    searchPlaces(entry.query);
+  }
+}
 
 function renderSearchHistory() {
-  const list = $("search-history-list");
-  if (!list) return;
   const entries = searchHistory.list();
-  const fragment = document.createDocumentFragment();
-  for (const entry of entries) {
-    const button = document.createElement("button");
-    button.type = "button"; button.className = "place-result search-history-item";
-    if (entry.kind === "transport" && entry.transportType) button.append(window.SloiTransportSymbols.create(entry.transportType));
-    const title = document.createElement("span"); title.textContent = entry.title; button.append(title);
-    button.addEventListener("click", () => {
-      elements.placeQuery.value = entry.query;
-      if (entry.kind === "place") {
-        cancelSearch();
-        searchHistory.remember(entry);
-        renderSearchHistory();
-        selectPlace(entry.latitude, entry.longitude, entry.title);
-      } else searchPlaces(entry.query, true);
+  const make = (entry, removable) => {
+    const symbol = entry.transportType || (entry.placeKind === "metro_station" ? "metro" : entry.placeKind === "bus_stop" ? "bus" : "");
+    const node = window.SloiPlacesUI.row({ name: entry.title,
+      symbol: symbol ? window.SloiTransportSymbols.create(symbol) : (entry.kind === "query" ? "history" : "place"),
+      action: () => openHistoryItem(entry),
+      remove: removable && (() => { searchHistory.remove(entry); renderSearchHistory(); }),
     });
-    fragment.append(button);
-  }
+    node.classList.add("search-history-item");
+    return node;
+  };
+  const list = $("search-history-list"), recent = $("search-recent");
+  list.replaceChildren(...entries.map(entry => make(entry, true)));
+  recent.replaceChildren();
   if (!entries.length) {
     const empty = document.createElement("p"); empty.className = "search-history-empty";
-    empty.textContent = "История пока пуста"; fragment.append(empty);
+    empty.textContent = "История пока пуста"; list.append(empty);
+  } else {
+    const heading = document.createElement("div"); heading.className = "section-label"; heading.textContent = "Недавние";
+    recent.append(heading, ...entries.slice(0, 5).map(entry => make(entry, false)));
   }
-  list.replaceChildren(fragment);
   $("clear-search-history").hidden = !entries.length;
 }
 
-function rememberSearch(entry) {
-  searchHistory.remember(entry);
+function rememberSearch(entry, query) {
+  searchHistory.remember(entry, query);
   renderSearchHistory();
 }
 
 function setSearchTab(value) {
-  searchTab = value === "history" ? "history" : "results";
-  for (const id of ["results", "history"]) {
+  searchTab = searchTabs.includes(value) ? value : "results";
+  for (const id of searchTabs) {
     const selected = searchTab === id;
-    const tab = $(`search-${id}-tab`), panel = $(`search-${id}-panel`);
-    if (tab) { tab.setAttribute("aria-selected", String(selected)); tab.tabIndex = selected ? 0 : -1; }
-    if (panel) panel.hidden = !selected;
+    const tab = $("search-" + id + "-tab");
+    tab.setAttribute("aria-selected", String(selected)); tab.tabIndex = selected ? 0 : -1;
+    $("search-" + id + "-panel").hidden = !selected;
   }
-  if (searchTab === "history") {
+  if (searchTab !== "results") {
     const pending = searchLoading;
     cancelSearch();
+    setPendingSaveRole(null);
     searchNeedsRefresh ||= pending && Boolean(elements.placeQuery.value.trim());
-    renderSearchHistory();
+    if (searchTab === "history") renderSearchHistory(); else placesUI.renderSaved();
   }
 }
 
 function searchStatus() {
-  if (searchErrors.size) {
-    elements.placeStatus.textContent = [...searchErrors.values()].join(" · ");
-    elements.placeStatus.classList.add("is-error");
+  const found = visibleSearchCount > 0;
+  if (searchErrors.has("spb-bus") && !pendingSaveRole && lastSearchResults.query
+      && !lastSearchResults.transport.some(item => item.settings?.route)) {
+    setPlaceStatus(navigator.onLine ? "Транспорт недоступен" : "Нет сохранённой схемы", !found);
+    if (navigator.onLine) {
+      const retry = document.createElement("button");
+      retry.type = "button"; retry.textContent = "Повторить";
+      retry.addEventListener("click", () => searchPlaces(elements.placeQuery.value));
+      elements.placeStatus.append(retry);
+    }
+    return;
+  }
+  if (searchErrors.size && !found && !searchLoading) {
+    setPlaceStatus([...searchErrors.values()].join(" · "), true);
   } else {
-    const found = lastSearchResults.places.length + lastSearchResults.transport.length;
-    elements.placeStatus.textContent = !found && searchLoading ? "Поиск…"
-      : !found && lastSearchResults.query.length >= 2 ? "Ничего не найдено" : "";
-    elements.placeStatus.classList.remove("is-error");
+    const query = lastSearchResults.query;
+    setPlaceStatus(!found && searchLoading ? "Поиск…"
+      : !found && (query.length >= 2 || /^\d$/.test(query)) ? "Ничего не найдено" : "");
   }
 }
 
 function renderSearchResults(result) {
+  const changedQuery = lastSearchResults.query !== result.query;
   lastSearchResults = result;
   const previousKey = document.activeElement?.dataset?.searchResult;
   const fragment = document.createDocumentFragment();
-  const heading = (text) => {
+  const heading = text => {
     const label = document.createElement("div"); label.className = "section-label"; label.textContent = text; fragment.append(label);
   };
-  const places = result.places.map(normalizePlace).filter((place) => place && validLonLat([place.longitude, place.latitude]));
-  if (result.transport.length) heading("Транспорт");
-  for (const route of result.transport) {
-    const transportType = ["bus", "tram", "trolley"].includes(route.transportType) ? route.transportType : "bus";
+  const places = result.places.map(normalizePlace).filter(place => place && validLonLat([place.longitude, place.latitude]));
+  const saved = savedPlaces.matching(result.query);
+  const routes = result.transport.filter(item => item.settings?.route && !pendingSaveRole);
+  const stations = result.transport.filter(item => ["metro_station", "bus_stop"].includes(item.kind));
+  if (routes.length || stations.length) heading("Транспорт");
+  for (const route of routes) {
+    const transportType = route.transportType;
     const typeName = { bus: "Автобус", tram: "Трамвай", trolley: "Троллейбус" }[transportType];
-    const sameNumber = result.transport.filter(other => other.transportType === route.transportType && other.settings?.route === route.settings?.route).length > 1;
-    const button = document.createElement("button"); button.type = "button"; button.className = "place-result";
-    button.dataset.searchResult = `transport:${route.id}`;
-    button.classList.add("transport-result");
-    const number = document.createElement("strong"); number.className = "transport-result-number";
-    number.textContent = route.settings?.route || route.title;
-    const kind = document.createElement("span"); kind.className = "transport-result-type"; kind.textContent = sameNumber && route.subtitle ? `${typeName} · ${route.subtitle}` : typeName;
+    if (!typeName) continue;
+    const sameNumber = routes.some(other => other !== route && other.transportType === transportType && other.settings.route === route.settings.route);
+    const button = document.createElement("button"); button.type = "button"; button.className = "place-result transport-result";
+    button.dataset.searchResult = "transport:" + route.id;
+    const number = document.createElement("strong"); number.className = "transport-result-number"; number.textContent = route.settings.route;
+    const kind = document.createElement("span"); kind.className = "transport-result-type";
+    const showDetail = (sameNumber || route.savedAt) && route.subtitle;
+    kind.textContent = showDetail ? typeName + " · " + route.subtitle : typeName;
     button.append(window.SloiTransportSymbols.create(transportType), number, kind);
-    button.setAttribute("aria-label", `${typeName} ${route.settings?.route || route.title}${sameNumber && route.subtitle ? ` · ${route.subtitle}` : ""}`);
-    button.addEventListener("click", async () => {
-      cancelSearch(); button.disabled = true;
-      const generation = ++navigationGeneration;
-      const cameraGeneration = cameraInputGeneration;
-      invalidateLocation();
-      try {
-        if (!moduleHost) throw new Error("Расширения ещё загружаются");
-        const configured = await moduleHost.configure(route.moduleId, route.settings);
-        const loaded = configured.enabled ? configured : await moduleHost.enable(route.moduleId);
-        if (generation !== navigationGeneration || cameraGeneration !== cameraInputGeneration) return;
-        if (loaded.status === "error") throw new Error(loaded.error || "Маршрут недоступен");
-        rememberSearch({ kind: "transport", title: `${typeName} ${route.settings?.route || route.title}`,
-          query: `${typeName.toLowerCase()} ${route.settings?.route || route.title}`, transportType });
-        const bounds = moduleHost.get(route.moduleId).bounds;
-        if (bounds) map.fitBounds(bounds, { padding: 60, maxZoom: 16, duration: 450 });
-        closeSheet();
-        if (route.moduleId === "spb-bus" && moduleHost.entries.has("spb-live")) {
-          // Opening a route also shows its reported positions. This runs after
-          // displaying the path, so live data cannot delay opening the route.
-          const wasEnabled = moduleHost.get("spb-live").enabled;
-          transportPresets?.clearActive();
-          moduleHost.configure("spb-live", { route: String(route.settings.route),
-            routes: JSON.stringify([{ type: transportType, number: String(route.settings.route),
-              color: route.settings.color || { bus: "#1a73f0", tram: "#eb5a2b", trolley: "#c48900" }[transportType] }]) }).then((snapshot) => {
-            if (!wasEnabled && generation === navigationGeneration && !snapshot.enabled) return moduleHost.enable("spb-live");
-          }).catch((error) => console.debug("Live transport unavailable", error));
-        }
-      } catch (error) {
-        if (generation !== navigationGeneration || cameraGeneration !== cameraInputGeneration) return;
-        elements.placeStatus.textContent = error.message || "Не удалось открыть маршрут";
-        elements.placeStatus.classList.add("is-error"); button.disabled = false;
-      }
-    });
+    button.setAttribute("aria-label", typeName + " " + route.settings.route + (showDetail ? " · " + route.subtitle : ""));
+    button.addEventListener("click", () => openTransportRoute({ type: transportType, number: route.settings.route,
+      id: route.settings.routeId, direction: route.settings.direction }, result.query));
     fragment.append(button);
   }
-  if (places.length) heading("Места");
-  for (const place of places) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "place-result";
-    button.textContent = place.name;
-    button.dataset.searchResult = `place:${place.latitude},${place.longitude}:${place.name}`;
-    button.addEventListener("click", () => {
-      cancelSearch();
-      rememberSearch({ kind: "place", title: place.name, query: result.query || place.name, latitude: place.latitude, longitude: place.longitude });
-      selectPlace(place.latitude, place.longitude, place.name);
+  function placeRow(place, symbol, subtitle) {
+    const accessible = subtitle && subtitle !== place.name ? place.name + ", " + subtitle : place.name;
+    const row = window.SloiPlacesUI.row({
+      name: place.name, subtitle, symbol, accessible,
+      key: (place.kind || place.role || "place") + ":" + place.latitude + "," + place.longitude + ":" + place.name,
+      action() {
+        if (!place.role && !pendingSaveRole) rememberSearch({ kind: "place", title: place.name, query: result.query || place.name,
+          latitude: place.latitude, longitude: place.longitude, placeKind: place.kind, placeId: place.id });
+        choosePlace(place);
+      },
     });
-    fragment.append(button);
+    if (place.kind) row.dataset.placeKind = place.kind;
+    if (place.lines?.[0]) row.style.setProperty("--station-color", place.lines[0].color);
+    fragment.append(row);
+  }
+  for (const station of stations) {
+    placeRow(station, window.SloiTransportSymbols.create(station.kind === "metro_station" ? "metro" : "bus"), station.subtitle);
+  }
+  if (saved.length) heading("Избранное");
+  for (const entry of saved) placeRow(entry, entry.role, entry.address);
+  const rest = places.filter(place => ![...stations, ...saved].some(entry => savedPlacesApi.samePoint(place, entry)));
+  if (rest.length && (stations.length || routes.length || saved.length)) heading("Места");
+  for (const place of rest) placeRow(place, "place", place.name === "Точка на карте" ? savedPlacesApi.coordinates(place) : "");
+  $("clear-query").hidden = !elements.placeQuery.value;
+  $("search-start").hidden = Boolean(result.query);
+  visibleSearchCount = fragment.querySelectorAll("button").length;
+  // As local and network providers finish, retain an already focused or pressed
+  // result instead of replacing it between pointerdown and click.
+  if (!changedQuery) {
+    const previous = new Map([...elements.placeResults.querySelectorAll("[data-search-result]")].map(node => [node.dataset.searchResult, node]));
+    for (const row of fragment.querySelectorAll("[data-search-result]")) {
+      const old = previous.get(row.dataset.searchResult);
+      if (old && old.isEqualNode(row)) row.replaceWith(old);
+    }
   }
   elements.placeResults.replaceChildren(fragment);
-  if (previousKey) [...elements.placeResults.querySelectorAll("button")].find((button) => button.dataset.searchResult === previousKey)?.focus({ preventScroll: true });
+  if (changedQuery) $("search-results-panel").scrollTop = 0;
+  if (previousKey) [...elements.placeResults.querySelectorAll("button")].find(button => button.dataset.searchResult === previousKey)?.focus({ preventScroll: true });
   searchStatus();
 }
 
 function queryPlaceSuggestions(query, { signal }) {
   const cancelled = () => Object.assign(new Error("Поиск отменён"), { name: "AbortError" });
   if (signal.aborted) return Promise.reject(cancelled());
+  const point = savedPlacesApi.parseCoordinates(query);
+  if (point) return Promise.resolve([point]);
+  if (/^(?:geo:|https?:\/\/)/i.test(query)) return Promise.resolve([]);
   const center = map?.getCenter();
   if (!window.AndroidHost || typeof window.AndroidHost.searchPlaces !== "function") {
     return window.SloiSearch.webPlaces(query, { signal, center: center ? [center.lng, center.lat] : null, zoom: map?.getZoom() });
@@ -1842,11 +2151,13 @@ function placeSearchController() {
     places: queryPlaceSuggestions,
     contextKey: () => {
       const center = map?.getCenter();
-      return `${offlinePlaceRevision}|${center ? `${center.lng.toFixed(2)},${center.lat.toFixed(2)},${Math.round(map.getZoom())}` : ""}`;
+      return `${navigator.onLine}|${offlinePlaceRevision}|${center ? `${center.lng.toFixed(2)},${center.lat.toFixed(2)},${Math.round(map.getZoom())}` : ""}`;
     },
-    providers: () => window.SloiBundledModules.searchProviders || [],
+    providers: () => [...(window.SloiBundledModules.searchProviders || []), transitSearch],
+    debounceMs: 125,
     onResults: renderSearchResults,
     onError(error, provider) {
+      if (error?.hasSavedRoutes) return;
       searchErrors.set(provider, provider === "places" ? error.message || "Поиск мест недоступен" : "Транспорт недоступен"); searchStatus();
     },
     onLoading(loading) { searchLoading = loading; elements.placeResults.setAttribute("aria-busy", String(loading)); searchStatus(); },
@@ -1860,7 +2171,10 @@ function cancelSearch() {
 }
 
 function searchPlaces(query, immediate = true) {
+  searchSelection++;
+  cancelPendingLocation();
   setSearchTab("results");
+  $("location-settings").hidden = true;
   searchNeedsRefresh = false;
   searchErrors.clear();
   const controller = placeSearchController();
@@ -1881,6 +2195,7 @@ function cityPackPhase(record) {
     "import-copy": `Копирую пакет: ${formatBytes(record.current)}`,
     "import-check": "Проверяю данные…",
     metadata: "Проверяю размер…",
+    retry: `Связь прервалась · попытка ${record.current} из ${record.total}`,
     download: `Загружено ${formatBytes(record.current)} из ${formatBytes(record.total)}`,
     extract: "Распаковываю пакет…",
     index: "Готовлю данные города…",
@@ -1889,17 +2204,47 @@ function cityPackPhase(record) {
   return phases[record.phase] || "Подготавливаю офлайн-пакет…";
 }
 
+const russianCount = new Intl.PluralRules("ru");
+function countLabel(count, one, few, many) {
+  const form = russianCount.select(count);
+  return Number(count).toLocaleString("ru-RU") + " " + (form === "one" ? one : form === "few" ? few : many);
+}
+
+function totalCityBytes(record) {
+  const state = offlinePlaceState;
+  const indexes = [state?.streetMap, state?.routeGraph, ...(Array.isArray(state?.packs) ? state.packs : [])];
+  return indexes.reduce((total, entry) => entry?.id === record.id && Number(entry.bytes) > 0
+    ? total + Number(entry.bytes) : total, Number(record.installedBytes) || 0);
+}
+
 function renderOfflinePlacesState() {
   const status = $("offline-place-status"), retry = $("offline-place-retry");
   if (!offlinePlaceState) { status.hidden = true; retry.hidden = true; return; }
   const state = offlinePlaceState;
   const message = state.phase === "error" ? `Поиск на устройстве: ${state.error || "не удалось подготовить данные"}`
     : state.phase === "indexing" ? `Готовлю поиск на устройстве${Number(state.total) > 0 ? ` · ${Math.min(100, Math.floor(Number(state.current) / Number(state.total) * 100))}%` : "…"}`
-      : Number(state.rows) > 0 ? `Поиск на устройстве · ${Number(state.rows).toLocaleString("ru-RU")} объектов`
+      : Number(state.rows) > 0 ? `Поиск · ${countLabel(state.rows, "объект", "объекта", "объектов")}`
         : "Адреса и места будут доступны после установки данных города.";
   status.hidden = false;
   if (status.textContent !== message) status.textContent = message;
   retry.hidden = state.phase !== "error";
+  const streets = $("street-map-status");
+  const building = state.streetPhase === "indexing";
+  const failed = state.streetPhase === "error";
+  streets.hidden = !building && !failed && !state.streetMap;
+  streets.textContent = failed ? "Улицы · " + (state.streetError || "Не удалось подготовить карту")
+    : building ? "Готовлю улицы" + (state.streetTotal > 0 ? " · " + Math.min(100, Math.floor(state.streetCurrent / state.streetTotal * 100)) + "%" : "…")
+    : state.streetMap ? "Улицы без сети · " + formatBytes(state.streetMap.bytes) : "";
+  $("street-map-open").hidden = !state.streetMap;
+  $("street-map-retry").hidden = !failed;
+  const routes = $("offline-route-status");
+  const preparing = state.routePhase === "indexing", error = state.routePhase === "error";
+  routes.hidden = !preparing && !error && !state.routeGraph;
+  routes.textContent = error ? "Маршруты · " + (state.routeError || "Не удалось подготовить данные")
+    : preparing ? "Готовлю маршруты" + (state.routeTotal > 0 ? " · " + Math.min(100, Math.floor(state.routeCurrent / state.routeTotal * 100)) + "%" : "…")
+    : state.routeGraph ? "Пешком и на велосипеде без сети · " + formatBytes(state.routeGraph.bytes) : "";
+  $("offline-route-retry").hidden = !error;
+  for (const control of cityPackControls.values()) control.refreshSize();
 }
 
 function renderCityPacks() {
@@ -1921,19 +2266,31 @@ function renderCityPacks() {
     const title = document.createElement("strong");
     title.textContent = record.name || record.id;
     const detail = document.createElement("span");
-    const installed = record.status === "installed";
+    const installed = hasInstalledCity(record);
     const downloading = record.status === "downloading";
+    const resumable = Number(record.resumeBytes) > 0;
     const downloadSize = formatBytes(record.downloadBytes || record.total);
-    const diskSize = formatBytes(record.installedBytes);
-    const updatedAt = record.updatedAt || record.date;
+    let diskSize = formatBytes(totalCityBytes(record));
+    const stamp = Date.parse(record.updatedAt || record.date || "");
+    const updatedAt = Number.isFinite(stamp) ? new Date(stamp).toLocaleDateString("ru-RU") : "";
     const attribution = record.source && record.license ? record.imported ? " · OSM / ODbL" : " · BBBike / ODbL" : "";
-    detail.textContent = downloading
+    const describe = () => downloading
       ? cityPackPhase(record)
-      : installed
-        ? `Адреса, места и здания · на устройстве · ${diskSize}${updatedAt ? ` · ${updatedAt}` : ""}${attribution}`
-        : record.status === "error"
-          ? `Ошибка: ${record.error || "загрузка прервана"}`
-          : `Адреса, места и здания · скачать ${downloadSize}${record.expectedInstalledBytes || record.installedEstimateBytes || record.installedBytes ? ` · на диске ≈ ${formatBytes(record.expectedInstalledBytes || record.installedEstimateBytes || record.installedBytes)}` : ""}${attribution}`;
+      : [
+        record.status === "error" ? record.error || "Загрузка прервана" : "",
+        installed ? `На устройстве · ${diskSize}${updatedAt ? ` · ${updatedAt}` : ""}${attribution}` : "",
+        resumable ? `Загружено ${formatBytes(record.resumeBytes)} из ${downloadSize}` : "",
+        !installed && !resumable && record.status !== "error"
+          ? `Скачать ≈ ${downloadSize}${record.expectedInstalledBytes ? ` · на диске ≈ ${formatBytes(record.expectedInstalledBytes)}` : ""}${attribution}` : "",
+      ].filter(Boolean).join("\n");
+    detail.textContent = describe();
+    const refreshSize = () => {
+      if (!installed || downloading || card.dataset.status === "deleting") return;
+      const actual = formatBytes(totalCityBytes(record));
+      if (diskSize === actual) return;
+      diskSize = actual;
+      detail.textContent = describe();
+    };
     copy.append(title, detail);
 
     const button = document.createElement("button");
@@ -1943,27 +2300,39 @@ function renderCityPacks() {
       button.addEventListener("click", () => {
         androidHost("cancelCityPack").cancelCityPack(record.id);
       });
-    } else if (installed) {
-      button.textContent = "Удалить";
-      button.className = "is-delete";
-      button.addEventListener("click", () => {
-        record.status = "deleting";
-        detail.textContent = "Удаляю пакет…";
-        button.disabled = true;
-        androidHost("deleteCityPack").deleteCityPack(record.id);
-      });
     } else {
-      button.textContent = record.status === "error" ? "Повторить" : "Скачать";
+      button.textContent = resumable ? "Продолжить" : record.status === "error" ? "Повторить" : installed ? "Обновить" : "Скачать";
+      button.disabled = !navigator.onLine;
       button.addEventListener("click", () => {
         record.status = "downloading";
         record.phase = "metadata";
-        record.current = 0;
+        record.current = Number(record.resumeBytes) || 0;
+        record.total = record.current ? record.downloadBytes : 0;
         renderCityPacks();
-        androidHost("downloadCityPack").downloadCityPack(record.id);
+        try { androidHost("downloadCityPack").downloadCityPack(record.id); }
+        catch (error) { window.SloiApp.onCityPackError(record.id, error.message); }
       });
     }
     const actions = document.createElement("div"); actions.className = "city-pack-actions";
     actions.append(button);
+    if (!downloading && (installed || resumable)) {
+      const remove = document.createElement("button");
+      remove.type = "button"; remove.className = "is-delete";
+      const label = installed ? "Удалить" : "Сбросить";
+      remove.textContent = label;
+      remove.addEventListener("blur", () => { remove.textContent = label; });
+      remove.addEventListener("click", () => {
+        if (remove.textContent === label) { remove.textContent = label + "?"; return; }
+        card.dataset.status = "deleting";
+        for (const control of actions.children) control.disabled = true;
+        detail.textContent = installed ? "Удаляю пакет…" : "Удаляю незавершённую загрузку…";
+        try {
+          if (installed) androidHost("deleteCityPack").deleteCityPack(record.id);
+          else androidHost("cancelCityPack").cancelCityPack(record.id);
+        } catch (error) { window.SloiApp.onCityPackError(record.id, error.message); }
+      });
+      actions.append(remove);
+    }
     if (typeof window.AndroidHost?.importCityPack === "function") {
       const importButton = document.createElement("button"); importButton.type = "button"; importButton.className = "is-import";
       importButton.textContent = "Из файла"; importButton.disabled = downloading || record.status === "deleting";
@@ -1983,7 +2352,7 @@ function renderCityPacks() {
       if (!(Number(record.total) > 0)) progress.removeAttribute("value");
       card.append(progress);
     }
-    cityPackControls.set(String(record.id), { card, button, detail, progress });
+    cityPackControls.set(String(record.id), { card, button, detail, progress, refreshSize });
     elements.cityPackList.append(card);
   }
 }
@@ -1999,20 +2368,56 @@ function requestCityPacks() {
 
 const buildingDetail = Object.freeze({ fullScaleMeters: 100, flatScaleMeters: 250 });
 const viewportMaxTiles = 96;
-// Keep dynamic buildings below the controls/markers added after the scene buildings.
-const viewportInsertBeforeLayer = "wind-line";
+// Insert directly into the current buildings group even if a user moved it
+// above or below another layer. This avoids reordering the map for every tile.
+function viewportInsertBeforeLayer() {
+  const previous = [...viewport.loaded.keys()].at(-1);
+  const after = previous ? viewportLayerIds(previous).extrusion : "buildings-3d";
+  const order = map.getLayersOrder();
+  const index = order.indexOf(after);
+  return index < 0 ? "module-anchor" : order[index + 1];
+}
+
+function buildingColors() {
+  const dark = state.basemap === "dark";
+  return { fill: state.confidence ? confidenceColor : dark ? "#39434b" : neutralBuildingColor,
+    outline: dark ? "#45505b" : "#b7c1ce" };
+}
+
+function buildingHeights() {
+  const scale = window.SloiMapCamera.scaleMeters(map.getCenter().lat, 0);
+  const flat = Math.log2(scale / buildingDetail.flatScaleMeters);
+  const full = Math.log2(scale / buildingDetail.fullScaleMeters);
+  return value => ["interpolate", ["linear"], ["zoom"], flat, 0, full, value];
+}
 
 function buildings3dVisible() {
   return mapReady && state.mode === "3d"
     && window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom()) < buildingDetail.flatScaleMeters;
 }
 
-function updateBuildingVisibility() {
+function needsLocalBuildings() {
+  // OpenMapTiles already has flat footprints. The city street source contains
+  // roads, water and parks only, so use the pack's footprints in 2D as well.
+  return mapReady && (state.mode === "3d" || offlineBasemap.isUsingStreets())
+    && window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom()) < buildingDetail.flatScaleMeters;
+}
+
+let buildingViewKey = "";
+function updateBuildingVisibility(force = false) {
   if (!mapReady) return;
   const near = window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom()) < buildingDetail.flatScaleMeters;
   const volume = state.buildings && state.mode === "3d" && near;
   const flat = state.buildings && state.mode === "2d" && near;
   const fromViewport = hasViewportBuildings();
+  const sceneCoversView = Boolean(data?.buildings.features.length && volume && boundsIntersect(viewportBounds(), {
+    west: data.region.bounds[0][0], south: data.region.bounds[0][1],
+    east: data.region.bounds[1][0], north: data.region.bounds[1][1],
+  }));
+  const key = [volume, flat, fromViewport, sceneCoversView, viewport.loaded.size].join("/");
+  if (!force && key === buildingViewKey) return;
+  buildingViewKey = key;
+  setLayerVisibility("basemap-volumes", volume && !sceneCoversView && !viewport.loaded.size);
   const pairs = [{ flat: "buildings-flat", extrusion: "buildings-3d", numbers: "building-numbers", scene: true },
     ...[...viewport.loaded.keys()].map(viewportLayerIds).filter(Boolean)];
   for (const ids of pairs) {
@@ -2023,7 +2428,7 @@ function updateBuildingVisibility() {
       if (map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== visibility) map.setLayoutProperty(id, "visibility", visibility);
     }
   }
-  if (!volume && viewport.requestId) {
+  if (!volume && !(flat && offlineBasemap.isUsingStreets()) && viewport.requestId) {
     cancelViewportRequest();
     viewport.signature = null;
   }
@@ -2039,10 +2444,17 @@ function cityPackBounds(record) {
   return { west: bounds.west, south: bounds.south, east: bounds.east, north: bounds.north };
 }
 
+function hasInstalledCity(record) {
+  // A download, import or failed update can coexist with a valid installed
+  // revision. It remains usable until native publishes the replacement.
+  return record?.status === "installed" || (["downloading", "error"].includes(record?.status)
+    && Number(record.installedBytes) > 0 && Boolean(record.revision));
+}
+
 function activeInstalledPack() {
   for (const record of cityPacks.values()) {
     const bounds = cityPackBounds(record);
-    if (record?.status === "installed" && bounds) {
+    if (hasInstalledCity(record) && bounds) {
       return {
         id: String(record.id),
         bounds,
@@ -2201,7 +2613,7 @@ function discardViewportTiles(cancel = false) {
 
 function hasViewportBuildings() {
   return viewport.loaded.size > 0 || Boolean(activeInstalledPack() && mapReady
-    && buildings3dVisible() && boundsIntersect(viewportBounds(), activeInstalledPack().bounds));
+    && needsLocalBuildings() && boundsIntersect(viewportBounds(), activeInstalledPack().bounds));
 }
 
 function updateViewportStatus() {
@@ -2264,34 +2676,45 @@ function addViewportTile(tileId, payload) {
   if (features > budget.features || bytes > budget.bytes) {
     throw new Error("Слишком плотный район для текущего режима. Приблизьте карту.");
   }
-  removeViewportTile(tileId);
+  if (viewport.loaded.has(tileId)) {
+    removeViewportTile(tileId);
+    viewport.loaded.delete(tileId);
+  }
+  const before = viewportInsertBeforeLayer();
+  const color = buildingColors(), height = buildingHeights();
+  const near = state.buildings && window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom()) < buildingDetail.flatScaleMeters;
   map.addSource(ids.source, { type: "geojson", data: payload.buildings });
   map.addLayer({
     id: ids.flat,
     type: "fill",
     source: ids.source,
-    paint: { "fill-color": neutralBuildingColor, "fill-opacity": state.buildingOpacity, "fill-outline-color": "#8b928c" },
-  }, viewportInsertBeforeLayer);
+    layout: { visibility: near && state.mode === "2d" ? "visible" : "none" },
+    paint: { "fill-color": color.fill, "fill-opacity": state.buildingOpacity, "fill-outline-color": color.outline },
+  }, before);
   map.addLayer({
     id: ids.extrusion,
     type: "fill-extrusion",
     source: ids.source,
+    layout: { visibility: near && state.mode === "3d" ? "visible" : "none" },
     paint: {
-      "fill-extrusion-color": neutralBuildingColor,
-      "fill-extrusion-height": ["get", "height"],
-      "fill-extrusion-base": ["get", "min_height"],
+      "fill-extrusion-color": color.fill,
+      "fill-extrusion-height": height(["get", "height"]),
+      "fill-extrusion-base": height(["get", "min_height"]),
       "fill-extrusion-opacity": state.buildingOpacity,
       "fill-extrusion-vertical-gradient": true,
     },
-  }, viewportInsertBeforeLayer);
+  }, before);
   if (payload.buildings.features.some(feature => feature.properties?.house_number)) {
-    map.addLayer(window.SloiBuildingInfo.labelLayer(ids.numbers, ids.source, state.basemap), "building-numbers");
+    const numbers = window.SloiBuildingInfo.labelLayer(ids.numbers, ids.source, state.basemap);
+    numbers.layout.visibility = near ? "visible" : "none";
+    map.addLayer(numbers, "building-numbers");
   }
   for (const layerId of [ids.flat, ids.extrusion]) {
     map.on("mouseenter", layerId, viewportBuildingEnter);
     map.on("mouseleave", layerId, viewportBuildingLeave);
   }
   viewport.loaded.set(tileId, { featureCount: payload.featureCount, byteSize });
+  if (viewport.loaded.size === 1) updateBuildingVisibility(true);
   return true;
 }
 
@@ -2309,12 +2732,12 @@ function refreshViewportTiles() {
     }
     return;
   }
-  if (!buildings3dVisible()) {
+  if (!needsLocalBuildings()) {
     cancelViewportRequest();
     viewport.signature = null;
     // Stop native work and drawing, retaining only the bounded ready cache so
     // returning to street detail does not delete/recreate unchanged sources.
-    applyMapState();
+    updateBuildingVisibility();
     return;
   }
   const z = viewportTileZoom(zoom);
@@ -2360,7 +2783,7 @@ function refreshViewportTiles() {
     .sort((left, right) => viewportTileCenterDistance(left, center) - viewportTileCenterDistance(right, center)
       || left.id.localeCompare(right.id));
   if (!tiles.length) {
-    applyMapState();
+    updateBuildingVisibility(true);
     updateViewportStatus();
     return;
   }
@@ -2401,6 +2824,8 @@ Object.assign(window.SloiApp, {
       const changed = revision !== offlinePlaceRevision;
       offlinePlaceState = state; offlinePlaceRevision = revision;
       window.SloiOfflinePlacesRevision = revision;
+      window.SloiLocalRouting.update(state.routeGraph);
+      offlineBasemap.setStreetMap(state.streetMap);
       renderOfflinePlacesState();
       if (changed) {
         cancelSearch();
@@ -2455,7 +2880,6 @@ Object.assign(window.SloiApp, {
       if (window.AndroidHost && typeof window.AndroidHost.acceptScene === "function") {
         window.AndroidHost.acceptScene(activeSceneId);
       }
-      const cityPack = String(bundle.source || "").startsWith("city-pack:");
       shadowFailedView = null;
       shadowRetryAt = 0;
       shadowFailureBounds = null;
@@ -2471,7 +2895,9 @@ Object.assign(window.SloiApp, {
       if (pendingScene && pendingScene.requestId === current.requestId) {
         pendingScene = null;
         window.clearTimeout(sceneWatchdog);
-        setPlaceBusy(false);
+        elements.cancelShadowScene.hidden = true;
+        if (!current.background) setPlaceBusy(false);
+        else setShadowStatus(elements.shadowStatus.textContent, elements.shadowStatus.classList.contains("is-error"));
         showFrame(state.frame, false);
       }
     }
@@ -2481,7 +2907,8 @@ Object.assign(window.SloiApp, {
     const current = pendingScene;
     pendingScene = null;
     window.clearTimeout(sceneWatchdog);
-    setPlaceBusy(false);
+    elements.cancelShadowScene.hidden = true;
+    if (!current.background) setPlaceBusy(false);
     const error = new Error(String(message || "Ошибка локального расчёта"));
     setShadowStatus(`Не удалось рассчитать тени: ${error.message}`, true);
     restoreSelectedLocation();
@@ -2513,7 +2940,7 @@ Object.assign(window.SloiApp, {
     try {
       const payload = typeof payloadText === "string" ? JSON.parse(payloadText) : payloadText;
       const records = payload?.packs || payload?.cities || [];
-      const installedSignature = () => JSON.stringify([...cityPacks.values()].filter(record => record.status === "installed")
+      const installedSignature = () => JSON.stringify([...cityPacks.values()].filter(hasInstalledCity)
         .map(record => [record.id, record.revision || record.updatedAt || record.date || record.installedBytes || "installed"]).sort());
       const previousShadowSources = installedSignature();
       const previous = activeInstalledPack();
@@ -2565,7 +2992,8 @@ Object.assign(window.SloiApp, {
   onCityPackChanged(payloadText) {
     window.SloiApp.onCityPacks(payloadText);
   },
-  onCityPackError(id, message) {
+  onCityPackError(id, message, catalog) {
+    if (catalog) window.SloiApp.onCityPacks(catalog);
     const record = cityPacks.get(String(id));
     if (record) {
       record.status = "error";
@@ -2590,7 +3018,6 @@ Object.assign(window.SloiApp, {
       viewport.packRevision = payload.pack.revision;
       if (!addViewportTile(expectedTile.id, payload)) throw new Error("Не удалось добавить viewport-тайл на карту");
       viewport.pending.delete(expectedTile.id);
-      applyMapState();
       updateViewportStatus();
     } catch (error) {
       if (String(requestId) === viewport.requestId && currentEpoch === viewport.epoch) {
@@ -2638,9 +3065,10 @@ Object.assign(window.SloiApp, {
       frames[safeIndex] = { ...frames[safeIndex], ...frame, computed: true };
       retainFrame(safeIndex);
       window.clearTimeout(frameWatchdog);
+      frameWatchdog = null;
       if (state.frame === safeIndex) {
         showFrame(safeIndex, false);
-        setPlaceStatus(`Тень ${frames[safeIndex].label} рассчитана на телефоне.`);
+        setShadowStatus(`Тень ${frames[safeIndex].label} рассчитана на телефоне.`);
       }
     } catch (error) {
       if (String(sceneId) !== activeSceneId || String(requestId) !== String(frameRequestId)) return;
@@ -2696,7 +3124,7 @@ function setLayerVisibility(id, visible) {
 function layerAvailable(layer) {
   if (layer.id === "wind") return windAvailable;
   if (layer.id === "shadows" || layer.id === "sun") return frames.length > 0;
-  if (layer.id === "buildings") return Boolean(data) || Boolean(activeInstalledPack()) || hasViewportBuildings();
+  if (layer.id === "buildings") return mapReady;
   return true;
 }
 
@@ -2726,18 +3154,26 @@ function shadowWorkAllowed() {
     && boundsIntersect(viewportBounds(), { west: data.region.bounds[0][0], south: data.region.bounds[0][1], east: data.region.bounds[1][0], north: data.region.bounds[1][1] });
 }
 
+function updateScale() {
+  const meters = window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom());
+  const label = meters >= 1000 ? `${(meters / 1000).toFixed(meters >= 10000 ? 0 : 1)} км` : `${Math.round(meters)} м`;
+  const node = $("map-scale-label");
+  if (node.textContent !== label) node.textContent = label;
+}
+
 function updateMapDetail() {
   if (!mapReady) return;
-  const meters = window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom());
-  $("map-scale-label").textContent = meters >= 1000 ? `${(meters / 1000).toFixed(meters >= 10000 ? 0 : 1)} км` : `${Math.round(meters)} м`;
-  const latitude = map.getCenter().lat;
-  const flatZoom = Math.log2(window.SloiMapCamera.scaleMeters(latitude, 0) / buildingDetail.flatScaleMeters);
-  const fullZoom = Math.log2(window.SloiMapCamera.scaleMeters(latitude, 0) / buildingDetail.fullScaleMeters);
-  for (const id of ["buildings-3d", ...[...viewport.loaded.keys()].map((tile) => viewportLayerIds(tile)?.extrusion).filter(Boolean)]) {
-    setPaintIfChanged(id, "fill-extrusion-height", ["interpolate", ["linear"], ["zoom"], flatZoom, 0, fullZoom, ["get", "height"]]);
-    setPaintIfChanged(id, "fill-extrusion-base", ["interpolate", ["linear"], ["zoom"], flatZoom, 0, fullZoom, ["get", "min_height"]]);
+  updateScale();
+  const height = buildingHeights();
+  for (const [property, field] of [["height", "render_height"], ["base", "render_min_height"]]) {
+    const meters = ["max", 0, ["min", 850, ["to-number", ["get", field], 0]]];
+    setPaintIfChanged("basemap-volumes", "fill-extrusion-" + property, height(meters));
   }
-  updateBuildingVisibility();
+  for (const id of ["buildings-3d", ...[...viewport.loaded.keys()].map((tile) => viewportLayerIds(tile)?.extrusion).filter(Boolean)]) {
+    setPaintIfChanged(id, "fill-extrusion-height", height(["get", "height"]));
+    setPaintIfChanged(id, "fill-extrusion-base", height(["get", "min_height"]));
+  }
+  updateBuildingVisibility(true);
 }
 
 function applyControls() {
@@ -2747,11 +3183,12 @@ function applyControls() {
   elements.baseLight.setAttribute("aria-pressed", String(state.basemap === "light"));
   elements.baseDark.setAttribute("aria-pressed", String(state.basemap === "dark"));
   elements.confidenceToggle.checked = state.confidence;
-  const buildingsAvailable = layerAvailable({ id: "buildings" });
+  const buildingsAvailable = Boolean(data?.buildings.features.length || activeInstalledPack());
+  elements.confidenceToggle.closest("label").hidden = !buildingsAvailable;
   elements.confidenceToggle.disabled = !state.buildings || !buildingsAvailable;
   elements.heightLegend.hidden = !state.confidence || !state.buildings || !buildingsAvailable;
-  elements.timeCard.hidden = shadowExtensionActive || !frames.length;
-  elements.recenter.hidden = !selectedPlace;
+  elements.timeCard.hidden = shadowExtensionActive || Boolean(data?.background) || !frames.length;
+  updateRecenter();
   $("clear-scene").hidden = true;
   document.body.classList.toggle("has-scene", !elements.timeCard.hidden);
   const order = currentLayerOrder();
@@ -2788,7 +3225,7 @@ function applyControls() {
 }
 
 function updateActiveCount(modules = moduleHost?.list() || []) {
-  const layers = allLayers().filter((layer) => !["shadows", "wind", "sun"].includes(layer.id)
+  const layers = allLayers().filter((layer) => (layer.custom || (layer.id === "buildings" && (data || activeInstalledPack())))
     && layerAvailable(layer) && settingsForLayer(layer).enabled).length;
   elements.activeCount.textContent = String(layers + modules.filter((module) => module.enabled && module.status === "ready").length);
 }
@@ -2857,14 +3294,21 @@ function applyMapState() {
     map.getSource("shadows")?.setData({ type: "FeatureCollection", features: [] });
     renderedShadowGeometry = undefined;
   }
-  window.SloiBasemap.applyTheme(map, state.basemap);
+  window.SloiBasemap.applyTheme(map, state.basemap, { buildings: state.buildings });
+  refreshWorldTheme?.();
+  const alpha = state.buildingOpacity;
+  setPaintIfChanged("base-" + state.basemap + ":building", "fill-opacity",
+    ["interpolate", ["linear"], ["zoom"], 13, alpha * .24, 15, alpha]);
+  setPaintIfChanged("basemap-volumes", "fill-extrusion-opacity", alpha);
+  setPaintIfChanged("basemap-volumes", "fill-extrusion-color", state.basemap === "dark" ? "#424d5a" : "#d6dce5");
   setPaintIfChanged("ground-shadows", "fill-color", state.basemap === "dark" ? "#09110e" : "#17231f");
-  const buildingColor = state.confidence ? confidenceColor : state.basemap === "dark" ? "#39434b" : neutralBuildingColor;
+  const color = buildingColors();
   const pairs = [{ flat: "buildings-flat", extrusion: "buildings-3d", numbers: "building-numbers" },
     ...[...viewport.loaded.keys()].map(viewportLayerIds).filter(Boolean)];
   for (const ids of pairs) {
-    setPaintIfChanged(ids.flat, "fill-color", buildingColor);
-    setPaintIfChanged(ids.extrusion, "fill-extrusion-color", buildingColor);
+    setPaintIfChanged(ids.flat, "fill-color", color.fill);
+    setPaintIfChanged(ids.flat, "fill-outline-color", color.outline);
+    setPaintIfChanged(ids.extrusion, "fill-extrusion-color", color.fill);
     if (map.getLayer(ids.numbers)) for (const [name, value] of Object.entries(window.SloiBuildingInfo.numberPaint(state.basemap))) {
       setPaintIfChanged(ids.numbers, name, value);
     }
@@ -2892,7 +3336,7 @@ function requestFrame(index) {
     if (pendingScene || !state.shadows || !shadowWorkAllowed() || activeSceneId !== sceneId || String(frameRequestId) !== requestId
       || state.frame !== index || frames[index]?.computed) return;
     try {
-      setPlaceStatus(`Считаю тень ${frames[index].label} на телефоне…`);
+      setShadowStatus(`Считаю тень ${frames[index].label} на телефоне…`);
       androidHost("requestShadowFrame").requestShadowFrame(
         sceneId,
         index,
@@ -2926,7 +3370,7 @@ function showFrame(index, persist = true) {
   const value = Number(index);
   const safeIndex = Number.isInteger(value) ? Math.max(0, Math.min(frames.length - 1, value)) : 0;
   const frame = frames[safeIndex];
-  elements.timeCard.hidden = shadowExtensionActive;
+  elements.timeCard.hidden = shadowExtensionActive || Boolean(data?.background);
   elements.timeRange.disabled = Boolean(pendingScene);
   elements.play.disabled = Boolean(pendingScene);
   state.frame = safeIndex;
@@ -3004,10 +3448,16 @@ function showSettingsPanel(panel, { detail = null, focus = null } = {}) {
   $("settings-back").setAttribute("aria-label", panel === "settings" ? "Вернуться к карте" : "Назад");
   $("nav-offline").setAttribute("aria-pressed", String(panel === "offline"));
   $("nav-module-settings").setAttribute("aria-pressed", String(panel === "module-settings"));
+  if (panel === "offline") {
+    offlineBasemap.prepare();
+    refreshSavedSchemes();
+  }
   focusSettingsControl(focus, $("settings-back"));
 }
 
 function openSettingsPage(panel = "settings", { detail = null, opener = document.activeElement, fromLayers = false } = {}) {
+  cancelPendingLocation();
+  leavePlaceSurface();
   const page = $("settings-page");
   if (page.hidden) {
     settingsOpener = opener;
@@ -3068,10 +3518,12 @@ function backSettingsPage() {
 }
 
 function openSheet(panel = "layers", { focusSearch = false } = {}) {
+  cancelPendingLocation();
   if (["offline", "settings", "module-settings", "transport-presets"].includes(panel)) { openSettingsPage(panel); return; }
   const search = panel === "search";
   panel = search ? "search" : "layers";
   const opener = document.activeElement;
+  leavePlaceSurface();
   if (routingUI?.isOpen?.()) routingUI.close();
   transportUI?.close();
   if (!$("settings-page").hidden) closeSettingsPage(false);
@@ -3106,6 +3558,9 @@ function closeSheet(restoreFocus = true) {
   if (!sheet) return;
   const search = activePanel === "search";
   if (search) {
+    searchSelection++;
+    cancelPendingLocation();
+    if (!placesUI?.isPicking()) setPendingSaveRole(null);
     if (searchLoading) searchNeedsRefresh = Boolean(elements.placeQuery.value.trim());
     cancelSearch();
   }
@@ -3129,7 +3584,7 @@ function closeSheet(restoreFocus = true) {
 }
 
 function setMapInert(inert) {
-  for (const node of document.querySelectorAll("#map, .topbar, .map-toolbar, .map-actions, .bottom-nav, #time-card, .routing-chip")) {
+  for (const node of document.querySelectorAll("#map, .topbar, #place-card, #point-picker, .map-actions, .bottom-nav, #time-card, .routing-chip")) {
     node.inert = inert;
   }
 }
@@ -3156,8 +3611,21 @@ function fitRegion(animate) {
 }
 
 function showBasemapStatus(message) {
-  elements.connection.textContent = message;
-  elements.connection.classList.toggle("is-visible", Boolean(message));
+  if (message && !outsideSavedMap && offlineBasemap?.fallbackToCity()) message = "";
+  basemapWarning = message;
+  elements.connection.textContent = outsideSavedMap ? "Вне сохранённой области" : message;
+  if (outsideSavedMap) {
+    const link = document.createElement("button");
+    link.type = "button"; link.textContent = "Вернуться";
+    link.addEventListener("click", () => offlineBasemap.focusArea());
+    elements.connection.append(link);
+  } else if (message && offlineBasemap?.isUsingOffline() && navigator.onLine) {
+    const retry = document.createElement("button");
+    retry.type = "button"; retry.textContent = "Открыть онлайн";
+    retry.addEventListener("click", () => offlineBasemap.tryOnline());
+    elements.connection.append(retry);
+  }
+  elements.connection.classList.toggle("is-visible", Boolean(outsideSavedMap || message));
 }
 
 function buildingPopup(event, features) {
@@ -3166,6 +3634,7 @@ function buildingPopup(event, features) {
   const number = features.find(item => item.geometry.type === "Point" && item.sourceLayer === "housenumber");
   const properties = feature?.properties || number?.properties;
   if (!properties) return;
+  placesUI?.close();
   // A house-number point and a footprint are independent in OpenMapTiles.
   // Only join them if exactly one distinct number falls inside the footprint.
   const joinedNumber = feature && !properties.house_number && map.getZoom() >= info.minZoom
@@ -3176,8 +3645,13 @@ function buildingPopup(event, features) {
   const heading = document.createElement("strong");
   heading.textContent = title;
   content.append(heading);
-  const addRow = text => { const row = document.createElement("span"); row.textContent = text; content.append(row); };
+  const addRow = text => {
+    const row = document.createElement("span"); row.textContent = text;
+    content.insertBefore(row, content.querySelector(".place-actions"));
+  };
   rows.forEach(addRow);
+  const location = { name: address || title, latitude: event.lngLat.lat, longitude: event.lngLat.lng };
+  appendPlaceActions(content, location);
   if (popup) popup.remove();
   const opened = popup = new maplibregl.Popup({ offset: 12, closeButton: true })
     .setLngLat(event.lngLat)
@@ -3190,12 +3664,14 @@ function buildingPopup(event, features) {
       .then(place => {
         if (popup === opened && !lookup.signal.aborted && !routingUI?.isPicking?.() && place?.distance <= 50 && place.name !== title) {
           addRow(`Рядом: ${place.name}`);
+          location.name = place.name;
+          opened.setLngLat(opened.getLngLat());
         }
       }).catch(() => {});
   }
 }
 
-elements.regionName.textContent = savedCamera ? "Последнее место" : "OpenStreetMap";
+elements.regionName.textContent = "";
 elements.dataStatus.textContent = sceneDataStatus;
 elements.economyMode.checked = economyMode;
 updateSceneClock();
@@ -3204,10 +3680,61 @@ applyControls();
 showFrame(state.frame);
 requestCityPacks();
 try { window.AndroidHost?.listOfflinePlaces?.(); } catch (error) { console.debug("Offline search unavailable", error); }
+let schemeListVersion = 0, clearSchemeTimer;
+function disarmSchemes() {
+  clearTimeout(clearSchemeTimer);
+  $("clear-schemes").classList.remove("is-armed");
+  $("clear-schemes").textContent = "Очистить";
+}
+async function refreshSavedSchemes() {
+  disarmSchemes();
+  const version = ++schemeListVersion;
+  const count = await window.SloiBundledModules.cachedRouteCount();
+  if (version !== schemeListVersion) return;
+  $("saved-schemes").hidden = !count;
+  $("saved-scheme-count").textContent = countLabel(count, "маршрут", "маршрута", "маршрутов");
+}
+$("clear-schemes").addEventListener("click", async event => {
+  const button = event.currentTarget;
+  if (!button.classList.contains("is-armed")) {
+    button.textContent = "Удалить схемы?"; button.classList.add("is-armed");
+    clearSchemeTimer = setTimeout(disarmSchemes, 4200);
+    return;
+  }
+  ++schemeListVersion;
+  disarmSchemes(); button.disabled = true;
+  const cleared = await window.SloiBundledModules.clearRouteCache();
+  button.disabled = false;
+  if (!cleared) { $("saved-scheme-count").textContent = "Не удалось очистить схемы"; return; }
+  searchController?.dispose(); searchController = null;
+  resetSearchDraft();
+  refreshSavedSchemes();
+});
 $("offline-place-retry").addEventListener("click", () => window.AndroidHost?.prepareOfflinePlaces?.());
+$("street-map-open").addEventListener("click", () => offlineBasemap.focusCity());
+$("street-map-retry").addEventListener("click", () => window.AndroidHost?.prepareOfflinePlaces?.());
+$("offline-route-retry").addEventListener("click", () => window.AndroidHost?.prepareOfflinePlaces?.());
 renderPresets();
 setImportBusy(true);
 
+$("install-water").addEventListener("click", async () => {
+  if (importBusy || !libraryLoaded) return;
+  const status = $("catalog-status");
+  setImportBusy(true);
+  status.hidden = true;
+  try {
+    const name = "spb-drinking-water.sloi.json";
+    const response = await fetch("catalog/" + name, { credentials: "omit", redirect: "error" });
+    if (!response.ok) throw new Error("Файл слоя недоступен");
+    const entry = await installDataLayer(name, await response.text());
+    if (!$("settings-page").hidden && activeSettingsPanel === "module-settings") {
+      const link = [...$("installed-data-layers").children].find(node => node.dataset.extensionOpen === entry.id);
+      openSettingsPage("extension-detail", { detail: layerControls.get(entry.id).detail, opener: link });
+    }
+  } catch (error) {
+    status.hidden = false; status.textContent = error.message;
+  } finally { setImportBusy(false); }
+});
 elements.importButton.addEventListener("click", () => {
   if (importBusy) return;
   setImportBusy(true);
@@ -3232,9 +3759,8 @@ elements.cancelShadowScene.addEventListener("click", () => {
   shadowFailedView = JSON.stringify(currentViewportBox());
   shadowFailureBounds = pendingScene?.displayBounds || currentViewportBox();
   shadowRetryAt = Infinity;
-  cancelPlaceOperation();
+  cancelSceneLoad();
 });
-elements.demoButton.addEventListener("click", loadDemoScene);
 $("clear-scene").addEventListener("click", () => {
   clearScene();
   restoreSelectedLocation();
@@ -3284,6 +3810,10 @@ elements.presetForm.addEventListener("submit", (event) => {
   }
 });
 
+window.SloiSheetMotion.bind(elements.layersSheet, elements.layersSheet.querySelectorAll(".sheet-title,.sheet-handle"),
+  () => closeSheet(), () => activePanel === "layers");
+window.SloiSheetMotion.bind($("place-card"), document.querySelectorAll(".place-card-header"),
+  () => placesUI.back(), () => placesUI?.isOpen() && !placesUI.isEditing());
 elements.layersButton.addEventListener("click", () => openSheet("layers"));
 elements.searchButton.addEventListener("click", () => openSheet("search", { focusSearch: true }));
 $("route-open").addEventListener("click", () => routingUI?.open());
@@ -3338,8 +3868,10 @@ elements.timeRange.addEventListener("input", () => {
 elements.play.addEventListener("click", startPlayback);
 elements.recenter.addEventListener("click", () => {
   haptic();
-  if (selectedPlace) map.flyTo({ center: [selectedPlace.longitude, selectedPlace.latitude], zoom: 15, duration: 650 });
-  else if (data?.demo) fitRegion(true);
+  if (selectedPlace) {
+    cancelPendingLocation(); cameraInputGeneration++;
+    map.flyTo({ center: [selectedPlace.longitude, selectedPlace.latitude], zoom: Math.max(15.6, map.getZoom()), duration: 520 });
+  }
 });
 elements.locate.addEventListener("click", () => {
   haptic();
@@ -3373,7 +3905,7 @@ elements.placeForm.addEventListener("submit", (event) => {
   if (query) rememberSearch({ kind: "query", query });
   searchPlaces(query);
 });
-for (const id of ["results", "history"]) {
+for (const id of searchTabs) {
   $(`search-${id}-tab`).addEventListener("click", () => {
     setSearchTab(id);
     if (id === "results" && searchNeedsRefresh) searchPlaces(elements.placeQuery.value, true);
@@ -3382,7 +3914,9 @@ for (const id of ["results", "history"]) {
 $("search-tabs").addEventListener("keydown", event => {
   if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
   event.preventDefault();
-  const next = event.key === "Home" ? "results" : event.key === "End" ? "history" : searchTab === "results" ? "history" : "results";
+  const step = event.key === "ArrowRight" ? 1 : -1;
+  const next = event.key === "Home" ? "results" : event.key === "End" ? "history"
+    : searchTabs[(searchTabs.indexOf(searchTab) + step + searchTabs.length) % searchTabs.length];
   $(`search-${next}-tab`).click();
   $(`search-${next}-tab`).focus({ preventScroll: true });
 });
@@ -3391,7 +3925,36 @@ $("clear-search-history").addEventListener("click", () => {
   renderSearchHistory();
   $("search-history-tab").focus({ preventScroll: true });
 });
+placesUI = window.SloiPlacesUI.install({
+  storage: savedPlaces, onHaptic: haptic, onSelect: choosePlace,
+  onRoute(place, key) { routingUI?.openForPlace(place, key); },
+  onClose() { if (routingUI?.isActive()) setLayerVisibility("selected-location", false); },
+  onDismiss(place) {
+    if (selectedPlace !== place || place?.kind === "gps") return;
+    selectedPlaceNameRequest?.abort(); selectedPlaceNameRequest = null;
+    selectedPlace = null; elements.regionName.textContent = ""; restoreSelectedLocation();
+  },
+  onSave(place) {
+    selectedPlaceNameRequest?.abort();
+    elements.regionName.textContent = place.name;
+    placesUI.renderSaved();
+  },
+  onAssign(role) {
+    resetSearchDraft(); setPendingSaveRole(role); setSearchTab("results");
+    $("search-results-panel").scrollTop = 0;
+    elements.placeQuery.focus({ preventScroll: true });
+  },
+  onStartPick() { placesUI.startPicker(); closeSheet(false); map?.getCanvas().focus({ preventScroll: true }); },
+  onPick() { pointFromMap(map.getCenter()); },
+  onReturn() { openSheet("search", { focusSearch: true }); },
+});
+placesUI.renderSaved();
 renderSearchHistory();
+$("clear-query").addEventListener("click", () => {
+  elements.placeQuery.value = "";
+  searchPlaces("");
+  elements.placeQuery.focus({ preventScroll: true });
+});
 elements.placeQuery.addEventListener("input", () => searchPlaces(elements.placeQuery.value, false));
 elements.placeQuery.addEventListener("compositionstart", () => placeSearchController().compositionStart());
 elements.placeQuery.addEventListener("compositionend", () => {
@@ -3401,6 +3964,8 @@ window.addEventListener("pagehide", cancelSearch);
 document.addEventListener("visibilitychange", () => {
   moduleHost?.setSuspended(document.hidden);
   if (document.hidden) {
+    window.clearTimeout(shadowRefreshTimer);
+    if (pendingScene?.background) cancelSceneLoad("");
     saveCamera();
     stopPlayback();
     invalidateFrameRequest();
@@ -3414,10 +3979,22 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 window.addEventListener("online", wakeShadowViewport);
+function refreshSearchAfterConnectivity() {
+  for (const { button, card } of cityPackControls.values()) {
+    if (card.dataset.status !== "downloading" && card.dataset.status !== "deleting") button.disabled = !navigator.onLine;
+  }
+  const query = elements.placeQuery.value.trim();
+  if (!query) return;
+  if (activePanel === "search" && searchTab === "results") searchPlaces(query);
+  else searchNeedsRefresh = true;
+}
+window.addEventListener("online", refreshSearchAfterConnectivity);
+window.addEventListener("offline", refreshSearchAfterConnectivity);
 window.addEventListener("pagehide", saveCamera);
 document.addEventListener("keydown", (event) => {
   const settingsOpen = !$("settings-page").hidden;
   const surface = settingsOpen ? $("settings-page") : activeSheet();
+  if (!surface && event.key === "Escape" && !event.isComposing && placesUI?.back()) event.preventDefault();
   if (!surface) return;
   if (event.key === "Escape") {
     event.preventDefault();
@@ -3445,6 +4022,7 @@ document.addEventListener("keydown", (event) => {
 
 try {
   map = new maplibregl.Map({
+    transformRequest: window.SloiBasemap.transformRequest,
     container: "map",
     pixelRatio: renderPixelRatio(),
     maxTileCacheSize: 64,
@@ -3464,7 +4042,7 @@ try {
     attributionControl: false,
     style: (() => {
       const style = window.SloiBasemap.createStyle(state.basemap);
-      style.sources.openmaptiles.url = offlineBasemap.initialUrl();
+      style.sources.openmaptiles.url = offlineBasemap.initialUrl(savedCamera || window.SloiMapCamera.defaultCamera);
       return style;
     })(),
   });
@@ -3474,15 +4052,50 @@ try {
   };
   window.addEventListener("resize", resizeMapResolution);
   map.on("remove", () => window.removeEventListener("resize", resizeMapResolution));
-  window.SloiBasemapRecovery.install({ map, document, onStatusChange: showBasemapStatus });
+  window.SloiBasemapRecovery.install({ map, document, onStatusChange: showBasemapStatus,
+    onMetadataFailure: () => offlineBasemap.fallbackToCity() });
+  // A touch pair produces many MapLibre jumpTo() calls. Each emits a full
+  // movestart/moveend pair, even before the next paint. Save only on release.
+  let touchMoved = false;
+  function beginCameraChange() {
+    if (playbackTimer !== null) stopPlayback();
+    const computing = frameWatchdog !== null;
+    if (computing || frameDebounceTimer !== null) invalidateFrameRequest();
+    if (computing) window.AndroidHost?.cancelShadowFrame?.();
+  }
+  function finishCameraChange() {
+    if (!mapReady || map.isMoving()) return;
+    settlePlaceAfterKeyboard();
+    saveCamera();
+    offlineBasemap.refresh();
+    scheduleViewportTiles();
+    scheduleShadowViewport();
+    updateMapDetail();
+    updateRecenter();
+    elements.mode2d.setAttribute("aria-pressed", String(state.mode === "2d"));
+    elements.mode3d.setAttribute("aria-pressed", String(state.mode === "3d"));
+    saveState();
+    if (frames.length && state.shadows) {
+      setLayerVisibility("ground-shadows", shadowViewSupported());
+      showFrame(state.frame, false);
+    }
+  }
   window.SloiMapGestures.install(map, { onActiveChange(active) {
     mapTouchActive = active;
-    if (!active && mapReady) { scheduleViewportTiles(); scheduleShadowViewport(); showFrame(state.frame, false); }
+    if (!active && touchMoved) { touchMoved = false; finishCameraChange(); }
   } });
-  const updateCompass = () => { $("compass-needle").style.transform = `rotate(${-map.getBearing()}deg)`; };
+  const updateCompass = () => {
+    const bearing = map.getBearing();
+    $("compass-needle").style.transform = `rotate(${-bearing}deg)`;
+    const north = Math.abs(bearing) < .05;
+    if (elements.compass.inert !== north) {
+      elements.compass.inert = north;
+      elements.compass.classList.toggle("is-north", north);
+    }
+  };
   map.on("rotate", updateCompass);
   updateCompass();
-  // Manual camera input owns navigation. A late GPS, example or route reply
+  // Manual camera input owns navigation. A late GPS or route reply
   // must not pull the map back after the user has begun exploring elsewhere.
   const cameraSurface = map.getCanvasContainer();
   const manualCameraInput = (event) => {
@@ -3544,6 +4157,15 @@ try {
         "fill-opacity": state.shadowOpacity,
       },
     });
+    // Vector tiles already carry display heights. Reuse that geometry where
+    // no local city/scene supplies more detailed buildings.
+    map.addLayer({
+      id: "basemap-volumes", type: "fill-extrusion", source: "openmaptiles", "source-layer": "building",
+      filter: ["all", [">", ["to-number", ["get", "render_height"], 0], 0], ["!=", ["get", "hide_3d"], true]],
+      layout: { visibility: "none" },
+      paint: { "fill-extrusion-height": 0, "fill-extrusion-base": 0,
+        "fill-extrusion-opacity": state.buildingOpacity, "fill-extrusion-vertical-gradient": true },
+    });
     map.addLayer({
       id: "buildings-flat",
       type: "fill",
@@ -3601,27 +4223,24 @@ try {
       filter: ["==", ["get", "kind"], "head"],
       paint: { "circle-radius": 9, "circle-color": "#ffba2c", "circle-stroke-color": "#fff4cc", "circle-stroke-width": 3 },
     });
-    map.addLayer({
-      id: "selected-location",
-      type: "circle",
-      source: "selected-location",
-      paint: {
-        "circle-radius": 8,
-        "circle-color": "#286b52",
-        "circle-stroke-color": "#ffffff",
-        "circle-stroke-width": 3,
-      },
-    });
+    window.SloiMapSelection.addMarkerImages(map);
+    map.addLayer(window.SloiMapSelection.selectionLayer());
 
     // Stable ceilings for base overlays, modules, route lines and vehicles.
     // Route points and the selected location stay above them.
-    for (const id of ["module-anchor", "route-lines-anchor", "live-vehicles-anchor", "route-points-anchor"]) {
+    for (const id of ["module-anchor", "route-lines-anchor", "live-vehicles-anchor", "transport-icons-anchor", "route-points-anchor"]) {
       map.addLayer({ id, type: "background", paint: { "background-opacity": 0 } }, "selected-location");
+    }
+    // Labels on top of the line stay readable where a route follows a road.
+    // Keep all stop symbols and moving vehicles above the basemap text.
+    for (const id of map.getLayersOrder()) {
+      if (/^base-(light|dark):(highway[-_]name|label_|water_name)/.test(id)) map.moveLayer(id, "transport-icons-anchor");
     }
     const buildingInfo = window.SloiBuildingInfo;
     map.addLayer(buildingInfo.labelLayer("building-numbers", "buildings", state.basemap), "route-lines-anchor");
     for (const id of buildingInfo.baseNumberLayers) map.moveLayer(id, "building-numbers");
     mapReady = true;
+    refreshWorldTheme = window.SloiWorldOverview.install(map, () => state.basemap, elements.locate);
     offlineBasemap.refresh();
     initializeLayerRuntime();
     applyMapState();
@@ -3630,47 +4249,84 @@ try {
     restoreCustomLayers();
     initializeModules();
     routingUI = window.SloiRoutingUI.install({ map, lineAnchor: "live-vehicles-anchor",
-      getDestination: () => selectedPlace,
+      getDestination: () => selectedPlace?.kind === "gps" ? null : selectedPlace,
+      getSavedPlaces: () => savedPlaces.list(),
+      placeProviders: [transitSearch],
       getCurrentPosition,
       searchPlaces: queryPlaceSuggestions,
-      onOpen: () => { transportUI?.close(); closeSheet(); cancelSearch(); },
-      onClose: () => $("route-open").focus({ preventScroll: true }),
+      onOpen() {
+        leavePlaceSurface(); transportUI?.close(); closeSheet(false); cancelSearch(); invalidateLocation();
+        setLayerVisibility("selected-location", false);
+      },
+      onRouteChange: active => setLayerVisibility("selected-location", !active && !routingUI?.isOpen()),
+      onClose() {
+        setLayerVisibility("selected-location", !routingUI?.isActive());
+        $("route-open").focus({ preventScroll: true });
+      },
     });
     elements.loading.classList.add("is-hidden");
+    if (pendingGeo) { const request = pendingGeo; pendingGeo = null; openGeoRequest(request); }
 
-    for (const layer of ["buildings-flat", "buildings-3d", "base-light:building", "base-dark:building", ...buildingInfo.baseNumberLayers]) {
+    for (const layer of ["buildings-flat", "buildings-3d", "basemap-volumes", "base-light:building", "base-dark:building", ...buildingInfo.baseNumberLayers]) {
       map.on("mouseenter", layer, () => { map.getCanvas().style.cursor = "pointer"; });
       map.on("mouseleave", layer, () => { map.getCanvas().style.cursor = ""; });
     }
   };
   // Local overlays must not wait for raster tiles or a load event that already fired.
-  if (map.isStyleLoaded()) initializeMapLayers();
-  else map.once("style.load", initializeMapLayers);
+  function startLayers() {
+    try { initializeMapLayers(); }
+    catch (error) {
+      mapReady = false;
+      console.error("Map layers failed", error);
+      showFatal("Не удалось подготовить слои карты");
+    }
+  }
+  if (map.isStyleLoaded()) startLayers();
+  else map.once("style.load", startLayers);
 
   map.on("error", (event) => {
     console.warn("MapLibre error", event.error);
   });
-  map.on("moveend", scheduleViewportTiles);
-  map.on("moveend", scheduleShadowViewport);
-  map.on("moveend", saveCamera);
-  map.on("moveend", () => offlineBasemap.refresh());
   map.on("move", () => {
-    const meters = window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom());
-    $("map-scale-label").textContent = meters >= 1000 ? `${(meters / 1000).toFixed(meters >= 10000 ? 0 : 1)} км` : `${Math.round(meters)} м`;
+    updateScale();
     updateBuildingVisibility();
   });
   map.on("movestart", () => {
-    stopPlayback();
-    invalidateFrameRequest();
-    if (window.AndroidHost?.cancelShadowFrame) window.AndroidHost.cancelShadowFrame();
+    if (mapTouchActive && touchMoved) return;
+    touchMoved = mapTouchActive;
+    beginCameraChange();
   });
-  map.on("moveend", () => { applyMapState(); showFrame(state.frame, false); });
+  map.on("moveend", () => { if (!mapTouchActive) finishCameraChange(); });
+  map.on("resize", () => { if (pendingPlaceCenter) requestAnimationFrame(() => settlePlaceAfterKeyboard(true)); });
+  const vehicleLayers = ["bus", "tram", "trolley"].flatMap(type =>
+    ["vehicle-icon", "point", "label"].map(suffix => `module-spb-live:${type}-${suffix}`));
+  const pointGesture = window.SloiMapSelection.install(map, {
+    enabled: () => mapReady && !routingUI?.isPicking?.() && !placesUI.isEditing() && !activePanel
+      && !mapTouchActive && $("settings-page").hidden,
+    onPick: pointFromMap,
+    movingTarget(point) {
+      if (map.getZoom() < 11 || !navigator.onLine || placesUI.isPicking()) return null;
+      const layers = vehicleLayers.filter(id => map.getLayer(id));
+      if (!layers.length) return null;
+      return map.queryRenderedFeatures(point, { layers }).find(feature => feature.properties.kind === "vehicle");
+    },
+  });
   map.on("click", (event) => {
-    if (!mapReady || routingUI?.isPicking?.()) return;
+    if (!mapReady || routingUI?.isPicking?.() || pointGesture.consumed() || placesUI.isEditing()) return;
+    if (placesUI.isPicking()) { pointFromMap(event.lngLat); return; }
     const features = map.queryRenderedFeatures(event.point);
-    const moduleFeature = features.find(feature => feature.layer.id.startsWith("module-"));
+    if (selectedPlace && features.some(feature => feature.layer.id === "selected-location")) {
+      if (selectedPlace.kind === "bus_stop") { showSelectedStop(selectedPlace); return; }
+      popup?.remove(); placesUI.open(selectedPlace); return;
+    }
+    const moduleFeature = (navigator.onLine && pointGesture.takeTarget(event.point))
+      || features.find(feature => /^(?:module|custom)-/.test(feature.layer.id));
     if (moduleFeature) showCustomPopup({ features: [moduleFeature], lngLat: event.lngLat });
-    else buildingPopup(event, features.filter(feature => window.SloiBuildingInfo.isBuildingLayer(feature.layer.id)));
+    else {
+      const buildings = features.filter(feature => window.SloiBuildingInfo.isBuildingLayer(feature.layer.id));
+      if (buildings.length) buildingPopup(event, buildings);
+      else if (!placesUI.isEditing()) placesUI.close();
+    }
   });
 } catch (error) {
   console.error(error);

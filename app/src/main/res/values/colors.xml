@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="launcher_background">#E7EFE9</color>
+    <color name="launcher_background">#2457BB</color>
+    <color name="startup_surface">#F7F9FD</color>
+    <color name="sloi_accent">#305FBC</color>
+    <bool name="light_system_bars">true</bool>
 </resources>

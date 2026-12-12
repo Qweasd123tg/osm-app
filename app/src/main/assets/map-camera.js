@@ -68,6 +68,69 @@
     return Math.cos(Math.max(-85, Math.min(85, latitude)) * Math.PI / 180) * 40075016.68557849 / (512 * 2 ** zoom) * 100;
   }
 
+  // WebView can resize the page before MapLibre's ResizeObserver fires.
+  // Measure panel padding and project the route against the same canvas size.
+  function syncCanvas(map) {
+    const canvas = map.getCanvas(), container = map.getContainer();
+    if (canvas.clientWidth !== container.clientWidth || canvas.clientHeight !== container.clientHeight) map.resize();
+    return canvas;
+  }
+
+  function fitBounds(map, bounds, { padding = 0, maxZoom = map.getMaxZoom(), duration = 450, eventData } = {}) {
+    let extent;
+    try { extent = root.maplibregl.LngLatBounds.convert(bounds); }
+    catch (_) { return false; }
+    if (!extent || extent.isEmpty()) return false;
+    const canvas = syncCanvas(map);
+    const inset = key => Math.max(0, Number(typeof padding === "number" ? padding : padding?.[key]) || 0);
+    const area = {
+      left: inset("left"), top: inset("top"),
+      right: canvas.clientWidth - inset("right"), bottom: canvas.clientHeight - inset("bottom"),
+    };
+    if (area.right - area.left < 24 || area.bottom - area.top < 24) return false;
+    const minZoom = map.getMinZoom();
+    maxZoom = Math.max(minZoom, Math.min(maxZoom, map.getMaxZoom()));
+    const flat = map.cameraForBounds(extent, { maxZoom });
+    if (!flat || !Number.isFinite(flat.zoom)) return false;
+    const corners = [extent.getSouthWest(), extent.getNorthWest(), extent.getSouthEast(), extent.getNorthEast()];
+    const midpoint = { x: (area.left + area.right) / 2, y: (area.top + area.bottom) / 2 };
+
+    // cameraForBounds fits a flat rectangle. A scratch copy of MapLibre's
+    // transform projects it with the live pitch, bearing and map padding.
+    const transform = map.transform.clone();
+    function atZoom(zoom) {
+      transform.zoom = zoom;
+      transform.center = flat.center;
+      transform.setLocationAtPoint(flat.center, midpoint);
+      const fits = corners.every(corner => {
+        const point = transform.locationPoint(corner);
+        return point.x >= area.left && point.x <= area.right && point.y >= area.top && point.y <= area.bottom;
+      });
+      return fits ? { center: transform.center, zoom: transform.zoom } : null;
+    }
+    let camera = atZoom(maxZoom);
+    if (!camera) {
+      let low = Math.max(minZoom, flat.zoom), high = maxZoom;
+      camera = atZoom(low);
+      // At the world limits the target cannot always be centered at minZoom.
+      // Find the first fitting frame from the scale of the bounds.
+      while (!camera && low > minZoom) {
+        high = low;
+        low = Math.max(minZoom, low - 1);
+        camera = atZoom(low);
+      }
+      if (!camera) return false;
+      for (let i = 0; i < 12; i++) {
+        const zoom = (low + high) / 2, candidate = atZoom(zoom);
+        if (candidate) { low = zoom; camera = candidate; }
+        else high = zoom;
+      }
+    }
+    if (root.matchMedia?.("(prefers-reduced-motion: reduce)").matches) duration = 0;
+    map.easeTo({ ...camera, pitch: map.getPitch(), bearing: map.getBearing(), duration }, eventData);
+    return true;
+  }
+
   function createPitchController(initialPitch = 0) {
     let intent = Math.max(0, Math.min(60, Number(initialPitch) || 0));
     return {
@@ -81,5 +144,5 @@
     };
   }
 
-  root.SloiMapCamera = Object.freeze({ defaultCamera, normalize, load, save, scaleMeters, createPitchController });
+  root.SloiMapCamera = Object.freeze({ defaultCamera, normalize, load, save, scaleMeters, syncCanvas, fitBounds, createPitchController });
 })(typeof window !== "undefined" ? window : globalThis);

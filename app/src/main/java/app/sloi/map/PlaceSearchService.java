@@ -26,8 +26,10 @@ final class PlaceSearchService {
     private final LinkedHashMap<String, Cached> cache = new LinkedHashMap<>(32, .75f, true);
     interface ConnectionFactory { HttpURLConnection open(URL url) throws IOException; }
     interface LocalSearch { String search(String query, int limit, double latitude, double longitude) throws IOException; }
+    interface LocalCoverage { boolean covers(double latitude, double longitude); }
     private final ConnectionFactory connections;
     private final LocalSearch localSearch;
+    private final LocalCoverage localCoverage;
     private final BooleanSupplier networkAvailable;
     private final ThreadPoolExecutor disconnectExecutor = new ThreadPoolExecutor(2, 2, 10, TimeUnit.SECONDS,
         new ArrayBlockingQueue<>(4), runnable -> {
@@ -42,12 +44,17 @@ final class PlaceSearchService {
     PlaceSearchService(ConnectionFactory connections) {
         this(connections, null, () -> true);
     }
-    PlaceSearchService(LocalSearch localSearch, BooleanSupplier networkAvailable) {
-        this(url -> (HttpURLConnection) url.openConnection(), localSearch, networkAvailable);
+    PlaceSearchService(LocalSearch localSearch, LocalCoverage localCoverage, BooleanSupplier networkAvailable) {
+        this(url -> (HttpURLConnection) url.openConnection(), localSearch, localCoverage, networkAvailable);
     }
     PlaceSearchService(ConnectionFactory connections, LocalSearch localSearch, BooleanSupplier networkAvailable) {
+        this(connections, localSearch, (latitude, longitude) -> true, networkAvailable);
+    }
+    PlaceSearchService(ConnectionFactory connections, LocalSearch localSearch, LocalCoverage localCoverage,
+                       BooleanSupplier networkAvailable) {
         this.connections = connections;
         this.localSearch = localSearch;
+        this.localCoverage = localCoverage;
         this.networkAvailable = networkAvailable;
         disconnectExecutor.allowCoreThreadTimeOut(true);
     }
@@ -89,14 +96,17 @@ final class PlaceSearchService {
         if (q.length() < 2 || q.length() > 160) throw new IllegalArgumentException("Введите от 2 до 160 символов");
         limit = Math.max(1, Math.min(6, limit));
         String local = null;
+        boolean localMatch = false;
         IOException localError = null;
         final long localGeneration;
         synchronized (this) { localGeneration = generation; }
         if (localSearch != null) {
             try {
-                local = localSearch.search(q, limit, latitude, longitude);
+                String result = localSearch.search(q, limit, latitude, longitude);
                 synchronized (this) { checkCurrent(localGeneration); }
-                if (local != null && new JSONArray(local).length() > 0) return local;
+                localMatch = result != null && new JSONArray(result).length() > 0;
+                local = result;
+                if (localMatch && localCoverage.covers(latitude, longitude)) return local;
             } catch (org.json.JSONException error) {
                 localError = new IOException("Не удалось прочитать адреса на устройстве", error);
             } catch (IOException error) { localError = error; }
@@ -107,6 +117,17 @@ final class PlaceSearchService {
             if (local != null) return local;
             throw new IOException("Скачайте данные города для поиска без сети");
         }
+        try {
+            String online = searchOnline(q, limit, latitude, longitude, zoom, localGeneration);
+            return localMatch && "[]".equals(online) ? local : online;
+        } catch (IOException error) {
+            synchronized (this) { checkCurrent(localGeneration); }
+            if (localMatch) return local;
+            throw error;
+        }
+    }
+
+    private String searchOnline(String q, int limit, double latitude, double longitude, double zoom, long current) throws IOException {
         String url = "https://photon.komoot.io/api/?q=" + URLEncoder.encode(q, "UTF-8") + "&limit=" + limit;
         if (Double.isFinite(latitude) && Double.isFinite(longitude) && Math.abs(latitude) <= 85 && Math.abs(longitude) <= 180) {
             // Photon parses an Integer, even "15.0" is HTTP 400. Its bias
@@ -115,9 +136,8 @@ final class PlaceSearchService {
             url += "&lat=" + latitude + "&lon=" + longitude + "&zoom=" + biasZoom;
         }
         final String key = url;
-        final long current;
         synchronized (this) {
-            current = generation;
+            checkCurrent(current);
             Cached found = cache.get(key);
             if (found != null && System.nanoTime() - found.at < CACHE_TTL_NANOS) return found.payload;
             cache.remove(key);
