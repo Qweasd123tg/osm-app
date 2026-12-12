@@ -1109,6 +1109,9 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getAppVersion() { return BuildConfig.VERSION_NAME; }
+
+        @JavascriptInterface
         public boolean isDarkTheme() {
             return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
@@ -1118,6 +1121,7 @@ public final class MainActivity extends Activity {
         public void setSystemBarTheme(boolean dark) {
             runOnUiThread(() -> {
                 if (destroyed) return;
+                getTheme().applyStyle(dark ? R.style.SloiControlsDark : R.style.SloiControlsLight, true);
                 int color = dark ? Color.rgb(30, 33, 39) : Color.WHITE;
                 getWindow().setStatusBarColor(color);
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

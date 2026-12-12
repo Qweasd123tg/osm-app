@@ -50,7 +50,7 @@
     return line;
   }
 
-  function install({ storage, onRoute, onSave, onCategoryChange, onAssign, onSelect, onPick, onStartPick, onClose, onDismiss, onHaptic, onReturn }) {
+  function install({ storage, onRoute, onSave, onCategoryChange, onAssign, onSelect, onPick, onStartPick, onClose, onDismiss, onEditorBack, onHaptic, onReturn }) {
     const card = $("place-card"), editor = $("save-place-form"), input = $("save-place-name");
     let current = null, role = "favorite", editing = null, confirmDelete = false;
     let timer = null;
@@ -67,10 +67,28 @@
     const pin = document.createElement("input");
     pin.type = "checkbox"; pin.id = "save-place-pinned";
     pinLabel.append(pin, "На главный экран");
-    input.after(categoryField, pinLabel);
+    const fields = document.createElement("div");
+    fields.className = "bookmark-fields";
+    editor.prepend(fields);
+    fields.append($("save-place-roles"), input, categoryField, pinLabel, $("save-place-info"));
+    let applyPendingCategory = null;
+
+    // WebView resizes the layout. Other browsers shrink just the visual viewport.
+    function fitEditor() {
+      if (!isEditing()) return;
+      const view = root.visualViewport;
+      const height = Math.floor(view?.height || root.innerHeight);
+      const bottom = Math.max(0, root.innerHeight - height - (view?.offsetTop || 0));
+      card.style.setProperty("--editor-height", height + "px");
+      card.style.setProperty("--editor-bottom", bottom + "px");
+      card.classList.toggle("is-compact", height <= 360);
+    }
+    root.visualViewport?.addEventListener("resize", fitEditor);
+    root.visualViewport?.addEventListener("scroll", fitEditor);
 
     function categoryControls(container, value) {
       const inCard = container === categoryField;
+      if (inCard) applyPendingCategory = null;
       const groups = storage.categories();
       const selected = groups.find(group => group.id === value);
       const select = document.createElement("select");
@@ -105,6 +123,7 @@
       name.value = group?.name || "";
       const error = document.createElement("div");
       error.setAttribute("role", "alert");
+      name.addEventListener("input", () => { error.textContent = ""; });
       const cancel = button(backCategory, "Отменить изменение категории", "close");
       function apply(remove = false) {
         let updated;
@@ -114,14 +133,17 @@
         } catch (failure) {
           error.textContent = failure.message;
           if (!remove) name.focus();
-          return;
+          error.scrollIntoView({ block: "nearest" });
+          return false;
         }
         if (inCard) categoryControls(categoryField, updated.id);
         else filter = updated?.id ?? null;
         renderSaved(); onCategoryChange?.();
         const target = inCard ? categoryField : categoryBar;
         target.querySelector("select:not([hidden]), button").focus({ preventScroll: true });
+        return true;
       }
+      if (inCard) applyPendingCategory = apply;
       const accept = button(() => apply(), "Сохранить категорию", "check");
       name.addEventListener("keydown", event => {
         if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); apply(); }
@@ -251,7 +273,15 @@
       closeButton.replaceChildren(icon(value ? "back" : "close"));
       closeButton.setAttribute("aria-label", value ? "Отменить редактирование" : "Закрыть место");
       card.classList.toggle("is-editing", value);
-      if (!value) { editing = null; input.blur(); }
+      if (value) {
+        fitEditor();
+        fields.scrollTop = 0;
+      } else {
+        editing = null;
+        applyPendingCategory = null;
+        input.blur();
+        card.classList.remove("is-compact");
+      }
       feedback();
     }
     function chooseRole(value) {
@@ -286,12 +316,15 @@
       if (!input.hidden) { input.focus({ preventScroll: true }); input.select(); }
       else $("submit-place").focus({ preventScroll: true });
     }
+    editor.noValidate = true;
+    input.addEventListener("input", () => feedback());
     editor.addEventListener("submit", event => {
       event.preventDefault();
       if (!isEditing() || !current) return;
-      const pending = categoryField.querySelector(".bookmark-category-editor input");
-      if (pending) { pending.focus(); return; }
       if (role === "favorite" && !input.value.trim()) { feedback("Введите название", true); input.focus(); return; }
+      // The main action also accepts the inline category. Once created, its
+      // selected ID survives a failed place write, so retry cannot duplicate it.
+      if (applyPendingCategory && !applyPendingCategory()) return;
       try {
         const item = storage.save({
           id: editing?.id, role, name: input.value, address: editing?.address || current.address || current.name,
@@ -346,14 +379,14 @@
       close(); $("point-picker").hidden = false;
       document.body.classList.add("is-point-picking");
     }
-    function back() {
+    function back({ dismissEditor = false } = {}) {
       if (backCategory()) return true;
       if (isPicking()) { hidePicker(); onReturn(); return true; }
-      if (isEditing()) { toggleEditor(false); refresh(); return true; }
+      if (isEditing() && !dismissEditor) { toggleEditor(false); refresh(); return true; }
       if (isOpen()) { const dismissed = current; close(); onDismiss?.(dismissed); return true; }
       return false;
     }
-    closeButton.addEventListener("click", back);
+    closeButton.addEventListener("click", () => isEditing() && onEditorBack ? onEditorBack() : back());
     $("picker-cancel").addEventListener("click", back);
     $("picker-confirm").addEventListener("click", onPick);
     function shortcuts(node, showPick = true) {

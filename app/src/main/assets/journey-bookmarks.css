@@ -32,13 +32,19 @@ body:has(.routing-panel:not([hidden]),.routing-chip:not([hidden])) #quick-bookma
 .journey-editor::backdrop { background: var(--scrim); }
 .journey-editor form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 16px; }
 .journey-editor h2 { margin: 0 0 2px; font-size: 19px; font-weight: 600; overflow-wrap: anywhere; }
-.journey-editor label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
+.journey-editor label, .journey-category { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
 .journey-editor input:not([type="checkbox"]), .journey-editor select {
   min-width: 0; width: 100%; min-height: 44px; padding: 9px 12px;
   font-size: 16px; border: 0; border-radius: 15px; color: var(--ink); background: var(--container);
 }
 .journey-editor select { text-overflow: ellipsis; }
-.journey-editor :is(input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.journey-category-controls { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.journey-category-controls :is(select, input) { flex: 1; }
+.journey-category-controls .icon-button:first-of-type { color: var(--accent-strong); }
+.journey-editor :is(input:not([type="checkbox"]), select):focus-visible {
+  outline: 1px solid var(--line); outline-offset: -1px;
+  background: var(--container-high); caret-color: var(--accent);
+}
 .journey-editor .journey-pin {
   display: flex; align-items: center; min-height: 44px; gap: 10px; font-size: 15px; color: var(--ink);
 }
@@ -52,4 +58,13 @@ body:has(.routing-panel:not([hidden]),.routing-chip:not([hidden])) #quick-bookma
 @media (max-width: 360px), (max-height: 400px) {
   .journey-editor form { gap: 6px; padding: 12px; }
   .journey-buttons .text-action { padding-inline: 10px; }
+}
+
+.journey-editor.is-compact form { padding-block: 8px; gap: 3px; }
+.journey-editor.is-compact h2 { font-size: 16px; margin: 0; }
+.journey-editor.is-compact :is(label, .journey-category) { gap: 2px; }
+.journey-editor.is-compact .journey-pin { gap: 10px; }
+.journey-editor .journey-buttons {
+  position: sticky; bottom: 6px; background: var(--surface-solid);
+  box-shadow: 0 6px var(--surface-solid);
 }

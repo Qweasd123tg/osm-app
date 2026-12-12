@@ -185,8 +185,16 @@ public final class ExtensionStateStore {
             if (item.opt("from") != JSONObject.NULL) validateEndpoint(item.optJSONObject("from"));
             validateEndpoint(item.optJSONObject("to"));
             JSONObject preferences = item.optJSONObject("preferences");
-            if (preferences == null || preferences.length() != 3 || !(preferences.opt("directOnly") instanceof Boolean)
+            // Original v1 bookmarks omit localOnly. Only a transit request may
+            // carry that additional preference, never a timetable or geometry.
+            if (preferences == null || !(preferences.opt("directOnly") instanceof Boolean)
                     || !Arrays.asList("recommended", "walk", "transfers", "duration").contains(preferences.opt("sort"))) {
+                throw new IllegalArgumentException();
+            }
+            boolean hasLocalMode = preferences.has("localOnly");
+            if (preferences.length() != (hasLocalMode ? 4 : 3)
+                    || (hasLocalMode && (!"transit".equals(item.opt("mode"))
+                    || !(preferences.opt("localOnly") instanceof Boolean)))) {
                 throw new IllegalArgumentException();
             }
             JSONArray types = boundedArray(preferences, "transportTypes", 4);

@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- WebView renders selects and time fields using the Android context.
+         These overlays also follow a manual app theme that differs from Android. -->
+    <style name="SloiControlsLight">
+        <item name="android:alertDialogTheme">@style/SloiDialogLight</item>
+        <item name="android:timePickerDialogTheme">@style/SloiDialogLight</item>
+    </style>
+    <style name="SloiControlsDark">
+        <item name="android:alertDialogTheme">@style/SloiDialogDark</item>
+        <item name="android:timePickerDialogTheme">@style/SloiDialogDark</item>
+    </style>
+
+    <style name="SloiDialogLight" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_surface</item>
+        <item name="android:colorBackground">#FFFFFF</item>
+        <item name="android:textColorPrimary">#1E2430</item>
+        <item name="android:colorAccent">#305FBC</item>
+        <item name="android:listDivider">@null</item>
+        <item name="android:timePickerStyle">@style/SloiTimeLight</item>
+        <item name="android:buttonBarPositiveButtonStyle">@style/SloiDialogAction</item>
+        <item name="android:buttonBarNegativeButtonStyle">@style/SloiDialogAction</item>
+        <item name="android:buttonBarNeutralButtonStyle">@style/SloiDialogAction</item>
+    </style>
+    <style name="SloiDialogDark" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_surface</item>
+        <item name="android:colorBackground">#2A2F38</item>
+        <item name="android:textColorPrimary">#E7E9ED</item>
+        <item name="android:colorAccent">#9ABBF5</item>
+        <item name="android:listDivider">@null</item>
+        <item name="android:timePickerStyle">@style/SloiTimeDark</item>
+        <item name="android:buttonBarPositiveButtonStyle">@style/SloiDialogAction</item>
+        <item name="android:buttonBarNegativeButtonStyle">@style/SloiDialogAction</item>
+        <item name="android:buttonBarNeutralButtonStyle">@style/SloiDialogAction</item>
+    </style>
+
+    <style name="SloiTimeDark" parent="@android:style/Widget.Material.TimePicker">
+        <item name="android:headerBackground">#343A45</item>
+        <item name="android:numbersBackgroundColor">#343A45</item>
+    </style>
+    <style name="SloiTimeLight" parent="@android:style/Widget.Material.Light.TimePicker">
+        <item name="android:headerBackground">#E7EBF2</item>
+        <item name="android:numbersBackgroundColor">#F0F3F8</item>
+    </style>
+    <style name="SloiDialogAction" parent="@android:style/Widget.Material.Button.Borderless.Colored">
+        <item name="android:minHeight">48dp</item>
+        <item name="android:minWidth">48dp</item>
+        <item name="android:paddingStart">5dp</item>
+        <item name="android:paddingEnd">5dp</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:textColor">?android:attr/colorAccent</item>
+    </style>
+</resources>

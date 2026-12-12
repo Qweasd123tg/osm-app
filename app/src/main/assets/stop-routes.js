@@ -207,5 +207,40 @@
     return { kind: "choose", platforms: exact.length ? exact : nearby };
   }
 
-  root.SloiStopRoutes = Object.freeze({ load, types, matchPlatforms, platformOf, displayName });
+  // OSM and the timetable use different IDs. A line can replace only the
+  // closest matching sign, never an entire group of opposite platforms.
+  function coveredStopIds(rows, routeStops) {
+    const matches = [], bands = new Map();
+    for (const stop of routeStops) {
+      // This snapshot contains road signs. A tram island can share their
+      // name even when boarding requires crossing the street.
+      if (stop.properties.transportType === "tram") continue;
+      const point = stop.geometry.coordinates, key = nameKey(stop.properties.name);
+      if (!key) continue;
+      const match = { point, key, best: Infinity, second: Infinity };
+      matches.push(match);
+      // Index the short line, then visit the city snapshot just once. Include
+      // both sides of each band boundary within the 25 m matching distance.
+      for (let band = Math.floor((point[1] - .00025) * 1000); band <= (point[1] + .00025) * 1000; band++) {
+        if (!bands.has(band)) bands.set(band, []);
+        bands.get(band).push(match);
+      }
+    }
+    if (!matches.length) return new Set();
+    for (const row of rows) {
+      const nearby = bands.get(Math.floor(row[3] * 1000));
+      if (!nearby) continue;
+      for (const match of nearby) {
+        const { point, key, best } = match;
+        if (Math.abs(row[3] - point[1]) > .00025 || Math.abs(row[2] - point[0]) > .0005) continue;
+        const meters = distance(point, [row[2], row[3]]);
+        if (meters > 25 || nameKey(row[1]) !== key) continue;
+        if (meters < best) { match.second = best; match.best = meters; match.nearest = row[0]; }
+        else match.second = Math.min(match.second, meters);
+      }
+    }
+    return new Set(matches.filter(m => m.nearest && m.second - m.best > 2).map(m => m.nearest));
+  }
+
+  root.SloiStopRoutes = Object.freeze({ load, types, matchPlatforms, platformOf, displayName, coveredStopIds });
 })(typeof window !== "undefined" ? window : globalThis);

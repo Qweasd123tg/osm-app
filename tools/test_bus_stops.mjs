@@ -6,10 +6,14 @@ const data=JSON.parse(asset('bus-stops-spb.json'));
 function harness(fetch) {
   let factory,move,view={zoom:14,bounds:[[30.31,59.92],[30.35,59.95]]},calls=0,unsubscribed=0;
   const sandbox={window:{fetch:async(...args)=>{calls++;return fetch(...args);}},AbortController,TextDecoder};vm.createContext(sandbox);vm.runInContext(asset('bus-stops.js'),sandbox);
-  const api=sandbox.window.SloiBusStops;api.register({register(manifest,fn){assert.equal(manifest.id,'spb-stops');factory=fn;}});
+  vm.runInContext(asset('../stop-routes.js'),sandbox);
+  const api=sandbox.window.SloiBusStops;
+  const host={register(manifest,fn){assert.equal(manifest.id,'spb-stops');factory=fn;}};
+  api.register(host);
   const signal=new AbortController(),renders=[];
   const ctx={signal:signal.signal,getView:()=>view,onMove(fn){move=fn;return()=>unsubscribed++;},setGeoJson(id,data,options){assert.equal(id,'stops');renders.push({data,options});}};
-  return{api,ctx,signal,renders,start:()=>factory(ctx),move:async patch=>{view={...view,...patch};return move(view);},calls:()=>calls,unsubscribed:()=>unsubscribed};
+  return{api,ctx,signal,renders,start:()=>factory(ctx),reserve:features=>api.showRouteStops(host,features),
+    move:async patch=>{view={...view,...patch};return move(view);},calls:()=>calls,unsubscribed:()=>unsubscribed};
 }
 let h=harness(async()=>new Response(JSON.stringify(data)));
 assert.equal(h.api.validate(data).length,4518);
@@ -38,6 +42,33 @@ const count=h.renders.length;await h.move({zoom:16});assert.equal(h.renders.leng
 for(const modified of [{...data,license:'unknown'},{...data,stops:[data.stops[0],data.stops[0]]},{...data,stops:[['1','bad',200,0]]}])assert.throws(()=>h.api.validate(modified),/повреждены/);
 assert.equal(h.api.forView(data.stops,{zoom:14,bounds:[[29,59],[32,61]]}).features.length,0);
 assert.equal(h.api.forView(data.stops,{zoom:16,bounds:[[29,59],[32,61]]}).features.length,512);
+const pair=[['1','Товарищеский проспект',30.4902,59.9086],['2','Товарищеский проспект',30.492,59.9087]];
+const paired=zoom=>h.api.forView(pair,{zoom,bounds:[[30.48,59.90],[30.51,59.91]]},new Set(['1'])).features;
+assert.equal(paired(16).length,1);
+assert.equal(paired(16)[0].id,'osm-2','The opposite platform stays tappable');
+assert.equal(paired(16)[0].properties.label,'','The nearby route already labels this stop');
+assert.equal(paired(17)[0].properties.label,pair[1][1],'Both platforms have captions at street detail');
+// A route can open before the OSM snapshot is loaded. A late cleanup for
+// the old direction must not bring back the new direction's duplicate.
+h=harness(async()=>new Response(JSON.stringify({...data,stops:pair})));
+const platform=row=>[{properties:{kind:'stop',name:'ТОВАРИЩЕСКИЙ ПР.'},geometry:{type:'Point',coordinates:row.slice(2)}}];
+const releaseFirst=h.reserve(platform(pair[0]));
+await h.start();
+assert.equal(h.calls(),0);
+await h.move({zoom:16,bounds:[[30.48,59.90],[30.51,59.91]]});
+const signIds=()=>Array.from(h.renders.at(-1).data.features,f=>f.id);
+assert.deepEqual(signIds(),['osm-2']);
+const releaseSecond=h.reserve(platform(pair[1]));
+releaseFirst();
+assert.deepEqual(signIds(),['osm-1']);
+releaseSecond();
+assert.deepEqual(signIds(),['osm-1','osm-2']);
+assert.equal(h.calls(),1);
+const releaseLast=h.reserve(platform(pair[0]));
+h.signal.abort();
+const atAbort=h.renders.length;
+releaseLast();
+assert.equal(h.renders.length,atAbort);
 // A delayed local load cannot attach data after zooming out or disabling.
 let respond;h=harness(()=>new Promise(resolve=>respond=resolve));await h.start();const pending=h.move({zoom:16});
 await h.move({zoom:14});respond(new Response(JSON.stringify(data)));await pending;

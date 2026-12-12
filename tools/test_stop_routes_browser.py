@@ -156,7 +156,7 @@ def main():
             south = [SOUTH["Longitude"], SOUTH["Latitude"]]
             assert page.evaluate("popup.getLngLat().toArray()") == south
             popup.get_by_role("button", name="Сюда", exact=True).click()
-            expect(page.locator("#routing-to")).to_have_value(SOUTH["Name"])
+            expect(page.locator("#routing-to")).to_have_value("Ул. Галстяна")
             page.wait_for_function("""point => {
                 const marker=document.querySelector('.routing-draft-marker[data-endpoint=to]')?.getBoundingClientRect();
                 const target=map.project(point);
@@ -216,6 +216,27 @@ def main():
             expect(popup.locator("strong")).to_have_text("У края карты")
             page.locator(".maplibregl-popup-close-button").click()
             expect(popup).to_have_count(0)
+            # Search -> boarding point -> line. Two Back actions collapse and
+            # leave the line. A third one restores the original search list.
+            route_panel.locator("[data-route-close]").click()
+            nearby = "good"
+            page.locator("#search-button").click()
+            field = page.locator("#place-query")
+            field.fill("остановка Галстяна")
+            matches = page.locator('[data-place-kind="bus_stop"]')
+            matches.first.click()
+            chips = page.locator(".stop-popup .transport-route-chip")
+            chips.first.wait_for()
+            number = chips.first.inner_text()
+            chips.first.click()
+            expect(route_panel).to_be_visible()
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            expect(route_panel).to_be_hidden()
+            expect(chips.first).to_have_text(number)
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            expect(matches.first).to_be_visible()
+            expect(field).to_have_value("остановка Галстяна")
             assert not errors, errors
             browser.close()
     finally:

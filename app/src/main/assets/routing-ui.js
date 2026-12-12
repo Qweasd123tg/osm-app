@@ -32,6 +32,8 @@
     uturn: '<path d="M19 21V9a6 6 0 0 0-12 0v9m-5-5 5 5 5-5"/>',
     roundabout: '<path d="M11 22v-4a7 7 0 1 1 7-7m-3-3 3 3 3-3"/>',
     start: '<path d="m4 20 6.5-16L19 20l-8.5-4Z" fill="currentColor" stroke="none"/>',
+    sort: '<path d="M3 6h10M3 11h7M3 16h4M17 5v14m-4-4 4 4 4-4"/>',
+    filters: '<path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
   };
   const uiIcons = { pin: "place", locate: "target", close: "close", home: "home", work: "work", favorite: "bookmark",
     route: "route", refresh: "refresh", next: "next", back: "back", check: "check", arrive: "place" };
@@ -92,34 +94,11 @@
     return [[west, south], [east, north]];
   }
 
-  function routeViewport(canvas, panel) {
-    const frame = canvas.getBoundingClientRect();
-    // offsetTop gives the final position during the sheet's entrance animation.
-    let area = { left: 0, top: 0, right: frame.width, bottom: Math.min(frame.height, panel.offsetTop - frame.top) };
-    const size = box => (box.right - box.left) * (box.bottom - box.top);
-    const usable = box => box.right - box.left >= 32 && box.bottom - box.top >= 32;
-    for (const control of document.querySelectorAll(".bottom-nav, .connection.is-visible, .map-toolbar:not([hidden]), .map-actions, .topbar, .map-scale, .maplibregl-ctrl-attrib")) {
-      const rect = control.getBoundingClientRect();
-      if (!rect.width || !rect.height || root.getComputedStyle(control).visibility === "hidden") continue;
-      const left = rect.left - frame.left, right = rect.right - frame.left;
-      const top = rect.top - frame.top, bottom = rect.bottom - frame.top;
-      if (right <= area.left || left >= area.right || bottom <= area.top || top >= area.bottom) continue;
-      // A side button on a short screen can cost less width than height.
-      const available = [{ ...area, top: bottom }, { ...area, bottom: top },
-        { ...area, left: right }, { ...area, right: left }].filter(usable);
-      if (!available.length) return null;
-      area = available.reduce((largest, box) => size(box) > size(largest) ? box : largest);
-    }
-    if (!usable(area)) return null;
-    const margin = Math.min(20, (area.right - area.left) / 8, (area.bottom - area.top) / 8);
-    return { left: area.left + margin, top: area.top + margin, right: area.right - margin, bottom: area.bottom - margin };
-  }
-
-  function fitRoute(map, panel, route, from, to) {
+  function fitRoute(map, panel, route, from, to, duration = 450) {
     const bounds = routeBounds(route.geometry, from, to);
     if (!bounds) return;
     const canvas = root.SloiMapCamera.syncCanvas(map);
-    const area = routeViewport(canvas, panel);
+    const area = root.SloiMapCamera.panelViewport(canvas, panel);
     if (!area) return;
     // Leave room for a station name below the last stop, even on a short screen.
     const height = area.bottom - area.top;
@@ -128,7 +107,7 @@
     root.SloiMapCamera.fitBounds(map, bounds, {
       padding: { left: area.left, top: area.top, right: canvas.clientWidth - area.right,
         bottom: canvas.clientHeight - area.bottom + stationInset },
-      maxZoom: 17, eventData: { sloiRouteFit: true },
+      maxZoom: 17, duration, eventData: { sloiRouteFit: true },
     });
   }
 
@@ -139,20 +118,30 @@
     let fromPlace = null, toPlace = null, useLocation = true, opener = null, fitOnReady = true, externalDestinationKey = null, picking = null;
     let routePoints = null, fitCamera = null, stopMarker = null, focusedStop = null;
     let alternatives = [], extraRequest = null;
+    let returnToPlace = null;
+    let cameraTarget = null, layoutFrame = 0;
     const cameraPosition = () => [...map.getCenter().toArray(), map.getZoom(), map.getBearing(), map.getPitch()];
     const panel = node("section", "routing-panel"); panel.id = "routing-panel"; panel.hidden = true;
     panel.setAttribute("role", "region"); panel.setAttribute("aria-labelledby", "routing-title");
     const header = node("header", "routing-header");
     const title = node("h2", "", "Маршрут"); title.id = "routing-title"; title.tabIndex = -1;
+    const pageNumber = node("span", "routing-page"); pageNumber.hidden = true;
+    pageNumber.setAttribute("aria-live", "polite");
+    const heading = node("div", "routing-heading"); heading.append(title, pageNumber);
     const close = iconButton("routing-close", "close", "Закрыть маршрут");
     const fit = iconButton("routing-fit", "fit", "Показать весь маршрут"); fit.hidden = true;
+    function showOverview(duration) {
+      if (!selectedRoute || !routePoints || !opened) return;
+      cameraTarget = "route";
+      fitRoute(map, panel, selectedRoute, ...routePoints, duration);
+    }
     fit.addEventListener("click", () => {
       clearFocusedStop();
-      if (selectedRoute && routePoints) fitRoute(map, panel, selectedRoute, ...routePoints);
+      showOverview();
     });
     const save = iconButton("routing-save", "favorite", "Сохранить маршрут"); save.hidden = true;
     const headerActions = node("div", "routing-header-actions"); headerActions.append(save, fit, close);
-    header.append(title, headerActions);
+    header.append(heading, headerActions);
     root.SloiSheetMotion?.bind(panel, [header], closePanel, () => opened && !picking);
     const form = node("form", "routing-form"); form.id = "routing-form";
     const inputs = {}, mapButtons = {};
@@ -184,7 +173,12 @@
         const named = await root.SloiPlaceNames.resolve({ latitude: place.latitude, longitude: place.longitude }, { signal: controller.signal });
         if (disposed || controller.signal.aborted || nameRequests.get(key) !== controller || (key === "from" ? fromPlace : toPlace) !== place) return;
         const label = String(named?.name || named?.display_name || "").trim().slice(0, 200);
-        if (label) { place.name = label; inputs[key].value = label; }
+        if (label) {
+          place.name = label;
+          const input = inputs[key];
+          if (document.activeElement === input && !input.value) input.placeholder = label;
+          else input.value = label;
+        }
       } catch (_) { /* A name is optional: the exact confirmed point stays valid. */ }
       finally { if (nameRequests.get(key) === controller) nameRequests.delete(key); }
     }
@@ -218,20 +212,96 @@
     const searchMessage = node("p", "routing-search-status"); searchMessage.setAttribute("role", "status");
     const results = node("div", "routing-results routing-options");
     results.setAttribute("role", "group"); results.setAttribute("aria-label", "Варианты маршрута");
+    // Let the WebView own inertia and snapping. A swipe only previews a route.
+    // Starting navigation (and a location watch) always requires a tap.
+    const previews = new WeakMap();
+    let previewTimer = 0, previewPending = false, browsing = false, pendingAlternatives = null;
+    function cancelPreview() {
+      clearTimeout(previewTimer); previewPending = false; browsing = false;
+      pendingAlternatives = null;
+    }
+    function indicateCard(current) {
+      const count = results.childElementCount;
+      pageNumber.hidden = count < 2;
+      if (count > 1) {
+        const position = [...results.children].indexOf(current) + 1;
+        pageNumber.textContent = position + " / " + count;
+        pageNumber.setAttribute("aria-label", "Вариант " + position + " из " + count);
+      }
+    }
+    function previewCard(card) {
+      if (!opened || active || disposed || guide.isActive() || !selectedRoute || card?.parentNode !== results
+          || card.getAttribute("aria-pressed") === "true") return;
+      previews.get(card)?.();
+    }
+    function finishSwipe() {
+      const changed = previewPending, addMore = pendingAlternatives;
+      cancelPreview();
+      if (changed && results.childElementCount > 1 && results.clientWidth) {
+        const rect = results.getBoundingClientRect(), center = (rect.left + rect.right) / 2;
+        let nearest = null, best = Infinity;
+        for (const card of results.children) {
+          const box = card.getBoundingClientRect(), offset = Math.abs((box.left + box.right) / 2 - center);
+          if (offset < best) { nearest = card; best = offset; }
+        }
+        previewCard(nearest);
+      }
+      addMore?.();
+    }
+    // Recentring a restored card, a resize and the optional second response
+    // can also emit scroll. Only browsing the rail should change the route.
+    const browse = () => { clearTimeout(previewTimer); browsing = true; };
+    function whenIdle() {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(finishSwipe, 140);
+    }
+    results.addEventListener("pointerdown", browse, { passive: true });
+    results.addEventListener("pointerup", whenIdle, { passive: true });
+    results.addEventListener("pointercancel", whenIdle, { passive: true });
+    results.addEventListener("wheel", () => { browse(); whenIdle(); }, { passive: true });
+    results.addEventListener("scroll", () => {
+      if (!browsing || !opened || guide.isActive() || results.childElementCount < 2) return;
+      previewPending = true;
+      clearTimeout(previewTimer);
+      if (!("onscrollend" in results)) whenIdle();
+    }, { passive: true });
+    results.addEventListener("scrollend", finishSwipe);
+    results.addEventListener("keydown", event => {
+      const card = event.target.closest(".routing-option");
+      if (!card || event.altKey || event.metaKey || event.ctrlKey) return;
+      const target = { ArrowLeft: card.previousElementSibling, ArrowRight: card.nextElementSibling,
+        Home: results.firstElementChild, End: results.lastElementChild }[event.key];
+      if (!target) return;
+      event.preventDefault();
+      const append = pendingAlternatives;
+      cancelPreview();
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "nearest", inline: "center" });
+      previewCard(target);
+      append?.();
+    });
     const modes = node("div", "routing-modes"); modes.setAttribute("role", "group"); modes.setAttribute("aria-label", "Способ передвижения");
+    const controls = node("div", "routing-controls");
+    const filters = node("div", "routing-filters");
     const parameters = node("details", "routing-parameters"); parameters.hidden = true;
-    const parameterTitle = node("summary", "", "Параметры");
-    const sorting = node("label", "routing-order", "Сортировка");
+    const parameterTitle = node("summary");
+    const parameterText = node("span");
+    parameterTitle.append(icon("filters"), parameterText);
+    const sorting = node("label", "routing-order");
     const sort = node("select"); sort.id = "routing-sort";
+    sort.setAttribute("aria-label", "Сортировка");
     for (const [value, text] of [["recommended", "По умолчанию"], ["walk", "Меньше пешком"],
       ["duration", "Быстрее"], ["transfers", "Меньше пересадок"]]) {
       const choice = node("option", "", text); choice.value = value; sort.append(choice);
     }
-    sorting.append(sort);
+    const sortingText = node("span");
+    sortingText.setAttribute("aria-hidden", "true");
+    sorting.append(icon("sort"), sortingText, sort);
+    filters.append(parameters, sorting);
+    controls.append(modes, filters);
     sort.addEventListener("change", () => {
       refreshDeparture(); refreshBookmark();
       if (!active && routePoints && alternatives.length) {
-        parameters.open = false;
         renderRoutes(alternatives, ...routePoints, { fit: true });
       }
     });
@@ -248,27 +318,45 @@
       const choice = localOnly.checked ? "" : departure.value;
       departureRow.hidden = localOnly.checked;
       const tomorrow = choice && root.SloiRouting.departureInfo(choice).tomorrow;
-      parameterTitle.textContent = ["Параметры", localOnly.checked && "Без сети", choice && (tomorrow ? "завтра " : "") + choice,
-        sort.value !== "recommended" && sort.selectedOptions[0]?.textContent].filter(Boolean).join(" · ");
+      const time = choice && (tomorrow ? "завтра " : "") + choice;
+      parameterText.textContent = choice || (localOnly.checked ? "Без сети" : "Фильтры");
+      parameterTitle.setAttribute("aria-label", ["Фильтры транспорта", time,
+        localOnly.checked && "Без сети", directOnly.checked && "Без пересадок"].filter(Boolean).join(", "));
+      parameterTitle.classList.toggle("is-filtered", !!choice || localOnly.checked || directOnly.checked
+        || [...transportChoices.values()].some(input => !input.checked));
+      sorting.classList.toggle("is-filtered", sort.value !== "recommended");
+      sortingText.textContent = { recommended: "Порядок", duration: "Быстрее", transfers: "Пересадки", walk: "Пешком ↓" }[sort.value];
+      sorting.title = "Сортировка · " + sort.selectedOptions[0].textContent;
       departureLabel.textContent = tomorrow ? "Завтра, МСК" : "Выезд, МСК";
       nowButton.setAttribute("aria-pressed", String(!choice));
     };
-    refreshDeparture();
     departureRow.append(departureLabel, departure, nowButton);
-    parameters.append(parameterTitle, sorting, departureRow);
+    parameters.append(parameterTitle, departureRow);
     const directLabel = node("label", "routing-preference");
     const directOnly = node("input"); directOnly.id = "routing-direct-only"; directOnly.type = "checkbox";
     directLabel.append(directOnly, node("span", "", "Без пересадок"));
     const preferencesRow = node("div", "routing-preferences");
     preferencesRow.append(directLabel, localLabel); parameters.append(preferencesRow);
-    const preferencesChanged = () => { abort(); clearResults(); setStatus(); };
-    localOnly.addEventListener("change", () => { refreshDeparture(); preferencesChanged(); });
-    departure.addEventListener("change", () => { refreshDeparture(); preferencesChanged(); });
+    const preferencesChanged = () => { refreshDeparture(); abort(); clearResults(); setStatus(); };
+    localOnly.addEventListener("change", preferencesChanged);
+    departure.addEventListener("change", preferencesChanged);
     nowButton.addEventListener("click", () => {
       if (!departure.value) return;
-      departure.value = ""; refreshDeparture(); preferencesChanged();
+      departure.value = ""; preferencesChanged();
     });
-    parameters.addEventListener("toggle", refreshDeparture);
+    parameters.addEventListener("toggle", () => {
+      refreshDeparture();
+      if (!opened || parameters.hidden || guide.isActive()) return;
+      if (!parameters.open) { form.scrollTop = 0; return; }
+      const reveal = () => {
+        if (opened && parameters.open && !parameters.hidden && !guide.isActive()) {
+          form.scrollTop += controls.getBoundingClientRect().top - form.getBoundingClientRect().top;
+        }
+      };
+      const animation = parameters.getAnimations()[0];
+      if (animation) animation.finished.then(reveal).catch(() => {});
+      else reveal();
+    });
     directOnly.addEventListener("change", preferencesChanged);
     const transportChoices = new Map();
     const transportTypes = node("fieldset", "routing-transport-types");
@@ -282,9 +370,12 @@
       transportChoices.set(type, input);
     }
     transportTypes.append(transportOptions); parameters.append(transportTypes);
+    refreshDeparture();
     for (const [key, text] of [["walk", "Пешком"], ["bicycle", "Велосипед"], ["transit", "Транспорт"]]) {
       const button = node("button"); button.type = "button"; button.dataset.mode = key;
+      button.setAttribute("aria-label", text);
       button.append(icon(key === "transit" ? "bus" : key), node("span", "", text));
+      if (key === "bicycle") button.append(node("span", "routing-mode-short", "Вело"));
       button.setAttribute("aria-pressed", String(key === mode));
       button.addEventListener("click", () => {
         if (mode === key) return;
@@ -297,11 +388,11 @@
     const submit = node("button", "routing-submit", "Построить"); submit.type = "submit";
     submit.setAttribute("form", form.id);
     const cancel = node("button", "routing-cancel", "Отменить"); cancel.type = "button"; cancel.hidden = true;
-    actions.append(submit, cancel); form.append(suggestions, searchMessage, results, modes);
+    actions.append(submit, cancel); form.append(suggestions, searchMessage, results, controls);
     const status = node("p", "routing-status"); status.setAttribute("role", "status");
     const details = node("div", "routing-details");
     const attribution = node("div", "routing-attribution");
-    form.append(details, parameters, status, actions);
+    form.append(details, status, actions);
     const chip = node("div", "routing-chip"); chip.hidden = true;
     const resume = node("button", "routing-resume"); resume.type = "button";
     const clearButton = iconButton("routing-clear", "close", "Убрать маршрут");
@@ -319,7 +410,7 @@
     const guide = root.SloiRouteNavigator.install({
       map, panel, header, form, attribution, node, icon, iconButton, legIcon, legColor, duration, distance,
       clock: arrival, buildLegList, clearStop: clearFocusedStop,
-      onFit: () => fit.click(), onBack: leaveGuidance,
+      mapArea: canvas => root.SloiMapCamera.panelViewport(canvas, panel), onFit: () => fit.click(), onBack: leaveGuidance,
       onFinish() { clear(); closePanel(); },
       onReplan(point) {
         guide.stop();
@@ -332,8 +423,8 @@
       guide.stop();
       const current = results.querySelector('[aria-pressed="true"]');
       current?.focus({ preventScroll: true });
-      current?.scrollIntoView({ block: "nearest", inline: "nearest" });
-      if (routePoints && selectedRoute) fitRoute(map, panel, selectedRoute, ...routePoints);
+      current?.scrollIntoView({ block: "nearest", inline: "center" });
+      showOverview();
     }
     function draft() {
       if (!toPlace || (!fromPlace && !useLocation)) return null;
@@ -378,6 +469,7 @@
     }
     function beginPicking(key) {
       if (disposed || !opened) return;
+      cameraTarget = null;
       abort(); stopSearch(); setStatus();
       picking = key; opened = false; panel.hidden = true; chip.hidden = true;
       document.activeElement?.blur?.();
@@ -413,6 +505,7 @@
     map.on("resize", positionTarget);
 
     function abort() {
+      cancelPreview();
       generation++; active?.abort(); active = null;
       extraRequest?.abort(); extraRequest = null;
       submit.disabled = false; cancel.hidden = true;
@@ -571,17 +664,28 @@
     });
     for (const [key, input] of Object.entries(inputs)) {
       const hasPoint = () => placeFor(key) || key === "from" && useLocation;
+      const hint = input.placeholder;
       input.addEventListener("focus", () => {
         stopSearch(); searchField = key; searchQuery = hasPoint() ? "" : input.value.trim();
         search.input(searchQuery);
-        if (hasPoint()) input.select();
+        if (hasPoint()) {
+          // Selecting all on Android opens a floating copy toolbar over the
+          // other address. Keep the point until the first edit, including IME.
+          if (root.matchMedia("(pointer: coarse)").matches) {
+            input.placeholder = input.value;
+            input.value = "";
+          } else input.select();
+        }
         positionPanel();
       });
       input.addEventListener("blur", event => {
+        if (!input.value && hasPoint()) input.value = placeFor(key) ? placeName(placeFor(key)) : "Моё место";
+        input.placeholder = hint;
         if (!suggestions.contains(event.relatedTarget)) stopSearch();
         positionPanel();
       });
       input.addEventListener("input", () => {
+        input.placeholder = hint;
         abort(); cancelPlaceName(key);
         if (key === "from") { fromPlace = null; useLocation = false; } else toPlace = null;
         clearResults(); setStatus();
@@ -595,6 +699,11 @@
       });
       input.addEventListener("keydown", event => {
         if (event.isComposing || searchField !== key) return;
+        if (!input.value && hasPoint() && (event.key === "Backspace" || event.key === "Delete")) {
+          event.preventDefault();
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+          return;
+        }
         if ((event.key === "ArrowDown" || event.key === "ArrowUp") && matches.length) {
           event.preventDefault();
           const direction = event.key === "ArrowDown" ? 1 : -1;
@@ -681,17 +790,17 @@
         paint: stationPaint() }, beforeVehicles);
     }
 
-    function showRoute(route, from, to, shouldFit) {
+    function showRoute(route, from, to) {
       const hadRoute = Boolean(selectedRoute);
       ensureSource(); source.setData(routeFeatures(route, from, to)); selectedRoute = route; routePoints = [from, to]; updateDraftMarkers();
-      resume.replaceChildren(icon(legIcon({ mode: route.mode, type: "bus" })), node("span", "", `${route.local ? "≈ " : ""}${duration(route.duration)} · ${distance(route.distance)}`));
+      const primaryLeg = route.legs.find(leg => leg.mode === "transit") || route.legs[0];
+      resume.replaceChildren(icon(legIcon(primaryLeg)), node("span", "", `${route.local ? "≈ " : ""}${duration(route.duration)} · ${distance(route.distance)}`));
       resume.setAttribute("aria-label", `Открыть маршрут, ${duration(route.duration)}, ${distance(route.distance)}`);
       fit.hidden = false; panel.classList.add("has-route");
       chip.hidden = opened;
       attribution.replaceChildren();
       for (const item of route.attribution) { const link = node("a", "", item.title); link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer"; attribution.append(link); }
       renderSteps(route);
-      if (shouldFit) fitRoute(map, panel, route, from, to);
       if (!hadRoute) options.onRouteChange?.(true);
     }
 
@@ -702,7 +811,7 @@
       const start = node("span", "routing-start", "В путь"); start.prepend(icon("start")); top.append(start);
       const meta = node("span", "routing-option-meta", [
         route.mode === "transit" ? distance(route.walkingDistance) + " пешком" : distance(route.distance),
-        route.mode === "transit" ? transferLabel(route.transfers) : "", route.local ? "Офлайн" : "",
+        route.mode === "transit" ? transferLabel(route.transfers) : route.local ? "Офлайн" : "",
       ].filter(Boolean).join(" · "));
       const legs = node("span", "routing-option-legs");
       const summary = [];
@@ -721,6 +830,7 @@
       for (const leg of shown) {
         if (legs.childElementCount) legs.append(node("span", "routing-leg-separator", "›"));
         const badge = node("span", "routing-leg-badge");
+        badge.dataset.leg = leg.mode;
         const numbers = changed.length === 1 && changed[0] === leg
           ? [...new Set(group.map(peer => peer.legs[leg.index].routeNumber).filter(Boolean))] : [];
         const allNumbers = numbers.length > 1 ? numbers.join(", ") : "";
@@ -741,10 +851,12 @@
     }
 
     function renderRoutes(routes, from, to, { fit = fitOnReady, additional = false } = {}) {
+      cancelPreview();
       alternatives = routes;
       const groups = routes[0]?.mode === "transit"
         ? root.SloiTransitGroups.group(root.SloiRouting.ordered(routes, sort.value)) : routes.map(route => [route]);
       const oldCard = results.querySelector('[aria-pressed="true"]');
+      const hadFocus = results.contains(document.activeElement);
       const before = oldCard?.offsetLeft - results.scrollLeft;
       const previousOffset = results.scrollLeft;
       const buttons = groups.map(group => {
@@ -755,14 +867,19 @@
         function choose(value) {
           route = value;
           for (const row of results.children) row.setAttribute("aria-pressed", String(row === button));
-          drawCard(button, route, group); showRoute(route, from, to, false);
+          indicateCard(button);
+          drawCard(button, route, group); showRoute(route, from, to);
         }
+        previews.set(button, () => {
+          choose(route);
+          showOverview(280);
+        });
         button.addEventListener("click", () => {
           if (disposed || !opened || button.parentNode !== results || guide.isActive()) return;
           abort(); choose(route); setStatus();
           try {
             guide.start(group, route, placeName(toPlace), choose);
-            fitRoute(map, panel, route, from, to);
+            showOverview();
           } catch (error) {
             guide.stop();
             setStatus(error.message || "Не удалось начать навигацию", "failure");
@@ -771,35 +888,52 @@
         return button;
       });
       results.replaceChildren(...buttons);
+      indicateCard(results.querySelector('[aria-pressed="true"]'));
       if (additional) {
         // The second query is optional. It cannot move the map, jump to the
         // first card, or reset the selected result while the user is reading.
         const current = results.querySelector('[aria-pressed="true"]');
+        if (hadFocus) current?.focus({ preventScroll: true });
         results.scrollLeft = before >= 0 && current ? current.offsetLeft - before : previousOffset;
         return;
       }
+      // Finish a pending disclosure before fitting the route. Otherwise
+      // the travelling edge of the sheet becomes the map's new centre.
+      if (!parameters.hidden && (parameters.open || parameters.dataset.disclosureMotion)) {
+        root.SloiDisclosure.setOpen(parameters, false, { animate: false });
+      }
       results.scrollLeft = 0; form.scrollTop = 0;
-      showRoute(groups[0][0], from, to, fit);
+      showRoute(groups[0][0], from, to);
+      // The idle form is shorter than the loading form. Measure after moving
+      // the submit action into the header, so the route uses all free space.
+      setStatus();
+      if (fit) showOverview();
     }
 
     function clearFocusedStop() {
+      if (cameraTarget === "stop") cameraTarget = null;
       stopMarker?.remove(); stopMarker = null;
       focusedStop?.setAttribute("aria-pressed", "false"); focusedStop = null;
+    }
+
+    function centerStop(duration) {
+      const canvas = root.SloiMapCamera.syncCanvas(map), area = root.SloiMapCamera.panelViewport(canvas, panel);
+      if (!area || !stopMarker) return;
+      cameraTarget = "stop";
+      map.easeTo({ center: stopMarker.getLngLat(), zoom: Math.max(map.getZoom(), 16),
+        offset: [(area.left + area.right - canvas.clientWidth) / 2, (area.top + area.bottom - canvas.clientHeight) / 2],
+        duration: root.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : duration });
     }
 
     function focusStop(stop, row, color) {
       if (disposed || !opened || !row.isConnected) return;
       guide.untether();
-      const canvas = root.SloiMapCamera.syncCanvas(map), area = routeViewport(canvas, panel);
-      if (!area) return;
       clearFocusedStop();
       focusedStop = row; row.setAttribute("aria-pressed", "true");
       const pin = node("div", "transport-route-stop-pin routing-stop-pin");
       pin.style.setProperty("--route-color", color); pin.setAttribute("aria-hidden", "true");
       stopMarker = new root.maplibregl.Marker({ element: pin }).setLngLat(stop.coordinates).addTo(map);
-      map.easeTo({ center: stop.coordinates, zoom: Math.max(map.getZoom(), 16),
-        offset: [(area.left + area.right - canvas.clientWidth) / 2, (area.top + area.bottom - canvas.clientHeight) / 2],
-        duration: root.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 400 });
+      centerStop(400);
     }
 
     function stopList(leg) {
@@ -833,7 +967,7 @@
       clearFocusedStop();
       details.replaceChildren();
       if (route.local && route.mode === "transit") {
-        details.append(node("div", "routing-local-note", "По схеме · без учёта ожидания и расписания"));
+        details.append(node("div", "routing-local-note", "Офлайн · без учёта ожидания"));
       }
       if (route.local) {
         const gaps = [];
@@ -862,6 +996,7 @@
     }
 
     function clearResults() {
+      cancelPreview(); pageNumber.hidden = true; cameraTarget = null;
       guide.stop(); alternatives = [];
       clearFocusedStop();
       const hadRoute = Boolean(selectedRoute);
@@ -919,12 +1054,22 @@
         const routes = await root.SloiRouting.plan({ from: origin, to: destination, mode: requestMode, preferences,
           signal: request.signal, offerAlternatives: fetchMore => { expand = fetchMore; } });
         if (disposed || !opened || request.signal.aborted || current !== generation) return;
-        active = null; renderRoutes(routes, origin, destination); setStatus();
+        active = null; renderRoutes(routes, origin, destination);
         if (expand) {
           extraRequest = request;
           expand().then(more => {
             if (disposed || !opened || request.signal.aborted || current !== generation || guide.isActive() || !more.length) return;
-            renderRoutes([...routes, ...more], origin, destination, { additional: true });
+            // Sorting can happen while the card rail is settling. Keep the
+            // complete data available even when its visual update is deferred.
+            alternatives = [...routes, ...more];
+            const append = () => {
+              if (disposed || !opened || request.signal.aborted || current !== generation || guide.isActive()) return;
+              renderRoutes(alternatives, origin, destination, { additional: true });
+            };
+            // Replacing the DOM before native scrollend loses the user's
+            // selection. First preview the settled card, then merge by identity.
+            if (browsing) pendingAlternatives = append;
+            else append();
           }).catch(() => { /* A secondary outage never invalidates a usable journey. */ })
             .finally(() => { if (extraRequest === request) extraRequest = null; });
         }
@@ -945,8 +1090,10 @@
 
     function closePanel() {
       if (!opened && !picking) return;
+      returnToPlace = null;
       guide.stop();
       clearFocusedStop();
+      cameraTarget = null;
       const wasPending = Boolean(active);
       abort(); cancelPlaceName("from"); cancelPlaceName("to"); stopSearch(); hidePicker(); opened = false; panel.hidden = true; positionPanel();
       if (wasPending) setStatus();
@@ -978,8 +1125,9 @@
       externalDestinationKey = destination.key;
       openPanel(selectedRoute ? title : toPlace ? submit : inputs.to);
     }
-    function openForPlace(place, key = "to") {
+    function openForPlace(place, key = "to", restore = null) {
       if (disposed || !Object.hasOwn(inputs, key) || !setEndpoint(key, place)) return false;
+      returnToPlace = restore;
       externalDestinationKey = destinationFromMap().key;
       form.scrollTop = 0;
       openPanel(title);
@@ -987,6 +1135,7 @@
     }
     function openSaved(trip) {
       if (disposed || !coordinates(trip?.to) || (trip.from && !coordinates(trip.from))) return false;
+      returnToPlace = null;
       clear(); cancelPlaceName("from"); cancelPlaceName("to"); stopSearch();
       const prefs = trip.preferences || {};
       fromPlace = trip.from ? { ...trip.from } : null; toPlace = { ...trip.to }; useLocation = !fromPlace;
@@ -1017,15 +1166,26 @@
       if (picking) { finishPicking(false); return true; }
       if (!opened) return false;
       if (searchField && document.activeElement === inputs[searchField]) title.focus({ preventScroll: true });
-      else closePanel();
+      else {
+        const restore = selectedRoute ? null : returnToPlace;
+        closePanel();
+        restore?.();
+      }
       return true;
     }
     close.addEventListener("click", closePanel);
     resume.addEventListener("click", () => { if (!disposed && !opened && !picking) openPanel(title); });
     clearButton.addEventListener("click", clear);
     document.addEventListener("keydown", keydown, true);
-    const manualMove = () => { if (active) fitOnReady = false; guide.untether(); };
+    const manualMove = () => {
+      const append = pendingAlternatives;
+      cancelPreview(); cameraTarget = null;
+      if (active) fitOnReady = false;
+      guide.untether();
+      append?.();
+    };
     function cameraMoved(event) {
+      if (event.sloiGuidance || (event.originalEvent?.type && event.originalEvent.type !== "resize")) cameraTarget = null;
       // A keyboard or orientation resize emits a move event even when the
       // camera is unchanged. Preserve fitting when only the canvas size moved.
       if (!active || !fitOnReady) return;
@@ -1033,7 +1193,23 @@
       if (event.sloiRouteFit) fitCamera = current;
       else if (current.some((value, index) => Math.abs(value - fitCamera[index]) > 1e-8)) manualMove();
     }
+    function reflow() {
+      if (browsing) finishSwipe();
+      root.cancelAnimationFrame(layoutFrame);
+      if (!opened || !selectedRoute) return;
+      layoutFrame = root.requestAnimationFrame(() => {
+        if (!opened || !selectedRoute || active || picking || searchField || disposed) return;
+        if (!guide.isActive()) {
+          const card = results.querySelector('[aria-pressed="true"]');
+          if (card) results.scrollLeft += card.getBoundingClientRect().left - results.getBoundingClientRect().left
+            - (results.clientWidth - card.offsetWidth) / 2;
+        }
+        if (cameraTarget === "route") showOverview(0);
+        else if (cameraTarget === "stop") centerStop(0);
+      });
+    }
     map.on("move", cameraMoved);
+    map.on("resize", reflow);
     const canvas = map.getCanvas();
     canvas.addEventListener("pointerdown", manualMove, { passive: true });
     canvas.addEventListener("wheel", manualMove, { passive: true });
@@ -1048,6 +1224,7 @@
       }
       document.removeEventListener("keydown", keydown, true); map.off("remove", onRemove);
       map.off("move", cameraMoved); map.off("resize", positionTarget);
+      map.off("resize", reflow); root.cancelAnimationFrame(layoutFrame);
       canvas.removeEventListener("pointerdown", manualMove); canvas.removeEventListener("wheel", manualMove);
       viewport?.removeEventListener("resize", positionPanel); viewport?.removeEventListener("scroll", positionPanel);
       panel.remove(); chip.remove(); picker.remove(); target.remove();

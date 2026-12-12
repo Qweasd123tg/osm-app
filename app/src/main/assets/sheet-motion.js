@@ -7,8 +7,16 @@
     const mobile = matchMedia("(max-width: 799px)");
     const reduce = matchMedia("(prefers-reduced-motion: reduce)");
     let drag, rebound;
+    function displacement(event) {
+      const dy = event.clientY - drag.y;
+      if (!drag.distance && (dy < 6 || dy < Math.abs(event.clientX - drag.x))) return 0;
+      return Math.min(drag.height, Math.max(0, dy));
+    }
     function finish(event) {
       if (!drag || event.pointerId !== drag.id) return;
+      // Android may coalesce the last move of a quick flick. Use the release
+      // position for both a completed swipe and a return to the starting point.
+      if (event.type === "pointerup") drag.distance = displacement(event);
       const last = drag;
       drag = null;
       panel.classList.remove("is-dragging");
@@ -35,9 +43,9 @@
       });
       handle.addEventListener("pointermove", event => {
         if (!drag || drag.id !== event.pointerId) return;
-        const dy = event.clientY - drag.y;
-        if (!drag.distance && (dy < 6 || dy < Math.abs(event.clientX - drag.x))) return;
-        drag.distance = Math.min(drag.height, Math.max(0, dy));
+        const distance = displacement(event);
+        if (distance === drag.distance) return;
+        drag.distance = distance;
         panel.classList.add("is-dragging");
         panel.style.translate = "0 " + drag.distance + "px";
       });

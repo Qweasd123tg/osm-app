@@ -54,6 +54,18 @@ def main():
             page.locator("#place-entrances").get_by_role("button", name="Вход/выход №1", exact=True).click()
             page.wait_for_function("!map.isMoving()")
             assert "№1" in page.locator("#place-subtitle").inner_text()
+            # Android Back retraces entrance -> station -> original results.
+            # It should not fire the remote geocoder or pop up the keyboard.
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            assert page.locator("#place-entrances button").count() >= 4
+            assert "Московско-Петроградская" in page.locator("#place-subtitle").inner_text()
+            page.keyboard.press("Escape")
+            assert page.locator("#search-sheet").get_attribute("aria-hidden") == "false"
+            assert field.input_value() == "м. Невский"
+            assert page.evaluate("document.activeElement.id !== 'place-query' && queries.length === 0")
+            station.click()
+            page.locator("#place-entrances").get_by_role("button", name="Вход/выход №1", exact=True).click()
+            page.wait_for_function("!map.isMoving()")
             point = page.evaluate("[selectedPlace.latitude,selectedPlace.longitude]")
             assert point == [59.9345848, 30.3306897]
             assert page.evaluate("map.getBearing()") == 18
@@ -102,8 +114,15 @@ def main():
             page.locator("#place-actions").get_by_role("button", name="Отсюда").click()
             assert page.locator("#routing-from").input_value() != "Моё место"
             assert page.evaluate("SloiApp.closeTransientUi()")
+            assert page.locator("#place-card").is_visible()
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            assert page.locator("#search-results-panel").is_visible() and field.input_value() == "59.92, 30.28"
             open_panel(page, "search")
             page.locator("#search-saved-tab").click()
+            page.get_by_role("button", name="Изменить «Работа»").click()
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            assert page.locator("#search-saved-panel").is_visible()
+            assert not page.locator("#place-card").is_visible()
             page.get_by_role("button", name="Изменить «Работа»").click()
             page.set_viewport_size({"width": 320, "height": 330})
             page.locator('#save-place-roles [data-role="favorite"]').click()
@@ -119,8 +138,11 @@ def main():
             page.locator("#remove-place").click()
             assert page.evaluate("savedPlaces.list().length") == 1
             assert page.evaluate("SloiApp.closeTransientUi()")
+            assert page.locator("#search-saved-panel").is_visible()
             # Android's geo: external intent must supersede a pending assignment.
-            open_panel(page, "search")
+            page.locator("#search-results-tab").click()
+            assert field.input_value() == "59.92, 30.28"
+            page.locator("#clear-query").click()
             page.locator('#search-shortcuts [data-shortcut="work"]').click()
             page.get_by_role("button", name="Выбрать на карте").click()
             assert page.evaluate("SloiApp.openGeo('geo:0,0?q=59.925,30.311(Садовая)')")

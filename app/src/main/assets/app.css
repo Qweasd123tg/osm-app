@@ -61,6 +61,7 @@ button:focus-visible, summary:focus-visible {
   outline: 3px solid var(--accent); outline-offset: 3px;
 }
 input:focus, select:focus { outline: none; }
+input::selection { background: var(--accent); color: var(--on-accent); }
 input:focus-visible, select:focus-visible {
   outline: 1px solid var(--line); outline-offset: -1px;
 }
@@ -150,7 +151,7 @@ body.has-scene .map-actions { bottom: calc(var(--bottom-inset) + 220px); }
 .map-scale::after { content: ""; display: block; width: 100px; height: 5px; border: 2px solid currentColor; border-top: 0; margin-top: 2px; }
 .time-card {
   position: fixed; z-index: 8; right: 12px; left: 12px;
-  bottom: calc(var(--bottom-inset) + 62px);
+  bottom: calc(var(--bottom-inset) + 68px);
   padding: 10px 12px 8px; border-radius: 16px; background: var(--surface);
   box-shadow: var(--shadow);
 }
@@ -380,6 +381,11 @@ body.has-scene .map-scale { bottom: calc(var(--bottom-inset) + 220px); }
 .city-pack button, .saved-scheme-card button { padding: 10px 14px; font-size: 13px; border-radius: 16px; }
 .city-pack button.is-delete { background: var(--container-high); color: var(--error); }
 .city-pack-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 379px) {
+  .city-pack-actions button { flex: 1 1 0; }
+  .city-pack-actions button:first-child { flex-basis: 100%; }
+  .offline-basemap-actions button { flex: 1 1 auto; }
+}
 .city-pack .is-import { background: var(--surface-solid); color: var(--ink); }
 #offline-place-status, #street-map-status { margin: 8px 0; padding: 0 6px; font-size: 13px; }
 .city-pack progress { grid-column: 1 / -1; width: 100%; height: 6px; accent-color: var(--accent); }
@@ -423,7 +429,7 @@ html[data-theme="dark"] .maplibregl-ctrl-attrib-button { filter: invert(1); }
 .building-popup strong { display: block; margin-right: 20px; font-size: 16px; }
 .building-popup span { display: block; margin-top: 7px; color: var(--muted); font-size: 13px; line-height: 1.4; }
 @media (max-width: 799px) {
-  .maplibregl-ctrl-bottom-right, body.has-scene .maplibregl-ctrl-bottom-right { top: 4px; left: 4px; right: auto; bottom: auto; }
+  .maplibregl-ctrl-bottom-right, body.has-scene .maplibregl-ctrl-bottom-right { top: max(4px, env(safe-area-inset-top)); left: 4px; right: auto; bottom: auto; }
   .maplibregl-ctrl-attrib { max-width: calc(100vw - 160px); }
 }
 @media (hover: hover) {
@@ -435,9 +441,9 @@ html[data-theme="dark"] .maplibregl-ctrl-attrib-button { filter: invert(1); }
   .map-toolbar { left: 24px; top: calc(max(24px, env(safe-area-inset-top)) + 80px); }
   .connection { left: 24px; right: auto; top: max(24px, env(safe-area-inset-top)); }
   .bottom-nav { right: 24px; left: auto; top: max(24px, env(safe-area-inset-top)); }
-  .time-card { right: auto; left: 24px; width: 400px; bottom: calc(max(24px, var(--navigation-inset)) + 62px); }
+  .time-card { right: auto; left: 24px; width: 400px; bottom: calc(max(24px, var(--navigation-inset)) + 68px); }
   .map-actions, body.has-scene .map-actions { right: 24px; bottom: max(48px, var(--navigation-inset)); }
-  .map-scale, body.has-scene .map-scale { left: 444px; bottom: 24px; }
+  .map-scale, body.has-scene .map-scale { left: 444px; bottom: max(24px, var(--navigation-inset)); }
   .maplibregl-ctrl-bottom-right, body.has-scene .maplibregl-ctrl-bottom-right { right: 24px; bottom: 8px; }
   .sheet:not(.search-sheet) { top: 0; right: 0; bottom: 0; left: auto; width: 400px; height: 100dvh; max-height: none; padding: max(16px, env(safe-area-inset-top)) 18px max(16px, var(--navigation-inset)); border-radius: 18px 0 0 18px; transform: translateX(105%); }
   .sheet.is-open:not(.search-sheet) { transform: translateX(0); }
@@ -459,8 +465,16 @@ html[data-theme="dark"] .maplibregl-ctrl-attrib-button { filter: invert(1); }
   .preset-name { flex-basis: 100%; }
   .preset-actions { margin-left: auto; }
 }
-@media (max-height: 620px) and (max-width: 799px) {
-  body.has-scene .map-actions { bottom: calc(var(--bottom-inset) + 220px); gap: 6px; }
+/* Keep one horizontal row of map controls between Layers and the dock on short screens. */
+@media (max-height: 520px) and (max-width: 799px) {
+  body .map-actions { flex-direction: row-reverse; align-items: center; }
+}
+@media (min-width: 480px) and (max-width: 799px) and (max-height: 520px) {
+  body:not(.has-place) .connection { top: max(16px, env(safe-area-inset-top)); left: 52px; max-width: calc(100% - 204px); }
+  body:has(.maplibregl-compact-show:not(.maplibregl-attrib-empty)) .connection { visibility: hidden; }
+  .time-card { right: auto; width: min(400px, 100% - 200px); }
+  body.has-scene .map-actions { bottom: calc(var(--bottom-inset) + 72px); }
+  body.has-scene .map-scale { left: auto; right: 16px; bottom: calc(var(--bottom-inset) + 130px); }
 }
 @media (prefers-reduced-motion: reduce) {
   /* Even a sub-frame transition delays layout measurements and visibility. */
@@ -474,7 +488,7 @@ html[data-theme="dark"] .maplibregl-ctrl-attrib-button { filter: invert(1); }
 .advanced-layer-tools[open] > summary::after { content: "−"; }
 #panel-settings .mode-switch { box-shadow: none; width: 100%; margin-bottom: 12px; }
 @media (max-height: 500px) and (max-width: 799px) {
-  #layers-sheet { height: 100dvh; max-height: 100dvh; padding-top: 4px; border-radius: 12px 12px 0 0; }
+  #layers-sheet { height: 100dvh; max-height: 100dvh; padding-top: max(4px, env(safe-area-inset-top)); border-radius: 12px 12px 0 0; }
   .sheet-handle { display: none; }
   .sheet-title { margin-bottom: 4px; }
   .sheet-title h2 { font-size: 19px; }

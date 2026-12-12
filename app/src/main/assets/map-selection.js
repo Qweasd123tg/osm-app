@@ -97,9 +97,13 @@
       // camera. Let it finish before moving the selected point into view.
       if (center) root.requestAnimationFrame(() => { if (enabled()) center(); });
     }
-    function preventSyntheticClick(event) {
+    // A touch can synthesize mouse events *after* the recenter frame.
+    // MapLibre stops the camera on mousedown, before the synthetic click.
+    // A fresh pointerdown clears consumed, including for a real mouse drag.
+    const mouseEvents = ["mousedown", "mouseup", "click"];
+    function preventSyntheticMouse(event) {
       if (!consumed || event.target !== canvas) return;
-      consumed = false;
+      if (event.type === "click") consumed = false;
       event.preventDefault();
       event.stopImmediatePropagation();
     }
@@ -108,12 +112,12 @@
     const blur = event => { if (event.target === root) cancel(); };
     const events = { pointerdown: down, pointermove: move, pointerup: up, pointercancel: cancel, blur, pagehide: cancel };
     for (const [type, listener] of Object.entries(events)) root.addEventListener(type, listener, { capture: true, passive: true });
-    root.addEventListener("click", preventSyntheticClick, true);
+    for (const type of mouseEvents) root.addEventListener(type, preventSyntheticMouse, true);
     map.on("contextmenu", context);
     map.once("remove", () => {
       cancel();
       for (const [type, listener] of Object.entries(events)) root.removeEventListener(type, listener, true);
-      root.removeEventListener("click", preventSyntheticClick, true);
+      for (const type of mouseEvents) root.removeEventListener(type, preventSyntheticMouse, true);
       map.off("contextmenu", context);
     });
     function takeTarget(point) {

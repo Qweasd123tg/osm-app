@@ -120,6 +120,7 @@ def verify_alternatives(page, requests):
     assert len(requests) == count
     cards.first.tap()
     expect(page.locator(".guide-run")).to_have_count(3)
+    expect(page.locator(".guide-run span")).to_have_count(3)
     page.locator(".guide-run").last.tap()
     expect(page.locator(".guide-run").last).to_have_attribute("aria-pressed", "true")
     expect(page.locator(".guide-total")).to_contain_text("09:22")

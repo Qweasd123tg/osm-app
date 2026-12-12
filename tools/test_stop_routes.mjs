@@ -11,6 +11,16 @@ assert.equal(label('Конечная станция "Ул. Есенина" (по
 assert.equal(label('СТ. МЕТРО "НЕВСКИЙ ПР."'), 'Метро «Невский пр.»');
 assert.equal(label('СТ. МЕТРО "ПЛОЩАДЬ ВОССТАНИЯ"'), 'Метро «Площадь Восстания»');
 assert.equal(label('УЛ. ГАЛСТЯНА'), 'Ул. Галстяна');
+const covered = (rows, name = 'ТОВАРИЩЕСКИЙ ПР.', transportType = 'bus') => [...display.SloiStopRoutes.coveredStopIds(rows,
+  [{ properties: { name, transportType }, geometry: { coordinates: [30.49, 60] } }])];
+const sign = (id, meters, name = 'Товарищеский проспект') => [id, name, 30.49, 60 + meters / 111320];
+assert.deepEqual(covered([sign('across', 19), sign('same', -7), sign('other', 1, 'Пр. Большевиков')]), ['same']);
+assert.deepEqual(covered([sign('far', 29)]), []);
+assert.deepEqual(covered([sign('road', 10)], 'ТОВАРИЩЕСКИЙ ПР.', 'tram'), [], 'A tram platform cannot replace a bus stop');
+assert.deepEqual(covered([sign('road', 10)], 'ТОВАРИЩЕСКИЙ ПР.', 'trolley'), ['road']);
+assert.deepEqual(covered([sign('one', 8), sign('two', -9)]), [], 'Keep both platforms on an ambiguous match');
+assert.deepEqual(covered([sign('unknown', 4)], 'Остановка без имени'), []);
+assert.deepEqual(covered([sign('station', 10, 'Станция метро «Приморская»')], 'СТ. МЕТРО "ПРИМОРСКАЯ"'), ['station']);
 assert.equal(label('Конечная станция "Завод "Северная верфь"'), 'Завод «Северная верфь»');
 const portal = 'https://transport.orgp.spb.ru/api/visary/stop';
 const north = { Id: 39881, Name: 'УЛ. ГАЛСТЯНА', Latitude: 59.841115, Longitude: 30.319456, TransportType: 'bus' };

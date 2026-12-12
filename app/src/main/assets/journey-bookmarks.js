@@ -109,7 +109,7 @@
     if (text) el.textContent = text;
     return el;
   }
-  function install({ store, container, categories, onOpen, onChange }) {
+  function install({ store, container, categories, createCategory, onOpen, onChange }) {
     let filter = null, editor = null;
     const catalog = () => new Map(categories().map(item => [item.id, item.name]));
     function refresh(categoryId = null) {
@@ -153,11 +153,15 @@
       const nameLabel = node("label", "", "Название маршрута");
       const input = node("input");
       input.maxLength = 100;
+      input.enterKeyHint = "done";
       input.autocomplete = "off";
       input.dir = "auto";
       input.value = existing?.name || clean(draft.from?.name || "Моё местоположение", 48) + " → " + clean(draft.to.name, 48);
       nameLabel.append(input);
+      const category = node("div", "journey-category");
       const categoryLabel = node("label", "", "Категория маршрута");
+      const controls = node("div", "journey-category-controls");
+      category.append(categoryLabel, controls);
       const select = node("select");
       const names = catalog();
       for (const [id, text] of [["", "Без категории"], ...names]) {
@@ -167,7 +171,27 @@
       }
       const categoryId = existing?.categoryId ?? filter;
       select.value = names.has(categoryId) ? categoryId : "";
-      categoryLabel.append(select);
+      select.id = "journey-category-select";
+      categoryLabel.htmlFor = select.id;
+      const categoryName = node("input");
+      categoryName.id = "journey-category-name";
+      categoryName.placeholder = "Например, прогулки";
+      categoryName.maxLength = 48;
+      categoryName.autocomplete = "off";
+      categoryName.enterKeyHint = "done";
+      function categoryButton(label, icon, action) {
+        const button = node("button", "icon-button");
+        button.type = "button";
+        button.setAttribute("aria-label", label);
+        button.append(root.SloiIcons.create(icon));
+        button.addEventListener("click", action);
+        return button;
+      }
+      const add = categoryButton("Создать категорию", "add", () => toggleCategory(true));
+      const accept = categoryButton("Сохранить категорию", "check", applyCategory);
+      const discard = categoryButton("Отменить изменение категории", "close", () => toggleCategory(false));
+      controls.append(select);
+      if (createCategory) controls.append(add);
       const pinLabel = node("label", "journey-pin");
       const pin = node("input");
       pin.type = "checkbox";
@@ -175,6 +199,13 @@
       pinLabel.append(pin, "На главный экран");
       const feedback = node("div", "journey-error");
       feedback.setAttribute("role", "alert");
+      input.addEventListener("input", () => { feedback.textContent = ""; });
+      categoryName.addEventListener("input", () => { feedback.textContent = ""; });
+      categoryName.addEventListener("keydown", event => {
+        if (event.key !== "Enter" || event.isComposing) return;
+        event.preventDefault();
+        applyCategory();
+      });
       const buttons = node("div", "journey-buttons");
       const remove = node("button", "icon-button");
       remove.type = "button";
@@ -186,13 +217,41 @@
       save.type = "submit";
       if (existing) buttons.append(remove);
       buttons.append(cancel, save);
-      form.append(heading, nameLabel, categoryLabel, pinLabel, feedback, buttons);
+      form.append(heading, nameLabel, category, feedback, pinLabel, buttons);
       dialog.append(form);
-      let deleting = false;
+      let deleting = false, addingCategory = false;
+      function toggleCategory(active) {
+        addingCategory = active;
+        feedback.textContent = "";
+        categoryName.value = "";
+        remove.hidden = active;
+        categoryLabel.htmlFor = active ? categoryName.id : select.id;
+        categoryLabel.textContent = active ? "Название категории" : "Категория маршрута";
+        if (active) controls.replaceChildren(categoryName, accept, discard);
+        else controls.replaceChildren(select, add);
+        (active ? categoryName : select).focus();
+      }
+      function applyCategory() {
+        if (!addingCategory) return true;
+        let created;
+        try { created = createCategory(categoryName.value); }
+        catch (error) {
+          feedback.textContent = error.message;
+          categoryName.focus();
+          feedback.scrollIntoView({ block: "nearest" });
+          return false;
+        }
+        // Keep the new option selected if the subsequent journey write fails.
+        select.append(new Option(created.name, created.id));
+        select.value = created.id;
+        toggleCategory(false);
+        onChange?.();
+        return true;
+      }
       function confirmDelete(value) {
         deleting = value;
         heading.textContent = value ? "Удалить маршрут «" + existing.name + "»?" : "Изменить маршрут";
-        for (const field of [nameLabel, categoryLabel, pinLabel, remove]) field.hidden = value;
+        for (const field of [nameLabel, category, pinLabel, remove]) field.hidden = value;
         save.textContent = value ? "Удалить" : "Сохранить";
         save.classList.toggle("is-delete", value);
         feedback.textContent = "";
@@ -200,6 +259,7 @@
       }
       function fit() {
         const view = root.visualViewport;
+        dialog.classList.toggle("is-compact", (view?.height || root.innerHeight) <= 360);
         if (!view) return;
         dialog.style.setProperty("--journey-bottom", Math.max(0, root.innerHeight - view.height - view.offsetTop) + "px");
         dialog.style.setProperty("--journey-height", view.height + "px");
@@ -219,12 +279,22 @@
         editor = null;
         if (opener?.isConnected) opener.focus({ preventScroll: true });
       }
-      editor = { close, cancel: () => deleting ? confirmDelete(false) : close() };
+      editor = { close, cancel() {
+        if (addingCategory) toggleCategory(false);
+        else if (deleting) confirmDelete(false);
+        else close();
+      } };
       cancel.addEventListener("click", back);
       remove.addEventListener("click", () => confirmDelete(true));
       dialog.addEventListener("cancel", event => { event.preventDefault(); back(); });
       form.addEventListener("submit", event => {
         event.preventDefault();
+        if (!deleting && !input.value.trim()) {
+          feedback.textContent = "Введите название маршрута";
+          input.focus();
+          return;
+        }
+        if (!applyCategory()) return;
         try {
           if (deleting) store.remove(existing.id);
           else store.save({ ...draft, id: existing?.id, name: input.value,

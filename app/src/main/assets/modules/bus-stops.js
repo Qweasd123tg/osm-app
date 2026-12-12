@@ -2,6 +2,7 @@
   "use strict";
   const MIN_ZOOM = 15, MAX_BYTES = 512 * 1024, EMPTY = () => ({ type: "FeatureCollection", features: [] });
   let cached = null;
+  const overlays = new WeakMap();
   const aborted = () => Object.assign(new Error("Загрузка отменена"), { name: "AbortError" });
   function validate(data) {
     if (data?.version !== 1 || data.license !== "ODbL-1.0" || !Array.isArray(data.stops) || data.stops.length > 8000) throw new Error("Данные остановок повреждены");
@@ -37,17 +38,25 @@
     } catch (error) { await reader.cancel().catch(() => {}); throw error; }
     finally { reader.releaseLock(); }
   }
-  function forView(stops, view) {
+  function forView(stops, view, covered) {
     const bounds = view?.bounds;
     if (!Number.isFinite(view?.zoom) || view.zoom < MIN_ZOOM || !Array.isArray(bounds) || bounds.length !== 2 || !bounds.flat().every(Number.isFinite)) return EMPTY();
     const [[west, south], [east, north]] = bounds;
-    const visible = stops.filter(row => row[2] >= west && row[2] <= east && row[3] >= south && row[3] <= north).slice(0, 512);
+    const visible = stops.filter(row => row[2] >= west && row[2] <= east && row[3] >= south && row[3] <= north);
     const labels = new Map();
+    const captionFor = name => name.replace(/^станция метро\s+[«"]?(.+?)[»"]?$/iu, "м. $1");
+    if (covered?.size && view.zoom < 17) {
+      for (const [id, name, lon, lat] of visible) if (covered.has(id)) {
+        const key = captionFor(name).toLowerCase();
+        if (!labels.has(key)) labels.set(key, []);
+        labels.get(key).push([lon, lat]);
+      }
+    }
     const dark = root.document?.documentElement?.dataset?.theme === "dark";
-    const features = visible.map(([id, name, lon, lat]) => {
+    const features = visible.filter(row => !covered?.has(row[0])).slice(0, 512).map(([id, name, lon, lat]) => {
       // Keep both platforms tappable. At a distance give opposite platforms
       // one shared caption, retaining each full stop name in its details.
-      const caption = name.replace(/^станция метро\s+[«"]?(.+?)[»"]?$/iu, "м. $1");
+      const caption = captionFor(name);
       const key = caption.toLowerCase();
       const neighbours = labels.get(key) || [];
       const repeated = view.zoom < 17 && neighbours.some(([x, y]) => Math.hypot((x - lon) * .5, y - lat) < .0012);
@@ -59,7 +68,20 @@
     });
     return { type: "FeatureCollection", features };
   }
-  async function activate(ctx) {
+  function showRouteStops(host, features) {
+    const overlay = overlays.get(host);
+    if (!overlay || !root.SloiStopRoutes?.coveredStopIds) return;
+    const stops = features.filter(feature => feature.properties.kind === "stop");
+    if (!stops.length) return;
+    const route = overlay.route = { stops };
+    overlay.redraw?.();
+    return () => {
+      if (overlay.route !== route) return;
+      overlay.route = null;
+      overlay.redraw?.();
+    };
+  }
+  async function activate(ctx, overlay) {
     let generation = 0, request = null, disposed = false, renderedIds = null;
     const render = data => {
       // Coordinates and names are immutable in this bundled snapshot. The same
@@ -73,6 +95,19 @@
       });
       renderedIds = ids;
     };
+    function draw(stops, view) {
+      const route = overlay.route;
+      // Match once per direction, using the full snapshot so panning past
+      // the edge of the viewport cannot transfer a match to another sign.
+      if (route) route.covered ??= root.SloiStopRoutes.coveredStopIds(stops, route.stops);
+      render(forView(stops, view, route?.covered));
+    }
+    function redraw() {
+      if (!cached || disposed || ctx.signal.aborted) return;
+      const view = ctx.getView();
+      if (view.zoom >= MIN_ZOOM) draw(cached, view);
+    }
+    overlay.redraw = redraw;
     async function update(view = ctx.getView()) {
       const current = ++generation; request?.abort(); request = null;
       if (disposed || ctx.signal.aborted) return;
@@ -80,19 +115,26 @@
       const controller = new AbortController(); request = controller;
       try {
         const stops = await load(controller.signal);
-        if (!disposed && !ctx.signal.aborted && current === generation) render(forView(stops, view));
+        if (!disposed && !ctx.signal.aborted && current === generation) draw(stops, view);
       } catch (error) {
         if (disposed || controller.signal.aborted || ctx.signal.aborted || current !== generation) return;
         throw error;
       } finally { if (request === controller) request = null; }
     }
     const unsubscribe = ctx.onMove(view => update(view));
-    function cleanup() { if (disposed) return; disposed = true; generation++; request?.abort(); unsubscribe?.(); ctx.signal.removeEventListener("abort", cleanup); }
+    function cleanup() {
+      if (disposed) return;
+      disposed = true; generation++; request?.abort(); unsubscribe?.();
+      if (overlay.redraw === redraw) overlay.redraw = null;
+      ctx.signal.removeEventListener("abort", cleanup);
+    }
     ctx.signal.addEventListener("abort", cleanup, { once: true });
     render(EMPTY()); await update(); return cleanup;
   }
   function register(host) {
-    host.register({ id: "spb-stops", apiVersion: 1, version: "1.0.0", title: "Остановки Петербурга", description: "Автобусные остановки на ближнем масштабе. Работают без сети.", capabilities: ["geojson"], defaults: {} }, activate);
+    const overlay = { route: null, redraw: null };
+    overlays.set(host, overlay);
+    host.register({ id: "spb-stops", apiVersion: 1, version: "1.0.0", title: "Остановки Петербурга", description: "Автобусные остановки на ближнем масштабе. Работают без сети.", capabilities: ["geojson"], defaults: {} }, ctx => activate(ctx, overlay));
   }
-  root.SloiBusStops = Object.freeze({ register, validate, forView, catalog: ({ signal }) => load(signal) });
+  root.SloiBusStops = Object.freeze({ register, validate, forView, showRouteStops, catalog: ({ signal }) => load(signal) });
 })(typeof window !== "undefined" ? window : globalThis);

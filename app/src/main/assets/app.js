@@ -1,6 +1,8 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
+const installedVersion = window.AndroidHost?.getAppVersion?.();
+if (installedVersion) $("app-version").textContent = "Слои · " + installedVersion;
 let data = null;
 let selectedPlace = null;
 let selectedPlaceNameRequest = null;
@@ -185,7 +187,7 @@ window.SloiApp = {
       backSettingsPage();
       return true;
     }
-    if (placesUI?.back()) return true;
+    if (backFromPlace()) return true;
     if (popup) { popup.remove(); popup = null; return true; }
     if (transportUI?.isOpen()) { transportUI.back(); return true; }
     if (routingUI?.isOpen?.()) {
@@ -582,10 +584,10 @@ function initializeModules() {
       return () => cameraInputGeneration === stamp;
     },
     onClose: () => { $("transport-open").setAttribute("aria-expanded", "false"); },
-    onEditPresets: () => {
+    onEditPresets: (create = false) => {
       const liveDetails = moduleCards.get("spb-live")?.detail;
       if (liveDetails) openSettingsPage("extension-detail", { detail: liveDetails, opener: $("transport-open") });
-      openTransportPresets();
+      openTransportPresets(create);
     },
   });
   let hasSavedStops = false;
@@ -758,7 +760,7 @@ function showCustomPopup(event) {
   content.className = "building-popup";
   placesUI?.close();
   const heading = document.createElement("strong");
-  heading.textContent = String(properties.name || "Объект слоя");
+  heading.textContent = isStop ? window.SloiStopRoutes.displayName(properties.name) || "Остановка" : String(properties.name || "Объект слоя");
   content.append(heading);
   if (isStop) {
     content.classList.add("stop-popup");
@@ -848,7 +850,7 @@ function showCustomPopup(event) {
   function selectPlatform(platform) {
     if (!current() || !validLonLat(platform?.coordinates)) return;
     const [longitude, latitude] = platform.coordinates;
-    const point = { name: platform.name || location.name, kind: "bus_stop", latitude, longitude, stopId: platform.id };
+    const point = { name: window.SloiStopRoutes.displayName(platform.name || location.name), kind: "bus_stop", latitude, longitude, stopId: platform.id };
     heading.textContent = point.name;
     opened.setLngLat(platform.coordinates);
     placesUI.actions(content.querySelector(".place-actions"), point, true);
@@ -1449,6 +1451,7 @@ function clearScene() {
 }
 
 function leavePlaceSurface() {
+  placeTrail = null;
   searchSelection++;
   if (placesUI?.isPicking()) setPendingSaveRole(null);
   placesUI?.close();
@@ -1494,6 +1497,12 @@ function choosePlace(place, options = {}) {
   const role = pendingSaveRole;
   const edit = options.edit || Boolean(role);
   if (!validLonLat([place.longitude, place.latitude])) return;
+  const parent = options.parent || (place.kind === "metro_entrance" && selectedPlace?.kind === "metro_station"
+    && placesUI.isCurrent(selectedPlace) ? {
+      station: selectedPlace, entrances: $("place-entrances").scrollLeft, zoom: map.getZoom(),
+      search: placeTrail?.search,
+    } : null);
+  const search = options.returnTo || parent?.search || captureSearch();
   cancelSearch();
   setPendingSaveRole(null);
   leavePlaceSurface();
@@ -1503,6 +1512,7 @@ function choosePlace(place, options = {}) {
   selectPlace(place.latitude, place.longitude, place.name, { ...options, place });
   if (place.kind === "bus_stop" && !edit) showSelectedStop(selectedPlace);
   else placesUI.open(selectedPlace, { edit, role });
+  if (parent || search) placeTrail = { parent, search, place: selectedPlace, edit, popup };
 }
 
 function showSelectedStop(place) {
@@ -1917,6 +1927,53 @@ let lastSearchResults = { query: "", places: [], transport: [] };
 let searchTab = "results";
 const searchHistory = window.SloiSearchHistory.create({ storage: fallbackStorage });
 const searchTabs = ["results", "saved", "history"];
+let placeTrail = null;
+
+// A selection replaces the list on a phone. Keep the list in memory only
+// for Back, so a fresh tap on Search can still start an unrelated lookup.
+function captureSearch() {
+  if (activePanel !== "search" || pendingSaveRole) return null;
+  return {
+    tab: searchTab, text: elements.placeQuery.value, results: lastSearchResults,
+    scroll: $("search-" + searchTab + "-panel").scrollTop,
+    places: offlinePlaceRevision, transit: window.SloiTransitCatalog.revision,
+  };
+}
+
+function restoreSearch(saved) {
+  openSheet("search");
+  elements.placeQuery.value = saved.text;
+  const stale = saved.places !== offlinePlaceRevision || saved.transit !== window.SloiTransitCatalog.revision;
+  if (stale && saved.text.trim()) searchPlaces(saved.text);
+  else renderSearchResults(saved.results);
+  setSearchTab(saved.tab);
+  $("search-" + saved.tab + "-panel").scrollTop = saved.scroll;
+}
+
+function capturePlace() {
+  if (!selectedPlace || (!placesUI?.isCurrent(selectedPlace) && (!popup || placeTrail?.popup !== popup))) return null;
+  const place = { ...selectedPlace }, zoom = map.getZoom();
+  const { parent, search } = placeTrail || {};
+  return () => choosePlace(place, { zoom, duration: 280, returnTo: search, parent });
+}
+
+function backFromPlace() {
+  const trail = placeTrail;
+  if (!trail || trail.place !== selectedPlace || (!placesUI?.isOpen() && (!popup || popup !== trail.popup))) {
+    return placesUI?.back() || false;
+  }
+  if (placesUI?.isEditing() && !trail.edit) return placesUI.back();
+  if (placesUI?.backCategory()) return true;
+  if (popup) popup.remove();
+  else placesUI.back({ dismissEditor: true });
+  placeTrail = null;
+  if (trail.parent) {
+    const { station, zoom, entrances } = trail.parent;
+    choosePlace(station, { zoom, duration: 280, returnTo: trail.search });
+    $("place-entrances").scrollLeft = entrances;
+  } else restoreSearch(trail.search);
+  return true;
+}
 
 function setPendingSaveRole(role) {
   pendingSaveRole = role;
@@ -1944,10 +2001,12 @@ function openTransportRoute(selection, submittedQuery = "") {
   const type = { bus: "Автобус", tram: "Трамвай", trolley: "Троллейбус" }[selection.type];
   if (!type) return;
   const title = type + " " + selection.number;
+  const search = captureSearch();
+  const returnTo = search ? () => restoreSearch(search) : selection.stopId ? capturePlace() : null;
   rememberSearch({ kind: "transport", title, query: title.toLowerCase(), transportType: selection.type,
     routeId: selection.id, number: String(selection.number), stopId: selection.stopId, direction: selection.direction }, submittedQuery);
   resetSearchDraft();
-  return transportUI.openRoute(selection);
+  return transportUI.openRoute(selection, returnTo);
 }
 
 async function openHistoryItem(entry) {
@@ -2358,7 +2417,8 @@ function renderCityPacks() {
         record.status = "downloading"; record.phase = "import-select"; record.current = 0; record.total = 0; renderCityPacks();
         try { window.AndroidHost.importCityPack(record.id); }
         catch (error) { window.SloiApp.onCityPackError(record.id, error.message); }
-      }); actions.append(importButton);
+      });
+      actions.insertBefore(importButton, actions.querySelector(".is-delete"));
     }
     card.append(copy, actions);
     let progress = null;
@@ -3515,10 +3575,10 @@ function closeSettingsPage(restoreFocus = true) {
   activeExtensionDetail = null;
 }
 
-function openTransportPresets() {
+function openTransportPresets(create = false) {
   if (!transportUI) return;
   openSettingsPage("transport-presets");
-  transportUI.showEditor();
+  transportUI.showEditor(create ? null : undefined);
 }
 
 function backSettingsPage() {
@@ -3976,7 +4036,8 @@ function renderQuickBookmarks() {
 placesUI = window.SloiPlacesUI.install({
   storage: savedPlaces, onHaptic: haptic, onSelect: choosePlace,
   onCategoryChange() { renderSavedJourneys(); renderQuickBookmarks(); },
-  onRoute(place, key) { routingUI?.openForPlace(place, key); },
+  onRoute(place, key) { routingUI?.openForPlace(place, key, capturePlace()); },
+  onEditorBack: backFromPlace,
   onClose() { if (routingUI?.isActive()) setLayerVisibility("selected-location", false); },
   onDismiss(place) {
     if (selectedPlace !== place || place?.kind === "gps") return;
@@ -3999,8 +4060,9 @@ placesUI = window.SloiPlacesUI.install({
 });
 journeyBookmarks = window.SloiJourneyBookmarks.install({
   store: savedJourneys, container: $("saved-journeys-list"), categories: () => savedPlaces.categories(),
+  createCategory: name => savedPlaces.createCategory(name),
   onOpen: trip => routingUI?.openSaved(trip),
-  onChange() { routingUI?.refreshBookmark(); renderQuickBookmarks(); },
+  onChange() { placesUI.renderSaved(); routingUI?.refreshBookmark(); renderQuickBookmarks(); },
 });
 renderQuickBookmarks();
 placesUI.renderSaved();
@@ -4049,7 +4111,7 @@ window.addEventListener("pagehide", saveCamera);
 document.addEventListener("keydown", (event) => {
   const settingsOpen = !$("settings-page").hidden;
   const surface = settingsOpen ? $("settings-page") : activeSheet();
-  if (!surface && event.key === "Escape" && !event.isComposing && placesUI?.back()) event.preventDefault();
+  if (!surface && event.key === "Escape" && !event.isComposing && backFromPlace()) event.preventDefault();
   if (!surface) return;
   if (event.key === "Escape") {
     event.preventDefault();

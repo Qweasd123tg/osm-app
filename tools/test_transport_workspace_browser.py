@@ -42,7 +42,7 @@ window.catalogCalls=0;
 window.SloiMetro={lines:Array.from({length:6},(_,i)=>({id:String(i+1),name:'Линия '+(i+1),color:['#d33431','#176bc1','#168e59','#e87322','#8755a4','#8b5b3b'][i]})),
  async catalog({signal}){catalogCalls++;if(signal.aborted)throw new DOMException('Отмена','AbortError');return {lines:this.lines.map(line=>({...line,bounds:[[30.2,59.8],[30.4,60]],
  stations:[{id:line.id+'-a',name:'Станция '+line.id,coordinates:[30.3,59.9]}]}))}}};
-window.ui=SloiTransportUI.install({map,host,presets,editor:document.getElementById('editor'),onEditPresets(){document.getElementById('settings-page').hidden=false;ui.showEditor()}});
+window.ui=SloiTransportUI.install({map,host,presets,editor:document.getElementById('editor'),onEditPresets(create){document.getElementById('settings-page').hidden=false;ui.showEditor(create ? null : undefined)}});
 document.getElementById('launch').onclick=()=>ui.open();
 </script></html>"""
 
@@ -78,9 +78,13 @@ def check_view(browser, origin, width, height):
     assert panel.bounding_box()['height'] <= height * .56
     page.locator('#map-action').click()
     assert page.evaluate('mapClicks') == 1, 'Nonmodal transport panel must leave map interactive'
-    page.locator('[data-transport-edit]').click()
+    assert panel.locator('[data-transport-hide]').is_hidden()
+    assert panel.locator('.transport-empty').count() == 0
+    create = panel.get_by_role('button', name='Создать набор', exact=True)
+    assert create.is_visible()
+    create.click()
     assert panel.is_hidden() and page.locator('#settings-page').is_visible()
-    page.locator('[data-create-transport-preset]').click()
+    assert page.locator('.transport-preset-form').is_visible()
     page.locator('.transport-preset-form').get_by_label('Название набора', exact=True).fill('На работу')
     values = [('bus', '49', '#3974d5'), ('tram', '49', '#bb4853'), ('trolley', '17', '#168a85'), ('bus', '10', '#8253b0'), ('bus', '50', '#b76c18')]
     for i, (kind, number, color) in enumerate(values, 1):
@@ -97,6 +101,10 @@ def check_view(browser, origin, width, height):
     assert saved[0]['routes'][1] == {'type': 'tram', 'number': '49', 'color': '#bb4853'}
     assert page.evaluate('presets.activeId()') == saved[0]['id']
     assert page.evaluate("snapshots['spb-live'].enabled")
+    page.evaluate("document.getElementById('settings-page').hidden=true;ui.open()")
+    panel.get_by_role('button', name='Изменить наборы', exact=True).click()
+    assert page.locator('[data-edit-transport-preset]').is_visible()
+    assert page.locator('.transport-preset-form').count() == 0
     page.evaluate("document.getElementById('settings-page').hidden=true;ui.open()")
     chosen = page.locator('[data-transport-preset]')
     assert chosen.get_attribute('aria-pressed') == 'true'
@@ -201,6 +209,41 @@ def check_view(browser, origin, width, height):
     context.close()
 
 
+def check_landscape(browser, origin):
+    context = browser.new_context(viewport={'width': 568, 'height': 320}, reduced_motion='reduce')
+    context.route('**/*', lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
+    page = context.new_page()
+    page.goto(origin + '/fixture')
+    page.evaluate("document.documentElement.style.setProperty('--native-navigation-inset','32px');ui.open()")
+    panel = page.locator('#transport-panel')
+    bounds = panel.bounding_box()
+    assert bounds['y'] + bounds['height'] <= 288
+
+    def reachable(selector):
+        assert panel.locator(selector).first.evaluate("""el=>{
+          const r=el.getBoundingClientRect(), p=document.querySelector('#transport-panel').getBoundingClientRect();
+          return r.width > 0 && r.top >= p.top && r.bottom <= p.bottom &&
+            el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+        }"""), selector
+
+    for action in ['[data-transport-all]', '[data-transport-edit]', '.transport-close']:
+        reachable(action)
+    page.locator('[data-transport-tab=metro]').click()
+    page.locator('.transport-line-row').first.wait_for()
+    assert panel.bounding_box() == bounds
+    reachable('.transport-line-row')
+    reachable('.transport-line-row:nth-child(2)')
+    for line in range(1, 7):
+        reachable(f'[data-metro-line="{line}"]')
+    page.locator('[data-transport-tab=presets]').click()
+    assert panel.bounding_box() == bounds
+    page.evaluate("""presets.save({name:'Длинное название набора для проверки обрезания',
+      routes:[{type:'bus',number:'49',color:'#3974d5'}]})""")
+    reachable('[data-transport-preset]')
+    assert panel.evaluate("p=>p.scrollWidth<=p.clientWidth")
+    context.close()
+
+
 def check_app(browser, origin):
     context = browser.new_context(viewport={'width': 390, 'height': 844})
     requests = []
@@ -230,10 +273,11 @@ def check_app(browser, origin):
     page.evaluate("map.jumpTo({center:[30.33,59.93],zoom:16,pitch:0,bearing:0})")
     before = page.evaluate("({center:map.getCenter().toArray(),zoom:map.getZoom(),bearing:map.getBearing(),pitch:map.getPitch()})")
     page.locator('#transport-open').click()
-    page.locator('[data-transport-edit]').click()
+    assert page.locator('.transport-close svg').is_visible()
+    page.locator('#transport-panel').get_by_role('button', name='Создать набор', exact=True).click()
     assert page.locator('#settings-page').is_visible()
     assert page.locator('#map').evaluate('node=>node.inert')
-    page.locator('[data-create-transport-preset]').click()
+    assert page.locator('.transport-preset-form').is_visible()
     page.locator('.transport-preset-form').get_by_label('Название набора', exact=True).fill('Пять маршрутов')
     values = [('bus', '49', '#3974d5'), ('tram', '49', '#bb4853'), ('trolley', '17', '#168a85'), ('bus', '10', '#8253b0'), ('bus', '50', '#b76c18')]
     for i, (kind, number, color) in enumerate(values, 1):
@@ -317,12 +361,13 @@ def main():
                 args=['--use-angle=swiftshader', '--enable-unsafe-swiftshader'])
             for width, height in [(390, 844), (320, 568)]:
                 check_view(browser, f'http://127.0.0.1:{server.server_port}', width, height)
+            check_landscape(browser, f'http://127.0.0.1:{server.server_port}')
             check_app(browser, f'http://127.0.0.1:{server.server_port}')
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
-    print('Transport workspace UI OK: five-route colored presets, persistence, exact typed numbers, editor validation/retry/Back, nonmodal map, late-response camera guard and disposal at 390/320px; full app real MapLibre sources/colors, typed number collision, six-line offline metro and line-6 stations, reload and hide cleanup (synthetic live HTTP)')
+    print('Transport workspace UI OK: five-route colored presets, persistence, exact typed numbers, editor validation/retry/Back, nonmodal map, late-response camera guard and disposal at 390/320px, compact 568x320 tabs and direct creation; full app real MapLibre sources/colors, typed number collision, six-line offline metro and line-6 stations, reload and hide cleanup (synthetic live HTTP)')
 
 
 if __name__ == '__main__':

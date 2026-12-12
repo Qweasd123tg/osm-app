@@ -12,6 +12,7 @@ from test_browser import QuietHandler, open_extension, open_panel, wait_for_map
 HOST = """(() => {
 window.offlineRequests=[];
 window.AndroidHost={
+  getAppVersion(){return "3.2.1"},
   getOfflineBasemap(){return 'null'},
   listOfflineBasemap(){queueMicrotask(()=>SloiApp.onOfflineBasemap(null))},
   downloadOfflineBasemap(value){offlineRequests.push(JSON.parse(value))},
@@ -59,6 +60,7 @@ def check_viewport(browser, origin, width, height):
     open_panel(page, "settings")
     assert_full_page(page, width, height)
     assert page.locator("#settings-title").inner_text() == "Настройки"
+    assert page.locator("#app-version").inner_text() == "Слои · 3.2.1"
     assert page.evaluate("document.activeElement.id") == "settings-back"
     page.keyboard.press("Shift+Tab")
     assert page.evaluate("document.getElementById('panel-settings').contains(document.activeElement)")

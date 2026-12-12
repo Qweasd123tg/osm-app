@@ -132,11 +132,24 @@ def main():
             page.wait_for_function("!activePanel")
             page.wait_for_timeout(240)
             page.evaluate("choosePlace({name:'Здесь',longitude:30.33,latitude:59.94},{duration:0})")
-            page.wait_for_timeout(270)
+            page.locator("#place-card").evaluate("e=>Promise.all(e.getAnimations().map(a=>a.finished))")
             drag(page, cdp, "#place-title", 70)
             page.wait_for_function("!placesUI.isOpen() && !selectedPlace")
+            # Simulate a busy frame where all intermediate moves are coalesced.
+            # The release still carries the final finger position.
+            page.evaluate("choosePlace({name:'Здесь',longitude:30.33,latitude:59.94},{duration:0})")
+            page.locator("#place-card").evaluate("e=>Promise.all(e.getAnimations().map(a=>a.finished))")
+            page.evaluate("""() => {
+              window.swallowMove = e => e.stopImmediatePropagation();
+              window.addEventListener('pointermove', window.swallowMove, true);
+            }""")
+            try:
+                drag(page, cdp, "#place-title", 70)
+                assert page.evaluate("!placesUI.isOpen() && !selectedPlace"), "Swipe lost at pointer release"
+            finally:
+                page.evaluate("window.removeEventListener('pointermove',window.swallowMove,true)")
             page.locator("#route-open").click()
-            page.wait_for_timeout(240)
+            page.locator("#routing-panel").evaluate("e=>Promise.all(e.getAnimations().map(a=>a.finished))")
             drag(page, cdp, "#routing-title", 110)
             page.wait_for_function("!routingUI.isOpen()")
             assert not errors, errors

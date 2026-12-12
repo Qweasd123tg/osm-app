@@ -4,7 +4,7 @@
   // The navigator owns a watch only while a selected journey is visible.
   // It does not replace the user's saved pin or start another routing request.
   function install({ map, panel, header, form, attribution, node, icon, iconButton, legIcon, legColor,
-    distance, duration, clock, buildLegList, clearStop, onFit, onBack, onFinish, onReplan }) {
+    distance, duration, clock, buildLegList, clearStop, mapArea, onFit, onBack, onFinish, onReplan }) {
     let session = null, watch = null, generation = 0, marker = null;
     const guide = node("div", "route-guide");
     guide.hidden = true;
@@ -119,15 +119,17 @@
       } else marker.setLngLat(state.position);
       if (!focus && (!session.follow || state.state === "off-route")) return;
       const canvas = root.SloiMapCamera.syncCanvas(map);
-      const center = Math.max(48, (panel.offsetTop - canvas.getBoundingClientRect().top) / 2);
+      const area = mapArea(canvas);
+      if (!area) return;
+      const centerX = (area.left + area.right) / 2, centerY = (area.top + area.bottom) / 2;
       const point = map.project(state.position);
-      if (!focus && session.centered && Math.hypot(point.x - canvas.clientWidth / 2, point.y - center) < 14) return;
+      if (!focus && session.centered && Math.hypot(point.x - centerX, point.y - centerY) < 14) return;
       const leg = session.route.legs[state.legIndex];
       const zoom = leg.mode === "walk" ? 16.8 : leg.mode === "bicycle" ? 16.2 : 15.3;
       // A second location fix or a panel resize may arrive mid-animation.
       // Keep the requested zoom, not the intermediate frame under the pin.
       if (!session.centered || focus) session.targetZoom = Math.max(map.getZoom(), zoom);
-      map.easeTo({ center: state.position, offset: [0, center - canvas.clientHeight / 2],
+      map.easeTo({ center: state.position, offset: [centerX - canvas.clientWidth / 2, centerY - canvas.clientHeight / 2],
         zoom: session.targetZoom,
         duration: reduced() ? 0 : session.centered ? 360 : 520 }, { sloiGuidance: true });
       session.centered = true;
@@ -209,12 +211,17 @@
       panel.removeAttribute("aria-labelledby");
       document.body.classList.add("is-guiding");
       runs.replaceChildren(); runs.hidden = routes.length < 2;
+      // Equivalent local runs often share the estimate already shown in
+      // the footer. Keep room for their numbers and retain real departures.
+      const estimate = duration(route.duration);
+      const sharedEstimate = routes.every(item => item.local && duration(item.duration) === estimate);
       if (!runs.hidden) for (const alternative of routes) {
         const rides = alternative.legs.filter(leg => leg.mode === "transit");
         const button = node("button", "guide-run"); button.type = "button";
         const numbers = rides.map(leg => leg.routeNumber || leg.label).join(" → ");
         const times = Number.isFinite(alternative.departureTime) ? clock.format(alternative.departureTime) : duration(alternative.duration);
-        button.append(icon(legIcon(rides[0])), node("strong", "", numbers), node("span", "", times));
+        button.append(icon(legIcon(rides[0])), node("strong", "", numbers));
+        if (!sharedEstimate) button.append(node("span", "", times));
         button.setAttribute("aria-label", rides.map(leg => leg.label).join(" → ") + ", " + times);
         button.addEventListener("click", () => {
           if (!session || session.route === alternative) return;

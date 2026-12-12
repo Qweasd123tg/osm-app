@@ -156,6 +156,17 @@ def main():
             assert not page.evaluate("moduleHost.get('spb-bus').enabled")
             assert page.evaluate("selectedPlace") == selected_before
             assert page.locator("#layers-sheet").evaluate("node=>node.inert")
+            # Collapse first, then return to the same catalogue choices. A
+            # provider failure on a new network call must not lose this list.
+            counts = (len(catalog_requests), page.evaluate("searchRequests.length"))
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            assert panel.locator("[data-route-summary]").get_attribute("aria-expanded") == "false"
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            assert panel.is_hidden() and field.input_value() == "26"
+            route_button.wait_for()
+            assert counts == (len(catalog_requests), page.evaluate("searchRequests.length"))
+            route_button.click()
+            page.wait_for_function("moduleHost.get('spb-bus').status==='ready'")
             panel.locator('[data-route-close]').click()
             assert not page.evaluate("map.getSource('module-spb-bus:route-source')")
             assert not page.evaluate("map.getSource('module-spb-live:bus-source')")
@@ -183,6 +194,26 @@ def main():
             assert panel.locator('.transport-route-title').inner_text() == 'Трамвай 45'
             project_y = page.evaluate("[[30.3,59.9],[30.32,59.92]].map(point=>map.project(point).y)")
             assert all(0 < y < panel.bounding_box()['y'] for y in project_y), project_y
+            # In landscape the line and both ends belong to the right-hand
+            # part of the map. The former bottom sheet covered most of it.
+            page.set_viewport_size({"width": 740, "height": 360})
+            page.wait_for_function("""() => {
+              const p = document.querySelector('#transport-route-panel').getBoundingClientRect();
+              const dock = document.querySelector('.topbar').getBoundingClientRect();
+              const controls = document.querySelector('.map-actions').getBoundingClientRect();
+              return !map.isMoving() && map.getCanvas().clientWidth === 740 &&
+                p.right < 400 && p.bottom <= dock.top && p.top >= 0 && controls.top > 54 &&
+                [[30.3,59.9],[30.32,59.92]].every(coord=>{
+                  const pos=map.project(coord);
+                  return pos.x > p.right + 3 && pos.x < innerWidth-3 && pos.y > 3 && pos.y < innerHeight-3;
+                });
+            }""")
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_function("""() => map.getCanvas().clientWidth === 390 && !map.isMoving() &&
+                [[30.3,59.9],[30.32,59.92]].every(coord => {
+                  const point=map.project(coord);
+                  return point.x>0 && point.x<390 && point.y>0 && point.y<document.querySelector('#transport-route-panel').offsetTop;
+                })""")
             page.wait_for_function("""map.getSource('module-spb-live:tram-source')?._data.features
                 .some(vehicle=>vehicle.properties.routeId==='1135')""")
             assert page.evaluate("""map.getSource('module-spb-live:tram-source')._data.features
@@ -228,6 +259,14 @@ def main():
             page.wait_for_function("!map.isMoving()")
             stop_y = page.evaluate("map.project([30.3,59.9]).y")
             assert 0 < stop_y < panel.bounding_box()['y'], stop_y
+            page.set_viewport_size({"width": 640, "height": 320})
+            page.wait_for_function("""() => {
+                const r = document.querySelector('.transport-route-stop-pin').getBoundingClientRect();
+                return !map.isMoving() && map.getCanvas().clientWidth===640 && r.top>0 && r.bottom<320 &&
+                    r.left > document.querySelector('#transport-route-panel').getBoundingClientRect().right && r.right<640;
+            }""")
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.wait_for_function("map.getCanvas().clientWidth === 390 && !map.isMoving()")
             page.keyboard.press("Escape")
             assert panel.locator('[data-route-summary]').get_attribute('aria-expanded') == 'false'
             assert page.evaluate("Boolean(map.getSource('module-spb-bus:route-source'))")
@@ -325,6 +364,8 @@ def main():
             page.wait_for_function("!map.isMoving()")
             assert page.evaluate('searchRequests.length') == before_history, 'Saved place opens offline without another search'
             assert page.evaluate('selectedPlace.name') == 'История · результат'
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            assert page.locator("#search-history-panel").is_visible() and page.evaluate('searchRequests.length') == before_history
             page.reload()
             wait_for_map(page)
             open_panel(page, 'search')

@@ -28,24 +28,35 @@ def main():
         summary=disclosure.locator(':scope > summary')
         closed=disclosure.bounding_box()['height']
         outer=page.locator('#layers-sheet').bounding_box()
-        # Real keyboard activation keeps summary semantics and visibly expands
-        # through intermediate heights instead of jumping to the final box.
-        summary.focus();page.keyboard.press('Enter')
-        motion=disclosure.evaluate("""async element=>{
-          const sizes=[];
-          for(let i=0;i<7;i++){await new Promise(requestAnimationFrame);sizes.push(element.getBoundingClientRect().height)}
-          return {sizes,running:element.getAnimations().length};
-        }""")
-        disclosure.evaluate('e=>Promise.all(e.getAnimations().map(a=>a.finished))')
+        def toggle_and_measure():
+            # Sample the real animation during keyboard activation. Under load
+            # even the first Playwright round trip can outlast the 190 ms motion.
+            disclosure.evaluate("""element=>{
+              window.motionSamples = null;
+              window.addEventListener('click', () => {
+                const anim = element.getAnimations().find(a => a.effect.getKeyframes().some(f => f.height));
+                if (!anim || anim.playState !== 'running') return;
+                const duration = anim.effect.getComputedTiming().duration;
+                window.motionSamples = [0.12, 0.25, 0.50].map(fraction => {
+                  anim.currentTime = duration * fraction;
+                  return element.getBoundingClientRect().height;
+                });
+                anim.currentTime = 0;
+              }, {once:true});
+            }""")
+            summary.focus();page.keyboard.press('Enter')
+            disclosure.evaluate('e=>Promise.all(e.getAnimations().map(a=>a.finished))')
+            return page.evaluate('window.motionSamples')
+        motion=toggle_and_measure()
         expanded=disclosure.bounding_box()['height']
         assert expanded>closed+30,(closed,motion,expanded)
-        assert any(closed+.5<h<expanded-.5 for h in motion['sizes']),motion
+        assert motion and closed+.5<motion[0]<motion[1]<motion[2]<expanded-.5,motion
         assert disclosure.evaluate('e=>e.open')
         assert page.locator('#layers-sheet').bounding_box()==outer
         preset_name=page.locator('#preset-name')
         preset_name.fill('Набор')
-        summary.focus();page.keyboard.press('Enter')
-        disclosure.evaluate('e=>Promise.all(e.getAnimations().map(a=>a.finished))')
+        motion=toggle_and_measure()
+        assert motion and closed+.5<motion[2]<motion[1]<motion[0]<expanded-.5,motion
         assert not disclosure.evaluate('e=>e.open')
         assert abs(disclosure.bounding_box()['height']-closed)<.5
         assert page.evaluate('document.activeElement.textContent')=='Свои данные и наборы'

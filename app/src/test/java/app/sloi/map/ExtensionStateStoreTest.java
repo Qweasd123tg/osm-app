@@ -104,6 +104,31 @@ public final class ExtensionStateStoreTest {
         assertTrue(store.write(key, "{\"version\":1,\"journeys\":[]}"));
     }
 
+    @Test public void offlineTransitBookmarkCoexistsWithOlderEntriesAcrossRestart() {
+        Memory memory = new Memory();
+        String key = ExtensionStateStore.JOURNEYS_KEY;
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String previous = """
+                {"id":"one","name":"На Сенную","categoryId":"","pinned":true,"from":null,
+                 "to":{"name":"Сенная площадь","longitude":30.32004,"latitude":59.92597},"mode":"transit",
+                 "preferences":{"directOnly":false,"sort":"recommended","transportTypes":["bus","tram","subway"]}}
+                """.trim();
+        String offline = previous.replace("\"one\"", "\"two\"")
+                .replace("\"directOnly\":false", "\"directOnly\":false,\"localOnly\":true");
+        String both = "{\"version\":1,\"journeys\":[" + previous + "," + offline + "]}";
+        assertTrue(store.write(key, both));
+        assertEquals(both, new ExtensionStateStore(memory).read(key));
+        for (String invalid : new String[] {
+                both.replace("\"localOnly\":true", "\"localOnly\":1"),
+                both.replace("\"localOnly\":true", "\"localOnly\":null"),
+                both.replace("\"localOnly\":true", "\"localOnly\":\"true\""),
+                both.replace("\"localOnly\"", "\"departureTime\""),
+                both.replace("\"localOnly\"", "\"extra\":true,\"localOnly\""),
+                both.replace("\"transit\"", "\"walk\"")
+        }) assertFalse(invalid, store.write(key, invalid));
+        assertEquals(both, new ExtensionStateStore(memory).read(key));
+    }
+
     @Test public void committedStateSurvivesStoreRecreationForModulesAndPresets() {
         Memory memory = new Memory();
         ExtensionStateStore store = new ExtensionStateStore(memory);

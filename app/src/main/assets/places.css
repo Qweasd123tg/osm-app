@@ -37,6 +37,12 @@
 .map-actions .locate.is-overview { display: flex; width: auto; gap: 8px; border-radius: 25px; padding: 0 16px 0 12px; background: var(--accent); color: var(--on-accent); }
 .map-actions .locate.is-overview::after { content: "Моё место"; font-weight: 550; font-size: 14px; }
 .map-actions .locate.is-overview[aria-busy="true"]::after { content: "Ищу…"; }
+@media (max-width: 799px) and (max-height: 700px) {
+  .map-actions:has(#compass:not(.is-north), #recenter:not([hidden])) .locate.is-overview {
+    width: 48px; padding: 0; justify-content: center;
+  }
+  .map-actions:has(#compass:not(.is-north), #recenter:not([hidden])) .locate.is-overview::after { display: none; }
+}
 .map-actions .recenter { border-radius: 50%; }
 #locate[aria-busy="true"] { background: var(--accent-soft); }
 #locate[aria-busy="true"] svg { animation: await-fix 1s ease-in-out alternate infinite; }
@@ -151,7 +157,7 @@
 }
 #place-feedback:empty { display: none; }
 #place-feedback.is-error, #remove-place { color: var(--error); }
-#save-place-form { margin-top: 10px; animation: panel-appear 160ms var(--spatial); }
+#save-place-form { display: flex; flex-direction: column; min-height: 0; margin-top: 10px; animation: panel-appear 160ms var(--spatial); }
 #save-place-roles { border-radius: 20px; }
 #save-place-roles button { border-radius: 17px; padding-inline: 4px; }
 #save-place-name { margin-top: 10px; padding: 12px 15px; min-height: 47px; width: 100%; border: none; border-radius: 17px; background: var(--container); color: var(--ink); font-size: 16px; }
@@ -191,15 +197,15 @@ body.has-place .map-scale { bottom: calc(var(--bottom-inset) + var(--place-heigh
   .place-card { padding-inline: 12px; }
 }
 @media (min-width: 800px) {
+  .topbar { bottom: max(24px, var(--navigation-inset)); }
   .map-actions { bottom: max(48px, var(--navigation-inset)); }
-  .map-scale { bottom: 24px; }
+  .map-scale { bottom: max(24px, var(--navigation-inset)); }
   .place-card { left: 24px; right: auto; width: min(420px, 44vw); }
   body.has-place .map-actions { bottom: max(48px, var(--navigation-inset)); }
 }
 @media (max-height: 460px) {
   body.has-place .map-actions, body.has-place .map-scale { display: none; }
   .place-card { max-height: calc(100dvh - 22px); }
-  .place-card.is-editing .place-heading { min-width: 0; }
   .place-card.is-editing #place-title { -webkit-line-clamp: 1; font-size: 16px; }
   .place-card.is-editing #place-subtitle { display: none; }
   #save-place-form { margin-top: 0; }
@@ -229,4 +235,20 @@ body.has-place .map-scale { bottom: calc(var(--bottom-inset) + var(--place-heigh
 .bookmark-category-editor [role="alert"], .bookmark-category-editor button.is-destructive { color: var(--error); }
 .bookmark-pin { gap: 10px; padding-inline: 6px; min-height: 44px; color: var(--ink); font-size: 14px; }
 .bookmark-pin input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
-.bookmark-pin + #save-place-info[hidden] + .save-place-buttons { margin-top: 4px; }
+.bookmark-fields:has(#save-place-info[hidden]) + .save-place-buttons { margin-top: 4px; }
+
+/* Keep the editor actions reachable while the fields scroll above the keyboard. */
+.place-card.is-editing {
+  display: flex; flex-direction: column; overflow: hidden;
+  bottom: calc(var(--editor-bottom, 0px) + var(--bottom-inset));
+  max-height: calc(var(--editor-height, 100dvh) - var(--bottom-inset) - 6px);
+}
+.bookmark-fields { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.place-card.is-compact { padding-block: 4px 6px; }
+.place-card.is-compact #place-title { font-size: 16px; -webkit-line-clamp: 1; }
+.place-card.is-compact #place-subtitle { display: none; }
+.place-card.is-compact #save-place-form { margin-top: 0; }
+.place-card.is-compact #save-place-roles { padding-block: 2px; }
+.place-card.is-compact #save-place-name { min-height: 44px; padding-block: 8px; margin-top: 4px; }
+.place-card.is-compact #save-place-form .bookmark-categories { margin-block: 4px 0; }
+.place-card.is-compact #save-place-form .save-place-buttons { margin-top: 0; }

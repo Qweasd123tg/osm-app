@@ -34,8 +34,11 @@ def main():
               closeSheet(); map.jumpTo({center:[30.33,59.93],zoom:16,pitch:0,bearing:0});
               await moduleHost.configure('spb-live',{routes:JSON.stringify([{type:'bus',number:'49',color:'#ef2345'}])});
               await moduleHost.enable('spb-live');
-              window.markerFeature=JSON.parse(JSON.stringify(map.getSource('module-spb-live:bus-source')._data.features[0]));
             }""")
+            # The move listener can supersede the initial feed request. Snapshot
+            # the test feature after the active request has populated the layer.
+            page.wait_for_function("map.getSource('module-spb-live:bus-source')?._data.features.length === 1")
+            page.evaluate("window.markerFeature=structuredClone(map.getSource('module-spb-live:bus-source')._data.features[0])")
             page.wait_for_function("map.queryRenderedFeatures({layers:['module-spb-live:bus-point','module-spb-live:bus-vehicle-icon']}).length>=2")
             assert page.evaluate("map.getLayer('module-spb-live:bus-point').type") == 'symbol'
             assert page.evaluate("map.getLayoutProperty('module-spb-live:bus-point','icon-rotation-alignment')") == 'map'

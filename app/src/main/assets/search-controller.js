@@ -82,7 +82,7 @@
 
   function create(options) {
     if (typeof options?.places !== "function") throw new Error("Источник поиска не задан");
-    let timer = null, controller = null, sequence = 0, composing = false, disposed = false;
+    let timer = null, mergeTimer = null, controller = null, sequence = 0, composing = false, disposed = false;
     const cache = new Map();
     const fold = value => clean(value).toLocaleLowerCase().replace(/ё/g, "е");
     const context = () => String(options.contextKey?.() || "");
@@ -121,10 +121,11 @@
     }
     function cancel() {
       sequence++; clearTimeout(timer); timer = null;
+      clearTimeout(mergeTimer); mergeTimer = null;
       controller?.abort(); controller = null;
       options.onLoading?.(false);
     }
-    async function run(query) {
+    async function run(query, preferAddress) {
       if (disposed || composing) return;
       const generation = sequence, active = controller = new AbortController();
       const current = () => !disposed && generation === sequence && !active.signal.aborted;
@@ -133,14 +134,30 @@
       // A provider can show its local copy while checking the network. These
       // transitory hits belong to one search, never to the fresh-response LRU.
       const partial = new Map();
-      const update = () => emit(preview(query, location, providers, partial.size
-        ? { ...entry, transport: new Map([...partial, ...entry.transport]) } : entry));
+      let waitingForAddress = preferAddress && entry.places === null;
+      function update() {
+        const value = preview(query, location, providers, partial.size
+          ? { ...entry, transport: new Map([...partial, ...entry.transport]) } : entry);
+        // The bundled stops often finish one frame before the local street
+        // index. Don't put a station under a finger about to tap an address.
+        if (waitingForAddress && value.transport.length && !value.places.length) {
+          mergeTimer ??= setTimeout(releaseTransport, 180);
+          return;
+        }
+        emit(value);
+      }
+      function releaseTransport() {
+        if (!current()) return;
+        clearTimeout(mergeTimer); mergeTimer = null; waitingForAddress = false;
+        update();
+      }
       const jobs = [];
       const loadPlaces = () => Promise.resolve().then(() => options.places(query, { signal: active.signal })).then(places => {
         if (!current()) return;
         entry.places = Array.isArray(places) ? places.slice(0, 6) : [];
-        remember(key, entry); update();
-      }).catch(error => { if (current() && error?.name !== "AbortError") options.onError?.(error, "places"); });
+        remember(key, entry);
+      }).catch(error => { if (current() && error?.name !== "AbortError") options.onError?.(error, "places"); })
+        .finally(releaseTransport);
       const localFirst = entry.places === null && options.localFirst?.(query);
       if (entry.places === null && !localFirst) jobs.push(loadPlaces());
       for (const provider of providers) if (!entry.transport.has(provider.moduleId)) jobs.push(Promise.resolve().then(() => provider.search(query, {
@@ -176,10 +193,16 @@
       const providers = options.providers?.() || [], location = context(), entry = cached(query, location);
       const missing = !entry || entry.places === null || providers.some(provider => !entry.transport.has(provider.moduleId));
       options.onLoading?.(missing);
-      emit(preview(query, location, providers, entry));
+      const preferAddress = !!root.SloiOfflinePlacesRevision && query.length >= 2 &&
+        entry?.places == null && !root.SloiTransitSearch?.explicit(query);
+      const instant = preview(query, location, providers, entry);
+      if (preferAddress && !instant.places.length) instant.transport = [];
+      emit(instant);
       if (!missing) return;
-      if (immediate) return run(query);
-      timer = setTimeout(() => { timer = null; void run(query); }, options.debounceMs ?? 180);
+      if (immediate) return run(query, preferAddress);
+      const delay = options.debounceMs ?? 180;
+      const offline = preferAddress && root.navigator?.onLine === false;
+      timer = setTimeout(() => { timer = null; void run(query, preferAddress); }, offline ? Math.min(delay, 55) : delay);
     }
     return Object.freeze({ input, submit: (value) => input(value, true), cancel,
       compositionStart() { composing = true; cancel(); },

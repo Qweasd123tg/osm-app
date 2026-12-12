@@ -10,6 +10,7 @@
   }
   function button(className, text, action) {
     const element = node("button", className, text); element.type = "button";
+    if (text === "×" && root.SloiIcons) element.replaceChildren(root.SloiIcons.create("close"));
     if (action) element.addEventListener("click", action);
     return element;
   }
@@ -28,10 +29,31 @@
     return preview;
   }
 
-  function fitMapBounds(map, bounds, padding, maxZoom) {
-    const options = { padding, maxZoom, duration: 450 };
+  function mapSpace(map, panel) {
+    const camera = root.SloiMapCamera;
+    if (!camera?.panelViewport) {
+      const height = panel.getBoundingClientRect().height;
+      return { padding: { top: 80, bottom: height + 24, left: 32, right: 32 }, offset: [0, -height / 2] };
+    }
+    const canvas = camera.syncCanvas(map), area = camera.panelViewport(canvas, panel);
+    if (!area) return null;
+    return {
+      padding: { left: area.left, top: area.top, right: canvas.clientWidth - area.right, bottom: canvas.clientHeight - area.bottom },
+      offset: [(area.left + area.right - canvas.clientWidth) / 2, (area.top + area.bottom - canvas.clientHeight) / 2],
+    };
+  }
+  function fitMapBounds(map, panel, bounds, maxZoom, duration = 450) {
+    const area = mapSpace(map, panel);
+    if (!area) return;
+    const options = { padding: area.padding, maxZoom, duration };
     if (root.SloiMapCamera?.fitBounds) root.SloiMapCamera.fitBounds(map, bounds, options);
     else map.fitBounds(bounds, { ...options, bearing: map.getBearing(), pitch: map.getPitch() });
+  }
+  function centerAt(map, panel, coordinates, duration = 400) {
+    const area = mapSpace(map, panel);
+    if (!area) return;
+    map.easeTo({ center: coordinates, zoom: Math.max(map.getZoom(), 16.25), offset: area.offset,
+      duration: root.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : duration });
   }
 
   function chevron() {
@@ -121,6 +143,7 @@
       summary.setAttribute("aria-expanded", String(!collapsed));
       updateSummaryLabel();
       summary.focus({ preventScroll: true });
+      if (session.camera) resizeRoute();
     }
 
     function focusStop(stop, row) {
@@ -128,13 +151,19 @@
       session.fit = null;
       session.stopMarker?.remove();
       if (root.maplibregl?.Marker) {
-        const pin = node("div", "transport-route-stop-pin");
+        const pin = node("div", "transport-route-stop-pin has-symbol");
         pin.style.setProperty("--route-color", session.route.color);
+        pin.style.color = root.SloiVehicleMarkers?.foreground?.(session.route.color) || "#fff";
+        pin.append(icon(session.route.type));
         pin.setAttribute("aria-hidden", "true");
         session.stopMarker = new root.maplibregl.Marker({ element: pin }).setLngLat(stop.coordinates).addTo(map);
       }
+      session.camera = null;
       if (options.onRouteStop) options.onRouteStop(stop);
-      else map.easeTo({ center: stop.coordinates, zoom: Math.max(map.getZoom(), 16.25), offset: [0, -panel.offsetHeight / 2], duration: 400 });
+      else {
+        session.camera = { stop: stop.coordinates };
+        centerAt(map, panel, stop.coordinates);
+      }
       stops.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
       row.setAttribute("aria-pressed", "true");
     }
@@ -166,7 +195,8 @@
           const buttonText = direction.id === 1 ? "Туда" : "Обратно";
           const control = button("transport-route-direction", undefined, () => {
             if (session !== current || current.direction === direction) return;
-            current.fit = null;
+            current.camera = null;
+            current.fit = () => true;
             current.stopMarker?.remove();
             current.stopMarker = null;
             showDirection(current, direction);
@@ -202,24 +232,13 @@
         if (current.error) {
           const retry = button("transport-edit-link", "Повторить", () => {
             if (current.direction) showDirection(current, current.direction);
-            else openRoute(current.selection);
+            else openRoute(current.selection, current.returnTo);
           });
           retry.dataset.routeRetry = "";
           feedback.append(retry);
         }
       }
       if (focused) directions.querySelector(`[data-route-direction="${focused}"]`)?.focus({ preventScroll: true });
-    }
-
-    function fitRoute(bounds) {
-      const wide = matchMedia("(min-width: 800px)").matches;
-      const actions = document.querySelector(".map-actions")?.getBoundingClientRect();
-      const layers = document.querySelector(".bottom-nav")?.getBoundingClientRect();
-      const right = actions?.width ? window.innerWidth - actions.left + 20 : 32;
-      const top = Math.max(48, (layers?.bottom || 0) + 16);
-      const bottom = wide ? 36 : window.innerHeight - panel.offsetTop + 22;
-      const left = wide ? Math.max(panel.offsetWidth, dock?.offsetWidth || 0) + 48 : 26;
-      fitMapBounds(map, bounds, { top: Math.max(0, Math.min(top, window.innerHeight - bottom - 36)), bottom, left, right }, 16);
     }
 
     let endpoints = [];
@@ -270,7 +289,11 @@
         if (session !== current || current.directionRequest !== request) return false;
         if (snapshot.status === "error") throw new Error(snapshot.error || "Не удалось показать маршрут");
         showEndpoints(current);
-        if (snapshot.bounds && current.fit?.()) fitRoute(snapshot.bounds);
+        if (snapshot.bounds && current.fit?.()) {
+          current.camera = { bounds: snapshot.bounds };
+          updateHeight();
+          fitMapBounds(map, panel, snapshot.bounds, 16);
+        }
         current.fit = null;
         return true;
       } catch (error) {
@@ -282,7 +305,7 @@
       }
     }
 
-    async function openRoute(selection) {
+    async function openRoute(selection, returnTo) {
       const type = selection?.type === "trolleybus" ? "trolley" : selection?.type;
       if (!Object.hasOwn(TYPES, type) || !selection?.id || !String(selection.number ?? "").trim()) return false;
       selection = { ...selection, type, number: String(selection.number).trim(), id: String(selection.id) };
@@ -292,7 +315,7 @@
       clearEndpoints();
       root.SloiBundledModules.releaseRoute();
       closeWorkspace(false);
-      const current = { selection, opener, scroll: new Map(), controller: new AbortController(), loading: true };
+      const current = { selection, opener, returnTo, scroll: new Map(), controller: new AbortController(), loading: true };
       session = current;
       const fit = options.onOpenRoute?.(selection);
       if (session !== current) return false;
@@ -355,8 +378,25 @@
       return true;
     }
 
+    function manualMove() {
+      if (!session) return;
+      session.fit = null;
+      session.camera = null;
+    }
     function onCameraMove(event) {
-      if (session && event.originalEvent) session.fit = null;
+      if (event.originalEvent && event.originalEvent.type !== "resize") manualMove();
+    }
+    let reflowFrame = 0;
+    function resizeRoute() {
+      root.cancelAnimationFrame(reflowFrame);
+      if (!session?.camera) return;
+      const owner = session.camera;
+      reflowFrame = root.requestAnimationFrame(() => {
+        if (session?.camera !== owner) return;
+        updateHeight();
+        if (owner.stop) centerAt(map, panel, owner.stop, 0);
+        else fitMapBounds(map, panel, owner.bounds, 16, 0);
+      });
     }
     const dock = document.querySelector(".topbar");
     function updateHeight() {
@@ -368,15 +408,31 @@
     if (dock) observer.observe(dock);
     updateHeight();
     map.on("movestart", onCameraMove);
+    map.on("resize", resizeRoute);
+    const canvas = map.getCanvas?.();
+    canvas?.addEventListener("pointerdown", manualMove, { passive: true });
+    canvas?.addEventListener("wheel", manualMove, { passive: true });
     root.addEventListener("offline", updateLivePreview);
     root.addEventListener("online", updateLivePreview);
     return {
       openRoute, closeRoute, isOpen: () => Boolean(session),
-      back() { if (!session) return false; if (session.collapsed) closeRoute(); else setCollapsed(true); return true; },
+      back() {
+        if (!session) return false;
+        if (!session.collapsed) setCollapsed(true);
+        else {
+          const resume = session.returnTo;
+          closeRoute(!resume);
+          resume?.();
+        }
+        return true;
+      },
       dispose() {
         closeRoute(false);
         observer.disconnect();
         map.off("movestart", onCameraMove);
+        map.off("resize", resizeRoute); root.cancelAnimationFrame(reflowFrame);
+        canvas?.removeEventListener("pointerdown", manualMove);
+        canvas?.removeEventListener("wheel", manualMove);
         root.removeEventListener("offline", updateLivePreview);
         root.removeEventListener("online", updateLivePreview);
         document.body.style.removeProperty("--transport-route-height");
@@ -398,10 +454,14 @@
     const header = node("header", "transport-header");
     const title = node("h2", "", "Транспорт"); title.id = "transport-title";
     const closeButton = button("transport-close", "×", () => close()); closeButton.setAttribute("aria-label", "Закрыть транспорт");
+    const hideLiveButton = button("transport-filter", "Скрыть", hideLive);
+    hideLiveButton.dataset.transportHide = "";
+    hideLiveButton.setAttribute("aria-label", "Скрыть наземный транспорт");
+    hideLiveButton.hidden = true;
     const hideMetroButton = button("transport-filter", "Скрыть", hideMetro);
     hideMetroButton.setAttribute("aria-label", "Скрыть метро");
     hideMetroButton.hidden = true;
-    header.append(title, hideMetroButton, closeButton);
+    header.append(title, hideLiveButton, hideMetroButton, closeButton);
     const tabs = node("nav", "transport-tabs"); tabs.setAttribute("aria-label", "Разделы транспорта");
     const tabButtons = new Map();
     for (const [id, label] of [["presets", "Наборы"], ["metro", "Метро"]]) {
@@ -420,8 +480,12 @@
     function message(value, error = false) {
       status.textContent = value || ""; status.hidden = !value; status.classList.toggle("is-error", error);
     }
-    function moduleMessage() {
+    function updateHeader() {
+      hideLiveButton.hidden = tab !== "presets" || (!pending && !snapshot("spb-live")?.enabled);
       hideMetroButton.hidden = tab !== "metro" || (!metroPending && !snapshot("spb-metro")?.enabled);
+    }
+    function moduleMessage() {
+      updateHeader();
       if (tab === "metro" ? metroPending : pending) return;
       const current = snapshot(tab === "metro" ? "spb-metro" : "spb-live");
       if (current?.error) message(current.error, true);
@@ -445,19 +509,26 @@
       const actions = node("div", "transport-live-actions");
       const all = button("transport-filter", "Все маршруты", () => choosePreset(null));
       all.dataset.transportAll = ""; all.setAttribute("aria-pressed", String(live?.enabled && activeId === null && !live.settings.route && !live.settings.routes)); all.disabled = pending;
-      const hide = button("transport-filter", "Скрыть", hideLive); hide.dataset.transportHide = "";
-      hide.setAttribute("aria-pressed", String(!live?.enabled)); hide.disabled = !live?.enabled && !pending;
-      actions.append(all, hide);
-      const list = node("div", "transport-preset-list"); list.setAttribute("role", "group"); list.setAttribute("aria-label", "Наборы маршрутов");
+      updateHeader();
       const saved = presets.list();
+      const edit = button("transport-filter transport-edit-link", saved.length ? "Изменить наборы" : "Создать набор", () => {
+        close(false);
+        options.onEditPresets?.(!saved.length);
+      });
+      edit.dataset.transportEdit = "";
+      if (root.SloiIcons) {
+        all.prepend(root.SloiIcons.create("route"));
+        edit.prepend(root.SloiIcons.create(saved.length ? "edit" : "add"));
+      }
+      actions.append(all, edit);
+      const list = node("div", "transport-preset-list"); list.setAttribute("role", "group"); list.setAttribute("aria-label", "Наборы маршрутов");
       for (const preset of saved) {
         const control = button("transport-preset", undefined, () => choosePreset(preset.id)); control.dataset.transportPreset = preset.id;
         control.setAttribute("aria-pressed", String(live?.enabled && activeId === preset.id)); control.disabled = pending;
         control.append(node("strong", "transport-preset-name", preset.name), routePreview(preset.routes)); list.append(control);
       }
-      if (!saved.length) list.append(node("p", "transport-empty", "Сохраните нужные номера в набор."));
-      const edit = button("transport-edit-link", "Изменить наборы", () => { close(false); options.onEditPresets?.(); }); edit.dataset.transportEdit = "";
-      presetContent.replaceChildren(actions, list, edit);
+      presetContent.replaceChildren(actions);
+      if (saved.length) presetContent.append(list);
     }
     function lineButton(line, action) {
       const control = button("transport-line-choice", undefined, action); control.dataset.metroLine = line.id;
@@ -468,8 +539,7 @@
     }
     function fitLine(line) {
       if (!line?.bounds || line.bounds.length !== 2) return;
-      const height = panel.getBoundingClientRect().height;
-      fitMapBounds(map, line.bounds, { top: 80, bottom: height + 24, left: 32, right: 32 }, 15);
+      fitMapBounds(map, panel, line.bounds, 15);
     }
     function resetMetroSelection() {
       ++metroOperation;
@@ -525,8 +595,7 @@
         for (const station of line.stations) {
           const row = button("transport-station", undefined, () => {
             if (!Array.isArray(station.coordinates) || station.coordinates.length !== 2) return;
-            const offset = -panel.getBoundingClientRect().height / 2;
-            map.easeTo({ center: station.coordinates, zoom: Math.max(16.25, map.getZoom()), offset: [0, offset], duration: 400 });
+            centerAt(map, panel, station.coordinates);
             for (const other of list.querySelectorAll(".transport-station")) other.setAttribute("aria-pressed", String(other === row));
           });
           row.style.setProperty("--line-color", line.color); row.dataset.metroStation = station.id; row.setAttribute("aria-pressed", "false");
@@ -714,7 +783,7 @@
     document.addEventListener("keydown", onKey);
     refresh();
     return Object.freeze({ open, close, isOpen: () => opened || routePanel.isOpen(), back, refresh, refreshStatus, showEditor,
-      openRoute: selection => disposed ? Promise.resolve(false) : routePanel.openRoute(selection),
+      openRoute: (selection, returnTo) => disposed ? Promise.resolve(false) : routePanel.openRoute(selection, returnTo),
       closeRoute: routePanel.closeRoute,
       editorBack() { if (editorMode !== "edit") return false; renderEditorList(); return true; },
       dispose() { if (disposed) return; closeWorkspace(false); routePanel.dispose(); disposed = true; ++operation; catalogRequest?.abort(); unsubscribe?.(); map.off("moveend", onMove); document.removeEventListener("keydown", onKey); panel.remove(); editor?.replaceChildren(); },

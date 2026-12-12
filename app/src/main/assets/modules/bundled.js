@@ -297,7 +297,7 @@
         if (stops.has(key)) continue;
         const name = String(item[`${prefix}Name`] || "Остановка");
         stops.set(key, { type: "Feature", properties: {
-          name, label: name, kind: "stop", route: routeName, transportType: type,
+          name, label: root.SloiStopRoutes?.displayName?.(name) || name, kind: "stop", route: routeName, transportType: type,
           ...(stopId ? { stopId } : {}),
         }, geometry: { type: "Point", coordinates: position } });
       }
@@ -580,16 +580,27 @@
       const { payload, name } = selected || await load(transportType, route, id, ctx.signal);
       aborted(ctx.signal);
       const geometry = parseRoute(payload, direction, name, stops, transportType);
+      // Preserve the line colour while giving small captions more contrast
+      // against the matching light or dark text halo.
+      if (stops && /^#[a-f\d]{6}$/i.test(color)) {
+        const dark = root.document?.documentElement?.dataset?.theme === "dark";
+        const labelColor = color.replace(/[a-f\d]{2}/gi, hex => {
+          const channel = parseInt(hex, 16);
+          return Math.round(dark ? channel * .58 + 255 * .42 : channel * .72).toString(16).padStart(2, "0");
+        });
+        for (const feature of geometry.features) if (feature.properties.kind === "stop") feature.properties.labelColor = labelColor;
+      }
       ctx.setGeoJson("route", geometry, {
         color, opacity: .95, geometryTolerance: 0,
         pointMinZoom: 15, pointIcon: transportType, pointIconBackground: "rounded", pointIconSize: .7,
-        pointLabel: "label", pointLabelMinZoom: 15.5, pointLabelStyle: "text",
+        pointLabel: "label", pointLabelMinZoom: 15.5, pointLabelStyle: "text", pointLabelColorProperty: "labelColor",
       });
       const source = received.get(payload);
       if (selected && source?.epoch === cacheEpoch && !source.saved) {
         source.saved = true;
         void cacheRequest("save", { payload, savedAt: source.time }).then(ok => { source.saved = !!ok; });
       }
+      if (stops) return root.SloiBusStops?.showRouteStops?.(host, geometry.features);
     });
     return host;
   }

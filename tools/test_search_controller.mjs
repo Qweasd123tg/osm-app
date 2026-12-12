@@ -123,6 +123,33 @@ await nearby.submit('остановка Незнакомая');
 assert.deepEqual(fallbackCalls,['Купчино','остановка Незнакомая']);
 nearby.dispose();
 
+// While the phone reads a downloaded address, don't briefly offer a different
+// destination with the same name. Explicit route numbers must still be instant.
+context.window.SloiOfflinePlacesRevision='installed';
+const localFrames=[];
+let releaseAddress;
+const indexed=api.create({
+  places:()=>new Promise(resolve=>{releaseAddress=resolve}),
+  providers:()=>[{moduleId:'transit',search:async query=>[{name:query,kind:'metro_station'}]}],
+  onResults:value=>localFrames.push(plain(value))});
+const street=indexed.submit('Невск');await sleep(10);
+assert.equal(localFrames.some(frame=>frame.transport.length),false);
+releaseAddress([{name:'Невский проспект'}]);await street;
+assert.equal(localFrames.at(-1).places[0].name,'Невский проспект');
+assert.equal(localFrames.at(-1).transport.length,1);
+const number=indexed.submit('45');await sleep(5);
+assert.equal(localFrames.at(-1).transport[0].name,'45');
+releaseAddress([]);await number;
+const slow=indexed.submit('Московский');await sleep(220);
+assert.equal(localFrames.at(-1).transport[0].name,'Московский','A slow address service must not hold the transit list indefinitely');
+releaseAddress([]);await slow;
+const skip=indexed.submit('Сенная');await sleep(10);
+indexed.cancel();const countBefore=localFrames.length;
+releaseAddress([]);await skip;await sleep(200);
+assert.equal(localFrames.length,countBefore,'A cancelled merge cannot reopen stale suggestions');
+indexed.dispose();
+delete context.window.SloiOfflinePlacesRevision;
+
 let partialCalls=0;
 const partial=api.create({places:async()=>{partialCalls++;return[{name:'Париж'}]},
   providers:()=>[{moduleId:'failed-bus',search:async()=>{throw Error('Bus unavailable')}}]});

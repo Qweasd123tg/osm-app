@@ -76,6 +76,32 @@
     return canvas;
   }
 
+  function panelViewport(canvas, panel) {
+    const frame = canvas.getBoundingClientRect();
+    // offsetTop gives the final position during the sheet's entrance animation.
+    const side = root.getComputedStyle(panel).getPropertyValue("--route-side").trim() === "1";
+    let area = side
+      ? { left: panel.offsetLeft + panel.offsetWidth - frame.left, top: 0, right: frame.width, bottom: frame.height }
+      : { left: 0, top: 0, right: frame.width, bottom: Math.min(frame.height, panel.offsetTop - frame.top) };
+    const size = box => (box.right - box.left) * (box.bottom - box.top);
+    const usable = box => box.right - box.left >= 32 && box.bottom - box.top >= 32;
+    for (const control of root.document.querySelectorAll(".bottom-nav, .connection.is-visible, .map-toolbar:not([hidden]), .map-actions, .topbar, .map-scale, .maplibregl-ctrl-attrib")) {
+      const rect = control.getBoundingClientRect();
+      if (!rect.width || !rect.height || root.getComputedStyle(control).visibility === "hidden") continue;
+      const left = rect.left - frame.left, right = rect.right - frame.left;
+      const top = rect.top - frame.top, bottom = rect.bottom - frame.top;
+      if (right <= area.left || left >= area.right || bottom <= area.top || top >= area.bottom) continue;
+      // A side button on a short screen can cost less width than height.
+      const available = [{ ...area, top: bottom }, { ...area, bottom: top },
+        { ...area, left: right }, { ...area, right: left }].filter(usable);
+      if (!available.length) return null;
+      area = available.reduce((largest, box) => size(box) > size(largest) ? box : largest);
+    }
+    if (!usable(area)) return null;
+    const margin = Math.min(20, (area.right - area.left) / 8, (area.bottom - area.top) / 8);
+    return { left: area.left + margin, top: area.top + margin, right: area.right - margin, bottom: area.bottom - margin };
+  }
+
   function fitBounds(map, bounds, { padding = 0, maxZoom = map.getMaxZoom(), duration = 450, eventData } = {}) {
     let extent;
     try { extent = root.maplibregl.LngLatBounds.convert(bounds); }
@@ -144,5 +170,5 @@
     };
   }
 
-  root.SloiMapCamera = Object.freeze({ defaultCamera, normalize, load, save, scaleMeters, syncCanvas, fitBounds, createPitchController });
+  root.SloiMapCamera = Object.freeze({ defaultCamera, normalize, load, save, scaleMeters, syncCanvas, panelViewport, fitBounds, createPitchController });
 })(typeof window !== "undefined" ? window : globalThis);

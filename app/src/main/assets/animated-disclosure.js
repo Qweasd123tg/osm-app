@@ -13,7 +13,7 @@
     active.delete(state);
   }
 
-  function setOpen(details, desired) {
+  function setOpen(details, desired, { animate = true } = {}) {
     const summary = details.querySelector(":scope > summary");
     if (!summary) return;
     let state = states.get(details);
@@ -27,7 +27,7 @@
     state.desired = !!desired;
     const generation = ++state.generation;
     if (!desired && details.contains(document.activeElement) && document.activeElement !== summary) summary.focus({ preventScroll: true });
-    if (reduced.matches || !details.isConnected || details.closest("[hidden],[inert]") || typeof details.animate !== "function") {
+    if (!animate || reduced.matches || !details.isConnected || details.closest("[hidden],[inert]") || typeof details.animate !== "function") {
       finish(state); return;
     }
     // Measure both native states without introducing wrappers or moving inputs.

@@ -137,10 +137,12 @@ def assert_place_inputs(page, requested, pending, block, editor_screenshot):
     assert visible["panel"]["bottom"] <= visible["viewportHeight"], visible
     assert visible["list"]["top"] >= visible["form"]["top"] - .1, visible
     assert visible["last"]["bottom"] <= min(visible["list"]["bottom"], visible["form"]["bottom"]) + .1, visible
+    expect(page.locator(".routing-controls")).to_be_hidden()
     page.keyboard.press("ArrowDown")
     assert start.get_attribute("aria-activedescendant") == "routing-match-0"
     page.keyboard.press("Enter")
     assert start.input_value() == "Дом" and end.input_value() == "Парк"
+    expect(page.locator(".routing-controls")).to_be_visible()
     assert page.evaluate("locationCalls") == gps_before
     page.set_viewport_size({"width": 390, "height": 844})
 
@@ -432,6 +434,7 @@ def main():
             assert_cards_visible(page)
             assert page.locator(".routing-option").get_attribute("aria-pressed") == "true"
             assert "Без пересадок" in page.locator(".routing-option").inner_text()
+            assert not page.locator(".routing-parameters").evaluate("e=>e.open"), "The map regains space after applying filters"
             assert "maxTransfers" not in requested[-1], "Do not send an unverified generic OTP parameter to the city wrapper"
             page.locator('[data-mode="walk"]').click()
             assert page.locator(".routing-parameters").is_hidden()
@@ -446,9 +449,10 @@ def main():
             assert page.locator(".routing-option").count() == 0
             assert page.evaluate("map.getSource('route-plan-source')._data.features.length") == 0
             transit_reply["value"] = TRANSIT
+            page.locator(".routing-parameters > summary").click()
             page.locator(".routing-now").click()
             assert page.locator("#routing-departure").input_value() == ""
-            assert page.locator(".routing-parameters > summary").inner_text() == "Параметры"
+            assert page.locator(".routing-parameters > summary").inner_text() == "Фильтры"
             page.locator("#routing-direct-only").uncheck()
 
             # Vehicle choices are sent using the official transports argument;
@@ -467,6 +471,7 @@ def main():
             page.locator('[data-mode="walk"]').click(); page.locator('[data-mode="transit"]').click()
             assert not page.locator('#routing-transport-subway').is_checked()
             prior_requests, prior_gps = len(requested), page.evaluate('locationCalls')
+            page.locator(".routing-parameters > summary").click()
             page.locator('#routing-transport-bus').uncheck()
             page.locator('.routing-submit').click()
             assert 'хотя бы один вид транспорта' in page.locator('.routing-status').inner_text()
@@ -524,6 +529,7 @@ def main():
             page.locator(".routing-submit").click()
             page.wait_for_function("document.querySelector('.routing-cancel').hidden===false")
             page.wait_for_function("document.querySelector('.routing-status').textContent==='Строю маршрут…'")
+            page.locator(".routing-parameters > summary").click()
             page.locator("#routing-direct-only").check()
             assert page.locator(".routing-submit").is_enabled()
             assert page.locator(".routing-cancel").is_hidden()
