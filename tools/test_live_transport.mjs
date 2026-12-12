@@ -9,7 +9,7 @@ const vehicle=(id,type='bus',route='49',time='2026-11-17T13:22:29Z',longitude=30
 const response=(data,status=200,headers={})=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json','date':new Date(AT).toUTCString(),...headers}});
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const flush=async()=>{for(let i=0;i<20;i++)await tick();};
-function harness(fetch, canvasLabels=false) {
+function harness(fetch, canvasLabels=false, onJourneyPositions) {
   let now=AT,nextId=0;
   const timers=new Map(),visibility=new Set(),requests=[];
   class Clock extends Date { static now(){return now;} }
@@ -18,7 +18,9 @@ function harness(fetch, canvasLabels=false) {
     assert.equal(type,'canvas');const context={measureText:text=>({width:text.length*7}),scale(){},beginPath(){},moveTo(){},lineTo(){},quadraticCurveTo(){},fill(){},fillText(){},getImageData:()=>({data:new Uint8Array(4),width:1,height:1})};
     return {getContext:kind=>{assert.equal(kind,'2d');return context;}};
   };
-  const window={document,fetch:async(url,options)=>{requests.push({url,options});return fetch(url,options,requests.length);}};
+  const network=new Map();
+  const window={document,navigator:{onLine:true},addEventListener:(type,fn)=>network.set(type,fn),
+    removeEventListener:(type,fn)=>{if(network.get(type)===fn)network.delete(type);},fetch:async(url,options)=>{requests.push({url,options});return fetch(url,options,requests.length);}};
   const sandbox={window,Date:Clock,AbortController,URL,URLSearchParams,TextDecoder,TextEncoder,console,
     setTimeout(fn,delay){const id=++nextId;timers.set(id,{fn,time:now+delay,delay});return id;},clearTimeout(id){timers.delete(id);}};
   vm.createContext(sandbox);
@@ -31,9 +33,10 @@ function harness(fetch, canvasLabels=false) {
     addLayer(layer,anchor){assert.equal(anchor,'selected-location');assert(!layers.has(layer.id));layers.set(layer.id,layer);},getLayer:id=>layers.get(id),removeLayer:id=>layers.delete(id),
     setPaintProperty(id,key,value){layers.get(id).paint[key]=value;},on(type,fn){assert.equal(type,'moveend');moves.add(fn);},off(_type,fn){moves.delete(fn);},move(){for(const fn of moves)fn();}};
   if(canvasLabels)Object.assign(map,{hasImage:id=>images.has(id),addImage(id,image){assert(!images.has(id));images.set(id,image);},removeImage:id=>images.delete(id)});
-  const host=new window.SloiModules.Host({map});window.SloiLiveTransport.register(host);
+  const host=new window.SloiModules.Host({map});window.SloiLiveTransport.register(host,{onJourneyPositions});
   return {api:window.SloiLiveTransport,host,map,sources,layers,images,requests,timers,visibility,document,
     async advance(ms){const target=now+ms;for(let attempts=0;attempts<100;attempts++){const due=[...timers].filter(([,t])=>t.time<=target).sort((a,b)=>a[1].time-b[1].time)[0];if(!due)break;now=due[1].time;timers.delete(due[0]);due[1].fn();await flush();}now=target;await flush();},
+    async online(value){window.navigator.onLine=value;network.get(value?'online':'offline')?.();await flush();},
     async hide(value){document.hidden=value;for(const fn of [...visibility])fn();await flush();},
     data(type='bus'){return sources.get(`module-spb-live:${type}-source`)?.data;}};
 }
@@ -181,7 +184,7 @@ assert.equal(h.data('tram').features.length,0);
 const wideRequests=h.requests.length;
 await h.host.setPreview('spb-live',{enabled:true,settings:{previewRouteId:'1278',
   routes:JSON.stringify([{type:'bus',number:'49',color:'#1565c0'}])}});
-assert.equal(h.requests.length,wideRequests+1,'Only an exact preview polls for vehicles at route overview zoom');
+assert.equal(h.requests.length,wideRequests+1,'An exact preview polls for vehicles at route overview zoom');
 assert.equal(h.data().features.length,1);
 h.host.dispose();
 
@@ -219,32 +222,323 @@ await h.advance(64000);assert.equal(h.requests.length,suspendedCount);
 await h.host.setSuspended(false);assert.equal(h.requests.length,suspendedCount+1);
 h.host.disable('spb-live');assert.equal(h.sources.size,0);assert.equal(h.visibility.size,0);assert.equal(h.timers.size,0);h.host.dispose();
 
-// A mid-session outage removes old positions while the layer stays enabled.
+// One missing poll keeps a labelled fix while the next poll has time to complete.
 // Persistent failures maintain one poll timer and the next fresh reply clears the warning.
 const state = h => h.host.get('spb-live');
-function expectRetry(h) {
+function expectRetry(h, held = false) {
   assert.equal(state(h).enabled,true);
   assert.equal(state(h).status,'ready');
   assert.equal(state(h).error,null);
   assert.match(state(h).warning,/Повторим автоматически/);
   assert.equal(h.sources.size,3);
-  assert.equal(h.data().features.length,0);
-  assert.deepEqual([...h.timers.values()].map(timer=>timer.delay),[16000]);
+  assert.equal(h.data().features.length,held ? 1 : 0);
+  if (held) assert.match(h.data().features[0].properties.statusText,/^Последняя позиция/);
+  assert([...h.timers.values()].some(t=>t.delay===16000));
+  assert.equal(h.timers.size,held ? 2 : 1);
 }
 h=harness(async(_u,_o,n)=>n===1 || n===4 ? response([vehicle(n)]) : response({},503));
 await h.host.enable('spb-live');
 assert.equal(h.data().features[0].properties.vehicleId,'1');
 await h.advance(16000);
-expectRetry(h);
+expectRetry(h,true);
 await h.advance(15999);
 assert.equal(h.requests.length,2);
 await h.advance(1);
 assert.equal(h.requests.length,3);
+expectRetry(h,true);
+await h.advance(7999);
+assert.match(h.data().features[0].properties.statusText,/Получено 16:22:37/);
+await h.advance(1);
 expectRetry(h);
-await h.advance(16000);
+await h.advance(8000);
 assert.equal(h.requests.length,4);
 assert.equal(h.data().features[0].properties.vehicleId,'4');
 assert.equal(state(h).warning,null);
+h.host.dispose();
+
+// At the city overview only an active line or A→B preview gets the lower
+// threshold. A saved set with the very same numbers still starts at z12.
+const wideBox=[[30.1,59.73],[30.5,60.13]];
+const linePreview={enabled:true,settings:{previewRouteId:'1278',
+  routes:JSON.stringify([{type:'bus',number:'49',color:'#1565c0'}])}};
+h=harness(async()=>response([vehicle(1)]));
+h.map.bounds=wideBox;h.map.zoom=8;
+await h.host.configure('spb-live',{routes:linePreview.settings.routes});
+await h.host.enable('spb-live');
+assert.equal(h.requests.length,0);
+const journey=h.api.journeyPreview([{legs:[{mode:'transit',type:'bus',routeNumber:'49'}]}]);
+for(const preview of [linePreview,journey]){
+  const before=h.requests.length;
+  await h.host.setPreview('spb-live',preview);
+  assert.equal(h.requests.length,before+1);
+  assert.equal(h.data().features.length,1);
+  assert.equal(h.layers.get('module-spb-live:bus-point').minzoom,8);
+  h.map.zoom=7.99;h.map.move();await h.advance(120);
+  assert.equal(h.data().features.length,0);
+  assert.equal(h.timers.size,0);
+  await h.host.setPreview('spb-live',null);
+  h.map.zoom=8;h.map.move();await h.advance(120);
+  assert.equal(h.requests.length,before+1);
+}
+h.map.zoom=11.99;h.map.move();await h.advance(120);
+assert.equal(h.requests.length,2);
+h.map.zoom=12;h.map.move();await h.advance(120);
+assert.equal(h.requests.length,3);
+assert.equal(h.layers.get('module-spb-live:bus-point').minzoom,12);
+h.host.dispose();
+
+// Saturation is measured before filtering. Even four saturated children
+// must never trigger grandchildren. Keep the freshest observation on seams.
+const crowded=(...matches)=>matches.concat(Array.from({length:1000-matches.length},(_,i)=>
+  ({...vehicle(10000+i,'bus','12'),RouteId:2000})));
+const bbox=({url})=>new URL(url).searchParams.get('bbox').split(',').map(Number);
+const ids=h=>plain(h.data().features.map(f=>f.id)).sort();
+
+// At street level the user should still be able to find a bus two kilometres
+// away. Do not widen normal layers or publish the locator for another line.
+const notices=[];
+h=harness(async(_url,_options,n)=>response(n===4 ? [] :
+  [vehicle(1,'bus','49',undefined,30.37),vehicle(2,'bus','15'),vehicle(3,'tram','49')]),
+  false,positions=>notices.push(plain(positions)));
+h.map.zoom=16.8;h.map.bounds=[[30.329,59.929],[30.331,59.931]];
+await h.host.setPreview('spb-live',linePreview);
+assert.deepEqual(bbox(h.requests[0]),[30.331,59.931,30.329,59.929]);
+assert.deepEqual(notices,[]);
+await h.host.setPreview('spb-live',journey);
+assert.deepEqual(bbox(h.requests[1]),[30.404,59.967,30.256,59.893]);
+assert.deepEqual(notices.at(-1),[{type:'bus',number:'49',coordinates:[30.37,59.93]}]);
+assert.deepEqual(ids(h),['bus:1']);
+const firstArrival=h.data().features[0].properties.receivedAt;
+// A new viewport just after switching to pedestrian guidance can still
+// receive exactly the same municipal observation as the previous viewport.
+h.map.bounds=[[30.354,59.929],[30.356,59.931]];
+h.map.move();await h.advance(120);
+assert.equal(h.requests.length,3);
+assert.equal(notices.at(-1).length,1);
+assert.equal(h.data().features[0].properties.receivedAt,firstArrival);
+assert.doesNotMatch(h.data().features[0].properties.statusText,/Последняя позиция/);
+await h.advance(16000);
+assert.deepEqual(ids(h),['bus:1']);
+assert.deepEqual(notices.at(-1),[],'Held fixes stay on the map but should not attract the passenger to a stale position');
+await h.advance(16000);
+assert.equal(notices.at(-1).length,1);
+assert.equal(h.data().features[0].properties.receivedAt,firstArrival);
+await h.advance(7880);
+assert.deepEqual(ids(h),[],'A repeated observation cannot postpone the original expiry');
+await h.online(false);
+assert.deepEqual(ids(h),[]);
+await h.online(true);
+assert.equal(notices.at(-1).length,1);
+await h.host.setPreview('spb-live',null);
+assert.deepEqual(notices.at(-1),[]);
+assert.equal(h.timers.size,0);
+h.host.dispose();
+const previewHarness=fetch=>{
+  const result=harness(fetch);
+  result.map.bounds=wideBox;result.map.zoom=8;
+  return result;
+};
+const seam=(offset,lon)=>vehicle(1,'bus','49',new Date(AT+offset).toISOString(),lon);
+const pageAt=(n,lon,lat)=>({...vehicle(n),Location:{Longitude:lon,Latitude:lat}});
+let finishChild;
+h=previewHarness(async(_url,_options,n)=>{
+  if(n===1)return response(crowded(seam(-4000,30.29)));
+  if(n===2)return new Promise(resolve=>{finishChild=resolve;});
+  if(n===3)return response(crowded(pageAt(3,30.4,59.83),seam(-2000,30.305)));
+  if(n===4)return response(crowded(pageAt(4,30.2,60.03)));
+  return response(crowded(pageAt(5,30.4,60.03)));
+});
+const refining=h.host.setPreview('spb-live',linePreview);
+await flush();
+assert.equal(h.requests.length,2,'Do not fan out concurrent requests');
+assert.deepEqual(ids(h),['bus:1'],'The parent is published before a slow child returns');
+finishChild(response(crowded(seam(-1000,30.3),pageAt(2,30.2,59.83))));
+await refining;
+assert.equal(state(h).status,'ready');
+assert.deepEqual(h.requests.map(bbox),[
+  [30.5,60.13,30.1,59.73],
+  [30.3,59.93,30.1,59.73],[30.5,59.93,30.3,59.73],
+  [30.3,60.13,30.1,59.93],[30.5,60.13,30.3,59.93],
+]);
+assert(h.requests.every(r=>new URL(r.url).searchParams.get('transport')==='bus'));
+assert.deepEqual(ids(h),['bus:1','bus:2','bus:3','bus:4','bus:5']);
+assert.equal(h.data().features.find(f=>f.id==='bus:1').geometry.coordinates[0],30.3);
+assert(h.data().features.every(f=>!f.properties.statusText.includes('Последняя позиция')));
+await h.advance(15999);
+assert.equal(h.requests.length,5);
+h.host.dispose();
+
+// A failed optional refinement leaves all completed pages usable, stops the
+// remaining subdivisions and resumes with a normal full-area poll.
+h=previewHarness(async(_u,_o,n)=>n===1 ? response(crowded(vehicle(1))) :
+  n===2 ? response([vehicle(2)]) : n===3 ? response({},503) :
+  response(crowded(vehicle(3)).slice(0,999)));
+await h.host.setPreview('spb-live',linePreview);
+assert.equal(state(h).status,'ready');assert.equal(state(h).error,null);
+assert.deepEqual(ids(h),['bus:1','bus:2']);
+assert.equal(h.requests.length,3);
+await h.advance(16000);
+assert.equal(h.requests.length,4,'A 999-row response needs no refinement');
+assert.deepEqual(bbox(h.requests[3]),bbox(h.requests[0]));
+assert(ids(h).includes('bus:3'));
+h.host.dispose();
+
+// An optional page below 2 MiB can still exceed the remaining total budget.
+// Exercise the streamed path without relying on a Content-Length header.
+h=previewHarness(async(_u,_o,n)=>n===1 ? response(crowded(vehicle(1))) :
+  new Response(JSON.stringify([vehicle(2)]).padEnd(2*1024*1024-1024)));
+await h.host.setPreview('spb-live',linePreview);
+assert.equal(h.requests.length,2);
+assert.equal(state(h).status,'ready');assert.deepEqual(ids(h),['bus:1']);
+h.host.dispose();
+
+// The eight-second request budget is shared with the parent, not per child.
+let finishParent;
+h=previewHarness(async(_u,{signal},n)=>n===1
+  ? new Promise(resolve=>{finishParent=resolve;})
+  : new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true})));
+const delayedParent=h.host.setPreview('spb-live',linePreview);
+await flush();await panEast(h,.02);await h.advance(7480);
+assert.equal(h.requests.length,1);
+assert.equal(h.requests[0].options.signal.aborted,false);
+finishParent(response(crowded(vehicle(1))));await flush();
+assert.deepEqual(ids(h),['bus:1'],'The slow parent is still accepted after a small pan');
+await h.advance(399);
+assert.equal(h.requests[1].options.signal.aborted,false);
+await h.advance(1);
+assert.equal(h.requests[1].options.signal.aborted,true);
+await delayedParent;
+assert.equal(h.requests.length,2);
+assert.equal(state(h).status,'ready');assert.deepEqual(ids(h),['bus:1']);
+h.host.dispose();
+
+// Small follow-camera corrections must not starve a pending child. Cumulative
+// movement relative to the requested area eventually replaces the whole job.
+let finishOldChild;
+h=previewHarness(async(_u,_o,n)=>n===1 ? response(crowded(vehicle(1))) :
+  n===2 ? new Promise(resolve=>{finishOldChild=resolve;}) : response([vehicle(3)]));
+const oldJob=h.host.setPreview('spb-live',linePreview);
+await flush();
+async function panEast(h,delta){
+  h.map.bounds=wideBox.map(([lon,lat])=>[lon+delta,lat]);
+  h.map.move();await h.advance(120);
+}
+for(const delta of [.02,.04]) {
+  await panEast(h,delta);
+  assert.equal(h.requests.length,2);
+  assert.equal(h.requests[1].options.signal.aborted,false);
+}
+await panEast(h,.06);
+assert.equal(h.requests[1].options.signal.aborted,true);
+assert.equal(h.requests.length,3);
+assert.deepEqual(bbox(h.requests[2]),[30.56,60.13,30.16,59.73]);
+finishOldChild(response([vehicle(999)]));await oldJob;await flush();
+assert.equal(h.requests.length,3,'No remaining quadrants of a cancelled request');
+assert(!ids(h).includes('bus:999'));assert(ids(h).includes('bus:3'));
+await panEast(h,.07);
+assert.equal(h.requests.length,3,'A tiny move must not reset the normal poll timer');
+await h.advance(15880);
+assert.equal(h.requests.length,4);
+h.host.dispose();assert.equal(h.timers.size,0);
+
+// Missing vehicles are retained per typed ID. Repeats and older packets do not
+// move a vehicle backwards, refresh its received time, or extend the 40s window.
+const fix=(id,offset,lon,type='bus')=>vehicle(id,type,'49',new Date(AT+offset).toISOString(),lon);
+const snapshot=(rows,offset)=>response(rows,200,{date:new Date(AT+offset).toUTCString()});
+const frames=[
+  [fix(1,-5000,30.32),fix(1,0,30.33),fix(1,-2000,30.31),fix(1,0,30.34,'tram')],
+  [fix(1,16000,30.335)],
+  [fix(1,12000,30.321),fix(1,0,30.32,'tram')],
+  [fix(1,16000,30.31),fix(1,0,30.32,'tram')],
+  [fix(1,64000,30.338)],
+];
+h=harness(async(_u,_o,n)=>snapshot(frames[n-1]||[],(n-1)*16000));
+await h.host.enable('spb-live');
+assert.equal(h.data().features.length,1);
+assert.equal(h.data().features[0].geometry.coordinates[0],30.33);
+const firstTram=plain(h.data('tram').features[0]);
+await h.advance(16000);
+const secondBus=plain(h.data().features[0]);
+assert.equal(secondBus.geometry.coordinates[0],30.335);
+assert.match(secondBus.properties.statusText,/Получено 16:22:53/);
+assert.equal(h.data('tram').features[0].properties.statusText,'Последняя позиция · '+firstTram.properties.statusText);
+await h.advance(16000);
+for(const [type,original] of [['bus',secondBus],['tram',firstTram]]) {
+  const retained=plain(h.data(type).features[0]);
+  assert.equal(retained.properties.statusText,'Последняя позиция · '+original.properties.statusText);
+  retained.properties.statusText=original.properties.statusText;
+  assert.deepEqual(retained,original);
+}
+await h.advance(8000);
+assert.equal(h.data('tram').features.length,0);
+await h.advance(8000);
+assert.equal(h.data('tram').features.length,0,'A repeated expired fix cannot revive a marker');
+assert.equal(h.data().features[0].geometry.coordinates[0],30.335);
+await h.advance(8000);
+assert.equal(h.data().features.length,0);
+await h.advance(8000);
+assert.equal(h.data().features[0].geometry.coordinates[0],30.338);
+assert.doesNotMatch(h.data().features[0].properties.statusText,/Последняя позиция/);
+h.host.dispose();
+
+// Expiry is independent of successful fetches and is capped by the GPS clock.
+h=harness(async(_u,_o,n)=>n===1 ? response([fix(1,-280000,30.33),fix(2,0,30.34)]) : response([]));
+await h.host.enable('spb-live');
+await h.advance(19999);
+assert.equal(h.data().features.length,2);
+assert(h.data().features.every(f=>f.properties.statusText.startsWith('Последняя позиция')));
+await h.advance(1);
+assert.deepEqual(plain(h.data().features.map(f=>f.id)),['bus:2']);
+await h.advance(20000);
+assert.equal(h.data().features.length,0);
+h.host.dispose();
+
+h=harness(async(_u,{signal},n)=>n===1 ? response([vehicle(1)])
+  : new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true})));
+await h.host.enable('spb-live');
+await h.advance(24000);
+expectRetry(h,true);
+await h.advance(16000);
+assert.equal(h.data().features.length,0,'An outstanding request cannot extend a marker');
+h.host.dispose();
+assert.equal(h.timers.size,0);
+
+// A confirmed departure, coverage exit or offline transition clears immediately.
+for(const stop of [
+  async h=>{await h.online(false);await h.online(true);},
+  async h=>{await h.hide(true);await h.hide(false);},
+  async h=>{h.map.bounds=[[-1,50],[0,51]];h.map.move();await h.advance(120);},
+  h=>h.host.configure('spb-live',{route:'12'}),
+  h=>h.host.configure('spb-live',{routes:JSON.stringify([{type:'tram',number:'3',color:'#aa2255'}])}),
+]) {
+  h=harness(async(_u,_o,n)=>n===1 ? response([vehicle(1)]) : response([]));
+  await h.host.enable('spb-live');
+  await h.advance(16000);
+  assert.equal(h.data().features.length,1);
+  await stop(h);
+  assert.equal(h.data().features.length,0);
+  h.host.dispose();
+  assert.equal(h.timers.size,0);
+}
+for(const next of [fix(1,16000,30.36),vehicle(1,'bus','12',new Date(AT+16000).toISOString())]){
+  h=harness(async(_u,_o,n)=>n===1 ? response([vehicle(1)]) : snapshot([next],16000));
+  await h.host.configure('spb-live',{route:'49'});
+  await h.host.enable('spb-live');
+  await h.advance(16000);
+  assert.equal(h.data().features.length,0,'A fresh record outside the filter is not a missing record');
+  h.host.dispose();
+}
+
+// Two disjoint snapshots can exceed the per-source upload budget together.
+// New measurements take precedence over any carry-over from the last poll.
+h=harness(async(_u,_o,n)=>snapshot(Array.from({length:1800},(_,i)=>fix(n*2000+i,(n-1)*16000,30.33)),(n-1)*16000));
+await h.host.enable('spb-live');
+await h.advance(16000);
+assert.equal(state(h).status,'ready');
+const currentIds=new Set(h.data().features.map(f=>f.id));
+assert.equal(currentIds.size,h.data().features.length);
+for(let id=4000;id<5800;id++)assert(currentIds.has('bus:'+id));
+assert(currentIds.size<3600);
 h.host.dispose();
 
 // Recoverable statuses, fetch rejection and interrupted stream reads also work
@@ -317,7 +611,7 @@ rejectOldRetry(new TypeError('Late network failure'));
 await flush();
 assert.equal(h.data().features[0].properties.label,'1');
 assert.equal(state(h).warning,null);
-assert.deepEqual([...h.timers.values()].map(timer=>timer.delay),[16000]);
+assert.deepEqual([...h.timers.values()].map(timer=>timer.delay).sort(),[16000,40000]);
 h.host.dispose();
 
 // Ignore a failure for a viewport that was left before moveend fired.
@@ -332,8 +626,10 @@ await flush();
 assert.equal(h.data().features[0].properties.vehicleId,'1');
 assert.equal(state(h).warning,null);
 await h.advance(120);
-assert.equal(h.data().features[0].properties.vehicleId,'3');
-assert.deepEqual([...h.timers.values()].map(timer=>timer.delay),[16000]);
+assert.deepEqual(plain(h.data().features.map(f=>f.properties.vehicleId)),['1','3']);
+assert.match(h.data().features[0].properties.statusText,/Последняя позиция/);
+assert.doesNotMatch(h.data().features[1].properties.statusText,/Последняя позиция/);
+assert.deepEqual([...h.timers.values()].map(timer=>timer.delay).sort(),[16000,23880]);
 h.host.dispose();
 
 // Permanent HTTP errors and incompatible responses still stop the module.
@@ -373,4 +669,4 @@ for(const options of [{pointLabel:['get','x']},{pointRadius:17},{pointOpacity:'x
   await h.host.enable('badges');assert.equal(h.host.get('badges').status,'error');assert.equal(h.sources.size,0);assert.equal(h.images.size,0);h.host.dispose();
 }
 
-console.log('Live transport OK: feed contract, typed presets, 16s polling and outage recovery, viewport cancellation, clock safety, permanent errors, cleanup and bounded data');
+console.log('Live transport OK: feed contract, bounded quadrant refinement, follow camera, preview zoom, typed presets, 16s polling and outage recovery, viewport cancellation, clock safety, permanent errors, cleanup and bounded data');

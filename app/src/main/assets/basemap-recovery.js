@@ -28,6 +28,7 @@
 
   function install({ map, document = root.document, window = root, onStatusChange = () => {}, onMetadataFailure = () => false }) {
     let source = null, timer = null, attempts = 0, failed = false;
+    let transientTiles = new WeakSet();
     let sourceUrl = "", metadataFailed = false, warningTimer = null, status = "";
     let moving = map.isMoving?.() === true, disposed = false, retrying = false;
     const isOnline = () => window.navigator?.onLine !== false;
@@ -44,6 +45,7 @@
       cancel();
       attempts = 0;
       failed = false;
+      transientTiles = new WeakSet();
     }
 
     function cancelWarning() {
@@ -90,6 +92,16 @@
       return Boolean(source) && !sourceCache()?.getRenderableIds()?.length;
     }
 
+    // MapLibre 4.7.1 skips errored tiles on reload(). Removing only those
+    // failed objects lets SourceCache issue fresh requests for visible gaps.
+    // Never discard loaded neighbours or a parent backing the current zoom.
+    function missingTiles(cache) {
+      if (!failed || !cache?.transform || cache._paused || typeof cache._removeTile !== "function"
+          || typeof cache.update !== "function" || source?.loaded?.() === false) return [];
+      return Object.entries(cache._tiles || {}).filter(([, tile]) => transientTiles.has(tile)
+        && tile.state === "errored" && !tile.aborted && !tile.holdingForFade?.());
+    }
+
     function visibleTilesFailed() {
       const tiles = activeTiles();
       // Tiles returning HTTP 404 need not emit an error in MapLibre 4.7.1.
@@ -121,11 +133,21 @@
     function schedule() {
       const current = syncSource();
       if (!current || sourceUrl !== ONLINE_URL || !failed || timer !== null || attempts >= RETRY_DELAYS.length
-        || moving || document.hidden || !isOnline() || !hasNoUsableBasemap()) return;
+        || moving || document.hidden || !isOnline() || (!hasNoUsableBasemap() && !missingTiles(sourceCache()).length)) return;
       timer = window.setTimeout(() => {
         timer = null;
-        if (disposed || syncSource() !== current || sourceUrl !== ONLINE_URL || moving || document.hidden || !isOnline() || !hasNoUsableBasemap()) return;
+        if (disposed || syncSource() !== current || sourceUrl !== ONLINE_URL || moving || document.hidden || !isOnline()) return;
         if (recovered()) { reset(); return; }
+        if (!hasNoUsableBasemap()) {
+          const cache = sourceCache(), missing = missingTiles(cache);
+          if (!missing.length) return;
+          attempts++;
+          for (const [key, tile] of missing) {
+            if (cache._tiles[key] === tile && tile.state === "errored") cache._removeTile(key);
+          }
+          cache.update(cache.transform, cache.terrain);
+          return;
+        }
         attempts++;
         // setUrl reloads metadata, then resets failed tiles in the source cache.
         // The map style, overlays, and camera stay in place.
@@ -151,6 +173,7 @@
       }
       updateWarning();
       if (sourceUrl === ONLINE_URL && isTransient(event.error)) {
+        if (event.tile && typeof event.tile === "object") transientTiles.add(event.tile);
         failed = true;
         schedule();
       }
@@ -171,7 +194,7 @@
       if (event.sourceId !== SOURCE_ID || !syncSource()) return;
       // A full metadata reload discards good tile data too. Keep a usable
       // partial map rather than replacing it while retrying missing tiles.
-      if (!hasNoUsableBasemap()) cancel();
+      if (!hasNoUsableBasemap() && !missingTiles(sourceCache()).length) cancel();
       if (recovered()) reset();
       updateWarning();
     }

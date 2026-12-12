@@ -96,6 +96,53 @@ function harness({ onReload = () => {}, online = true } = {}) {
   return api;
 }
 
+// A partial retry needs to preserve the healthy tile and skip a replaced
+// tile, even if the key was reused for a different failing request.
+{
+  const h = harness();
+  const healthy = h.cache._tiles.a;
+  const removed = [];
+  let updates = 0;
+  Object.assign(h.cache, { transform: {}, terrain: {},
+    _removeTile(key) { removed.push(key); delete this._tiles[key]; },
+    update(transform, terrain) {
+      assert.equal(transform, this.transform); assert.equal(terrain, this.terrain);
+      assert.equal(this._tiles.a, healthy);
+      this._tiles.b = { state:'loading' }; updates++;
+    },
+  });
+  const partial = () => h.fail(undefined, undefined, true);
+  partial();
+  h.cache._tiles.b = { state:'errored' };
+  h.advance(2000);
+  assert.deepEqual(removed, []);
+  h.fail({ status:403, url:TILE_URL }, undefined, true);
+  h.advance(60000);
+  assert.equal(updates, 0);
+  partial();
+  h.map.emit('movestart'); h.advance(5000);
+  assert.equal(updates, 0);
+  h.map.emit('moveend');
+  h.map.emit('sourcedata', { sourceId:SOURCE, tile:healthy });
+  for (const delay of [2000,6000,15000]) {
+    h.advance(delay - 1);
+    const count = updates;
+    h.advance(1);
+    assert.equal(updates, count + 1);
+    partial();
+  }
+  h.advance(90000);
+  assert.deepEqual(removed, ['b','b','b']);
+  assert.equal(h.reloads.length, 0);
+  assert.deepEqual(h.warnings, []);
+  h.succeed(); partial(); h.hide(true);
+  h.advance(60000);
+  h.hide(false); h.setNetwork(false); h.advance(60000);
+  h.setNetwork(true); h.map.source.setUrl(LOCAL_URL); h.advance(60000);
+  assert.equal(updates, 3);
+  h.dispose();
+}
+
 {
   const h = harness({ onReload: fixture => fixture.succeed() });
   h.fail();

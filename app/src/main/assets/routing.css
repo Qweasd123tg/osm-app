@@ -303,6 +303,16 @@ html[data-theme="dark"] :is(.routing-steps li, .routing-leg-badge) > .routing-ic
 .routing-attribution { display: flex; flex-wrap: wrap; gap: 3px 10px; padding: 6px 4px 0; font-size: 11px; line-height: 1.35; }
 .routing-attribution a { color: var(--muted); }
 
+.routing-vehicle-locator {
+  position: fixed; z-index: 32; display: flex; align-items: center; gap: 6px; height: 44px;
+  max-width: 142px; padding: 0 12px; border: 0; border-radius: 24px;
+  background: var(--surface-solid); color: var(--ink); box-shadow: var(--shadow);
+  font-size: 15px; font-weight: 650; font-variant-numeric: tabular-nums;
+}
+.routing-vehicle-locator span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.routing-vehicle-locator .routing-icon:first-child { width: 21px; height: 21px; color: var(--accent-strong); }
+.routing-vehicle-locator .routing-icon:last-child { color: var(--muted); }
+body:has(.maplibregl-popup, dialog[open]) .routing-vehicle-locator { display: none; }
 .routing-chip {
   position: fixed; z-index: 15; left: 12px; bottom: calc(max(16px, var(--navigation-inset)) + 64px);
   display: flex; max-width: calc(100vw - 84px); border-radius: 18px;

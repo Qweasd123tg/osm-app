@@ -563,7 +563,9 @@ function initializeModules() {
     anchor: "route-lines-anchor", pointAnchor: "transport-icons-anchor", vehicleAnchor: "route-points-anchor",
     services: { shadows: activateShadowExtension } });
   window.SloiBundledModules.register(moduleHost);
-  window.SloiLiveTransport?.register(moduleHost);
+  window.SloiLiveTransport?.register(moduleHost, {
+    onJourneyPositions: positions => routingUI?.setJourneyPositions(positions),
+  });
   window.SloiMetro?.register(moduleHost);
   window.SloiBusStops?.register(moduleHost);
   window.SloiNativeShadows.register(moduleHost);
@@ -780,8 +782,11 @@ function showCustomPopup(event) {
   }
   popup?.remove();
   const anchor = feature.geometry?.type === "Point" ? feature.geometry.coordinates : event.lngLat;
-  const opened = popup = new maplibregl.Popup({ offset: 12 }).setLngLat(anchor).setDOMContent(content).addTo(map);
-  if (properties.kind === "vehicle" && feature.source?.startsWith("module-spb-live:") && properties.routeId && properties.route) {
+  const vehicle = properties.kind === "vehicle" && feature.source?.startsWith("module-spb-live:");
+  const opened = popup = new maplibregl.Popup({ offset: 12, closeOnMove: vehicle && routingUI?.isGuiding() })
+    .setLngLat(anchor).setDOMContent(content).addTo(map);
+  if (vehicle) opened.addClassName("vehicle-popup");
+  if (vehicle && !routingUI?.isGuiding() && properties.routeId && properties.route) {
     const link = document.createElement("button");
     link.className = "primary-button popup-route"; link.type = "button"; link.dataset.openRoute = properties.routeId;
     link.textContent = "Маршрут " + properties.route;
@@ -4426,6 +4431,10 @@ try {
         setLayerVisibility("selected-location", false);
       },
       onRouteChange: active => setLayerVisibility("selected-location", !active && !routingUI?.isOpen()),
+      onJourneyChange: journeys => {
+        if (popup?.getElement()?.classList.contains("vehicle-popup")) popup.remove();
+        transportUI?.showJourneyVehicles(journeys);
+      },
       onClose() {
         setLayerVisibility("selected-location", !routingUI?.isActive());
         $("route-open").focus({ preventScroll: true });
@@ -4467,19 +4476,28 @@ try {
   map.on("resize", () => { if (pendingPlaceCenter) requestAnimationFrame(() => settlePlaceAfterKeyboard(true)); });
   const vehicleLayers = ["bus", "tram", "trolley"].flatMap(type =>
     ["vehicle-icon", "point", "label"].map(suffix => `module-spb-live:${type}-${suffix}`));
+  function vehicleAt(point) {
+    if (!navigator.onLine || placesUI.isPicking()) return null;
+    const layers = vehicleLayers.filter(id => map.getLayer(id));
+    if (!layers.length) return null;
+    return map.queryRenderedFeatures(point, { layers }).find(feature => feature.properties.kind === "vehicle");
+  }
   const pointGesture = window.SloiMapSelection.install(map, {
-    enabled: () => mapReady && !routingUI?.isPicking?.() && !routingUI?.isGuiding() && !placesUI.isEditing() && !activePanel
+    enabled: () => mapReady && !routingUI?.isPicking?.() && !placesUI.isEditing() && !activePanel
       && !mapTouchActive && $("settings-page").hidden,
+    canPick: () => !routingUI?.isGuiding(),
     onPick: pointFromMap,
-    movingTarget(point) {
-      if (map.getZoom() < 11 || !navigator.onLine || placesUI.isPicking()) return null;
-      const layers = vehicleLayers.filter(id => map.getLayer(id));
-      if (!layers.length) return null;
-      return map.queryRenderedFeatures(point, { layers }).find(feature => feature.properties.kind === "vehicle");
-    },
+    movingTarget: vehicleAt,
   });
   map.on("click", (event) => {
-    if (!mapReady || routingUI?.isPicking?.() || routingUI?.isGuiding() || pointGesture.consumed() || placesUI.isEditing()) return;
+    if (!mapReady || routingUI?.isPicking?.() || pointGesture.consumed() || placesUI.isEditing()) return;
+    if (routingUI?.isGuiding()) {
+      // A passenger can check a position's age without opening another
+      // route, changing an endpoint or leaving the current journey.
+      const vehicle = navigator.onLine && (pointGesture.takeTarget(event.point) || vehicleAt(event.point));
+      if (vehicle) showCustomPopup({ features: [vehicle], lngLat: event.lngLat });
+      return;
+    }
     if (placesUI.isPicking()) { pointFromMap(event.lngLat); return; }
     const features = map.queryRenderedFeatures(event.point);
     if (selectedPlace && features.some(feature => feature.layer.id === "selected-location")) {

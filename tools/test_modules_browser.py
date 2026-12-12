@@ -119,14 +119,20 @@ def check_shadow_work(page):
     interrupted = frame_request(page, 7)
     frame_count = page.evaluate("frameRequests.length")
     cancel_count = page.evaluate("frameCancellations")
-    page.evaluate("startPlayback();map.easeTo({center:[30.3201,59.8501],duration:1200})")
+    # Check the whole movement in the map's own event loop. An overloaded
+    # test runner can return from a 220 ms sleep after the 1200 ms ease ends.
+    page.evaluate("""() => {
+        window.requestsAtMoveEnd = null;
+        map.once("moveend", () => { window.requestsAtMoveEnd = frameRequests.length; });
+        startPlayback();
+        map.easeTo({center:[30.3201,59.8501],duration:1200});
+    }""")
     assert page.evaluate("playbackTimer") is None
     assert page.evaluate("frameCancellations") > cancel_count
     deliver_frame(page, interrupted)
     assert not page.evaluate("frames[7].computed")
-    page.wait_for_timeout(220)
-    assert page.evaluate("frameRequests.length") == frame_count
-    page.wait_for_function("count => !map.isMoving() && frameRequests.length > count", arg=frame_count)
+    page.wait_for_function("count => requestsAtMoveEnd !== null && !map.isMoving() && frameRequests.length > count", arg=frame_count)
+    assert page.evaluate("requestsAtMoveEnd") == frame_count, "No replacement frame may start during a pan"
     replacement = frame_request(page, 7)
     assert replacement["id"] != interrupted["id"]
     deliver_frame(page, replacement)

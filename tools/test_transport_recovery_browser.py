@@ -32,6 +32,8 @@ def main():
                     requests.append(route.request.url)
                     if response_state['status'] != 200:
                         route.fulfill(status=response_state['status'], body='Unavailable')
+                    elif response_state.get('empty'):
+                        route.fulfill(json=[])
                     else:
                         route.fulfill(json=[{'VehicleId': 1, 'RouteId': 1, 'RouteShortName': '49',
                             'TransportType': 'bus', 'Direction': 45,
@@ -79,6 +81,30 @@ def main():
             assert page.evaluate("originalLiveSession===moduleHost.entries.get('spb-live').session"), 'Recovery should retain its session'
             assert page.evaluate('({center:map.getCenter().toArray(),zoom:map.getZoom(),bearing:map.getBearing(),pitch:map.getPitch()})') == before
             assert status.is_hidden(), 'Recovered source removes the transient message'
+
+            # Retained observations must reach the real MapLibre hit target,
+            # with the original fix and receipt times even after another missed poll.
+            page.evaluate("transportUI.close()")
+            response_state['status'] = 503
+            page.wait_for_function("""() => moduleHost.get('spb-live').warning &&
+              map.queryRenderedFeatures({layers:['module-spb-live:bus-point']})
+                .some(f=>f.properties.statusText.startsWith('Последняя позиция'))""")
+            point = page.evaluate("map.project([30.33,59.93])")
+            page.mouse.click(point['x'], point['y'])
+            popup = page.locator('.maplibregl-popup-content')
+            popup.wait_for()
+            label = popup.inner_text()
+            assert 'Последняя позиция' in label and 'Получено' in label, label
+            page.locator('.maplibregl-popup-close-button').click()
+            held = page.evaluate("map.getSource('module-spb-live:bus-source')._data.features[0]")
+            response_state.update(status=200, empty=True)
+            page.wait_for_function("!moduleHost.get('spb-live').warning")
+            assert page.evaluate("map.getSource('module-spb-live:bus-source')._data.features[0]") == held
+            response_state['empty'] = False
+            page.wait_for_function("""() => {
+              const fix = map.getSource('module-spb-live:bus-source')._data.features[0];
+              return fix && !fix.properties.statusText.includes('Последняя позиция');
+            }""")
 
             # A live-feed warning must not rebuild the unrelated metro list
             # and discard its focused/selected station.

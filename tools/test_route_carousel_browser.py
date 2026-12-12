@@ -85,6 +85,22 @@ def verify_carousel(page):
     assert page.evaluate("[gpsStarts, trace]") == [0, []]
 
     rail = page.locator(".routing-options")
+    # Android hands pointer ownership to native scrolling before the first
+    # scroll event reaches a busy WebView. Keep the original finger down
+    # beyond the idle debounce, as when pausing before finishing a swipe.
+    rail.evaluate("""async el => {
+        el.dispatchEvent(new PointerEvent('pointerdown', {pointerType:'touch'}));
+        el.dispatchEvent(new TouchEvent('touchstart'));
+        el.dispatchEvent(new PointerEvent('pointercancel', {pointerType:'touch'}));
+        await new Promise(resolve => setTimeout(resolve, 230));
+        el.scrollLeft = el.scrollWidth;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        el.dispatchEvent(new TouchEvent('touchend'));
+    }""")
+    check_preview(page, 1)
+    assert page.evaluate("[gpsStarts, trace]") == [0, []]
+    cards.last.press("ArrowLeft")
+    check_preview(page, 0)
     box = rail.bounding_box()
     y = box["y"] + box["height"] / 2
     cdp = page.context.new_cdp_session(page)

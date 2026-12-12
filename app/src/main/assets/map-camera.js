@@ -102,7 +102,7 @@
     return { left: area.left + margin, top: area.top + margin, right: area.right - margin, bottom: area.bottom - margin };
   }
 
-  function fitBounds(map, bounds, { padding = 0, maxZoom = map.getMaxZoom(), duration = 450, eventData } = {}) {
+  function fitBounds(map, bounds, { padding = 0, minZoom = map.getMinZoom(), maxZoom = map.getMaxZoom(), duration = 450, eventData } = {}) {
     let extent;
     try { extent = root.maplibregl.LngLatBounds.convert(bounds); }
     catch (_) { return false; }
@@ -114,7 +114,7 @@
       right: canvas.clientWidth - inset("right"), bottom: canvas.clientHeight - inset("bottom"),
     };
     if (area.right - area.left < 24 || area.bottom - area.top < 24) return false;
-    const minZoom = map.getMinZoom();
+    minZoom = Math.max(map.getMinZoom(), Math.min(minZoom, map.getMaxZoom()));
     maxZoom = Math.max(minZoom, Math.min(maxZoom, map.getMaxZoom()));
     const flat = map.cameraForBounds(extent, { maxZoom });
     if (!flat || !Number.isFinite(flat.zoom)) return false;

@@ -44,7 +44,7 @@
 
   // Android WebView does not consistently deliver contextmenu on long touch.
   // Observe only; a pan, pair gesture, or a platform cancellation owns the touch.
-  function install(map, { enabled, onPick, movingTarget }) {
+  function install(map, { enabled, canPick = () => true, onPick, movingTarget }) {
     const canvas = map.getCanvas();
     let hold = null, pressed = null;
     let timer;
@@ -64,10 +64,10 @@
       const point = [x - rect.left, y - rect.top];
       const target = movingTarget?.(point);
       if (target) pressed = { x, y, id, target, point, time: performance.now(), source: map.getSource(target.source) };
-      if (event.pointerType === "mouse") return;
+      if (event.pointerType === "mouse" || !canPick()) return;
       hold = { x, y, id };
       timer = setTimeout(() => {
-        if (!hold || !enabled() || document.hidden || map.isMoving()) return;
+        if (!hold || !enabled() || !canPick() || document.hidden || map.isMoving()) return;
         consumed = true;
         hold.recenter = onPick(map.unproject([x - rect.left, y - rect.top]), true);
       }, 510);
@@ -78,7 +78,7 @@
     }
     function context(event) {
       event.preventDefault();
-      if (consumed || !enabled()) return;
+      if (consumed || !enabled() || !canPick()) return;
       if (hold) {
         clearTimeout(timer);
         consumed = true;

@@ -111,13 +111,103 @@
     });
   }
 
+  // Only when all the received vehicles are outside the usable map. In
+  // particular, a vehicle behind the sheet isn't visible to the passenger.
+  function installVehicleLocator(map, panel, available, beforeFocus) {
+    const button = node("button", "routing-vehicle-locator");
+    button.type = "button"; button.hidden = true;
+    const number = node("span"), arrow = icon("straight");
+    document.body.append(button);
+    let positions = [], target = null, frame = 0;
+    const hide = () => { target = null; button.hidden = true; };
+    function locate() {
+      frame = 0;
+      if (!positions.length || !available() || map.isMoving()) return hide();
+      const canvas = map.getCanvas(), area = root.SloiMapCamera.panelViewport(canvas, panel);
+      if (!area || area.right - area.left < 142 || area.bottom - area.top < 92) return hide();
+      const x = (area.left + area.right) / 2, y = (area.top + area.bottom) / 2;
+      let nearest = Infinity, angle;
+      target = null;
+      for (const vehicle of positions) {
+        const point = map.project(vehicle.coordinates);
+        if (point.x >= area.left && point.x <= area.right && point.y >= area.top && point.y <= area.bottom) return hide();
+        const distance = Math.hypot(point.x - x, point.y - y);
+        if (distance < nearest) {
+          nearest = distance;
+          target = vehicle;
+          angle = Math.atan2(point.x - x, y - point.y);
+        }
+      }
+      if (!target) return hide();
+      if (button.dataset.type !== target.type) {
+        button.dataset.type = target.type;
+        button.replaceChildren(icon(target.type), number, arrow);
+      }
+      const name = root.SloiLiveTransport.types[target.type].name.toLocaleLowerCase("ru");
+      button.setAttribute("aria-label", `Показать ${name} ${target.number} на карте`);
+      number.textContent = target.number;
+      arrow.style.transform = `rotate(${angle}rad)`;
+      const rect = canvas.getBoundingClientRect();
+      button.hidden = false;
+      // On the walk to the stop, keep the dashed connector visible. Only
+      // check corners when the map is at rest and the shortcut is needed.
+      const width = button.offsetWidth, height = button.offsetHeight;
+      const corners = [[area.left, area.bottom - height], [area.right - width, area.bottom - height],
+        [area.right - width, area.top], [area.left, area.top]];
+      const [left, top] = corners.find(([px, py]) => !map.queryRenderedFeatures(
+        [[px - 6, py - 6], [px + width + 6, py + height + 6]], { layers: LAYERS.slice(0, 5) }).length) || corners[0];
+      button.style.left = Math.round(rect.left + left) + "px";
+      button.style.top = Math.round(rect.top + top) + "px";
+    }
+    function schedule() {
+      if (!positions.length || !available()) { hide(); return; }
+      if (!frame) frame = root.requestAnimationFrame(locate);
+    }
+    button.addEventListener("click", () => {
+      if (!target || !available()) return;
+      const canvas = root.SloiMapCamera.syncCanvas(map), area = root.SloiMapCamera.panelViewport(canvas, panel);
+      if (!area || !target) return;
+      const center = map.unproject([(area.left + area.right) / 2, (area.top + area.bottom) / 2]);
+      const [lon, lat] = target.coordinates;
+      beforeFocus();
+      const fitted = root.SloiMapCamera.fitBounds(map, [[Math.min(center.lng, lon), Math.min(center.lat, lat)],
+        [Math.max(center.lng, lon), Math.max(center.lat, lat)]], {
+        padding: { left: area.left + 16, top: area.top + 16, right: canvas.clientWidth - area.right + 16,
+          bottom: canvas.clientHeight - area.bottom + 16 },
+        minZoom: root.SloiLiveTransport.previewMinZoom, maxZoom: Math.max(12, map.getZoom()), duration: 370,
+      });
+      // A short screen may not fit both ends without zooming out past
+      // the threshold at which the selected vehicle itself disappears.
+      if (!fitted) map.easeTo({ center: [lon, lat], zoom: Math.max(12, map.getZoom()),
+        offset: [(area.left + area.right - canvas.clientWidth) / 2, (area.top + area.bottom - canvas.clientHeight) / 2],
+        duration: root.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 370 });
+    });
+    const observer = new ResizeObserver(schedule);
+    function setPositions(next) {
+      if (!!positions.length !== !!next.length) {
+        if (next.length) {
+          observer.observe(panel);
+          map.on("movestart", hide); map.on("moveend", schedule);
+        } else {
+          observer.disconnect();
+          map.off("movestart", hide); map.off("moveend", schedule);
+        }
+      }
+      positions = next;
+      schedule();
+    }
+    return { setPositions, schedule, hide, dispose() {
+      setPositions([]); root.cancelAnimationFrame(frame); button.remove();
+    } };
+  }
+
   function install(options) {
     const map = options?.map;
     if (!map || !root.SloiRouting || typeof options.searchPlaces !== "function") throw new Error("Построение маршрутов недоступно");
     let disposed = false, opened = false, active = null, generation = 0, mode = "walk", selectedRoute = null, source = null;
     let fromPlace = null, toPlace = null, useLocation = true, opener = null, fitOnReady = true, externalDestinationKey = null, picking = null;
     let routePoints = null, fitCamera = null, stopMarker = null, focusedStop = null;
-    let alternatives = [], extraRequest = null;
+    let alternatives = [], extraRequest = null, selectedGroup = null;
     let returnToPlace = null;
     let planTimer = null, pausedForInput = false;
     let positionRequest = null, lastFix = null, locationProblem = "";
@@ -253,9 +343,9 @@
     // Let the WebView own inertia and snapping. A swipe only previews a route.
     // Starting navigation (and a location watch) always requires a tap.
     const previews = new WeakMap();
-    let previewTimer = 0, previewPending = false, browsing = false, pendingAlternatives = null;
+    let previewTimer = 0, previewPending = false, browsing = false, touchingRail = false, pendingAlternatives = null;
     function cancelPreview() {
-      clearTimeout(previewTimer); previewPending = false; browsing = false;
+      clearTimeout(previewTimer); previewPending = false; browsing = false; touchingRail = false;
       pendingAlternatives = null;
     }
     function indicateCard(current) {
@@ -273,6 +363,7 @@
       previews.get(card)?.();
     }
     function finishSwipe() {
+      if (touchingRail) return;
       const changed = previewPending, addMore = pendingAlternatives;
       cancelPreview();
       if (changed && results.childElementCount > 1 && results.clientWidth) {
@@ -291,8 +382,18 @@
     const browse = () => { clearTimeout(previewTimer); browsing = true; };
     function whenIdle() {
       clearTimeout(previewTimer);
-      previewTimer = setTimeout(finishSwipe, 140);
+      if (browsing && !touchingRail) previewTimer = setTimeout(finishSwipe, 140);
     }
+    // WebView emits pointercancel as soon as it owns the native scroll.
+    // A busy map can delay the first scroll event past the debounce. Keep
+    // the gesture alive until the last finger actually leaves the rail.
+    results.addEventListener("touchstart", () => { touchingRail = true; browse(); }, { passive: true });
+    function releaseRail(event) {
+      if (event.targetTouches.length) return;
+      touchingRail = false; whenIdle();
+    }
+    results.addEventListener("touchend", releaseRail, { passive: true });
+    results.addEventListener("touchcancel", releaseRail, { passive: true });
     results.addEventListener("pointerdown", browse, { passive: true });
     results.addEventListener("pointerup", whenIdle, { passive: true });
     results.addEventListener("pointercancel", whenIdle, { passive: true });
@@ -300,8 +401,7 @@
     results.addEventListener("scroll", () => {
       if (!browsing || !opened || guide.isActive() || results.childElementCount < 2) return;
       previewPending = true;
-      clearTimeout(previewTimer);
-      if (!("onscrollend" in results)) whenIdle();
+      whenIdle();
     }, { passive: true });
     results.addEventListener("scrollend", finishSwipe);
     results.addEventListener("keydown", event => {
@@ -486,6 +586,7 @@
     });
     function leaveGuidance() {
       guide.stop();
+      syncVehicles();
       const current = results.querySelector('[aria-pressed="true"]');
       current?.focus({ preventScroll: true });
       current?.scrollIntoView({ block: "nearest", inline: "center" });
@@ -643,11 +744,15 @@
     });
 
     let searchField = null, searchQuery = "", searchLoading = false, searchError = false, highlighted = -1;
+    const locator = installVehicleLocator(map, panel,
+      () => !disposed && opened && !!selectedRoute && !searchField && !picking && !panel.hidden,
+      () => { guide.untether(); clearFocusedStop(); cameraTarget = null; });
     let remotePlaces = [], matches = [];
     const suggestionPress = root.SloiSearch.holdResults(suggestions, applySuggestions);
     function stopSearch() {
       suggestionPress.reset();
       searchField = null; searchQuery = ""; remotePlaces = []; matches = []; highlighted = -1;
+      locator.schedule();
       searchLoading = false; searchError = false; search.cancel();
       suggestions.replaceChildren(); searchMessage.textContent = "";
       for (const input of Object.values(inputs)) {
@@ -767,7 +872,7 @@
         // The user may be about to replace the default GPS origin. Do not
         // prompt for location while they are choosing a fixed starting point.
         if (planTimer !== null) { abort(); pausedForInput = true; setStatus(); }
-        stopSearch(); searchField = key; searchQuery = hasPoint() ? "" : input.value.trim();
+        stopSearch(); searchField = key; locator.hide(); searchQuery = hasPoint() ? "" : input.value.trim();
         search.input(searchQuery);
         if (hasPoint()) {
           // Selecting all on Android opens a floating copy toolbar over the
@@ -896,8 +1001,15 @@
         paint: stationPaint() }, beforeVehicles);
     }
 
-    function showRoute(route, from, to) {
+    function syncVehicles(guiding = guide.isActive()) {
+      // One card can represent several interchangeable services. Once the
+      // user sets off, follow only the actual journey, including transfers.
+      const active = selectedRoute?.mode === "transit" && !localOnly.checked;
+      options.onJourneyChange?.(active ? (guiding ? [selectedRoute] : selectedGroup) : []);
+    }
+    function showRoute(route, from, to, group, guiding = false) {
       const hadRoute = Boolean(selectedRoute);
+      selectedGroup = group;
       ensureSource(); source.setData(routeFeatures(route, from, to)); selectedRoute = route; routePoints = [from, to]; updateDraftMarkers();
       const primaryLeg = route.legs.find(leg => leg.mode === "transit") || route.legs[0];
       resume.replaceChildren(icon(legIcon(primaryLeg)), node("span", "", `${route.local ? "≈ " : ""}${duration(route.duration)} · ${distance(route.distance)}`));
@@ -907,6 +1019,7 @@
       attribution.replaceChildren();
       for (const item of route.attribution) { const link = node("a", "", item.title); link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer"; attribution.append(link); }
       renderSteps(route);
+      syncVehicles(guiding);
       if (!hadRoute) options.onRouteChange?.(true);
     }
 
@@ -970,11 +1083,11 @@
         const button = node("button", "routing-option"); button.type = "button";
         button.setAttribute("aria-pressed", String(additional ? selectedRoute === route : group === groups[0]));
         drawCard(button, route, group);
-        function choose(value) {
+        function choose(value, guiding = guide.isActive()) {
           route = value;
           for (const row of results.children) row.setAttribute("aria-pressed", String(row === button));
           indicateCard(button);
-          drawCard(button, route, group); showRoute(route, from, to);
+          drawCard(button, route, group); showRoute(route, from, to, group, guiding);
         }
         previews.set(button, () => {
           choose(route);
@@ -982,13 +1095,13 @@
         });
         button.addEventListener("click", () => {
           if (disposed || !opened || button.parentNode !== results || guide.isActive()) return;
-          abort(); choose(route); setStatus();
+          abort(); choose(route, true); setStatus();
           try {
             if (parameters.open) root.SloiDisclosure.setOpen(parameters, false, { animate: false });
             guide.start(group, route, placeName(toPlace), choose);
             showOverview();
           } catch (error) {
-            guide.stop();
+            guide.stop(); syncVehicles();
             setStatus(error.message || "Не удалось начать навигацию", "failure");
           }
         });
@@ -999,6 +1112,8 @@
       if (additional) {
         // The second query is optional. It cannot move the map, jump to the
         // first card, or reset the selected result while the user is reading.
+        selectedGroup = groups.find(group => group.includes(selectedRoute)) || [selectedRoute];
+        syncVehicles();
         const current = results.querySelector('[aria-pressed="true"]');
         if (hadFocus) current?.focus({ preventScroll: true });
         results.scrollLeft = before >= 0 && current ? current.offsetLeft - before : previousOffset;
@@ -1008,7 +1123,7 @@
       // Leave the disclosure and its scroll position under the user's control.
       results.scrollLeft = 0;
       if (!parameters.open) form.scrollTop = 0;
-      showRoute(groups[0][0], from, to);
+      showRoute(groups[0][0], from, to, groups[0]);
       // The idle form is shorter than the loading form. Measure after moving
       // the submit action into the header, so the route uses all free space.
       setStatus();
@@ -1114,14 +1229,14 @@
         for (const name of ["card", "footer", "notes"]) panel.style.removeProperty("--pending-" + name);
       }
       cancelPreview(); pageNumber.hidden = true; cameraTarget = null;
-      guide.stop(); alternatives = [];
+      guide.stop(); alternatives = []; selectedGroup = null;
       clearFocusedStop();
       const hadRoute = Boolean(selectedRoute);
       results.replaceChildren(); details.replaceChildren(); attribution.replaceChildren();
       selectedRoute = null; routePoints = null; chip.hidden = true; fit.hidden = true; panel.classList.remove("has-route");
       if (source && map.getSource(SOURCE) === source) source.setData(empty());
       updateDraftMarkers();
-      if (hadRoute) options.onRouteChange?.(false);
+      if (hadRoute) { syncVehicles(); options.onRouteChange?.(false); }
     }
 
     // Only a confirmed point is a destination. Keystrokes, reverse geocoding,
@@ -1233,11 +1348,12 @@
       if (!opened && !picking) return;
       returnToPlace = null;
       resetLocation();
-      guide.stop();
+      if (guide.isActive()) { guide.stop(); syncVehicles(); }
       clearFocusedStop();
       cameraTarget = null;
       const wasPending = Boolean(active);
       abort(); cancelPlaceName("from"); cancelPlaceName("to"); stopSearch(); hidePicker(); opened = false; panel.hidden = true; positionPanel();
+      locator.hide();
       if (wasPending) setStatus();
       chip.hidden = !selectedRoute; updateDraftMarkers();
       options.onClose?.();
@@ -1257,6 +1373,7 @@
       if (mode === "transit") refreshDeparture();
       if (!fromPlace && useLocation) inputs.from.value = "Моё место";
       opened = true; panel.hidden = false; chip.hidden = true; updateDraftMarkers();
+      locator.schedule();
       refreshBookmark();
       focus?.focus({ preventScroll: true });
     }
@@ -1373,7 +1490,7 @@
     canvas.addEventListener("wheel", manualMove, { passive: true });
     function dispose(mapRemoved = false) {
       if (disposed) return;
-      closePanel(); disposed = true; abort(); search.dispose(); suggestionPress.dispose(); guide.dispose();
+      closePanel(); disposed = true; abort(); search.dispose(); suggestionPress.dispose(); guide.dispose(); locator.dispose();
       cancelPlaceName("from"); cancelPlaceName("to");
       for (const marker of draftMarkers.values()) marker.remove(); draftMarkers.clear();
       if (!mapRemoved) {
@@ -1386,7 +1503,10 @@
       canvas.removeEventListener("pointerdown", manualMove); canvas.removeEventListener("wheel", manualMove);
       viewport?.removeEventListener("resize", positionPanel); viewport?.removeEventListener("scroll", positionPanel);
       panel.remove(); chip.remove(); picker.remove(); target.remove();
-      if (selectedRoute) { selectedRoute = null; options.onRouteChange?.(false); }
+      if (selectedRoute) {
+        selectedRoute = null; selectedGroup = null;
+        syncVehicles(); options.onRouteChange?.(false);
+      }
     }
     const onRemove = () => dispose(true); map.on("remove", onRemove);
     function invalidateSearchData() {
@@ -1396,6 +1516,7 @@
     const isOpen = () => opened || picking !== null;
     const isActive = () => isOpen() || selectedRoute !== null;
     return Object.freeze({ open, openForPlace, openTo, openSaved, refreshBookmark, lastMode: () => preferredMode, isOpen, isActive, isGuiding: guide.isActive,
+      setJourneyPositions(positions) { if (!disposed) locator.setPositions(positions); },
       isPicking: () => picking !== null, back, close: closePanel, clear: discardJourney, dispose, invalidateSearchData, updateTheme });
   }
   root.SloiRoutingUI = Object.freeze({ install, duration, distance });

@@ -1,13 +1,79 @@
 """Exercise the basemap warning through actual MapLibre tile requests."""
 import argparse
+from collections import Counter
+import json
+import math
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
+from time import monotonic
 
 from playwright.sync_api import expect, sync_playwright
 from test_browser import QuietHandler, wait_for_map
-from test_offline_basemap_browser import water_tile
+from test_offline_basemap_browser import camera, water_tile
+
+
+def check_partial_tile_retry(browser, origin, metadata, tiles, cors):
+    # Two adjacent z11 tiles at fractional zoom over Petersburg. The centre is
+    # in the west tile, 104 CSS px from the seam. No lower zoom can mask a gap.
+    z, x, y = 11, 1196, 595
+    center = [(x + .875) / 2**z * 360 - 180,
+              math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + .5) / 2**z))))]
+    west = f"{tiles}{z}/{x}/{y}.pbf"
+    east = f"{tiles}{z}/{x+1}/{y}.pbf"
+    requests, pending, errors = Counter(), [], []
+    context = browser.new_context(viewport={"width": 640, "height": 480}, reduced_motion="reduce")
+    saved = json.dumps(dict(center=center, zoom=11.7, pitch=0, bearing=0))
+    context.add_init_script(f"localStorage.setItem('sloi-map-camera', JSON.stringify({saved}))")
+
+    def respond(route):
+        url = route.request.url
+        if url.startswith(origin):
+            route.continue_()
+        elif url == metadata:
+            requests[url] += 1
+            route.fulfill(json={"tilejson": "3.0.0", "minzoom": z, "maxzoom": 14,
+                                "tiles": [tiles + "{z}/{x}/{y}.pbf"]}, headers=cors)
+        elif url.startswith(tiles):
+            requests[url] += 1
+            if url == west and requests[url] == 1:
+                pending.append(route)
+            else:
+                route.fulfill(body=water_tile(), content_type="application/x-protobuf", headers=cors)
+        else:
+            route.abort()
+
+    context.route("**/*", respond)
+    page = context.new_page()
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(origin)
+    wait_for_map(page)
+    page.evaluate("""() => {
+      window.hasWater = x => map.queryRenderedFeatures([x,240], {layers:['base-light:water']}).length > 0;
+      window.falseWarnings = [];
+      const banner = document.getElementById('connection');
+      new MutationObserver(() => {
+        if (banner.classList.contains('is-visible')) falseWarnings.push(banner.textContent);
+      }).observe(banner, {attributes:true, childList:true});
+    }""")
+    page.wait_for_function("hasWater(540) && !hasWater(320)")
+    assert pending and requests == Counter({metadata: 1, west: 1, east: 1}), requests
+    original = camera(page)
+    expect(page.locator("#connection")).to_be_hidden()
+    page.evaluate("window.lostNeighbor=false; map.on('render', () => {if (!hasWater(540)) lostNeighbor=true})")
+    with page.expect_request(west, timeout=8000):
+        failed_at = monotonic()
+        pending.pop().fulfill(status=503, body="Unavailable", headers=cors)
+    assert monotonic() - failed_at >= 1.8, "A tile failure should respect the first retry delay"
+    page.wait_for_function("hasWater(320) && hasWater(540)")
+    assert requests == Counter({metadata: 1, west: 2, east: 1}), requests
+    assert camera(page) == original
+    assert not page.evaluate("lostNeighbor"), "A valid neighbor disappeared during the retry"
+    assert page.evaluate("falseWarnings") == []
+    expect(page.locator("#connection")).to_be_hidden()
+    assert not errors, errors
+    context.close()
 
 
 def main():
@@ -100,6 +166,8 @@ def main():
             assert page.evaluate("map.queryRenderedFeatures({layers:['base-light:water']}).length > 0")
             expect(warning).to_be_hidden()
             assert not errors, errors
+            context.close()
+            check_partial_tile_retry(browser, origin, metadata, tiles, cors)
             browser.close()
     finally:
         server.shutdown()

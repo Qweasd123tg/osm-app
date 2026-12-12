@@ -476,12 +476,24 @@
     panel.append(header, tabs, content, status); document.body.append(panel);
     const routePanel = createRoutePanel(options, closeWorkspace);
 
+    let journeyActive = false;
+    function showJourneyVehicles(journeys) {
+      if (disposed) return;
+      // Opening a line transfers ownership of the preview to its own panel.
+      if (routePanel.isOpen()) { journeyActive = false; return; }
+      const colors = journeys.length && presets.list().find(item => item.id === presets.activeId())?.routes;
+      const preview = journeys.length ? root.SloiLiveTransport?.journeyPreview(journeys, colors) : null;
+      if (!preview && !journeyActive) return;
+      journeyActive = !!preview;
+      host.setPreview("spb-live", preview || null).catch(error => console.debug("Journey vehicles unavailable", error));
+    }
+
     function snapshot(id) { try { return host.get(id); } catch (_) { return null; } }
     function message(value, error = false) {
       status.textContent = value || ""; status.hidden = !value; status.classList.toggle("is-error", error);
     }
     function updateHeader() {
-      hideLiveButton.hidden = tab !== "presets" || (!pending && !snapshot("spb-live")?.enabled);
+      hideLiveButton.hidden = tab !== "presets" || (!pending && !journeyActive && !snapshot("spb-live")?.enabled);
       hideMetroButton.hidden = tab !== "metro" || (!metroPending && !snapshot("spb-metro")?.enabled);
     }
     function moduleMessage() {
@@ -491,10 +503,11 @@
       if (current?.error) message(current.error, true);
       else if (current?.warning) message(current.warning);
       else if (current?.status === "loading") message("Загрузка…");
-      else if (tab === "presets" && current?.enabled && map.getZoom() < 12) message("Приблизьте карту, чтобы увидеть транспорт");
+      else if (tab === "presets" && !journeyActive && current?.enabled && map.getZoom() < 12) message("Приблизьте карту, чтобы увидеть транспорт");
       else message("");
     }
     async function choosePreset(id) {
+      showJourneyVehicles([]);
       const current = ++operation; pending = true; message("Загрузка…"); renderPresets();
       try { await presets.select(id); if (current !== operation || disposed) return; }
       catch (error) { if (current === operation && !disposed) message(error.message || "Не удалось показать набор", true); }
@@ -502,6 +515,7 @@
     }
     function hideLive() {
       ++operation; pending = false; presets.cancelPending?.(); host.disable("spb-live"); message(""); renderPresets();
+      showJourneyVehicles([]);
     }
     function renderPresets() {
       if (disposed) return;
@@ -757,6 +771,7 @@
         try {
           const wasActive = presets.activeId() === existing.id, wasEnabled = snapshot("spb-live")?.enabled;
           presets.remove(existing.id);
+          if (wasActive) showJourneyVehicles([]);
           if (wasActive && wasEnabled) await presets.select(null);
           else if (wasActive) await host.configure("spb-live", { routes: "", route: "" });
           if (currentEditor === editorEpoch && !disposed) renderEditorList();
@@ -769,6 +784,7 @@
         try {
           const saved = presets.save({ ...(editingId ? { id: editingId } : {}), name: name.value, routes: fields.map(field => ({ type: field.type.value, number: field.number.value, color: field.color.value })) });
           editingId = saved.id;
+          showJourneyVehicles([]);
           await presets.select(saved.id);
           if (currentEditor === editorEpoch && !disposed) renderEditorList();
         } catch (error) { if (currentEditor === editorEpoch && !disposed) { editorMessage(error.message || "Не удалось сохранить набор", true); save.disabled = false; } }
@@ -782,11 +798,11 @@
     const onKey = event => { if (event.key === "Escape" && back()) event.preventDefault(); };
     document.addEventListener("keydown", onKey);
     refresh();
-    return Object.freeze({ open, close, isOpen: () => opened || routePanel.isOpen(), back, refresh, refreshStatus, showEditor,
+    return Object.freeze({ open, close, isOpen: () => opened || routePanel.isOpen(), back, refresh, refreshStatus, showEditor, showJourneyVehicles,
       openRoute: (selection, returnTo) => disposed ? Promise.resolve(false) : routePanel.openRoute(selection, returnTo),
       closeRoute: routePanel.closeRoute,
       editorBack() { if (editorMode !== "edit") return false; renderEditorList(); return true; },
-      dispose() { if (disposed) return; closeWorkspace(false); routePanel.dispose(); disposed = true; ++operation; catalogRequest?.abort(); unsubscribe?.(); map.off("moveend", onMove); document.removeEventListener("keydown", onKey); panel.remove(); editor?.replaceChildren(); },
+      dispose() { if (disposed) return; showJourneyVehicles([]); closeWorkspace(false); routePanel.dispose(); disposed = true; ++operation; catalogRequest?.abort(); unsubscribe?.(); map.off("moveend", onMove); document.removeEventListener("keydown", onKey); panel.remove(); editor?.replaceChildren(); },
     });
   }
   root.SloiTransportUI = Object.freeze({ install });
