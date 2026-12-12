@@ -27,13 +27,13 @@ METRO = {"success": True, "result": [{
 
 
 def open_route(page, start, end, mode):
-    page.evaluate("""([start, end]) => {
+    page.evaluate("""([start, end, mode]) => {
       routingUI.clear();
+      routingUI.open();
+      document.querySelector(`[data-mode="${mode}"]`).click();
       routingUI.openForPlace({name:'Начало',longitude:start[0],latitude:start[1]}, 'from');
       routingUI.openForPlace({name:'Конец',longitude:end[0],latitude:end[1]}, 'to');
-    }""", [start, end])
-    page.locator(f'[data-mode="{mode}"]').click()
-    page.locator(".routing-submit").click()
+    }""", [start, end, mode])
     page.locator(".routing-option").first.wait_for()
     assert_route_in_view(page)
 

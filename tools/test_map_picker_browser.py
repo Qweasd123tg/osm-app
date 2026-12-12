@@ -72,6 +72,7 @@ def main():
         page.locator('[data-mode=transit]').click()
         page.locator('.routing-parameters > summary').click()
         page.locator('#routing-direct-only').check()
+        page.locator('.routing-parameters > summary').click()
         cdp=context.new_cdp_session(page)
 
         # Exact coordinates need no GPS or forward geocoder. Reverse naming
@@ -93,13 +94,16 @@ def main():
         gesture(page,cdp,[(190,240)],[(130,210)])
         end=pin_coordinate(page)
         if args.screenshot:page.screenshot(path=args.screenshot)
-        page.locator('.routing-picker-confirm').click()
-        assert page.locator('#routing-to').input_value()=='Точка на карте'
         assert not search_requests and not requests
         assert page.evaluate('locationCalls')==0
-        page.locator('.routing-submit').click()
+        # The direct bus result triggers the planner's one complementary metro query.
+        with page.expect_request(lambda r: '/transit-api-otp/routes' in r.url
+                                 and parse_qs(urlparse(r.url).query)['transports']==['subway']):
+          page.locator('.routing-picker-confirm').click()
+        assert page.locator('#routing-to').input_value()=='Точка на карте'
         page.locator('.routing-option').wait_for()
-        query=parse_qs(urlparse(requests[-1]).query)
+        assert not search_requests and len(requests)==2, requests
+        query=parse_qs(urlparse(requests[0]).query)
         for key,coordinate in [('fromLon',start[0]),('fromLat',start[1]),('toLon',end[0]),('toLat',end[1])]:
           assert abs(float(query[key][0])-coordinate)<1e-8,(query,start,end)
         assert page.evaluate('locationCalls')==0
@@ -147,6 +151,7 @@ def main():
           assert_picker(page)
           page.locator('.routing-picker-cancel').click()
           page.locator('.routing-close').click()
+        assert len(requests)==2 and not search_requests, 'Cancelling a pick restarted route planning'
         page.evaluate('routingUI.dispose()')
         assert page.locator('#routing-picker').count()==0
         assert page.locator('.routing-picker-target').count()==0

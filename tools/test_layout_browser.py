@@ -111,7 +111,14 @@ def check_viewport(browser, origin, width, height):
     page.locator("#place-query").evaluate("node=>node.value='Остановка'")
     page.evaluate("""renderSearchResults({query:'Остановка',places:Array.from({length:18},
         (_,i)=>({name:'Остановка '+i,latitude:59.9+i*.001,longitude:30.32})),transport:[]})""")
-    assert page.locator("#place-results button").count() == 18
+    assert page.locator("#place-results .place-result").count() == 18
+    assert page.locator("#place-results .place-directions").count() == 18
+    assert page.locator("#place-results .place-row").evaluate_all("""rows => rows.every(main => {
+        const box=main.getBoundingClientRect(), direction=main.nextElementSibling;
+        const route=direction.getBoundingClientRect();
+        return direction.matches("button.place-directions") && box.right <= route.left &&
+          route.right <= innerWidth && route.width >= 44 && route.height >= 44 && box.height >= 44;
+    })""")
     assert_rect(rect(page, "#search-sheet"), [0, 0, width, height])
     form = rect(page, "#place-form")
     page.locator("#search-results-panel").evaluate("node=>node.scrollTop=node.scrollHeight")
@@ -130,7 +137,7 @@ def check_viewport(browser, origin, width, height):
     open_panel(page, "search")
     wait_for_sheet(page, "search-sheet")
     assert page.locator("#place-query").input_value() == "Остановка"
-    assert page.locator("#place-results button").count() == 18
+    assert page.locator("#place-results .place-result").count() == 18
 
     # Keyboard-sized viewport: scrollable results leave the input reachable.
     if width < 800 and height > 500:

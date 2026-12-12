@@ -52,9 +52,9 @@ def set_ends(page):
 
 def verify_navigation(page, requests):
     set_ends(page)
-    page.locator(".routing-submit").click()
     page.locator(".routing-option").first.wait_for()
-    assert not page.evaluate("trace.length"), "Planning must not start a location watch"
+    assert page.evaluate("[gpsStarts, trace, routingUI.isGuiding()]") == [0, [], False]
+    assert len(requests) == 1, requests
     page.locator(".routing-option").first.tap()
     expect(page.locator(".guide-title")).to_have_text("Поверните направо")
     expect(page.locator(".guide-detail")).to_have_text("Через 160 м")
@@ -106,17 +106,19 @@ def verify_navigation(page, requests):
 
 def verify_alternatives(page, requests):
     page.locator('[data-mode="transit"]').click()
-    page.locator(".routing-submit").click()
     cards = page.locator(".routing-option")
     expect(cards).to_have_count(3)
     assert "24, 27, 191" in cards.first.inner_text()
     count = len(requests)
+    assert count == 2 and "/transit-api-otp/routes" in requests[-1], requests
+    page.locator(".routing-parameters > summary").click()
     for value, expected in [("walk", "64 м пешком"), ("duration", "15 мин"), ("transfers", "15 мин"),
                             ("recommended", "24, 27, 191")]:
-        page.locator(".routing-parameters > summary").click()
         page.locator("#routing-sort").select_option(value)
         expect(cards.first).to_contain_text(expected)
-        page.wait_for_function("!document.querySelector('.routing-parameters').open")
+        expect(page.locator(".routing-parameters")).to_have_js_property("open", True)
+    page.locator(".routing-parameters > summary").click()
+    expect(page.locator(".routing-parameters")).to_have_js_property("open", False)
     assert len(requests) == count
     cards.first.tap()
     expect(page.locator(".guide-run")).to_have_count(3)
@@ -150,8 +152,12 @@ def verify_bookmarks(page, requests):
       placesUI.renderSaved(); renderSavedJourneys(); renderQuickBookmarks();
     }""")
     page.locator(".routing-parameters > summary").click()
-    page.locator("#routing-direct-only").check()
+    with page.expect_request(lambda r: "/transit-api-otp/routes" in r.url):
+        page.locator("#routing-direct-only").check()
+    page.locator(".routing-option").first.wait_for()
+    expect(page.locator(".routing-parameters")).to_have_js_property("open", True)
     page.locator("#routing-sort").select_option("walk")
+    page.locator(".routing-parameters > summary").click()
     page.locator(".routing-save").tap()
     modal = page.locator("dialog.journey-editor")
     modal.get_by_label("Название маршрута").fill("В офис")
@@ -181,6 +187,8 @@ def verify_bookmarks(page, requests):
     page.locator(".routing-option").first.wait_for()
     assert page.evaluate("gpsStarts") == 1
     expect(page.locator("#routing-from")).to_have_value("Моё место")
+    assert not page.locator("#routing-direct-only").is_checked()
+    assert page.locator("#routing-sort").input_value() == "recommended"
     page.locator(".routing-close").click()
     page.locator(".routing-clear").click()
     open_panel(page, "search")

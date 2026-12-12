@@ -22,7 +22,7 @@
     const split = full.match(/^(.+?(?:,\s*\d+[\p{L}\d\-/]*)?),\s+([^\d].*)$/u);
     return !subtitle && split ? [split[1], split[2]] : [full, subtitle === full ? "" : subtitle];
   }
-  function row({ name, subtitle, symbol, action, edit, editLabel, key, accessible, remove }) {
+  function row({ name, subtitle, symbol, action, directions, edit, editLabel, key, directionKey = key, accessible, remove }) {
     const node = document.createElement("button");
     node.type = "button";
     node.className = "place-result place-row";
@@ -42,15 +42,22 @@
     }
     node.append(glyph, label);
     node.addEventListener("click", action);
-    if (!edit && !remove) return node;
+    if (!directions && !edit && !remove) return node;
     const line = document.createElement("div");
     line.className = "place-row-wrap";
-    line.append(node, edit ? button(edit, editLabel || "Изменить «" + name + "»", "edit")
-      : button(remove, "Удалить из истории «" + name + "»", "close"));
+    line.append(node);
+    if (directions) {
+      const route = button(directions, "Маршрут до «" + (accessible || name) + "»", "direction");
+      route.classList.add("place-directions");
+      route.dataset.directionKey = directionKey;
+      line.append(route);
+    }
+    if (edit) line.append(button(edit, editLabel || "Изменить «" + name + "»", "edit"));
+    if (remove) line.append(button(remove, "Удалить из истории «" + name + "»", "close"));
     return line;
   }
 
-  function install({ storage, onRoute, onSave, onCategoryChange, onAssign, onSelect, onPick, onStartPick, onClose, onDismiss, onEditorBack, onHaptic, onReturn }) {
+  function install({ storage, onRoute, onDirections, onSave, onCategoryChange, onAssign, onSelect, onPick, onStartPick, onClose, onDismiss, onEditorBack, onHaptic, onReturn }) {
     const card = $("place-card"), editor = $("save-place-form"), input = $("save-place-name");
     let current = null, role = "favorite", editing = null, confirmDelete = false;
     let timer = null;
@@ -414,6 +421,7 @@
         const subtitle = [category, entry.address || coordinates(entry)].filter(Boolean).join(" · ");
         children.push(row({ name: entry.name, subtitle, symbol: entry.role,
           accessible: [entry.name, category, entry.address].filter(Boolean).join(", "),
+          directionKey: "saved:" + entry.id, directions: onDirections && (() => onDirections(entry)),
           action: () => onSelect(entry), edit: () => onSelect(entry, { edit: true }) }));
       }
       if (storage.loadError) {

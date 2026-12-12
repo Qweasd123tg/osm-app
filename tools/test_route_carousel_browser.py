@@ -59,7 +59,12 @@ def landscape(page):
 
 
 def verify_carousel(page):
-    set_ends(page)
+    # Leave the origin unset during the touch-edit checks. A complete pair
+    # would start a real calculation before the second tap on slow devices.
+    page.locator("#route-open").tap()
+    page.locator("#routing-from").tap()
+    page.keyboard.press("Backspace")
+    page.evaluate("routingUI.openForPlace({name:'Работа', longitude:30.33, latitude:59.86}, 'to')")
     destination = page.locator("#routing-to")
     destination.tap()
     expect(destination).to_have_value("")
@@ -74,7 +79,6 @@ def verify_carousel(page):
     expect(page.locator('.routing-draft-marker[data-endpoint="to"]')).to_have_count(0)
     destination.blur()
     set_ends(page)
-    page.locator(".routing-submit").tap()
     cards = page.locator(".routing-option")
     expect(cards).to_have_count(2)
     check_preview(page, 0)

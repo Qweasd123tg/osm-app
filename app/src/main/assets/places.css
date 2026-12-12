@@ -84,7 +84,14 @@
 #search-history-list, #search-recent { min-width: 0; }
 .place-row-wrap { display: flex; align-items: center; gap: 4px; }
 .place-row-wrap > .icon-button { color: var(--muted); }
+.place-row-wrap > .place-directions { color: var(--accent-strong); }
+.place-row-wrap:has(.place-directions) { gap: 2px; min-width: 0; }
+.place-row-wrap > .place-directions:active { background: var(--accent-soft); }
+@media (max-width: 359px) {
+  .search-body .place-row { gap: 8px; }
+}
 .place-row-wrap > .icon-button .ui-icon { width: 19px; height: 19px; }
+.place-row-wrap > .place-directions .ui-icon { width: 22px; height: 22px; color: inherit; }
 .place-row {
   display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 56px; overflow: hidden;
   background: transparent; color: var(--ink); text-align: left; padding: 9px 4px; border: 0; border-radius: 14px;

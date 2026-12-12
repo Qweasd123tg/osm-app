@@ -27,6 +27,61 @@ public final class ExtensionStateStoreTest {
         }
     }
 
+    @Test public void routeModeStoresOnlyTheSelectedProfile() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.ROUTE_MODE_KEY;
+        for (String mode : new String[] {"walk", "bicycle", "transit"}) {
+            assertTrue(store.write(key, mode));
+            assertEquals(mode, new ExtensionStateStore(memory).read(key));
+        }
+        for (String invalid : new String[] {null, "", "car", "TRANSIT", "walk ", "30,59", "{\"mode\":\"walk\"}"}) {
+            assertFalse(store.write(key, invalid));
+        }
+        assertEquals("transit", store.read(key));
+        assertEquals(3, memory.writes);
+    }
+
+    @Test public void searchHistoryRestoresAllKindsAndCommitsAnEmptyList() {
+        Memory memory = new Memory();
+        String key = ExtensionStateStore.HISTORY_KEY;
+        String history = """
+                [{"kind":"query","title":"Парк","query":"Парк"},
+                 {"kind":"place","title":"Дом","query":"Невский","longitude":30.35,"latitude":59.92},
+                 {"kind":"place","title":"Садовая","query":"Сад","longitude":30,"latitude":60,"placeKind":"metro_station","placeId":"node:44"},
+                 {"kind":"place","title":"Сквер","query":"Скв","longitude":30,"latitude":60,"placeKind":"bus_stop","placeId":""},
+                 {"kind":"transport","title":"Трамвай 45","query":"45","transportType":"tram"},
+                 {"kind":"transport","title":"Автобус 26","query":"26","transportType":"bus","number":"26","routeId":"26","direction":2,"stopId":"9"}]
+                """.trim();
+        assertTrue(new ExtensionStateStore(memory).write(key, history));
+        assertEquals(history, new ExtensionStateStore(memory).read(key));
+        assertTrue(new ExtensionStateStore(memory).write(key, "[]"));
+        assertEquals("[]", new ExtensionStateStore(memory).read(key));
+    }
+
+    @Test public void historyRejectsCorruptEntriesAndKeepsThePreviousSnapshot() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.HISTORY_KEY;
+        String entry = "{\"kind\":\"place\",\"title\":\"Дом\",\"query\":\"дом\",\"latitude\":59,\"longitude\":30}";
+        String full = "[" + repeat(entry + ",", 29) + entry + "]";
+        assertTrue(store.write(key, full));
+        String route = """
+                [{"kind":"transport","title":"Трамвай 45","query":"45","transportType":"tram","number":"45","routeId":"123","direction":1,"stopId":"222"}]
+                """.trim();
+        for (String invalid : new String[] {
+            null, "{}", "[null]", "[[]]", "[] []", full.replace("]", "," + entry + "]"),
+            full.replace("place", "gps"), full.replace("place", "query"), full.replace(":59", ":99"),
+            full.replace("Дом", ""), full.replace("дом", repeat("x", 161)),
+            full.replace("}", ",\"placeKind\":\"gps\"}"), full.replace(":30", ":\"30\""),
+            route.replace("tram", "bike"), route.replace("123", "-1"), route.replace("222", "0"),
+            route.replace(":1,", ":3,"), route.replace(":1,", ":1.5,"), route.replace("45", repeat("x", 13)),
+            "[]" + repeat(" ", ExtensionStateStore.HISTORY_MAX_BYTES)
+        }) assertFalse(invalid == null ? "null" : invalid.substring(0, Math.min(invalid.length(), 100)), store.write(key, invalid));
+        assertEquals(full, store.read(key));
+        assertEquals(1, memory.writes);
+    }
+
     @Test public void savedPlacesRetainLastValidSnapshotAndRejectBrokenRolesAndLocations() {
         Memory memory = new Memory();
         ExtensionStateStore store = new ExtensionStateStore(memory);

@@ -36,7 +36,7 @@
     filters: '<path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
   };
   const uiIcons = { pin: "place", locate: "target", close: "close", home: "home", work: "work", favorite: "bookmark",
-    route: "route", refresh: "refresh", next: "next", back: "back", check: "check", arrive: "place" };
+    route: "route", refresh: "refresh", next: "next", back: "back", check: "check", arrive: "place", history: "history" };
   function icon(kind) {
     const transport = ["bus", "tram", "trolley", "subway", "walk", "bicycle", "train"].includes(kind)
       ? root.SloiTransportSymbols?.create(kind === "subway" ? "metro-plain" : kind, "routing-icon") : null;
@@ -119,6 +119,13 @@
     let routePoints = null, fitCamera = null, stopMarker = null, focusedStop = null;
     let alternatives = [], extraRequest = null;
     let returnToPlace = null;
+    let planTimer = null, pausedForInput = false;
+    let positionRequest = null, lastFix = null, locationProblem = "";
+    try {
+      const savedMode = options.modeStorage?.getItem("sloi-route-mode");
+      if (["walk", "bicycle", "transit"].includes(savedMode)) mode = savedMode;
+    } catch (_) { /* A disabled preference store must not block routing. */ }
+    let preferredMode = mode, filtersBeforeBookmark = null;
     let cameraTarget = null, layoutFrame = 0;
     const cameraPosition = () => [...map.getCenter().toArray(), map.getZoom(), map.getBearing(), map.getPitch()];
     const panel = node("section", "routing-panel"); panel.id = "routing-panel"; panel.hidden = true;
@@ -150,11 +157,32 @@
     const swap = iconButton("routing-swap", "swap", "Поменять местами");
     endpointGroup.append(endpointFields, swap); form.append(endpointGroup);
     const placeFor = key => key === "from" ? fromPlace : toPlace;
+    const recentFix = () => lastFix && Date.now() < lastFix.expires ? lastFix.point : null;
+    const gpsOrigin = () => routePoints?.[0] || recentFix();
+    function resetLocation() {
+      positionRequest = null; lastFix = null; locationProblem = "";
+    }
+    async function resolveLocation() {
+      // One location lookup can serve several quick changes of mode. Never
+      // persist it, reuse it after closing the editor or turn it into a watch.
+      const lookup = positionRequest ??= Promise.resolve().then(() => options.getCurrentPosition());
+      try {
+        const position = await lookup;
+        const point = coordinates(position?.coords ? [position.coords.longitude, position.coords.latitude] : position);
+        if (!point) throw new Error("Не удалось определить местоположение");
+        if (positionRequest === lookup) {
+          const now = Date.now(), at = Number(position.timestamp) || now;
+          lastFix = { point, expires: Math.min(at, now) + 30000 };
+        }
+        return point;
+      } finally { if (positionRequest === lookup) positionRequest = null; }
+    }
     const draftMarkers = new Map(), nameRequests = new Map();
     function cancelPlaceName(key) { nameRequests.get(key)?.abort(); nameRequests.delete(key); }
     function updateDraftMarkers() {
-      swap.disabled = !toPlace || !(fromPlace || useLocation && routePoints);
-      for (const [key, point] of [["from", useLocation ? routePoints?.[0] : coordinates(fromPlace)], ["to", coordinates(toPlace)]]) {
+      const origin = useLocation ? gpsOrigin() : coordinates(fromPlace);
+      swap.disabled = !toPlace || !origin;
+      for (const [key, point] of [["from", origin], ["to", coordinates(toPlace)]]) {
         if (!point || (!opened && !picking && !selectedRoute)) { draftMarkers.get(key)?.remove(); draftMarkers.delete(key); continue; }
         let marker = draftMarkers.get(key);
         if (!marker) {
@@ -195,10 +223,10 @@
       if (key === "from") {
         const locate = iconButton("routing-origin", "locate", "Использовать моё местоположение");
         locate.addEventListener("click", () => {
-          if (!useLocation) {
-            abort(); cancelPlaceName("from"); fromPlace = null; useLocation = true; clearResults();
-          }
+          if (useLocation && active) return;
+          abort(); resetLocation(); cancelPlaceName("from"); fromPlace = null; useLocation = true; clearResults();
           input.value = "Моё место"; stopSearch(); setStatus();
+          autoPlan();
         });
         fieldActions.append(locate);
       }
@@ -209,6 +237,16 @@
     }
     const suggestions = node("div", "routing-suggestions"); suggestions.id = "routing-suggestions";
     suggestions.setAttribute("role", "listbox"); suggestions.setAttribute("aria-label", "Результаты поиска");
+    // Blurring a point on mousedown collapses the suggestions before mouseup.
+    // WebView then sends the click to the form instead of the pressed control.
+    const editingControl = event => Object.values(inputs).includes(document.activeElement)
+      && event.target.closest("button, summary") && !suggestions.contains(event.target);
+    panel.addEventListener("mousedown", event => {
+      if (event.button === 0 && editingControl(event)) event.preventDefault();
+    });
+    panel.addEventListener("click", event => {
+      if (editingControl(event)) document.activeElement.blur();
+    }, true);
     const searchMessage = node("p", "routing-search-status"); searchMessage.setAttribute("role", "status");
     const results = node("div", "routing-results routing-options");
     results.setAttribute("role", "group"); results.setAttribute("aria-label", "Варианты маршрута");
@@ -283,7 +321,7 @@
     const modes = node("div", "routing-modes"); modes.setAttribute("role", "group"); modes.setAttribute("aria-label", "Способ передвижения");
     const controls = node("div", "routing-controls");
     const filters = node("div", "routing-filters");
-    const parameters = node("details", "routing-parameters"); parameters.hidden = true;
+    const parameters = node("details", "routing-parameters"); parameters.hidden = mode !== "transit";
     const parameterTitle = node("summary");
     const parameterText = node("span");
     parameterTitle.append(icon("filters"), parameterText);
@@ -337,7 +375,10 @@
     directLabel.append(directOnly, node("span", "", "Без пересадок"));
     const preferencesRow = node("div", "routing-preferences");
     preferencesRow.append(directLabel, localLabel); parameters.append(preferencesRow);
-    const preferencesChanged = () => { refreshDeparture(); abort(); clearResults(); setStatus(); };
+    const preferencesChanged = () => {
+      refreshDeparture(); abort(); clearResults(true); setStatus();
+      autoPlan(320);
+    };
     localOnly.addEventListener("change", preferencesChanged);
     departure.addEventListener("change", preferencesChanged);
     nowButton.addEventListener("click", () => {
@@ -347,7 +388,11 @@
     parameters.addEventListener("toggle", () => {
       refreshDeparture();
       if (!opened || parameters.hidden || guide.isActive()) return;
-      if (!parameters.open) { form.scrollTop = 0; return; }
+      if (!parameters.open) {
+        form.scrollTop = 0;
+        if (cameraTarget === "route" && !active) showOverview(240);
+        return;
+      }
       const reveal = () => {
         if (opened && parameters.open && !parameters.hidden && !guide.isActive()) {
           form.scrollTop += controls.getBoundingClientRect().top - form.getBoundingClientRect().top;
@@ -379,20 +424,38 @@
       button.setAttribute("aria-pressed", String(key === mode));
       button.addEventListener("click", () => {
         if (mode === key) return;
-        abort(); mode = key; clearResults(); parameters.hidden = mode !== "transit";
-        for (const item of modes.children) item.setAttribute("aria-pressed", String(item === button));
+        abort(); clearResults(); applyMode(key); preferredMode = mode;
+        try { options.modeStorage?.setItem("sloi-route-mode", mode); } catch (_) {}
         setStatus();
+        autoPlan(180);
       }); modes.append(button);
+    }
+    function applyMode(value) {
+      mode = value;
+      for (const item of modes.children) item.setAttribute("aria-pressed", String(item.dataset.mode === mode));
+      parameters.hidden = mode !== "transit";
+      if (parameters.open) root.SloiDisclosure.setOpen(parameters, false, { animate: false });
+    }
+    function readFilters() {
+      return { directOnly: directOnly.checked, localOnly: localOnly.checked, sort: sort.value,
+        transportTypes: [...transportChoices].filter(([, input]) => input.checked).map(([type]) => type) };
+    }
+    function applyFilters(prefs) {
+      for (const [type, input] of transportChoices) input.checked = prefs.transportTypes?.includes(type) ?? true;
+      directOnly.checked = prefs.directOnly === true;
+      localOnly.checked = prefs.localOnly === true;
+      sort.value = prefs.sort || "recommended";
+      departure.value = ""; refreshDeparture();
     }
     const actions = node("div", "routing-actions");
     const submit = node("button", "routing-submit", "Построить"); submit.type = "submit";
     submit.setAttribute("form", form.id);
     const cancel = node("button", "routing-cancel", "Отменить"); cancel.type = "button"; cancel.hidden = true;
-    actions.append(submit, cancel); form.append(suggestions, searchMessage, results, controls);
     const status = node("p", "routing-status"); status.setAttribute("role", "status");
+    actions.append(status, submit, cancel); actions.hidden = true;
     const details = node("div", "routing-details");
     const attribution = node("div", "routing-attribution");
-    form.append(details, status, actions);
+    form.append(suggestions, searchMessage, results, actions, controls, details);
     const chip = node("div", "routing-chip"); chip.hidden = true;
     const resume = node("button", "routing-resume"); resume.type = "button";
     const clearButton = iconButton("routing-clear", "close", "Убрать маршрут");
@@ -411,12 +474,14 @@
       map, panel, header, form, attribution, node, icon, iconButton, legIcon, legColor, duration, distance,
       clock: arrival, buildLegList, clearStop: clearFocusedStop,
       mapArea: canvas => root.SloiMapCamera.panelViewport(canvas, panel), onFit: () => fit.click(), onBack: leaveGuidance,
-      onFinish() { clear(); closePanel(); },
+      onFinish() { discardJourney(); closePanel(); },
       onReplan(point) {
         guide.stop();
         setEndpoint("from", { name: "Моё место", longitude: point[0], latitude: point[1] });
         // Keep the GPS origin dynamic when this journey is bookmarked.
-        useLocation = true; fromPlace = null; updateDraftMarkers(); form.requestSubmit();
+        useLocation = true; fromPlace = null;
+        lastFix = { point, expires: Date.now() + 30000 }; locationProblem = "";
+        updateDraftMarkers(); autoPlan(0);
       },
     });
     function leaveGuidance() {
@@ -429,10 +494,9 @@
     function draft() {
       if (!toPlace || (!fromPlace && !useLocation)) return null;
       const point = place => ({ name: placeName(place), longitude: coordinates(place)[0], latitude: coordinates(place)[1] });
-      return { from: useLocation ? null : point(fromPlace), to: point(toPlace), mode,
-        preferences: { directOnly: mode === "transit" && directOnly.checked, sort: sort.value,
-          localOnly: mode === "transit" && localOnly.checked,
-          transportTypes: [...transportChoices].filter(([, input]) => input.checked).map(([type]) => type) } };
+      const preferences = readFilters();
+      if (mode !== "transit") preferences.directOnly = preferences.localOnly = false;
+      return { from: useLocation ? null : point(fromPlace), to: point(toPlace), mode, preferences };
     }
     function refreshBookmark() {
       const trip = draft();
@@ -495,6 +559,7 @@
       hidePicker();
       opened = true; panel.hidden = false; updateDraftMarkers();
       mapButtons[key].focus({ preventScroll: true });
+      if (confirm) autoPlan();
     }
     function hidePicker() {
       picking = null; picker.hidden = true; target.hidden = true;
@@ -506,18 +571,22 @@
 
     function abort() {
       cancelPreview();
+      clearTimeout(planTimer); planTimer = null; pausedForInput = false;
       generation++; active?.abort(); active = null;
       extraRequest?.abort(); extraRequest = null;
       submit.disabled = false; cancel.hidden = true;
+      form.removeAttribute("aria-busy");
     }
     function setStatus(message = "", type = "", key = null) {
       refreshBookmark();
       status.textContent = message;
       status.dataset.type = type;
-      const anchor = key ? suggestions : actions;
-      if (status.nextElementSibling !== anchor) form.insertBefore(status, anchor);
       const refresh = !!selectedRoute && !message;
-      actions.hidden = refresh;
+      // Ordinary edits start a plan. An action is only needed for a retry,
+      // an explicitly cancelled plan or a manual refresh of an existing one.
+      actions.hidden = refresh || (!message && !draft());
+      submit.hidden = type === "pending" || type === "invalid";
+      actions.dataset.type = type;
       if (refresh) {
         if (submit.parentNode !== headerActions) {
           submit.setAttribute("aria-label", "Обновить маршрут");
@@ -525,9 +594,9 @@
           headerActions.insertBefore(submit, fit);
         }
       } else {
-        if (submit.parentNode !== actions) actions.prepend(submit);
+        if (submit.parentNode !== actions) actions.insertBefore(submit, cancel);
         submit.removeAttribute("aria-label");
-        submit.textContent = type === "pending" ? "Строим…" : type === "failure" ? "Повторить" : "Построить";
+        submit.textContent = type === "failure" ? "Повторить" : "Построить";
       }
       for (const [field, input] of Object.entries(inputs)) {
         if (field === key) {
@@ -549,7 +618,7 @@
       const changed = !previous || previous.some((value, index) => value !== point[index]) || coincident;
       if (changed) abort();
       cancelPlaceName(key);
-      if (key === "from") { fromPlace = place; useLocation = false; } else toPlace = place;
+      if (key === "from") { resetLocation(); fromPlace = place; useLocation = false; } else toPlace = place;
       inputs[key].value = placeName(place);
       if (coincident) {
         cancelPlaceName(other);
@@ -562,19 +631,22 @@
       return true;
     }
     swap.addEventListener("click", () => {
-      const origin = fromPlace || (useLocation && routePoints && {
-        name: "Моё место", longitude: routePoints[0][0], latitude: routePoints[0][1],
+      const fix = useLocation && gpsOrigin();
+      const origin = fromPlace || (fix && {
+        name: "Моё место", longitude: fix[0], latitude: fix[1],
       });
       if (!origin || !toPlace) return;
       abort(); stopSearch(); cancelPlaceName("from"); cancelPlaceName("to");
       fromPlace = toPlace; toPlace = origin; useLocation = false;
       inputs.from.value = placeName(fromPlace); inputs.to.value = placeName(toPlace);
-      clearResults(); setStatus();
+      resetLocation(); clearResults(); setStatus(); autoPlan();
     });
 
     let searchField = null, searchQuery = "", searchLoading = false, searchError = false, highlighted = -1;
     let remotePlaces = [], matches = [];
+    const suggestionPress = root.SloiSearch.holdResults(suggestions, applySuggestions);
     function stopSearch() {
+      suggestionPress.reset();
       searchField = null; searchQuery = ""; remotePlaces = []; matches = []; highlighted = -1;
       searchLoading = false; searchError = false; search.cancel();
       suggestions.replaceChildren(); searchMessage.textContent = "";
@@ -586,9 +658,12 @@
       const key = searchField;
       if (!key || !setEndpoint(key, place)) return;
       const other = swapKey(key);
+      // Only an explicitly chosen search result belongs in the shared history.
+      // Never add a GPS fix, an unconfirmed query or a picked map coordinate.
+      if (searchQuery && remotePlaces.includes(place)) options.onSearchChoice?.(place, searchQuery);
       stopSearch();
       if (!placeFor(other) && !(other === "from" && useLocation)) inputs[other].focus({ preventScroll: true });
-      else submit.focus({ preventScroll: true });
+      else { title.focus({ preventScroll: true }); autoPlan(); }
     }
     function updateHighlight(index) {
       highlighted = index;
@@ -614,6 +689,16 @@
         place, icon: ["home", "work"].includes(place.role) ? place.role : "favorite", subtitle: place.address || "",
       }));
       const seen = new Set(saved.map(place => coordinates(place).join(",")));
+      if (!query && local.length < 4) {
+        const other = coordinates(placeFor(swapKey(searchField)));
+        for (const place of options.getRecentPlaces?.() || []) {
+          const point = coordinates(place);
+          if (!point || seen.has(point.join(",")) || samePoint(point, other)) continue;
+          seen.add(point.join(","));
+          local.push({ place, icon: "history" });
+          if (local.length === 4) break;
+        }
+      }
       const remote = [];
       for (const place of remotePlaces) {
         const point = coordinates(place)?.join(",");
@@ -625,7 +710,19 @@
       }
       const previous = matches[highlighted]?.place;
       const identity = place => place?.id || `${coordinates(place)?.join(",")}:${placeName(place)}`;
-      matches = [...local, ...remote].slice(0, 7);
+      const next = [...local, ...remote].slice(0, 7);
+      // Providers can publish identical previews several times. Preserve the
+      // actual buttons and scroll position if nothing selectable has changed.
+      if (next.length && next.length === matches.length && next.every(({ place, icon, subtitle }, i) => {
+        const old = matches[i];
+        return old.icon === icon && old.subtitle === subtitle && old.place.id === place.id
+          && placeName(old.place) === placeName(place) && coordinates(old.place).join(",") === coordinates(place).join(",");
+      })) {
+        updateHighlight(highlighted);
+        renderSearchMessage();
+        return;
+      }
+      matches = next;
       suggestions.replaceChildren();
       matches.forEach((match, index) => {
         const button = node("button", "routing-suggestion");
@@ -648,15 +745,16 @@
       searchMessage.textContent = matches.length || searchQuery.length < 2 ? ""
         : searchLoading ? "Ищем места…" : searchError ? "Поиск недоступен. Можно выбрать точку на карте." : "Ничего не найдено";
     }
+    function applySuggestions(value) {
+      remotePlaces = root.SloiTransitSearch.explicit(value.query)
+        ? [...value.transport, ...value.places] : [...value.places, ...value.transport];
+      renderSuggestions();
+    }
     const search = root.SloiSearch.create({ places: options.searchPlaces, providers: () => options.placeProviders || [],
       localFirst: root.SloiTransitSearch.localPlace,
       debounceMs: 130,
       contextKey: () => { const centre = map.getCenter(); return `${root.SloiOfflinePlacesRevision || ""}|${root.SloiTransitCatalog.revision}|${centre.lng.toFixed(2)},${centre.lat.toFixed(2)},${Math.round(map.getZoom())}`; },
-      onResults(value) {
-        remotePlaces = root.SloiTransitSearch.explicit(value.query)
-          ? [...value.transport, ...value.places] : [...value.places, ...value.transport];
-        renderSuggestions();
-      },
+      onResults(value) { if (!suggestionPress.defer(value)) applySuggestions(value); },
       onLoading(loading) { searchLoading = loading; renderSearchMessage(); },
       onError(_error, provider) {
         if (provider === "places") { searchError = true; renderSearchMessage(); }
@@ -666,6 +764,9 @@
       const hasPoint = () => placeFor(key) || key === "from" && useLocation;
       const hint = input.placeholder;
       input.addEventListener("focus", () => {
+        // The user may be about to replace the default GPS origin. Do not
+        // prompt for location while they are choosing a fixed starting point.
+        if (planTimer !== null) { abort(); pausedForInput = true; setStatus(); }
         stopSearch(); searchField = key; searchQuery = hasPoint() ? "" : input.value.trim();
         search.input(searchQuery);
         if (hasPoint()) {
@@ -683,11 +784,16 @@
         input.placeholder = hint;
         if (!suggestions.contains(event.relatedTarget)) stopSearch();
         positionPanel();
+        if (pausedForInput) queueMicrotask(() => {
+          if (!pausedForInput || searchField) return;
+          pausedForInput = false; autoPlan();
+        });
       });
       input.addEventListener("input", () => {
+        suggestionPress.reset();
         input.placeholder = hint;
         abort(); cancelPlaceName(key);
-        if (key === "from") { fromPlace = null; useLocation = false; } else toPlace = null;
+        if (key === "from") { resetLocation(); fromPlace = null; useLocation = false; } else toPlace = null;
         clearResults(); setStatus();
         searchField = key; searchQuery = input.value.trim(); remotePlaces = []; highlighted = -1; searchError = false;
         search.input(searchQuery);
@@ -878,6 +984,7 @@
           if (disposed || !opened || button.parentNode !== results || guide.isActive()) return;
           abort(); choose(route); setStatus();
           try {
+            if (parameters.open) root.SloiDisclosure.setOpen(parameters, false, { animate: false });
             guide.start(group, route, placeName(toPlace), choose);
             showOverview();
           } catch (error) {
@@ -897,12 +1004,10 @@
         results.scrollLeft = before >= 0 && current ? current.offsetLeft - before : previousOffset;
         return;
       }
-      // Finish a pending disclosure before fitting the route. Otherwise
-      // the travelling edge of the sheet becomes the map's new centre.
-      if (!parameters.hidden && (parameters.open || parameters.dataset.disclosureMotion)) {
-        root.SloiDisclosure.setOpen(parameters, false, { animate: false });
-      }
-      results.scrollLeft = 0; form.scrollTop = 0;
+      // A result may arrive between two taps on the transport filters.
+      // Leave the disclosure and its scroll position under the user's control.
+      results.scrollLeft = 0;
+      if (!parameters.open) form.scrollTop = 0;
       showRoute(groups[0][0], from, to);
       // The idle form is shorter than the loading form. Measure after moving
       // the submit action into the header, so the route uses all free space.
@@ -995,7 +1100,19 @@
       return list;
     }
 
-    function clearResults() {
+    function clearResults(keepFilterPosition = false) {
+      // Between two filter taps the previous card and its source/notes must
+      // vacate their content without moving the controls under the finger.
+      if (keepFilterPosition && selectedRoute) {
+        const card = results.getBoundingClientRect().height;
+        const footer = attribution.getBoundingClientRect().height;
+        const notes = details.getBoundingClientRect().height;
+        panel.style.setProperty("--pending-card", card + "px");
+        panel.style.setProperty("--pending-footer", footer + "px");
+        panel.style.setProperty("--pending-notes", notes ? `calc(${notes}px + var(--route-gap))` : "0px");
+      } else if (!keepFilterPosition) {
+        for (const name of ["card", "footer", "notes"]) panel.style.removeProperty("--pending-" + name);
+      }
       cancelPreview(); pageNumber.hidden = true; cameraTarget = null;
       guide.stop(); alternatives = [];
       clearFocusedStop();
@@ -1007,8 +1124,14 @@
       if (hadRoute) options.onRouteChange?.(false);
     }
 
-    form.addEventListener("submit", async event => {
-      event.preventDefault(); if (active) return;
+    // Only a confirmed point is a destination. Keystrokes, reverse geocoding,
+    // sorting and opening a blank editor never initiate a route or a GPS fix.
+    function autoPlan(delay = 120) {
+      if (!selectedRoute && !active && toPlace && (fromPlace || useLocation)) beginPlan(true, delay);
+    }
+    form.addEventListener("submit", event => { event.preventDefault(); beginPlan(false, 0); });
+    function beginPlan(automatic, delay) {
+      if (active || !opened || disposed || picking || guide.isActive()) return;
       abort(); stopSearch();
       const destination = coordinates(toPlace);
       if (!destination) {
@@ -1017,13 +1140,19 @@
       if (!useLocation && !coordinates(fromPlace)) {
         setStatus("Укажите начало маршрута из поиска, с карты или по GPS.", "invalid", "from"); inputs.from.focus(); return;
       }
-      const chosenTypes = [...transportChoices].filter(([, input]) => input.checked).map(([type]) => type);
+      const chosenTypes = readFilters().transportTypes;
       if (mode === "transit" && !chosenTypes.length) {
         setStatus("Выберите хотя бы один вид транспорта", "invalid"); parameters.open = true;
-        transportChoices.get("bus").focus(); return;
+        if (!automatic) transportChoices.get("bus").focus();
+        return;
       }
+      if (automatic && useLocation && locationProblem) {
+        setStatus(locationProblem, "failure", "from"); return;
+      }
+      if (!automatic && useLocation) resetLocation();
       if (Object.values(inputs).includes(document.activeElement)) document.activeElement.blur();
-      // A new route takes ownership of the camera until the user moves the map.
+      // Take ownership before the delay, so panning even during debounce wins.
+      map.stop();
       const request = active = new AbortController(), current = generation;
       fitOnReady = true;
       fitCamera = cameraPosition();
@@ -1034,22 +1163,31 @@
         if (localOnly.checked) preferences.localOnly = true;
         else if (departure.value) preferences.departureTime = departure.value;
       }
-      submit.disabled = true; cancel.hidden = false; setStatus(useLocation ? "Определяем местоположение…" : "Строю маршрут…", "pending");
-      let locating = useLocation;
+      const origin = useLocation ? recentFix() : coordinates(fromPlace);
+      submit.disabled = true; cancel.hidden = false;
+      form.setAttribute("aria-busy", "true");
+      setStatus(origin ? "Строю маршрут…" : "Определяем местоположение…", "pending");
+      const run = () => {
+        planTimer = null;
+        if (active === request && opened && !disposed) void calculate(request, current, origin, destination, requestMode, preferences);
+      };
+      if (delay) planTimer = setTimeout(run, delay);
+      else run();
+    }
+    async function calculate(request, current, origin, destination, requestMode, preferences) {
+      let locating = !origin;
       try {
-        let origin = coordinates(fromPlace);
-        if (useLocation) {
-          const position = await options.getCurrentPosition();
+        if (locating) {
+          origin = await resolveLocation();
           if (request.signal.aborted || current !== generation) return;
-          origin = coordinates(position?.coords ? [position.coords.longitude, position.coords.latitude] : position);
-          if (!origin) throw new Error("Не удалось определить местоположение");
+          updateDraftMarkers();
+          setStatus("Строю маршрут…", "pending");
         }
         locating = false;
         if (samePoint(origin, destination)) {
           setStatus("Начало и конец совпадают. Выберите другую точку.", "invalid", useLocation ? "from" : "to");
           return;
         }
-        setStatus("Строю маршрут…", "pending");
         let expand;
         const routes = await root.SloiRouting.plan({ from: origin, to: destination, mode: requestMode, preferences,
           signal: request.signal, offerAlternatives: fetchMore => { expand = fetchMore; } });
@@ -1077,20 +1215,24 @@
         if (current === generation && !request.signal.aborted) {
           const message = error?.message || "Не удалось построить маршрут";
           if (locating) {
-            setStatus(`${message.replace(/[.!?]+$/, "")}. Можно выбрать начало на карте.`, "failure", "from");
+            locationProblem = `${message.replace(/[.!?]+$/, "")}. Можно выбрать начало на карте.`;
+            setStatus(locationProblem, "failure", "from");
           } else {
             setStatus(message, "failure");
           }
         }
       } finally {
-        if (current === generation) { active = null; submit.disabled = false; cancel.hidden = true; }
+        if (current === generation) {
+          active = null; submit.disabled = false; cancel.hidden = true; form.removeAttribute("aria-busy");
+        }
       }
-    });
+    }
     cancel.addEventListener("click", () => { abort(); setStatus(); submit.focus({ preventScroll: true }); });
 
     function closePanel() {
       if (!opened && !picking) return;
       returnToPlace = null;
+      resetLocation();
       guide.stop();
       clearFocusedStop();
       cameraTarget = null;
@@ -1123,38 +1265,53 @@
       const destination = destinationFromMap();
       if (destination.place && destination.key !== externalDestinationKey) setEndpoint("to", destination.place);
       externalDestinationKey = destination.key;
-      openPanel(selectedRoute ? title : toPlace ? submit : inputs.to);
+      openPanel(toPlace ? title : inputs.to);
+      autoPlan();
     }
     function openForPlace(place, key = "to", restore = null) {
       if (disposed || !Object.hasOwn(inputs, key) || !setEndpoint(key, place)) return false;
       returnToPlace = restore;
       externalDestinationKey = destinationFromMap().key;
       form.scrollTop = 0;
-      openPanel(title);
+      openPanel(toPlace ? title : inputs.to);
+      autoPlan();
       return true;
+    }
+    function openTo(place, restore) {
+      if (disposed || !coordinates(place)) return false;
+      discardJourney();
+      return openForPlace(place, "to", restore);
     }
     function openSaved(trip) {
       if (disposed || !coordinates(trip?.to) || (trip.from && !coordinates(trip.from))) return false;
-      returnToPlace = null;
+      returnToPlace = null; resetLocation();
       clear(); cancelPlaceName("from"); cancelPlaceName("to"); stopSearch();
-      const prefs = trip.preferences || {};
+      // A saved journey can e.g. allow only buses. Keep such restrictions
+      // scoped to it, even if another bookmark is opened before dismissal.
+      filtersBeforeBookmark ??= readFilters();
       fromPlace = trip.from ? { ...trip.from } : null; toPlace = { ...trip.to }; useLocation = !fromPlace;
       externalDestinationKey = destinationFromMap().key;
       inputs.from.value = useLocation ? "Моё место" : placeName(fromPlace);
       inputs.to.value = placeName(toPlace);
-      mode = ["walk", "bicycle", "transit"].includes(trip.mode) ? trip.mode : "walk";
-      for (const button of modes.children) button.setAttribute("aria-pressed", String(button.dataset.mode === mode));
-      parameters.hidden = mode !== "transit"; parameters.open = false;
-      for (const [type, input] of transportChoices) input.checked = prefs.transportTypes?.includes(type) ?? true;
-      directOnly.checked = prefs.directOnly === true;
-      localOnly.checked = prefs.localOnly === true;
-      sort.value = prefs.sort || "recommended"; departure.value = ""; refreshDeparture();
+      applyMode(["walk", "bicycle", "transit"].includes(trip.mode) ? trip.mode : "walk");
+      applyFilters(trip.preferences || {});
       openPanel(title); form.scrollTop = 0;
-      form.requestSubmit();
+      autoPlan(0);
       return true;
     }
     function clear() {
       abort(); clearResults(); setStatus();
+    }
+    function discardJourney() {
+      stopSearch(); cancelPlaceName("from"); cancelPlaceName("to"); resetLocation();
+      fromPlace = null; toPlace = null; useLocation = true;
+      inputs.from.value = "Моё место"; inputs.to.value = "";
+      // The pin can still be selected on the map after the journey ends.
+      externalDestinationKey = destinationFromMap().key;
+      applyMode(preferredMode);
+      applyFilters(filtersBeforeBookmark ?? readFilters());
+      filtersBeforeBookmark = null;
+      clear();
     }
     function keydown(event) {
       if (!opened && !picking) return;
@@ -1165,9 +1322,10 @@
       if (guide.isActive()) { guide.back(); return true; }
       if (picking) { finishPicking(false); return true; }
       if (!opened) return false;
-      if (searchField && document.activeElement === inputs[searchField]) title.focus({ preventScroll: true });
+      if (searchField && document.activeElement === inputs[searchField] && (!returnToPlace || searchQuery)) title.focus({ preventScroll: true });
       else {
-        const restore = selectedRoute ? null : returnToPlace;
+        const restore = returnToPlace;
+        if (restore) discardJourney();
         closePanel();
         restore?.();
       }
@@ -1175,7 +1333,7 @@
     }
     close.addEventListener("click", closePanel);
     resume.addEventListener("click", () => { if (!disposed && !opened && !picking) openPanel(title); });
-    clearButton.addEventListener("click", clear);
+    clearButton.addEventListener("click", discardJourney);
     document.addEventListener("keydown", keydown, true);
     const manualMove = () => {
       const append = pendingAlternatives;
@@ -1215,7 +1373,7 @@
     canvas.addEventListener("wheel", manualMove, { passive: true });
     function dispose(mapRemoved = false) {
       if (disposed) return;
-      closePanel(); disposed = true; abort(); search.dispose(); guide.dispose();
+      closePanel(); disposed = true; abort(); search.dispose(); suggestionPress.dispose(); guide.dispose();
       cancelPlaceName("from"); cancelPlaceName("to");
       for (const marker of draftMarkers.values()) marker.remove(); draftMarkers.clear();
       if (!mapRemoved) {
@@ -1237,8 +1395,8 @@
     }
     const isOpen = () => opened || picking !== null;
     const isActive = () => isOpen() || selectedRoute !== null;
-    return Object.freeze({ open, openForPlace, openSaved, refreshBookmark, lastMode: () => mode, isOpen, isActive, isGuiding: guide.isActive,
-      isPicking: () => picking !== null, back, close: closePanel, clear, dispose, invalidateSearchData, updateTheme });
+    return Object.freeze({ open, openForPlace, openTo, openSaved, refreshBookmark, lastMode: () => preferredMode, isOpen, isActive, isGuiding: guide.isActive,
+      isPicking: () => picking !== null, back, close: closePanel, clear: discardJourney, dispose, invalidateSearchData, updateTheme });
   }
   root.SloiRoutingUI = Object.freeze({ install, duration, distance });
 })(typeof window !== "undefined" ? window : globalThis);

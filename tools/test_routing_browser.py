@@ -118,8 +118,12 @@ def assert_place_inputs(page, requested, pending, block, editor_screenshot):
     gps_before = page.evaluate("locationCalls")
     assert page.evaluate("routingTestUI.openForPlace({name:'Нет координат',longitude:'',latitude:59.86})") is False
     assert not page.evaluate("routingTestUI.isActive()")
-    assert page.evaluate("routingTestUI.openForPlace({name:'Парк',longitude:30.33,latitude:59.86})") is True
-    assert start.input_value() == "Моё место" and end.input_value() == "Парк"
+    assert page.evaluate("""() => {
+        const ok=routingTestUI.openForPlace({name:'Парк',longitude:30.33,latitude:59.86});
+        document.querySelector('#routing-from').focus();
+        return ok;
+    }""") is True
+    assert start.get_attribute("placeholder") == "Моё место" and end.input_value() == "Парк"
     assert page.evaluate("locationCalls") == gps_before
 
     # WebView's adjustResize cuts the layout viewport above the Android IME.
@@ -143,12 +147,16 @@ def assert_place_inputs(page, requested, pending, block, editor_screenshot):
     page.keyboard.press("Enter")
     assert start.input_value() == "Дом" and end.input_value() == "Парк"
     expect(page.locator(".routing-controls")).to_be_visible()
+    cards = page.locator(".routing-option")
+    expect(cards).to_have_count(2)
     assert page.evaluate("locationCalls") == gps_before
     page.set_viewport_size({"width": 390, "height": 844})
 
     page.locator(".routing-swap").click()
     assert start.input_value() == "Парк" and end.input_value() == "Дом"
+    expect(cards).to_have_count(2)
     page.locator(".routing-swap").click()
+    expect(cards).to_have_count(2)
     end.fill("Мос")
     expect(page.locator(".routing-suggestion strong").first).to_have_text("Работа")
     local_metro = page.get_by_role("option", name="Московская линия 2", exact=True)
@@ -156,29 +164,27 @@ def assert_place_inputs(page, requested, pending, block, editor_screenshot):
     assert local_metro.locator("svg path").first.get_attribute("d") == page.evaluate("SloiTransportSymbols.get('metro-plain').paths[0].d")
     local_metro.tap()
     assert start.input_value() == "Дом" and end.input_value() == "Московская"
+    expect(cards).to_have_count(2)
 
     # An external action replacing A with B must keep the requested A and
     # clear B. Clearing A in the inverse operation falls back to optional GPS.
     assert page.evaluate("routingTestUI.openForPlace({name:'Московская',longitude:30.33,latitude:59.86}, 'from')")
     assert start.input_value() == "Московская" and end.input_value() == ""
     assert page.locator(".routing-draft-marker").count() == 1
+    assert page.evaluate("routeAvailability.splice(0)") == [True, False] * 4
+    requests_before = len(requested)
+    page.evaluate("window.locationFailure=1")
     assert page.evaluate("routingTestUI.openForPlace({name:'Московская',longitude:30.33,latitude:59.86})")
     assert start.input_value() == "Моё место" and end.input_value() == "Московская"
     assert page.locator(".routing-draft-marker").count() == 1
-    assert page.evaluate("locationCalls") == gps_before
-
-    requests_before = len(requested)
-    page.evaluate("window.locationFailure=1")
-    page.locator(".routing-submit").click()
     expect(page.locator(".routing-status")).to_contain_text("Разрешите приложению доступ")
     assert page.locator(".routing-submit").inner_text() == "Повторить"
     assert start.get_attribute("aria-invalid") == "true"
     assert len(requested) == requests_before and page.evaluate("locationCalls") == gps_before + 1
     page.evaluate("window.locationFailure=0")
-    page.evaluate("routingTestUI.openForPlace({name:'Дом',longitude:30.32,latitude:59.85}, 'from')")
-    expect(page.locator(".routing-status")).to_be_hidden()
     block["value"] = True
-    page.locator(".routing-submit").click()
+    page.evaluate("routingTestUI.openForPlace({name:'Дом',longitude:30.32,latitude:59.85}, 'from')")
+    expect(start).not_to_have_attribute("aria-invalid", "true")
     page.wait_for_function("document.querySelector('.routing-status').textContent==='Строю маршрут…'")
     wait_for_pending_route(page, pending)
     page.set_viewport_size({"width": 320, "height": 568})
@@ -217,11 +223,11 @@ def assert_place_inputs(page, requested, pending, block, editor_screenshot):
         except Exception:
             pass
     pending.clear()
-    block["value"] = False
     assert page.evaluate("routeAvailability") == [True, False]
     assert page.locator(".routing-option").count() == 0
     assert start.input_value() == "Работа" and end.input_value() == "Московская"
     page.locator(".routing-close").click()
+    block["value"] = False
     assert not page.evaluate("routingTestUI.isActive()")
     page.evaluate("routingTestUI.open()")
     assert end.input_value() == "Московская"
@@ -288,15 +294,14 @@ def main():
             page.locator("#route-open").click()
             page.locator("#routing-panel").evaluate("element=>Promise.all(element.getAnimations().map(animation=>animation.finished))")
             assert page.locator("#routing-to").input_value() == "Конечная"
-            assert page.evaluate("locationCalls") == 0, "Opening a route must not immediately request geolocation"
             assert page.evaluate("routingTestUI.isOpen()")
             assert not page.locator("#map").evaluate("node=>node.inert"), "Routing is a nonmodal map workspace"
             assert page.locator(".routing-modes button svg[aria-hidden=true]").count() == 3
             assert page.locator('[data-mode="transit"] svg path').get_attribute('d') == page.evaluate("SloiTransportSymbols.get('bus').paths[0].d")
             assert page.locator(".routing-parameters").is_hidden()
             rect = page.locator("#routing-panel").bounding_box()
-            page.locator(".routing-submit").click()
             page.locator(".routing-option").first.wait_for()
+            assert page.evaluate("locationCalls") == 1, "A selected map destination is enough for a preview"
             assert page.locator(".routing-option").count() == 2
             assert "11 мин" in page.locator(".routing-option").first.inner_text()
             assert "routed-foot" in requested[-1]
@@ -350,12 +355,12 @@ def main():
             assert page.locator(".routing-chip").is_visible()
             assert not page.locator("#map").evaluate("element=>element.inert")
             page.locator(".routing-resume").click()
-            page.locator('[data-mode="bicycle"]').click(); page.locator(".routing-submit").click()
+            page.locator('[data-mode="bicycle"]').click()
             page.wait_for_function("document.querySelector('.routing-submit').disabled===false")
             assert "routed-bike" in requested[-1]
             page.wait_for_function("map.queryRenderedFeatures({layers:['route-plan-line']}).some(f=>f.properties.kind==='bicycle'&&f.properties.routeColor==='#168a85')")
             assert page.evaluate("map.getPaintProperty('route-plan-line','line-color')") == ['get', 'routeColor']
-            page.locator('[data-mode="transit"]').click(); page.locator(".routing-submit").click()
+            page.locator('[data-mode="transit"]').click()
             page.locator(".routing-option").first.wait_for()
             assert_route_in_view(page)
             assert page.get_by_text("Поездка по шагам", exact=True).count() == 0
@@ -427,23 +432,20 @@ def main():
             assert page.locator('.routing-transport-type svg').count() == 4
             assert page.locator('.routing-transport-type:has(#routing-transport-subway) svg path').get_attribute('d') == page.evaluate("SloiTransportSymbols.get('metro-plain').paths[0].d")
             page.locator("#routing-direct-only").check()
-            page.locator(".routing-submit").click()
             page.locator(".routing-option").wait_for()
             assert "T07:40:" in parse_qs(urlparse(requested[-1]).query)["startTime"][0]
             assert page.locator(".routing-option").count() == 1
             assert_cards_visible(page)
             assert page.locator(".routing-option").get_attribute("aria-pressed") == "true"
             assert "Без пересадок" in page.locator(".routing-option").inner_text()
-            assert not page.locator(".routing-parameters").evaluate("e=>e.open"), "The map regains space after applying filters"
+            assert page.locator(".routing-parameters").evaluate("e=>e.open"), "A response must not collapse filters being edited"
             assert "maxTransfers" not in requested[-1], "Do not send an unverified generic OTP parameter to the city wrapper"
             page.locator('[data-mode="walk"]').click()
             assert page.locator(".routing-parameters").is_hidden()
-            page.locator('[data-mode="transit"]').click()
-            assert page.locator("#routing-direct-only").is_checked()
-
             # A provider result with a real transfer is never presented as direct.
             transit_reply["value"] = {"success": True, "result": [TRANSFER]}
-            page.locator(".routing-submit").click()
+            page.locator('[data-mode="transit"]').click()
+            assert page.locator("#routing-direct-only").is_checked()
             page.wait_for_function("document.querySelector('.routing-submit').disabled===false")
             assert "нет маршрута без пересадок" in page.locator(".routing-status").inner_text()
             assert page.locator(".routing-option").count() == 0
@@ -460,7 +462,6 @@ def main():
             for kind in ['tram', 'trolley', 'subway']:
                 page.locator(f'#routing-transport-{kind}').uncheck()
             assert page.locator('#routing-from').input_value() == 'Моё место'
-            page.locator('.routing-submit').click()
             page.locator('.routing-option').wait_for()
             assert page.locator('.routing-option').count() == 1
             assert parse_qs(urlparse(requested[-1]).query)['transports'] == ['bus']
@@ -470,22 +471,24 @@ def main():
             assert not page.locator('#routing-transport-subway').is_checked()
             page.locator('[data-mode="walk"]').click(); page.locator('[data-mode="transit"]').click()
             assert not page.locator('#routing-transport-subway').is_checked()
-            prior_requests, prior_gps = len(requested), page.evaluate('locationCalls')
+            page.locator('.routing-option').wait_for()
             page.locator(".routing-parameters > summary").click()
+            prior_requests, prior_gps = len(requested), page.evaluate('locationCalls')
             page.locator('#routing-transport-bus').uncheck()
-            page.locator('.routing-submit').click()
             assert 'хотя бы один вид транспорта' in page.locator('.routing-status').inner_text()
+            page.wait_for_timeout(400)
             assert len(requested) == prior_requests and page.evaluate('locationCalls') == prior_gps
+            block["value"] = True
             for kind in ['bus', 'tram', 'trolley', 'subway']:
                 page.locator(f'#routing-transport-{kind}').check()
 
             # The exposed map remains interactive during planning. A late route
             # may draw its line but must not reclaim a manually moved camera.
-            block["value"] = True
-            page.locator(".routing-submit").click()
             page.wait_for_function("document.querySelector('.routing-cancel').hidden===false")
             page.wait_for_function("document.querySelector('.routing-status').textContent==='Строю маршрут…'")
-            page.locator(".routing-cancel").is_visible()
+            assert page.locator(".routing-cancel").is_visible()
+            page.locator(".routing-parameters > summary").click()
+            page.wait_for_function("!document.querySelector('.routing-parameters').open")
             wait_for_pending_route(page, pending)
             cdp = context.new_cdp_session(page)
             before_pan = camera(page)
@@ -523,23 +526,22 @@ def main():
 
             # Editing an endpoint invalidates its coordinates until a live suggestion is selected.
             page.locator("#routing-to").fill("Новая")
+            block["value"] = True
             page.get_by_role("option", name="Новая выбран Петербург", exact=True).click()
             assert page.locator("#routing-to").input_value() == "Новая выбран"
-            block["value"] = True
-            page.locator(".routing-submit").click()
             page.wait_for_function("document.querySelector('.routing-cancel').hidden===false")
             page.wait_for_function("document.querySelector('.routing-status').textContent==='Строю маршрут…'")
+            wait_for_pending_route(page, pending)
             page.locator(".routing-parameters > summary").click()
+            block["value"] = False
             page.locator("#routing-direct-only").check()
-            assert page.locator(".routing-submit").is_enabled()
-            assert page.locator(".routing-cancel").is_hidden()
+            assert page.locator(".routing-submit").is_disabled()
+            assert page.locator(".routing-cancel").is_visible()
             for route in pending:
                 try: route.fulfill(json=TRANSIT)
                 except Exception: pass
             pending.clear()
             assert page.locator(".routing-option").count() == 0, "Preference changes invalidate in-flight itineraries"
-            block["value"] = False
-            page.locator(".routing-submit").click()
             page.locator(".routing-option").wait_for()
             assert page.locator(".routing-option").count() == 1
             assert page.evaluate("SloiApp.closeTransientUi()") is True
@@ -553,6 +555,7 @@ def main():
             # the previous route, rather than relabelling its old cards/line.
             origin_text = page.locator("#routing-from").input_value()
             previous_requests = len(requested)
+            block["value"] = True
             page.locator(".routing-close").click()
             page.evaluate("selectedPlace={name:'Новый пункт карты',longitude:30.4,latitude:59.91}")
             page.locator("#route-open").click()
@@ -562,16 +565,18 @@ def main():
             assert page.locator(".routing-option").count() == 0
             assert page.evaluate("map.getSource('route-plan-source')._data.features.length") == 0
             assert page.locator(".routing-chip").is_hidden()
-            assert len(requested) == previous_requests
-
-            block["value"] = True
-            page.locator(".routing-submit").click()
+            wait_for_pending_route(page, pending)
+            assert len(requested) > previous_requests
             page.wait_for_function("document.querySelector('.routing-cancel').hidden===false")
             page.locator(".routing-cancel").click()
             assert page.locator(".routing-submit").is_enabled()
             assert page.locator(".routing-cancel").is_hidden()
-            # Cancellation cleared the uncommitted draft; rebuilding restores a
-            # selected route and its compact map chip before explicit removal.
+            for route in pending:
+                route.fulfill(json=TRANSIT)
+            pending.clear()
+            assert page.locator(".routing-option").count() == 0
+            # Cancellation keeps the draft. Retrying restores a selected route
+            # and its compact map chip before explicit removal.
             block["value"] = False
             page.locator(".routing-submit").click(); page.locator(".routing-option").wait_for()
             page.locator(".routing-close").click(); page.locator(".routing-clear").click()
@@ -627,7 +632,7 @@ def main():
             assert page.locator('#routing-to').input_value() == 'Московский проспект 185'
             assert page.locator('.routing-draft-marker').count() == 2
             before_gps = page.evaluate('locationCalls')
-            page.locator('[data-mode="walk"]').click();page.locator('.routing-submit').click()
+            page.locator('[data-mode="walk"]').click()
             page.locator('.routing-option').first.wait_for()
             sent = parse_qs(urlparse(requested[-1]).query) if '/transit-api-otp/' in requested[-1] else None
             path = urlparse(requested[-1]).path.split('/')[-1]
@@ -637,14 +642,23 @@ def main():
             assert page.evaluate('locationCalls') == before_gps
             page.wait_for_function('!map.isMoving()')
             page.locator('[aria-label="Выбрать начало на карте"]').click()
+            # Close before the plan resolves. An already completed plan keeps
+            # its markers on the map, as verified by the chip tests above.
+            block["value"] = True
             page.locator('.routing-picker-confirm').click()
             assert page.locator('#routing-from').input_value() == 'Точка на карте'
+            wait_for_pending_route(page, pending)
             page.locator('.routing-close').click()
+            block["value"] = False
+            for route in pending:
+                route.fulfill(json=ROAD)
+            pending.clear()
             assert page.evaluate('pendingPlaceNames[3].signal.aborted')
             page.evaluate("pendingPlaceNames[3].resolve({name:'Ответ после закрытия'})")
             page.wait_for_timeout(20)
             assert page.locator('#routing-from').input_value() == 'Точка на карте'
             assert page.locator('.routing-draft-marker').count() == 0
+            assert page.locator('.routing-chip').is_hidden()
             page.evaluate('window.SloiPlaceNames=previousPlaceNames')
             page.evaluate("routingTestUI.dispose()")
             assert page.locator("#routing-panel").count() == 0

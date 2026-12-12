@@ -18,7 +18,9 @@
 }
 .routing-header { display: flex; align-items: center; justify-content: space-between; min-height: 44px; }
 .routing-panel:not(.is-guiding,.is-keyboard-inset) { min-height: min(310px, 65dvh); }
-.routing-panel:not(.has-route) .routing-form { align-content: space-evenly; }
+.routing-panel:not(.is-guiding,.is-keyboard-inset,.has-route):has(.routing-actions[hidden]):not(:has(.routing-suggestion)) {
+  min-height: 0;
+}
 .routing-panel:not(.is-keyboard-inset,.is-guiding):has(.routing-parameters[open]:not([hidden])) {
   max-height: min(566px, 100dvh - max(8px, env(safe-area-inset-top)) - max(8px, var(--navigation-inset)));
 }
@@ -176,15 +178,33 @@
   font-size: 12px; cursor: pointer;
 }
 .routing-transport-type .routing-icon { width: 17px; height: 17px; color: var(--muted); }
-.routing-actions { display: flex; gap: 8px; }
-.routing-actions .routing-submit {
-  flex: 1; border-radius: 16px; background: var(--accent); color: var(--on-accent);
-  text-align: center; font-size: 14px; font-weight: 650;
+.routing-actions {
+  display: flex; align-items: center; gap: 6px; min-height: 74px;
+  padding: 7px 8px 7px 12px; border-radius: 17px; background: var(--container-low);
 }
-.routing-panel.has-route .routing-status:not([data-type="failure"]) + .routing-actions .routing-submit {
-  background: var(--container); color: var(--ink);
+.routing-form:has(.routing-parameters:not([hidden])) .routing-actions { min-height: var(--pending-card, 95px); }
+.routing-form[aria-busy="true"] ~ .routing-attribution:empty {
+  display: block; min-height: var(--pending-footer, 21px);
 }
-.routing-actions .routing-cancel { color: var(--accent-strong); }
+.routing-actions[data-type="pending"]:not([hidden]) ~ .routing-controls {
+  margin-bottom: var(--pending-notes, 0px);
+}
+.routing-panel.has-route .routing-actions { min-height: 44px; }
+.routing-status { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.routing-actions .routing-submit, .routing-actions .routing-cancel {
+  flex: none; padding-inline: 12px; border-radius: 15px; background: var(--container);
+  color: var(--accent-strong); text-align: center; font-size: 13px; font-weight: 600;
+}
+.routing-actions .routing-status:empty + .routing-submit { flex: 1; }
+.routing-actions[data-type="pending"] .routing-status {
+  display: flex; align-items: center; gap: 9px; color: var(--ink);
+}
+.routing-actions[data-type="pending"] .routing-status::before {
+  content: ""; flex: none; width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid var(--line); border-top-color: var(--accent); border-right-color: var(--accent);
+  animation: route-progress .8s linear infinite;
+}
+@keyframes route-progress { to { transform: rotate(360deg); } }
 
 .routing-options {
   display: flex; align-items: stretch; gap: 8px; min-width: 0; overflow-x: auto; overflow-y: hidden;
@@ -441,6 +461,7 @@ body:has(.routing-panel:not([hidden])):not(.is-guiding) :is(.topbar, .map-scale,
   .routing-page, .routing-start .routing-icon { display: none; }
   .routing-modes button { gap: 3px; font-size: 11px; }
   .routing-form .routing-options .routing-option { padding-block: 5px; gap: 2px; min-height: 76px; }
+  .routing-form:has(.routing-parameters:not([hidden])) .routing-actions { min-height: var(--pending-card, 82px); }
   .routing-form .routing-option .routing-start { padding: 4px 7px; }
   .routing-form .routing-option strong { font-size: 17px; }
   body:has(.routing-panel:not([hidden])) .maplibregl-ctrl-bottom-right {
@@ -461,6 +482,7 @@ body:has(.routing-panel:not([hidden])):not(.is-guiding) :is(.topbar, .map-scale,
   max-height: none;
 }
 @media (prefers-reduced-motion: reduce) {
+  .routing-actions[data-type="pending"] .routing-status::before { animation: none; }
   .routing-panel, .routing-picker, .routing-picker-target { animation: none; }
   .routing-start, .routing-filters summary, .routing-order, .guide-cue > .routing-icon,
   .guide-progress::-webkit-progress-value { transition: none; }

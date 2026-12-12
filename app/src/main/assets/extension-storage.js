@@ -5,6 +5,8 @@
     "sloi-transport-presets": 64 * 1024,
     "sloi-saved-places": 256 * 1024,
     "sloi-saved-journeys": 192 * 1024,
+    "sloi-route-mode": 7,
+    "sloi-search-history": 64 * 1024,
   });
   function create({ native, fallback } = {}) {
     const durable = typeof native?.readExtensionState === "function" && typeof native?.writeExtensionState === "function";

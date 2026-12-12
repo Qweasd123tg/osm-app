@@ -79,7 +79,7 @@ def check_routes(page):
     expect(page.locator('.routing-draft-marker[data-endpoint="from"]')).to_have_text("А")
     expect(page.locator('.routing-draft-marker[data-endpoint="to"]')).to_have_text("Б")
 
-    submit.click()
+    page.wait_for_function("routeCalls.length===1")
     expect(submit).to_be_disabled()
     stale = page.evaluate("routeCalls.at(-1).id")
     page.locator(".routing-cancel").click()
@@ -95,8 +95,14 @@ def check_routes(page):
         ("walk", WALK, "Пешком", "≈ 19 мин", "1,5 км"),
         ("bicycle", BIKE, "На велосипеде", "≈ 7 мин", "1,7 км"),
     ]:
-        page.locator(f'.routing-modes [data-mode="{mode}"]').click()
-        submit.click()
+        count = page.evaluate("routeCalls.length")
+        if mode == "walk":
+            # Retry after the graph was replaced, then switch modes without
+            # another submit for the bicycle leg.
+            submit.click()
+        else:
+            page.locator(f'.routing-modes [data-mode="{mode}"]').click()
+        page.wait_for_function("n=>routeCalls.length===n+1", arg=count)
         call = page.evaluate("routeCalls.at(-1)")
         assert call["request"] == {"from": START, "to": END, "mode": mode}
         deliver(page, stale, BIKE)
@@ -130,7 +136,6 @@ def check_routes(page):
         page.locator(".routing-resume").click()
 
     assert page.evaluate("routingUI.openForPlace({name:'Далеко',longitude:31.1,latitude:59.9},'to')")
-    submit.click()
     expect(page.locator(".routing-status")).to_contain_text("за пределами скачанного города")
     assert page.evaluate("routeCalls.length") == 4
     expect(card).to_have_count(0)

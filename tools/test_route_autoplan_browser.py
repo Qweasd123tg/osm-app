@@ -1,0 +1,365 @@
+"""Automatic route requests from confirmed points, changes and cancellation."""
+import argparse
+from copy import deepcopy
+from functools import partial
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+import threading
+from urllib.parse import parse_qs, urlsplit
+
+from playwright.sync_api import expect, sync_playwright
+from test_browser import QuietHandler, wait_for_map
+from test_map_gestures_browser import camera, gesture
+from test_navigation_browser import GEO, TRIPS
+from test_routing_browser import ROAD, TRANSFER, wait_for_pending_route
+
+
+PLACES = {"Альфа": [30.32, 59.85], "Бета": [30.33, 59.86], "Гамма": [30.34, 59.87]}
+
+
+def suggestion(page, key, name):
+    page.locator("#routing-" + key).fill(name)
+    option = page.get_by_role("option", name=name + " центр", exact=True)
+    option.wait_for()
+    return option
+
+
+def quiet(page, pending, gps=0):
+    # Negative assertions must outlast the coalescing interval. Positive
+    # assertions always wait for a request or observable UI state instead.
+    page.wait_for_timeout(550)
+    assert not pending, [r.request.url for r in pending]
+    assert page.evaluate("[gpsStarts, trace, routingUI.isGuiding()]") == [gps, [], False]
+
+
+def next_request(page, pending):
+    wait_for_pending_route(page, pending)
+    assert len(pending) == 1, [r.request.url for r in pending]
+    return pending.pop()
+
+
+def road_request(page, pending, profile, start, end):
+    request = next_request(page, pending)
+    path = urlsplit(request.request.url).path
+    assert f"/routed-{profile}/" in path, path
+    points = [list(map(float, point.split(","))) for point in path.split("/")[-1].split(";")]
+    assert points == [PLACES[start], PLACES[end]], points
+    return request
+
+
+def reply_road(page, request, reverse=False):
+    payload = deepcopy(ROAD)
+    if reverse:
+        for route in payload["routes"]:
+            route["geometry"]["coordinates"].reverse()
+    request.fulfill(json=payload)
+    expect(page.locator(".routing-option")).to_have_count(2)
+    page.wait_for_function("!map.isMoving() && map.isSourceLoaded('route-plan-source')")
+
+
+def hold_result(page, pending):
+    # Let the real provider finish parsing, then hold its return value. A
+    # cancelled network request alone would never exercise a late UI callback.
+    page.evaluate("""() => {
+        const original = window.SloiRouting;
+        window.SloiRouting = {...original, async plan(request) {
+            window.SloiRouting = original;
+            const routes = await original.plan(request);
+            await new Promise(resolve => { window.releaseResult = resolve; });
+            return routes;
+        }};
+    }""")
+    suggestion(page, "to", "Гамма").tap()
+    request = road_request(page, pending, "foot", "Альфа", "Гамма")
+    payload = deepcopy(ROAD)
+    payload["routes"] = [{**payload["routes"][0], "duration": 3000}]
+    payload["routes"][0]["geometry"]["coordinates"][-1] = PLACES["Гамма"]
+    request.fulfill(json=payload)
+    page.wait_for_function("typeof window.releaseResult === 'function'")
+
+
+def release_result(page):
+    page.evaluate("window.releaseResult(); delete window.releaseResult")
+
+
+def explicit_endpoints(page, pending):
+    page.locator("#route-open").tap()
+    expect(page.locator("#routing-to")).to_have_value("")
+    quiet(page, pending)
+    page.locator("#routing-to").fill("Б")
+    quiet(page, pending)
+    suggestion(page, "from", "Бета").tap()
+    target = suggestion(page, "to", "Альфа")
+    quiet(page, pending)
+    target.tap()
+    reply_road(page, road_request(page, pending, "foot", "Бета", "Альфа"), reverse=True)
+    assert page.evaluate("[gpsStarts, trace]") == [0, []]
+    assert page.evaluate("searchHistory.list().map(e => e.title)") == ["Альфа центр", "Бета центр"]
+
+    page.locator(".routing-swap").tap()
+    reply_road(page, road_request(page, pending, "foot", "Альфа", "Бета"))
+    page.locator('[data-mode="bicycle"]').tap()
+    reply_road(page, road_request(page, pending, "bike", "Альфа", "Бета"))
+    expect(page.locator(".routing-option").first).to_contain_text("На велосипеде")
+
+    page.locator('[data-mode="transit"]').tap()
+    request = next_request(page, pending)
+    assert "/transit-api-otp/routes" in request.request.url
+    request.fulfill(json=TRIPS)
+    cards = page.locator(".routing-option")
+    expect(cards).to_have_count(3)
+    page.locator(".routing-parameters > summary").tap()
+    direct = page.locator("#routing-direct-only")
+    position = direct.bounding_box()["y"]
+    # Three actual checkbox changes in a single task, independent of CPU speed.
+    page.evaluate("""() => {
+        for (const id of ['tram', 'trolley']) document.getElementById('routing-transport-' + id).click();
+        document.getElementById('routing-direct-only').click();
+    }""")
+    request = next_request(page, pending)
+    assert abs(direct.bounding_box()["y"] - position) < 1, "Filter jumped while recalculating"
+    query = parse_qs(urlsplit(request.request.url).query)
+    assert set(query["transports"][0].split(",")) == {"bus", "subway"}, query
+    # Include a transfer in the provider response to exercise direct-only filtering.
+    choices = [trip for trip in TRIPS["result"] if trip["stages"][1]["type"] in ("bus", "subway")]
+    request.fulfill(json={"success": True, "result": [*choices, TRANSFER]})
+    expect(cards).to_have_count(2)
+    assert abs(direct.bounding_box()["y"] - position) < 1, "Filter jumped after recalculating"
+    expect(page.locator(".routing-parameters")).to_have_js_property("open", True)
+    expect(cards.first).to_contain_text("24, 27, 191")
+    page.locator("#routing-sort").select_option("duration")
+    expect(cards.first).to_contain_text("15 мин")
+    quiet(page, pending)
+    expect(page.locator(".routing-parameters")).to_have_js_property("open", True)
+    cards.first.tap()
+    expect(page.locator(".route-guide")).to_be_visible()
+    page.locator(".guide-back").tap()
+    expect(page.locator(".routing-parameters")).to_have_js_property("open", False)
+
+
+def default_origin(page, pending):
+    page.reload()
+    wait_for_map(page)
+    page.locator("#route-open").tap()
+    # The previous transport mode persists across reloads.
+    expect(page.locator('[data-mode="transit"]')).to_have_attribute("aria-pressed", "true")
+    page.locator('[data-mode="bicycle"]').tap()
+    expect(page.locator("#routing-from")).to_have_value("Моё место")
+    target = suggestion(page, "to", "Бета")
+    quiet(page, pending)
+    target.tap()
+    request = road_request(page, pending, "bike", "Альфа", "Бета")
+    before = camera(page)
+    gesture(page, page.context.new_cdp_session(page), [(110, 170)], [(210, 195)])
+    moved = camera(page)
+    assert moved["center"] != before["center"]
+    reply_road(page, request)
+    quiet(page, pending, gps=1)
+    assert camera(page) == moved, "Automatic planning overrode a manual pan"
+    # An immediate change of mode reuses the recent fix without starting guidance.
+    page.locator('[data-mode="walk"]').tap()
+    reply_road(page, road_request(page, pending, "foot", "Альфа", "Бета"))
+    quiet(page, pending, gps=1)
+    page.locator(".routing-option").first.tap()
+    expect(page.locator(".route-guide")).to_be_visible()
+    assert page.evaluate("[gpsStarts, trace]") == [1, ["watch:0"]]
+    page.locator(".guide-stop").tap()
+    page.locator("#route-open").tap()
+    expect(page.locator("#routing-to")).to_have_value("")
+    # No raw location or query from the GPS lookup has been saved.
+    assert page.evaluate("searchHistory.list().map(e => e.title)") == ["Бета центр", "Альфа центр"]
+    expect(page.locator(".routing-option")).to_have_count(0)
+    page.wait_for_timeout(450)
+    assert not pending and page.evaluate("gpsStarts") == 1
+
+
+def place_directions(page, pending):
+    page.evaluate("searchHistory.clear()")
+    page.reload()
+    wait_for_map(page)
+    page.locator("#search-button").tap()
+    page.locator("#place-query").fill("Бета")
+    page.locator("#place-results .place-result").filter(has_text="Бета центр").tap()
+    page.locator("#place-card .place-to").tap()
+    reply_road(page, road_request(page, pending, "foot", "Альфа", "Бета"))
+    expect(page.locator("#routing-to")).to_have_value("Бета центр")
+    quiet(page, pending, gps=1)
+    page.locator(".routing-close").tap()
+    page.locator(".routing-clear").tap()
+    page.locator("#route-open").tap()
+    expect(page.locator("#routing-to")).to_have_value("")
+    recent = page.locator(".routing-suggestion")
+    expect(recent).to_have_count(1)
+    expect(recent).to_contain_text("Бета центр")
+    quiet(page, pending, gps=1)
+    recent.tap()
+    reply_road(page, road_request(page, pending, "foot", "Альфа", "Бета"))
+    quiet(page, pending, gps=2)
+
+
+def cancellation(page, pending):
+    page.reload()
+    wait_for_map(page)
+    page.locator("#route-open").tap()
+    target = suggestion(page, "to", "Бета")
+    # Cancel in the same task as the confirmed choice, before deferred GPS.
+    assert target.evaluate("""button => {
+        button.click();
+        const cancel = document.querySelector('.routing-cancel');
+        if (!cancel.getClientRects().length) return false;
+        cancel.click();
+        return true;
+    }""")
+    expect(page.locator(".routing-submit")).to_be_visible()
+    expect(page.locator(".routing-cancel")).to_be_hidden()
+    quiet(page, pending)
+
+    page.reload()
+    wait_for_map(page)
+    page.locator("#route-open").tap()
+    suggestion(page, "from", "Альфа").tap()
+    hold_result(page, pending)
+    suggestion(page, "to", "Бета").tap()
+    reply_road(page, road_request(page, pending, "foot", "Альфа", "Бета"))
+    release_result(page)
+    quiet(page, pending)
+    expect(page.locator(".routing-option").first).to_contain_text("11 мин")
+    expect(page.locator("#routing-to")).to_have_value("Бета центр")
+
+    hold_result(page, pending)
+    page.locator(".routing-close").tap()
+    release_result(page)
+    quiet(page, pending)
+    expect(page.locator("#routing-panel")).to_be_hidden()
+    expect(page.locator(".routing-option")).to_have_count(0)
+    expect(page.locator(".routing-chip")).to_be_hidden()
+    assert not page.evaluate("map.getSource('route-plan-source')._data.features.length")
+
+
+def bookmark_filters(page, pending):
+    page.reload()
+    wait_for_map(page)
+    page.locator("#route-open").tap()
+    # The first tap must hit the mode button, even when the field loses
+    # focus and the suggestions disappear between mousedown and mouseup.
+    expect(page.locator(".routing-suggestion").first).to_be_visible()
+    page.locator('[data-mode="transit"]').tap()
+    expect(page.locator('[data-mode="transit"]')).to_have_attribute("aria-pressed", "true")
+    page.locator(".routing-parameters > summary").tap()
+    page.locator("#routing-transport-tram").uncheck()
+    page.locator("#routing-sort").select_option("duration")
+    # This journey is bus-only. A later ordinary search should use the
+    # original settings, including the user's deliberate tram exclusion.
+    assert page.evaluate("""routingUI.openSaved({
+        from:{name:"Альфа",latitude:59.85,longitude:30.32},to:{name:"Бета",latitude:59.86,longitude:30.33},
+        mode:"transit",preferences:{transportTypes:["bus"],directOnly:true,sort:"walk"}
+    })""")
+    request = next_request(page, pending)
+    assert parse_qs(urlsplit(request.request.url).query)["transports"] == ["bus"]
+    bus = [trip for trip in TRIPS["result"] if trip["stages"][1]["type"] == "bus"]
+    request.fulfill(json={"success": True, "result": bus})
+    expect(page.locator(".routing-option")).to_have_count(1)
+    assert page.locator("#routing-direct-only").is_checked()
+    page.locator(".routing-close").tap()
+    page.locator(".routing-clear").tap()
+    page.locator("#route-open").tap()
+    assert not page.locator("#routing-direct-only").is_checked()
+    assert page.locator("#routing-sort").input_value() == "duration"
+    assert page.locator("#routing-transport-subway").is_checked()
+    assert not page.locator("#routing-transport-tram").is_checked()
+    page.locator('[data-mode="walk"]').tap()
+    quiet(page, pending)
+
+
+def slow_providers(page, pending):
+    page.reload()
+    wait_for_map(page)
+    page.evaluate("""() => {
+      savedPlaces.save({name:"Бета дом",role:"favorite",latitude:59.86,longitude:30.33});
+      navigator.geolocation.getCurrentPosition=(ok, fail)=>{
+        gpsStarts++; window.sendFix=()=>ok({coords:{latitude:59.85,longitude:30.32}});
+        window.denyFix=()=>fail({code:1});
+      };
+    }""")
+    answers = []
+    page.route("https://photon.komoot.io/api/**", lambda route: answers.append(route))
+    page.locator("#route-open").tap()
+    page.locator("#routing-to").fill("Бет")
+    saved = page.get_by_role("option", name="Бета дом", exact=True)
+    saved.wait_for()
+    wait_for_pending_route(page, answers)
+    saved.hover()
+    page.mouse.down()
+    saved.evaluate("el => {window.pressed = el}")
+    answers.pop().fulfill(json={"features": [{"type": "Feature", "properties": {"name": "Бетонный завод"},
+        "geometry": {"type": "Point", "coordinates": PLACES["Гамма"]}}]})
+    page.wait_for_timeout(180)
+    assert saved.evaluate("el => el === pressed")
+    page.mouse.up()
+    expect(page.locator("#routing-to")).to_have_value("Бета дом")
+    page.wait_for_function("gpsStarts === 1")
+    page.locator('[data-mode="bicycle"]').tap()
+    quiet(page, pending, gps=1)
+    page.evaluate("denyFix()")
+    expect(page.locator(".routing-status")).to_contain_text("Разрешите")
+    page.locator('[data-mode="walk"]').tap()
+    quiet(page, pending, gps=1)
+    page.locator(".routing-submit").tap()
+    page.wait_for_function("gpsStarts === 2")
+    page.evaluate("sendFix()")
+    reply_road(page, road_request(page, pending, "foot", "Альфа", "Бета"))
+    quiet(page, pending, gps=2)
+    page.unroute("https://photon.komoot.io/api/**")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--chromium")
+    args = parser.parse_args()
+    assets = Path(__file__).resolve().parents[1] / "app/src/main/assets"
+    server = ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=str(assets)))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_port}"
+    pending, errors = [], []
+
+    def intercept(route):
+        url = route.request.url
+        if url.startswith(origin + "/"):
+            route.continue_()
+        elif "photon.komoot.io/api/" in url:
+            name = parse_qs(urlsplit(url).query)["q"][0]
+            route.fulfill(json={"features": [{"type": "Feature", "properties": {"name": name + " центр"},
+                "geometry": {"type": "Point", "coordinates": PLACES[name]}}] if name in PLACES else []})
+        elif "routing.openstreetmap.de/" in url or "/transit-api-otp/routes" in url:
+            pending.append(route)
+        else:
+            route.abort()
+
+    try:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=args.chromium,
+                args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
+            page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True,
+                                    has_touch=True, reduced_motion="reduce")
+            page.set_default_timeout(7500)
+            page.add_init_script(GEO)
+            page.route("**/*", intercept)
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(origin)
+            wait_for_map(page)
+            explicit_endpoints(page, pending)
+            default_origin(page, pending)
+            place_directions(page, pending)
+            cancellation(page, pending)
+            bookmark_filters(page, pending)
+            slow_providers(page, pending)
+            assert not errors, errors
+            browser.close()
+    finally:
+        server.shutdown()
+        server.server_close()
+    print("Automatic routes OK: confirmed points, recent places, GPS retry, mode, swap, stable filters, delayed replies and cancellation")
+
+
+if __name__ == "__main__":
+    main()

@@ -14,6 +14,9 @@ public final class ExtensionStateStore {
     public static final String PRESETS_KEY = "sloi-transport-presets";
     public static final String PLACES_KEY = "sloi-saved-places";
     public static final String JOURNEYS_KEY = "sloi-saved-journeys";
+    public static final String ROUTE_MODE_KEY = "sloi-route-mode";
+    public static final String HISTORY_KEY = "sloi-search-history";
+    public static final int HISTORY_MAX_BYTES = 64 * 1024;
     public static final int JOURNEYS_MAX_BYTES = 192 * 1024;
     public static final int PLACES_MAX_BYTES = 256 * 1024;
     public static final int MODULES_MAX_BYTES = 512 * 1024;
@@ -54,6 +57,8 @@ public final class ExtensionStateStore {
         if (PRESETS_KEY.equals(key)) return PRESETS_MAX_BYTES;
         if (PLACES_KEY.equals(key)) return PLACES_MAX_BYTES;
         if (JOURNEYS_KEY.equals(key)) return JOURNEYS_MAX_BYTES;
+        if (ROUTE_MODE_KEY.equals(key)) return 7;
+        if (HISTORY_KEY.equals(key)) return HISTORY_MAX_BYTES;
         throw new IllegalArgumentException("Неизвестное хранилище расширений");
     }
 
@@ -64,10 +69,24 @@ public final class ExtensionStateStore {
                 || value.getBytes(StandardCharsets.UTF_8).length > maxBytes) {
             throw new IllegalArgumentException("Превышен размер состояния расширений");
         }
+        // Keep the legacy WebView wire formats so existing history can be
+        // imported once. The route preference never contains points or GPS.
+        if (ROUTE_MODE_KEY.equals(key)) {
+            if (!Arrays.asList("walk", "bicycle", "transit").contains(value)) {
+                throw new IllegalArgumentException("Неизвестный способ передвижения");
+            }
+            return;
+        }
         try {
             JSONTokener parser = new JSONTokener(value);
             Object parsed = parser.nextValue();
-            if (!(parsed instanceof JSONObject) || parser.nextClean() != 0) throw new IllegalArgumentException();
+            if (parser.nextClean() != 0) throw new IllegalArgumentException();
+            if (HISTORY_KEY.equals(key)) {
+                if (!(parsed instanceof JSONArray)) throw new IllegalArgumentException();
+                validateHistory((JSONArray) parsed);
+                return;
+            }
+            if (!(parsed instanceof JSONObject)) throw new IllegalArgumentException();
             JSONObject root = (JSONObject) parsed;
             Object version = root.opt("version");
             if (!(version instanceof Number) || ((Number) version).doubleValue() != 1) throw new IllegalArgumentException();
@@ -124,6 +143,58 @@ public final class ExtensionStateStore {
         if (point == null || !(point.opt("latitude") instanceof Number) || !(Math.abs(point.optDouble("latitude")) <= 85)
                 || !(point.opt("longitude") instanceof Number) || !(Math.abs(point.optDouble("longitude")) <= 180)) {
             throw new IllegalArgumentException();
+        }
+    }
+
+    private static void validateHistory(JSONArray entries) {
+        if (entries.length() > 30) throw new IllegalArgumentException();
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject entry = entries.optJSONObject(i);
+            if (entry == null) throw new IllegalArgumentException();
+            validateText(entry, "query", 160, false);
+            validateText(entry, "title", 160, false);
+            String kind = entry.optString("kind");
+            int fields = 3;
+            if ("place".equals(kind)) {
+                validateCoordinates(entry);
+                fields += 2;
+                if (entry.has("placeKind")) {
+                    if (!Arrays.asList("metro_station", "bus_stop").contains(entry.opt("placeKind"))) {
+                        throw new IllegalArgumentException();
+                    }
+                    fields++;
+                    if (entry.has("placeId")) {
+                        validateText(entry, "placeId", 160, true);
+                        fields++;
+                    }
+                }
+            } else if ("transport".equals(kind)) {
+                if (entry.has("transportType")) {
+                    if (!Arrays.asList("bus", "tram", "trolley").contains(entry.opt("transportType"))) {
+                        throw new IllegalArgumentException();
+                    }
+                    fields++;
+                }
+                if (entry.has("routeId")) {
+                    validateText(entry, "routeId", 12, false);
+                    validateText(entry, "number", 12, false);
+                    if (!entry.optString("routeId").matches("[0-9]+")) throw new IllegalArgumentException();
+                    fields += 2;
+                    if (entry.has("stopId")) {
+                        validateText(entry, "stopId", 16, false);
+                        if (!entry.optString("stopId").matches("[1-9][0-9]*")) throw new IllegalArgumentException();
+                        fields++;
+                    }
+                    if (entry.has("direction")) {
+                        Object direction = entry.opt("direction");
+                        if (!(direction instanceof Number) || !Arrays.asList(1.0, 2.0).contains(((Number) direction).doubleValue())) {
+                            throw new IllegalArgumentException();
+                        }
+                        fields++;
+                    }
+                }
+            } else if (!"query".equals(kind)) throw new IllegalArgumentException();
+            if (entry.length() != fields) throw new IllegalArgumentException();
         }
     }
 

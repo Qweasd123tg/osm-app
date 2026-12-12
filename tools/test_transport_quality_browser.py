@@ -61,8 +61,8 @@ def main():
               selectedPlace={name:'Назначение',longitude:30.334,latitude:59.93};
             }""")
             page.wait_for_function("map.queryRenderedFeatures({layers:['module-spb-live:bus-point']}).length > 0")
-            page.locator('#route-open').click()
-            page.locator('.routing-submit').click()
+            with page.expect_request(lambda r: 'routing.openstreetmap.de/' in r.url):
+                page.locator('#route-open').click()
             page.locator('.routing-option').first.wait_for()
             page.wait_for_function("!map.isMoving()")
             page.evaluate("map.jumpTo({center:[30.33,59.93],zoom:16,pitch:0,bearing:0})")

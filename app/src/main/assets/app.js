@@ -1925,7 +1925,7 @@ const nativePlaceRequests = new Map();
 const searchErrors = new Map();
 let lastSearchResults = { query: "", places: [], transport: [] };
 let searchTab = "results";
-const searchHistory = window.SloiSearchHistory.create({ storage: fallbackStorage });
+const searchHistory = window.SloiSearchHistory.create({ storage: appStorage });
 const searchTabs = ["results", "saved", "history"];
 let placeTrail = null;
 
@@ -1934,7 +1934,8 @@ let placeTrail = null;
 function captureSearch() {
   if (activePanel !== "search" || pendingSaveRole) return null;
   return {
-    tab: searchTab, text: elements.placeQuery.value, results: lastSearchResults,
+    tab: searchTab, text: elements.placeQuery.value, results: resultPress.latest() || lastSearchResults,
+    directionKey: document.activeElement?.dataset?.directionKey,
     scroll: $("search-" + searchTab + "-panel").scrollTop,
     places: offlinePlaceRevision, transit: window.SloiTransitCatalog.revision,
   };
@@ -1947,7 +1948,10 @@ function restoreSearch(saved) {
   if (stale && saved.text.trim()) searchPlaces(saved.text);
   else renderSearchResults(saved.results);
   setSearchTab(saved.tab);
-  $("search-" + saved.tab + "-panel").scrollTop = saved.scroll;
+  const panel = $("search-" + saved.tab + "-panel");
+  panel.scrollTop = saved.scroll;
+  if (saved.directionKey) [...panel.querySelectorAll(".place-directions")].find(button =>
+    button.dataset.directionKey === saved.directionKey)?.focus({ preventScroll: true });
 }
 
 function capturePlace() {
@@ -1976,7 +1980,12 @@ function backFromPlace() {
 }
 
 function setPendingSaveRole(role) {
+  const changed = Boolean(role) !== Boolean(pendingSaveRole);
   pendingSaveRole = role;
+  if (changed) {
+    renderSearchHistory();
+    if (lastSearchResults.query) renderSearchResults(lastSearchResults);
+  }
   elements.placeQuery.placeholder = { home: "Адрес дома", work: "Адрес работы", favorite: "Добавить место" }[role] || "Поиск";
   $("search-shortcuts").classList.toggle("is-assigning", Boolean(role));
 }
@@ -2009,12 +2018,30 @@ function openTransportRoute(selection, submittedQuery = "") {
   return transportUI.openRoute(selection, returnTo);
 }
 
+function openSearchDirections(place, history) {
+  const saved = captureSearch();
+  if (!saved || !routingUI) return;
+  if (history) rememberSearch(history);
+  resetSearchDraft();
+  routingUI.openTo(place, () => restoreSearch(saved));
+}
+
+function historyPlace(entry) {
+  return { name: entry.title, latitude: entry.latitude, longitude: entry.longitude, kind: entry.placeKind };
+}
+
+function placeHistoryEntry(place, query) {
+  const title = place.name || place.display_name || query;
+  return { kind: "place", title, query: query || title, latitude: place.latitude,
+    longitude: place.longitude, placeKind: place.kind, placeId: place.id };
+}
+
 async function openHistoryItem(entry) {
   if (entry.kind === "place") {
     cancelSearch();
     const turn = ++searchSelection;
     rememberSearch(entry);
-    const place = { name: entry.title, latitude: entry.latitude, longitude: entry.longitude, kind: entry.placeKind };
+    const place = historyPlace(entry);
     if (entry.placeKind === "metro_station") {
       try { Object.assign(place, await transitSearch.station(entry.placeId, new AbortController().signal)); } catch (_) {}
     }
@@ -2035,6 +2062,9 @@ function renderSearchHistory() {
     const node = window.SloiPlacesUI.row({ name: entry.title,
       symbol: symbol ? window.SloiTransportSymbols.create(symbol) : (entry.kind === "query" ? "history" : "place"),
       action: () => openHistoryItem(entry),
+      directionKey: "recent:" + entry.latitude + "," + entry.longitude + ":" + entry.title,
+      directions: !pendingSaveRole && entry.kind === "place"
+        && (() => openSearchDirections(historyPlace(entry), removable ? null : entry)),
       remove: removable && (() => { searchHistory.remove(entry); renderSearchHistory(); }),
     });
     node.classList.add("search-history-item");
@@ -2098,10 +2128,15 @@ function searchStatus() {
   }
 }
 
+const resultPress = window.SloiSearch.holdResults(elements.placeResults, renderSearchResults);
+
 function renderSearchResults(result) {
   const changedQuery = lastSearchResults.query !== result.query;
+  if (changedQuery) resultPress.reset();
+  else if (resultPress.defer(result)) return;
   lastSearchResults = result;
   const previousKey = document.activeElement?.dataset?.searchResult;
+  const previousDirection = document.activeElement?.dataset?.directionKey;
   const fragment = document.createDocumentFragment();
   const heading = text => {
     const label = document.createElement("div"); label.className = "section-label"; label.textContent = text; fragment.append(label);
@@ -2140,16 +2175,18 @@ function renderSearchResults(result) {
   }
   function placeRow(place, symbol, subtitle) {
     const accessible = subtitle && subtitle !== place.name ? place.name + ", " + subtitle : place.name;
+    const history = !place.role && !pendingSaveRole && placeHistoryEntry(place, result.query);
     const row = window.SloiPlacesUI.row({
       name: place.name, subtitle, symbol, accessible,
+      directions: !pendingSaveRole && (() => openSearchDirections(place, history)),
       key: (place.kind || place.role || "place") + ":" + place.latitude + "," + place.longitude + ":" + place.name,
       action() {
-        if (!place.role && !pendingSaveRole) rememberSearch({ kind: "place", title: place.name, query: result.query || place.name,
-          latitude: place.latitude, longitude: place.longitude, placeKind: place.kind, placeId: place.id });
+        if (history) rememberSearch(history);
         choosePlace(place);
       },
     });
-    if (place.kind) row.dataset.placeKind = place.kind;
+    const main = row.querySelector(".place-row") || row;
+    if (place.kind) main.dataset.placeKind = place.kind;
     if (place.lines?.[0]) row.style.setProperty("--station-color", place.lines[0].color);
     fragment.append(row);
   }
@@ -2159,19 +2196,26 @@ function renderSearchResults(result) {
   if (transitFirst) renderAddresses();
   $("clear-query").hidden = !elements.placeQuery.value;
   $("search-start").hidden = Boolean(result.query);
-  visibleSearchCount = fragment.querySelectorAll("button").length;
+  visibleSearchCount = fragment.querySelectorAll(".place-result").length;
   // As local and network providers finish, retain an already focused or pressed
   // result instead of replacing it between pointerdown and click.
   if (!changedQuery) {
     const previous = new Map([...elements.placeResults.querySelectorAll("[data-search-result]")].map(node => [node.dataset.searchResult, node]));
     for (const row of fragment.querySelectorAll("[data-search-result]")) {
       const old = previous.get(row.dataset.searchResult);
-      if (old && old.isEqualNode(row)) row.replaceWith(old);
+      if (!old) continue;
+      const current = old.closest(".place-row-wrap") || old;
+      const next = row.closest(".place-row-wrap") || row;
+      if (current.isEqualNode(next)) next.replaceWith(current);
     }
   }
   elements.placeResults.replaceChildren(fragment);
   if (changedQuery) $("search-results-panel").scrollTop = 0;
-  if (previousKey) [...elements.placeResults.querySelectorAll("button")].find(button => button.dataset.searchResult === previousKey)?.focus({ preventScroll: true });
+  if (previousKey || previousDirection) {
+    const field = previousKey ? "searchResult" : "directionKey";
+    [...elements.placeResults.querySelectorAll("button")].find(button =>
+      button.dataset[field] === (previousKey || previousDirection))?.focus({ preventScroll: true });
+  }
   searchStatus();
 }
 
@@ -2242,6 +2286,7 @@ function placeSearchController() {
 }
 
 function cancelSearch() {
+  resultPress.reset();
   searchController?.cancel();
   searchRequestId++;
 }
@@ -4027,7 +4072,7 @@ function renderQuickBookmarks() {
     button.addEventListener("click", () => { haptic(); launch(); }); content.append(button);
   }
   for (const item of savedPlaces.list()) if (item.pinned) {
-    pin(item, item.role, () => routingUI?.openSaved({ from: null, to: item, mode: routingUI.lastMode() }));
+    pin(item, item.role, () => routingUI?.openTo(item));
   }
   for (const item of savedJourneys.list()) if (item.pinned) pin(item, "route", () => routingUI?.openSaved(item));
   rail.replaceChildren(content); rail.hidden = !rail.childElementCount;
@@ -4037,6 +4082,7 @@ placesUI = window.SloiPlacesUI.install({
   storage: savedPlaces, onHaptic: haptic, onSelect: choosePlace,
   onCategoryChange() { renderSavedJourneys(); renderQuickBookmarks(); },
   onRoute(place, key) { routingUI?.openForPlace(place, key, capturePlace()); },
+  onDirections: openSearchDirections,
   onEditorBack: backFromPlace,
   onClose() { if (routingUI?.isActive()) setLayerVisibility("selected-location", false); },
   onDismiss(place) {
@@ -4367,8 +4413,11 @@ try {
     initializeModules();
     routingUI = window.SloiRoutingUI.install({ map, lineAnchor: "live-vehicles-anchor",
       bookmarks: journeyBookmarks,
+      modeStorage: appStorage,
       getDestination: () => selectedPlace?.kind === "gps" ? null : selectedPlace,
       getSavedPlaces: () => savedPlaces.list(),
+      getRecentPlaces: () => searchHistory.list().filter(item => item.kind === "place").map(historyPlace),
+      onSearchChoice: (place, query) => rememberSearch(placeHistoryEntry(place, query)),
       placeProviders: [transitSearch],
       getCurrentPosition,
       searchPlaces: queryPlaceSuggestions,

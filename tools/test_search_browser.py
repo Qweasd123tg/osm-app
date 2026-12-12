@@ -36,6 +36,7 @@ def main():
                 };
             })()""")
             delayed_routes, catalog_requests = [], []
+            tram_point = [30.31, 59.91]
 
             def route(request):
                 url = request.request.url
@@ -79,10 +80,10 @@ def main():
                 elif "/api/visary/geometry/vehicle?" in url:
                     date = datetime.now(timezone.utc).isoformat()
                     request.fulfill(json=[{"VehicleId": 100 + index, "RouteId": id, "TransportType": kind,
-                        "Location": {"Longitude": longitude, "Latitude": 59.91},
+                        "Location": {"Longitude": longitude, "Latitude": tram_point[1] if id == 1135 else 59.91},
                         "RouteShortName": number, "RouteDirection": 1, "DateTime": date}
                         for index, (id, kind, number, longitude) in enumerate([
-                            (26, "bus", "26", 30.309), (1135, "tram", "45", 30.31), (999, "tram", "45", 30.311)])])
+                            (26, "bus", "26", 30.309), (1135, "tram", "45", tram_point[0]), (999, "tram", "45", 30.311)])])
                 else:
                     request.abort()
             context.route("**/*", route)
@@ -234,12 +235,15 @@ def main():
             # stationary pointer at the old coordinate until the icon moves.
             page.mouse.move(point['x'], point['y'])
             page.mouse.down()
-            page.evaluate("""() => {
+            # A periodic provider poll must not put the tram back under the
+            # pointer while the map worker is publishing the new position.
+            tram_point = [30.312, 59.911]
+            page.evaluate("""coords => {
                 const source=map.getSource('module-spb-live:tram-source');
                 const updated=structuredClone(source._data);
-                updated.features[0].geometry.coordinates=[30.312,59.911];
+                updated.features[0].geometry.coordinates=coords;
                 source.setData(updated);
-            }""")
+            }""", tram_point)
             page.wait_for_function("""p => !map.queryRenderedFeatures([p.x,p.y],{layers:['module-spb-live:tram-vehicle-icon']})
                 .some(f=>f.properties.routeId==='1135')""", arg=point)
             page.mouse.up()

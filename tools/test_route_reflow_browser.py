@@ -13,9 +13,11 @@ from test_navigation_browser import GEO, set_ends, trip
 
 
 def swipe_during_update(page, cdp, delayed):
-    set_ends(page)
+    page.locator("#route-open").tap()
     page.locator('[data-mode="transit"]').tap()
-    page.locator(".routing-submit").tap()
+    with page.expect_request(lambda r: "/transit-api-otp/routes" in r.url
+                             and parse_qs(urlparse(r.url).query)["transports"] == ["subway"]):
+        set_ends(page)
     cards = page.locator(".routing-option")
     expect(cards).to_have_count(2)
     expect(cards.first).to_have_attribute("aria-pressed", "true")

@@ -89,7 +89,6 @@ def check(page, external):
     page.evaluate("window.online=true;dispatchEvent(new Event('online'))")
     page.evaluate("""() => {
       routingUI.openForPlace({name:'Невский',latitude:59.935,longitude:30.325},'from');
-      routingUI.openForPlace({name:'Площадь Восстания',latitude:59.931,longitude:30.359},'to');
     }""")
     page.locator('[data-mode="transit"]').click()
     page.locator(".routing-parameters > summary").click()
@@ -97,7 +96,8 @@ def check(page, external):
     expect(page.locator("#routing-departure")).to_be_hidden()
     for mode in ["trolley", "tram", "subway"]:
         page.locator("#routing-transport-" + mode).uncheck()
-    page.locator(".routing-submit").click()
+    # Select the destination only once the trip is explicitly offline.
+    page.evaluate("routingUI.openForPlace({name:'Площадь Восстания',latitude:59.931,longitude:30.359},'to')")
     expect(page.locator(".routing-option")).to_have_count(1)
     expect(page.locator(".routing-option")).to_contain_text("24, 27, 191")
     expect(page.locator(".routing-option")).to_contain_text("7 мин")

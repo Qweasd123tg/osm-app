@@ -80,6 +80,48 @@
     } finally { clearTimeout(timer); signal?.removeEventListener("abort", cancel); }
   }
 
+  // Replacing a pressed DOM button, even with an identical one, cancels its
+  // click in WebView. Buffer only the latest update for the current query.
+  function holdResults(list, render) {
+    const events = new AbortController(), { signal } = events;
+    let pressed = null;
+    function reset() {
+      clearTimeout(pressed?.timer);
+      pressed = null;
+    }
+    function release() {
+      const latest = pressed?.latest;
+      reset();
+      if (latest) render(latest);
+    }
+    list.addEventListener("pointerdown", event => {
+      if (!event.isPrimary || event.button !== 0 || !event.target.closest("button")) return;
+      pressed = { pointer: event.pointerId, latest: pressed?.latest };
+    }, { signal });
+    list.addEventListener("click", release, { signal });
+    root.addEventListener("pointercancel", event => {
+      if (pressed?.pointer === event.pointerId) release();
+    }, { capture: true, signal });
+    root.addEventListener("pointerup", event => {
+      const held = pressed;
+      if (held?.pointer !== event.pointerId) return;
+      // Touch compatibility clicks may follow pointerup later. A drag away
+      // from the list must also eventually release the buffered results.
+      held.timer = setTimeout(() => { if (held === pressed) release(); }, 350);
+    }, { capture: true, signal });
+    root.addEventListener("blur", release, { signal });
+    return {
+      defer(value) {
+        if (!pressed) return false;
+        pressed.latest = value;
+        return true;
+      },
+      latest: () => pressed?.latest,
+      reset,
+      dispose() { reset(); events.abort(); },
+    };
+  }
+
   function create(options) {
     if (typeof options?.places !== "function") throw new Error("Источник поиска не задан");
     let timer = null, mergeTimer = null, controller = null, sequence = 0, composing = false, disposed = false;
@@ -211,5 +253,5 @@
     });
   }
 
-  root.SloiSearch = Object.freeze({ create, webPlaces, normalizePhoton });
+  root.SloiSearch = Object.freeze({ create, webPlaces, normalizePhoton, holdResults });
 })(typeof window !== "undefined" ? window : globalThis);
