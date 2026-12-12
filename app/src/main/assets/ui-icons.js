@@ -23,6 +23,7 @@
     refresh: "M20 9a8.5 8.5 0 0 0-15-2L3 10m0-6v6h6m-5 5a8.5 8.5 0 0 0 15 2l2-3m0 6v-6h-6",
     trash: "M3.5 6h17M9 6V3h6v3M5.5 6l.9 13a2 2 0 0 0 2 2h7.2a2 2 0 0 0 2-2l.9-13M10 10v7m4-7v7",
     layers: "m2 7 10-5 10 5-10 5-10-5Zm1 5 9 4.5 9-4.5M3 17l9 4.5 9-4.5",
+    ruler: "M3 7h18v10H3zM7 7v5m5-5v3m5-3v5",
     buildings: "M3 21h18M5 21V4a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v17m0-11h5a1 1 0 0 1 1 1v10M8 7h.5m2.5 0h.5M8 11h.5m2.5 0h.5M8 15h.5m2.5 0h.5",
     shadows: "M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18Zm0 0v18m0-13 3.5-3.5M12 12l6-6m-6 10 8-8m-8 12 9-9m-5 9 4-4",
     power: "M6 7h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h2Zm17 4v4M6 11v4m4-4v4",
@@ -32,13 +33,14 @@
     stop: "M6 3h12a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM12 16v6m-4 0h8M8 7h8v5H8z",
   };
 
+  const pathFor = name => paths[name === "favorite" ? "bookmark" : name] || paths.place;
   function create(name) {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     const path = document.createElementNS(svg.namespaceURI, "path");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("aria-hidden", "true");
     svg.setAttribute("class", "ui-icon");
-    path.setAttribute("d", paths[name === "favorite" ? "bookmark" : name] || paths.place);
+    path.setAttribute("d", pathFor(name));
     path.setAttribute("fill", "none");
     path.setAttribute("stroke", "currentColor");
     path.setAttribute("stroke-width", "1.85");
@@ -47,5 +49,5 @@
     svg.append(path);
     return svg;
   }
-  root.SloiIcons = Object.freeze({ create });
+  root.SloiIcons = Object.freeze({ create, pathFor });
 })(typeof window !== "undefined" ? window : globalThis);

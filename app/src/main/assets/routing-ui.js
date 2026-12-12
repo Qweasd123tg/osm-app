@@ -268,6 +268,20 @@
       } finally { if (positionRequest === lookup) positionRequest = null; }
     }
     const draftMarkers = new Map(), nameRequests = new Map();
+    const beyondRange = () => options.distances?.visible("journey") === false;
+    function applyRouteRange() {
+      if (!source || map.getSource(SOURCE) !== source) return;
+      const hidden = beyondRange();
+      for (const id of LAYERS) {
+        if (map.getLayer(id)?.source !== SOURCE) continue;
+        const visibility = hidden ? "none" : "visible";
+        if ((map.getLayoutProperty(id, "visibility") || "visible") !== visibility) map.setLayoutProperty(id, "visibility", visibility);
+      }
+      // While editing, A and B are input handles, even beyond the route's range.
+      for (const marker of draftMarkers.values()) marker.getElement().hidden = Boolean(hidden && selectedRoute && !picking);
+      if (stopMarker) stopMarker.getElement().hidden = hidden;
+    }
+    const releaseRouteRange = options.distances?.subscribe("journey", applyRouteRange);
     function cancelPlaceName(key) { nameRequests.get(key)?.abort(); nameRequests.delete(key); }
     function updateDraftMarkers() {
       const origin = useLocation ? gpsOrigin() : coordinates(fromPlace);
@@ -281,6 +295,7 @@
           marker = new root.maplibregl.Marker({ element, anchor: "center" }).setLngLat(point).addTo(map);
           draftMarkers.set(key, marker);
         } else marker.setLngLat(point);
+        marker.getElement().hidden = Boolean(selectedRoute && !picking && beyondRange());
       }
     }
     async function resolvePickedName(key, place) {
@@ -1030,6 +1045,7 @@
           "text-variable-anchor": ["right", "left", "bottom", "top"], "text-radial-offset": 1.6,
           "text-pitch-alignment": "viewport", "text-rotation-alignment": "viewport", "text-max-width": 10 },
         paint: stationPaint() }, beforeVehicles);
+      if (beyondRange()) applyRouteRange();
     }
 
     function syncVehicles(guiding = guide.isActive()) {
@@ -1189,6 +1205,7 @@
       pin.append(icon(legIcon(leg)));
       pin.style.setProperty("--route-color", color); pin.setAttribute("aria-hidden", "true");
       stopMarker = new root.maplibregl.Marker({ element: pin }).setLngLat(stop.coordinates).addTo(map);
+      pin.hidden = beyondRange();
       centerStop(400);
     }
 
@@ -1529,6 +1546,7 @@
     canvas.addEventListener("wheel", manualMove, { passive: true });
     function dispose(mapRemoved = false) {
       if (disposed) return;
+      releaseRouteRange?.();
       closePanel(); disposed = true; abort(); search.dispose(); suggestionPress.dispose(); guide.dispose(); locator.dispose();
       cancelPlaceName("from"); cancelPlaceName("to");
       for (const marker of draftMarkers.values()) marker.remove(); draftMarkers.clear();

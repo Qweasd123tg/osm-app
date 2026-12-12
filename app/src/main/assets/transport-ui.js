@@ -42,10 +42,10 @@
       offset: [(area.left + area.right - canvas.clientWidth) / 2, (area.top + area.bottom - canvas.clientHeight) / 2],
     };
   }
-  function fitMapBounds(map, panel, bounds, maxZoom, duration = 450) {
+  function fitMapBounds(map, panel, bounds, maxZoom, duration = 450, layer = "spb-bus") {
     const area = mapSpace(map, panel);
     if (!area) return;
-    const options = { padding: area.padding, maxZoom, duration };
+    const options = { padding: area.padding, maxZoom, duration, eventData: { sloiOverview: layer } };
     if (root.SloiMapCamera?.fitBounds) root.SloiMapCamera.fitBounds(map, bounds, options);
     else map.fitBounds(bounds, { ...options, bearing: map.getBearing(), pitch: map.getPitch() });
   }
@@ -249,13 +249,14 @@
     }
     function refreshEndpoints() {
       if (!endpoints.length) return;
-      const visible = map.getZoom() < 15;
+      const visible = map.getZoom() < 15 && options.distances?.visible("spb-bus") !== false;
       endpoints[0].element.hidden = !visible;
       if (endpoints.length === 2) {
         const [a, b] = endpoints.map(point => map.project(point.coordinates));
         endpoints[1].element.hidden = !visible || Math.hypot(a.x - b.x, a.y - b.y) < 26;
       }
     }
+    const releaseRange = options.distances?.subscribe("spb-bus", refreshEndpoints);
     function showEndpoints(current) {
       if (!root.maplibregl?.Marker) return;
       const list = current.direction.stops;
@@ -288,7 +289,7 @@
         } });
         if (session !== current || current.directionRequest !== request) return false;
         if (snapshot.status === "error") throw new Error(snapshot.error || "Не удалось показать маршрут");
-        showEndpoints(current);
+        if (type !== "bus") showEndpoints(current);
         if (snapshot.bounds && current.fit?.()) {
           current.camera = { bounds: snapshot.bounds };
           updateHeight();
@@ -428,6 +429,7 @@
       },
       dispose() {
         closeRoute(false);
+        releaseRange?.();
         observer.disconnect();
         map.off("movestart", onCameraMove);
         map.off("resize", resizeRoute); root.cancelAnimationFrame(reflowFrame);
@@ -503,7 +505,8 @@
       if (current?.error) message(current.error, true);
       else if (current?.warning) message(current.warning);
       else if (current?.status === "loading") message("Загрузка…");
-      else if (tab === "presets" && !journeyActive && current?.enabled && map.getZoom() < 12) message("Приблизьте карту, чтобы увидеть транспорт");
+      else if (tab === "presets" && !journeyActive && current?.enabled
+        && !(options.distances?.visible("spb-live") ?? map.getZoom() >= 12)) message("Приблизьте карту, чтобы увидеть транспорт");
       else message("");
     }
     async function choosePreset(id) {
@@ -553,7 +556,7 @@
     }
     function fitLine(line) {
       if (!line?.bounds || line.bounds.length !== 2) return;
-      fitMapBounds(map, panel, line.bounds, 15);
+      fitMapBounds(map, panel, line.bounds, 15, 450, "spb-metro");
     }
     function resetMetroSelection() {
       ++metroOperation;

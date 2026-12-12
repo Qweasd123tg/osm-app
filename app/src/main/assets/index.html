@@ -14,6 +14,7 @@
     <link rel="stylesheet" href="transport.css">
     <link rel="stylesheet" href="places.css">
     <link rel="stylesheet" href="journey-bookmarks.css">
+    <link rel="stylesheet" href="bookmark-layer.css">
 
   </head>
   <body>
@@ -177,6 +178,7 @@
       <div class="section-label">Расширения</div>
       <div id="module-list" class="module-list"></div>
       <div class="section-label">На карте</div>
+      <div id="bookmark-layer" class="layer-card extension-row" data-layer="bookmarks"></div>
       <div id="active-layer-list" class="layer-list">
         <div class="layer-card has-control" data-layer="shadows">
           <div class="layer-icon shadow-icon" aria-hidden="true">◒</div>
@@ -344,6 +346,7 @@
       <div id="panel-settings" class="settings-panel" hidden>
       <button id="nav-offline" class="settings-link" type="button" aria-pressed="false"><span>Офлайн-карты</span><span aria-hidden="true">›</span></button>
       <button id="nav-module-settings" class="settings-link" type="button" aria-pressed="false"><span>Расширения</span><span aria-hidden="true">›</span></button>
+      <button id="nav-distances" class="settings-link" type="button" aria-controls="panel-distances"><span>Дальность показа</span><span aria-hidden="true">›</span></button>
       <div class="section-label">Вид карты</div>
     <nav class="mode-switch glass" aria-label="Режим карты">
       <button id="mode-2d" type="button" aria-pressed="true">2D</button>
@@ -365,6 +368,10 @@
 
       <div class="app-version" id="app-version">Слои</div>
 
+      </div>
+      <div id="panel-distances" class="settings-panel" hidden>
+        <div class="section-label">Скрывать при отдалении</div>
+        <div id="distance-settings"></div>
       </div>
       <div id="panel-module-settings" class="settings-panel" hidden>
         <div class="section-label">Установлены</div>
@@ -392,6 +399,7 @@
     <script src="sheet-motion.js"></script>
     <script src="shadow-viewport.js"></script>
     <script src="layer-settings.js"></script>
+    <script src="layer-distances.js"></script>
     <script src="layer-runtime.js"></script>
     <script src="data-extension.js"></script>
     <script src="layer-library.js"></script>
@@ -420,6 +428,7 @@
     <script src="saved-places.js"></script>
     <script src="places-ui.js"></script>
     <script src="journey-bookmarks.js"></script>
+    <script src="bookmark-layer.js"></script>
     <script src="transit-search.js"></script>
     <script src="search-history.js"></script>
     <script src="search-controller.js"></script>

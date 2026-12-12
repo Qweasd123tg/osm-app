@@ -113,6 +113,7 @@
       if (!options || !options.map) throw new Error("Карта не задана");
       this.map = options.map;
       this.storage = options.storage;
+      this.distances = options.distances;
       this.onChange = typeof options.onChange === "function" ? options.onChange : () => {};
       this.anchor = options.anchor || "selected-location";
       this.pointAnchor = options.pointAnchor || this.anchor;
@@ -301,7 +302,11 @@
         assertCurrent();
         const center = this.map.getCenter();
         const bounds = this.map.getBounds();
-        return Object.freeze({ center: Object.freeze([center.lng, center.lat]), zoom: this.map.getZoom(), bounds: Object.freeze([[bounds.getWest(), bounds.getSouth()], [bounds.getEast(), bounds.getNorth()]].map(Object.freeze)) });
+        const distanceVisible = this.distances?.visible(entry.manifest.id);
+        return Object.freeze({ center: Object.freeze([center.lng, center.lat]), zoom: this.map.getZoom(),
+          ...(distanceVisible !== undefined ? { distanceVisible } : {}),
+          ...(entry.manifest.id === "spb-stops" && this.distances?.visible("spb-bus") === false ? { routeVisible: false } : {}),
+          bounds: Object.freeze([[bounds.getWest(), bounds.getSouth()], [bounds.getEast(), bounds.getNorth()]].map(Object.freeze)) });
       };
       const labelText = value => typeof value === "string" || typeof value === "number" ? String(value).trim().slice(0, 48) : "";
       let waitingForIdle = false;
@@ -633,6 +638,7 @@
                 this.map.addLayer(spec, spec.type === "symbol" || spec.type === "circle" ? beforePoint : before);
                 record.ownedLayers.push({ id: spec.id, layer: this.map.getLayer(spec.id) });
               }
+              if (this.distances) session.cleanups.push(this.distances.bindSource(this.map, entry.manifest.id, localId, specs));
             } catch (error) { this.fail(entry, session, error); throw error; }
           } else {
             try {
@@ -734,7 +740,13 @@
             }, limits.moveDebounceMs);
           };
           this.map.on("moveend", listener);
-          const unsubscribe = () => { clearTimeout(timer); this.map.off("moveend", listener); };
+          const range = this.distances?.subscribe(entry.manifest.id, listener);
+          // A hidden route no longer covers the corresponding public stops.
+          const route = entry.manifest.id === "spb-stops" ? this.distances?.subscribe("spb-bus", listener) : null;
+          const unsubscribe = () => {
+            clearTimeout(timer); this.map.off("moveend", listener);
+            range?.(); route?.();
+          };
           session.cleanups.push(unsubscribe);
           return unsubscribe;
         },

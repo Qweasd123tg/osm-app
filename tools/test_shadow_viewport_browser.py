@@ -118,6 +118,15 @@ def main():
             assert page.evaluate("map.getSource('shadows')._data.features.length") == 1
             assert page.locator("#time-card").is_hidden(), "Production shadows must not reopen demo time controls"
 
+            # A short custom distance pauses shadow work even in a viewport
+            # small enough for native geometry. Returning to Auto reuses it.
+            page.evaluate("distances.set('shadows',50)")
+            assert page.evaluate("map.getLayoutProperty('ground-shadows','visibility')") == "none"
+            page.wait_for_timeout(630)
+            assert page.evaluate("sceneRequests.length") == 1
+            page.evaluate("distances.set('shadows',0)")
+            assert page.evaluate("map.getLayoutProperty('ground-shadows','visibility')") == "visible"
+
             # A broad viewport gives a zoom hint. Returning to cached coverage clears it
             # without starting another native job.
             page.evaluate("map.jumpTo({zoom:10})")

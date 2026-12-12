@@ -236,7 +236,7 @@ body.has-scene .map-scale { bottom: calc(var(--bottom-inset) + 220px); }
 .settings-link { display: flex; align-items: center; gap: 13px; width: 100%; min-height: 56px; padding: 9px 13px; border: 0; border-radius: 6px; background: var(--container); color: var(--ink); font-size: 15px; font-weight: 500; text-align: left; overflow-wrap: anywhere; }
 .settings-link + .settings-link { margin-top: 3px; }
 .settings-link:first-child { border-radius: 20px 20px 6px 6px; }
-.settings-link:last-child, #nav-module-settings { border-radius: 6px 6px 20px 20px; }
+.settings-link:last-child, #nav-distances { border-radius: 6px 6px 20px 20px; }
 .settings-link:only-child { border-radius: 20px; }
 .settings-link > :first-child { color: var(--accent-strong); }
 .settings-link > :last-child { margin-left: auto; color: var(--muted); width: 18px; height: 18px; font-size: 20px; line-height: 1; }
@@ -282,6 +282,16 @@ body.has-scene .map-scale { bottom: calc(var(--bottom-inset) + 220px); }
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   min-height: 48px; border-bottom: 1px solid var(--line); font-size: 15px; font-weight: 550;
 }
+.distance-setting {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; align-items: center;
+  min-height: 58px; padding-block: 6px; font-size: 15px; overflow-wrap: anywhere;
+}
+.distance-setting select {
+  min-height: 44px; min-width: 6.6em; max-width: 100%; padding: 8px 12px;
+  border: 0; border-radius: 16px; background: var(--container); color: var(--ink); font-size: 14px;
+}
+.distance-setting .is-error { grid-column: 1 / -1; color: var(--error); font-size: 13px; }
+#distance-settings .distance-setting + .distance-setting { border-top: 1px solid var(--line); }
 .extension-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .extension-description { margin: 12px 0; color: var(--muted); font-size: 13px; line-height: 1.4; }
 .switch { position: relative; display: block; flex: 0 0 auto; width: 44px; height: 44px; grid-row: 1; }

@@ -154,6 +154,14 @@ def main():
                         assert abs(opacity[scale] - .65) < 1e-6, opacity
             assert 0 < opacity[240] < opacity[225] < opacity[210] < opacity[200], opacity
             assert page.evaluate("distantDrawFrames") == 0
+            # A lower cutoff flattens the same scene without changing pitch
+            # or physical height, then restores it on the same camera.
+            pitch = page.evaluate("map.getPitch()")
+            page.evaluate("distances.set('buildings',50)")
+            assert page.evaluate("map.getLayoutProperty(fixtureIds.extrusion,'visibility')") == "none"
+            page.evaluate("distances.set('buildings',0)")
+            assert page.evaluate("map.getLayoutProperty(fixtureIds.extrusion,'visibility')") == "visible"
+            assert page.evaluate("map.getPitch()") == pitch
             requests_before = page.evaluate("buildingRequests.length")
             page.evaluate("state.mode='2d';applyMapState();refreshViewportTiles()")
             page.wait_for_timeout(220)

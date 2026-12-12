@@ -76,7 +76,8 @@
   }
   function viewport(view, minZoom = MIN_ZOOM, journey = false) {
     const bounds = view?.bounds;
-    if (!Number.isFinite(view?.zoom) || view.zoom < minZoom || !Array.isArray(bounds) || bounds.length !== 2) return null;
+    if (!Number.isFinite(view?.zoom) || !(view.distanceVisible ?? (view.zoom >= minZoom))
+      || !Array.isArray(bounds) || bounds.length !== 2) return null;
     const southWest = position(bounds[0]?.[0], bounds[0]?.[1]), northEast = position(bounds[1]?.[0], bounds[1]?.[1]);
     if (!southWest || !northEast || southWest[0] >= northEast[0] || southWest[1] >= northEast[1]) return null;
     // The municipal feed covers Petersburg. Never request the whole world or

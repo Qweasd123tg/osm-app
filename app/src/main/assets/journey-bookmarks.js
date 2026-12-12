@@ -50,7 +50,7 @@
       && a.preferences.transportTypes.join() === b.preferences.transportTypes.join();
   }
 
-  function create({ storage } = {}) {
+  function create({ storage, onChange } = {}) {
     let entries = [], loadError = false;
     try {
       const raw = storage?.getItem(key);
@@ -72,6 +72,7 @@
       try { storage.setItem(key, text); }
       catch (_) { throw new Error("Не удалось сохранить изменения на устройстве"); }
       entries = next;
+      try { onChange?.(); } catch (_) { /* The write has already succeeded. */ }
     }
     function find(value) {
       const draft = journey(value);
@@ -109,11 +110,12 @@
     if (text) el.textContent = text;
     return el;
   }
-  function install({ store, container, categories, createCategory, onOpen, onChange }) {
+  function install({ store, container, categories, mapCategories, createCategory, onOpen, onChange }) {
     let filter = null, editor = null;
     const catalog = () => new Map(categories().map(item => [item.id, item.name]));
     function refresh(categoryId = null) {
       const names = catalog(), rows = [];
+      const colors = new Map((mapCategories?.() || []).map(group => [group.id, group.color]));
       filter = categoryId === null || names.has(categoryId) ? categoryId : "";
       let problem = store.loadError ? "Не удалось прочитать сохранённые маршруты" : "";
       try { store.reconcileCategories(names); }
@@ -127,6 +129,7 @@
           accessible: item.name + ", " + subtitle, action: () => onOpen(item),
           edit: () => edit(item, row.querySelector(".icon-button")), editLabel: "Изменить маршрут «" + item.name + "»" });
         row.dataset.journeyId = item.id;
+        if (colors.has(item.categoryId)) row.style.setProperty("--bookmark-color", colors.get(item.categoryId));
         rows.push(row);
       }
       if (problem) rows.push(node("p", "is-error", problem));

@@ -9,7 +9,7 @@ const vehicle=(id,type='bus',route='49',time='2026-11-17T13:22:29Z',longitude=30
 const response=(data,status=200,headers={})=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json','date':new Date(AT).toUTCString(),...headers}});
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const flush=async()=>{for(let i=0;i<20;i++)await tick();};
-function harness(fetch, canvasLabels=false, onJourneyPositions) {
+function harness(fetch, canvasLabels=false, onJourneyPositions, overrideView) {
   let now=AT,nextId=0;
   const timers=new Map(),visibility=new Set(),requests=[];
   class Clock extends Date { static now(){return now;} }
@@ -33,7 +33,14 @@ function harness(fetch, canvasLabels=false, onJourneyPositions) {
     addLayer(layer,anchor){assert.equal(anchor,'selected-location');assert(!layers.has(layer.id));layers.set(layer.id,layer);},getLayer:id=>layers.get(id),removeLayer:id=>layers.delete(id),
     setPaintProperty(id,key,value){layers.get(id).paint[key]=value;},on(type,fn){assert.equal(type,'moveend');moves.add(fn);},off(_type,fn){moves.delete(fn);},move(){for(const fn of moves)fn();}};
   if(canvasLabels)Object.assign(map,{hasImage:id=>images.has(id),addImage(id,image){assert(!images.has(id));images.set(id,image);},removeImage:id=>images.delete(id)});
-  const host=new window.SloiModules.Host({map});window.SloiLiveTransport.register(host,{onJourneyPositions});
+  const host=new window.SloiModules.Host({map});
+  const registration = overrideView ? { register(manifest, activate) {
+    host.register(manifest, ctx => activate({ ...ctx,
+      getView: () => overrideView(ctx.getView()),
+      onMove: callback => ctx.onMove(view => callback(overrideView(view))),
+    }));
+  } } : host;
+  window.SloiLiveTransport.register(registration,{onJourneyPositions});
   return {api:window.SloiLiveTransport,host,map,sources,layers,images,requests,timers,visibility,document,
     async advance(ms){const target=now+ms;for(let attempts=0;attempts<100;attempts++){const due=[...timers].filter(([,t])=>t.time<=target).sort((a,b)=>a[1].time-b[1].time)[0];if(!due)break;now=due[1].time;timers.delete(due[0]);due[1].fn();await flush();}now=target;await flush();},
     async online(value){window.navigator.onLine=value;network.get(value?'online':'offline')?.();await flush();},
@@ -285,6 +292,40 @@ assert.equal(h.requests.length,2);
 h.map.zoom=12;h.map.move();await h.advance(120);
 assert.equal(h.requests.length,3);
 assert.equal(h.layers.get('module-spb-live:bus-point').minzoom,12);
+h.host.dispose();
+
+// Visibility overrides work without changing the camera, clear the feed when
+// hidden, and never relax the geographical scope of the municipal endpoint.
+let distanceVisible = false, answerHiddenRequest;
+h = harness(async (_url, _options, n) => n === 2
+  ? new Promise(resolve => { answerHiddenRequest = resolve; })
+  : response([vehicle(n)]), false, undefined, view => ({ ...view, distanceVisible }));
+await h.host.enable('spb-live');
+assert.equal(h.requests.length, 0, 'A hidden layer starts without loading live positions');
+h.map.zoom = 9;
+h.map.bounds = [[-179, -85], [179, 85]];
+distanceVisible = true;
+h.map.move(); await h.advance(120);
+assert.equal(h.requests.length, 1);
+assert.equal(new URL(h.requests[0].url).searchParams.get('bbox'), '31.40000,60.45000,29.30000,59.45000');
+assert.equal(h.data().features.length, 1, 'An explicitly visible layer loads beyond its default zoom');
+await h.advance(16000);
+distanceVisible = false;
+h.map.move(); await h.advance(120);
+assert.equal(h.requests[1].options.signal.aborted, true);
+answerHiddenRequest(response([vehicle(999)]));
+await h.advance(64000);
+assert.equal(h.requests.length, 2);
+assert.equal(h.data().features.length, 0);
+assert.equal(h.timers.size, 0);
+distanceVisible = true;
+h.map.move(); await h.advance(120);
+assert.equal(h.requests.length, 3);
+assert.equal(h.data().features[0].properties.vehicleId, '3');
+h.map.bounds = [[-1, 50], [0, 51]];
+h.map.move(); await h.advance(120);
+assert.equal(h.data().features.length, 0);
+assert.equal(h.requests.length, 3, 'Explicit distance still cannot load positions outside Petersburg');
 h.host.dispose();
 
 // Saturation is measured before filtering. Even four saturated children

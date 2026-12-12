@@ -3,6 +3,7 @@ package app.sloi.map;
 import org.junit.Test;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.StringJoiner;
 import static org.junit.Assert.*;
 
 public final class ExtensionStateStoreTest {
@@ -40,6 +41,40 @@ public final class ExtensionStateStoreTest {
         }
         assertEquals("transit", store.read(key));
         assertEquals(3, memory.writes);
+    }
+
+    @Test public void layerDistancesRestoreIntegerRangesAndRejectMalformedSnapshots() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.LAYER_DISTANCES_KEY;
+        String prefix = "{\"version\":1,\"ranges\":{";
+        StringJoiner ranges = new StringJoiner(",");
+        for (int i = 0; i < 32; i++) ranges.add("\"layer-" + i + "\":12000");
+        assertTrue(store.write(key, prefix + "}}"));
+        assertTrue(store.write(key, prefix + ranges + "}}"));
+        String id = "a" + repeat("0", 79);
+        String settings = prefix + "\"bookmarks\":-1,\"stops\":0,\"" + id + "\":100000}}";
+        assertTrue(store.write(key, settings));
+        for (String invalid : new String[] {
+            "{\"version\":1}", "{\"version\":1,\"ranges\":[]}", "{\"version\":1,\"ranges\":null}",
+            settings.replace("\"version\":1", "\"version\":2"), settings.replace("\"ranges\"", "\"extra\""),
+            settings.replace("\"ranges\"", "\"extra\":true,\"ranges\""),
+            prefix + ranges + ",\"other\":0}}", settings.replace(id, id + "0"),
+            settings.replace("stops", "1stops"), settings.replace("stops", "Stops"),
+            settings.replace("stops", "street_lights"), settings.replace("stops", "stops/near"),
+            settings.replace("-1", "-2"), settings.replace("100000", "100001"),
+            settings.replace("-1", "-0.5"), settings.replace("-1", "\"-1\""),
+            settings.replace("-1", "false"), settings.replace("-1", "null")
+        }) assertFalse(invalid, store.write(key, invalid));
+        assertEquals(3, memory.writes);
+        assertEquals(settings, new ExtensionStateStore(memory).read(key));
+
+        String exact = settings + repeat(" ", ExtensionStateStore.LAYER_DISTANCES_MAX_BYTES - settings.length());
+        assertTrue(store.write(key, exact));
+        assertFalse(store.write(key, exact + " "));
+        assertEquals(exact, store.read(key));
+        memory.values.put(key, settings.replace("-1", "-2"));
+        assertNull(store.read(key));
     }
 
     @Test public void searchHistoryRestoresAllKindsAndCommitsAnEmptyList() {
@@ -124,6 +159,34 @@ public final class ExtensionStateStoreTest {
         }) assertFalse(invalid, store.write(key, invalid));
         assertEquals(next, new ExtensionStateStore(memory).read(key));
         assertTrue(store.write(key, next.replace(category, "").replace("\"c\"", "\"\"").replace("true", "false")));
+    }
+
+    @Test public void bookmarkMapPreferencesAreOptionalAndSurviveStoreRecreation() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.PLACES_KEY;
+        String uncategorized = "{\"color\":\"#3272dc\",\"visible\":true}";
+        String root = """
+                {"version":1,"places":[],"mapEnabled":false,"uncategorized":%s,
+                 "categories":[{"id":"c","name":"Обеды","color":"#12aBcD","visible":false},
+                               {"id":"other","name":"Прогулки"}]}
+                """.trim().formatted(uncategorized);
+        assertTrue(store.write(key, root.replace(uncategorized, "{\"visible\":false}")));
+        assertTrue(store.write(key, root));
+        for (String invalid : new String[] {
+            root.replace("\"mapEnabled\":false", "\"mapEnabled\":null"),
+            root.replace("\"mapEnabled\":false", "\"mapEnabled\":\"false\""),
+            root.replace("\"visible\":false", "\"visible\":0"),
+            root.replace("\"visible\":true", "\"visible\":null"),
+            root.replace("\"#12aBcD\"", "123456"),
+            root.replace("#12aBcD", "#123"),
+            root.replace("#3272dc", "#3272dz"),
+            root.replace("#3272dc", "#3272dccc"),
+            root.replace(uncategorized, "null"),
+            root.replace(uncategorized, "[]")
+        }) assertFalse(invalid, store.write(key, invalid));
+        assertEquals(2, memory.writes);
+        assertEquals(root, new ExtensionStateStore(memory).read(key));
     }
 
     @Test public void journeyBookmarksValidateCoordinatesPreferencesAndSnapshotBoundaries() {

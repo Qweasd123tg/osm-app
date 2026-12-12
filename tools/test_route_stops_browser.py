@@ -23,6 +23,7 @@ LINE = {"RouteId": 1306, "Number": "11", "TransportType": "bus", "Directions": [
          "StartStopLongitude": OFFICIAL[0], "StartStopLatitude": OFFICIAL[1],
          "FinishStopId": 41001, "FinishStopName": "Конечная",
          "FinishStopLongitude": 30.4904, "FinishStopLatitude": 59.912}]}]}
+TRAM_LINE = dict(LINE, RouteId=9001, Number="44", TransportType="tram")
 
 
 def verify_platforms(page):
@@ -62,6 +63,25 @@ def verify_platforms(page):
     page.evaluate("moduleHost.setPreview('spb-bus', null)")
     page.wait_for_function("!map.getSource('module-spb-bus:route-source')")
     page.wait_for_function(both, arg=[WEST, EAST])
+
+
+def verify_preview(page):
+    endpoints = page.locator(".transport-route-endpoint")
+    overview = "map.jumpTo({center:[30.4904,59.9103],zoom:14,pitch:0,bearing:0})"
+    assert page.evaluate("transportUI.openRoute({type:'tram',number:'44',id:'9001'})")
+    page.wait_for_function("!map.isMoving()")
+    page.evaluate(overview)
+    assert endpoints.count() == 2 and endpoints.first.is_visible()
+
+    assert page.evaluate("transportUI.openRoute({type:'bus',number:'11',id:'1306'})")
+    page.wait_for_function("!map.isMoving()")
+    page.evaluate(overview)
+    page.wait_for_function("map.queryRenderedFeatures({layers:['module-spb-bus:route-line']}).length > 0")
+    assert endpoints.count() == 0, "Bus previews must not show oversized endpoint badges"
+    page.locator('[data-route-stop="41000"]').tap()
+    page.locator(".transport-route-stop-pin.has-symbol svg").wait_for()
+    page.locator("[data-route-close]").tap()
+    page.wait_for_function("!map.getSource('module-spb-bus:route-source')")
 
 
 def journey():
@@ -129,7 +149,7 @@ def main():
         elif "/transit-api-otp/routes" in url:
             route.fulfill(json=journey())
         elif url.startswith(PORTAL + "stop/byRoute?"):
-            route.fulfill(json=LINE)
+            route.fulfill(json=TRAM_LINE if url.endswith("routeId=9001") else LINE)
         else:
             route.abort()
 
@@ -146,13 +166,14 @@ def main():
             page.goto(origin)
             wait_for_map(page)
             verify_platforms(page)
+            verify_preview(page)
             verify_journey(page)
             assert not errors, errors
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
-    print("Route stops OK: platform signs, labels, journey fallback, theme switch and focused stop")
+    print("Route stops OK: bus and tram endpoints, platform signs, labels, journey fallback, theme switch and focused stop")
 
 
 if __name__ == "__main__":

@@ -411,18 +411,21 @@
     }
     function renderSaved() {
       const list = $("saved-places-list"), entries = storage.list();
-      const names = new Map(storage.categories().map(group => [group.id, group.name]));
-      if (filter && !names.has(filter)) filter = null;
+      const groups = new Map(storage.mapCategories().map(group => [group.id, group]));
+      if (filter && !groups.has(filter)) filter = null;
       categoryControls(categoryBar, filter);
       const children = [categoryBar];
       for (const entry of entries) {
         if (filter !== null && filter !== entry.categoryId) continue;
-        const category = filter === null && names.get(entry.categoryId);
+        const group = groups.get(entry.categoryId);
+        const category = filter === null && entry.categoryId && group?.name;
         const subtitle = [category, entry.address || coordinates(entry)].filter(Boolean).join(" · ");
-        children.push(row({ name: entry.name, subtitle, symbol: entry.role,
+        const saved = row({ name: entry.name, subtitle, symbol: entry.role,
           accessible: [entry.name, category, entry.address].filter(Boolean).join(", "),
           directionKey: "saved:" + entry.id, directions: onDirections && (() => onDirections(entry)),
-          action: () => onSelect(entry), edit: () => onSelect(entry, { edit: true }) }));
+          action: () => onSelect(entry), edit: () => onSelect(entry, { edit: true }) });
+        if (group) saved.style.setProperty("--bookmark-color", group.color);
+        children.push(saved);
       }
       if (storage.loadError) {
         const notice = document.createElement("p");

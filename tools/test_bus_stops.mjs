@@ -19,7 +19,13 @@ let h=harness(async()=>new Response(JSON.stringify(data)));
 assert.equal(h.api.validate(data).length,4518);
 const cleanup=await h.start();assert.equal(h.calls(),0,'The overview does not load any stop data');
 assert.equal(h.renders.length,1,'Overview activation uploads the empty source only once');
-await h.move({zoom:16});assert.equal(h.calls(),1);
+await h.move({ distanceVisible: true, zoom: 10 });
+assert.equal(h.calls(), 1, 'An explicitly visible overview loads the stop catalogue');
+assert(h.renders.at(-1).data.features.length > 0);
+await h.move({ distanceVisible: false, zoom: 16 });
+assert.equal(h.renders.at(-1).data.features.length, 0, 'An explicit hide clears stops at street zoom');
+await h.move({ distanceVisible: undefined });
+assert.equal(h.calls(), 1, 'Returning to automatic visibility reuses the catalogue');
 assert(h.renders.at(-1).data.features.length>0);
 assert(h.renders.at(-1).data.features.every(f=>f.properties.kind==='bus_stop'&&f.properties.name&&f.geometry.type==='Point'));
 assert.equal(h.renders.at(-1).options.pointMinZoom,15);assert.equal(h.renders.at(-1).options.pointLabelMinZoom,15.5);
@@ -42,6 +48,8 @@ const count=h.renders.length;await h.move({zoom:16});assert.equal(h.renders.leng
 for(const modified of [{...data,license:'unknown'},{...data,stops:[data.stops[0],data.stops[0]]},{...data,stops:[['1','bad',200,0]]}])assert.throws(()=>h.api.validate(modified),/повреждены/);
 assert.equal(h.api.forView(data.stops,{zoom:14,bounds:[[29,59],[32,61]]}).features.length,0);
 assert.equal(h.api.forView(data.stops,{zoom:16,bounds:[[29,59],[32,61]]}).features.length,512);
+const distantStops = h.api.forView(data.stops, { zoom: 9, distanceVisible: true, bounds: [[29, 59], [32, 61]] });
+assert(distantStops.features.length > 0 && distantStops.features.length < 512, 'Distant views use a spaced subset of stops');
 const pair=[['1','Товарищеский проспект',30.4902,59.9086],['2','Товарищеский проспект',30.492,59.9087]];
 const paired=zoom=>h.api.forView(pair,{zoom,bounds:[[30.48,59.90],[30.51,59.91]]},new Set(['1'])).features;
 assert.equal(paired(16).length,1);
@@ -58,6 +66,10 @@ assert.equal(h.calls(),0);
 await h.move({zoom:16,bounds:[[30.48,59.90],[30.51,59.91]]});
 const signIds=()=>Array.from(h.renders.at(-1).data.features,f=>f.id);
 assert.deepEqual(signIds(),['osm-2']);
+await h.move({ routeVisible: false });
+assert.deepEqual(signIds(), ['osm-1', 'osm-2'], 'A hidden route must not replace ordinary stop signs');
+await h.move({ routeVisible: true });
+assert.deepEqual(signIds(), ['osm-2']);
 const releaseSecond=h.reserve(platform(pair[1]));
 releaseFirst();
 assert.deepEqual(signIds(),['osm-1']);
@@ -69,11 +81,23 @@ h.signal.abort();
 const atAbort=h.renders.length;
 releaseLast();
 assert.equal(h.renders.length,atAbort);
-// A delayed local load cannot attach data after zooming out or disabling.
-let respond;h=harness(()=>new Promise(resolve=>respond=resolve));await h.start();const pending=h.move({zoom:16});
-await h.move({zoom:14});respond(new Response(JSON.stringify(data)));await pending;
-assert.equal(h.renders.at(-1).data.features.length,0);
-h.signal.abort();assert.equal(h.unsubscribed(),1);
+// A delayed local load cannot attach data after zooming out or hiding the layer.
+for (const hiddenView of [{ zoom: 14 }, { distanceVisible: false }]) {
+  let respond, requestSignal;
+  h = harness((_url, { signal }) => {
+    requestSignal = signal;
+    return new Promise(resolve => { respond = resolve; });
+  });
+  await h.start();
+  const pending = h.move({ zoom: 16 });
+  await h.move(hiddenView);
+  assert.equal(requestSignal.aborted, true);
+  respond(new Response(JSON.stringify(data)));
+  await pending;
+  assert.equal(h.renders.at(-1).data.features.length, 0);
+  h.signal.abort();
+  assert.equal(h.unsubscribed(), 1);
+}
 h=harness(async()=>new Response('{}',{headers:{'content-length':String(512*1024+1)}}));await h.start();
 await assert.rejects(h.move({zoom:16}),/большие/);h.signal.abort();
 console.log('Bus stops OK: 4518 real offline points, lazy street-scale loading, named viewport filtering, separate label LOD, bounded data, cache, cancellation and cleanup');

@@ -4,7 +4,7 @@ import vm from 'node:vm';
 
 const context = vm.createContext({ URL });
 vm.runInContext(fs.readFileSync(new URL('../app/src/main/assets/saved-places.js', import.meta.url), 'utf8'), context);
-const { create, parseCoordinates, permalink, geoIntent } = context.SloiSavedPlaces;
+const { create, parseCoordinates, permalink, geoIntent, palette } = context.SloiSavedPlaces;
 const first = { latitude: 59.923456, longitude: 30.123456, name: 'Парк, вход 1', role: 'favorite', address: 'улица Примерная, 1' };
 const other = { ...first, latitude: 60.01, name: 'Дом на улице' };
 let disk = null, full = false;
@@ -127,3 +127,148 @@ assert.equal(after.find(first).pinned, true);
 assert.equal(after.find(other).pinned, false);
 assert.equal(after.matching('выход').length, 0);
 console.log('Bookmarks OK: old records, category filters, rename, pinning, reload and atomic removal');
+
+assert.ok(Object.isFrozen(palette));
+assert.deepEqual(Array.from(palette), ['#3272dc', '#7852ce', '#c33d8c', '#d33948', '#ce6417', '#ad7913', '#25824d', '#008586']);
+const mapSnapshot = store => JSON.parse(JSON.stringify(store.mapCategories()));
+const named = [
+  { id: 'park-group', name: 'Парки' },
+  { id: 'cafe-group', name: 'Кафе' },
+];
+const legacyDisk = JSON.stringify({ version: 1, categories: named, places: [
+  { ...first, id: 'park', categoryId: 'park-group' },
+  { ...other, id: 'home', categoryId: 'removed-group' },
+] });
+disk = legacyDisk;
+let changes = 0;
+let observed;
+const map = create({ storage, onChange() {
+  changes++;
+  observed = mapSnapshot(map);
+  throw new Error('observer failed');
+} });
+const defaults = [
+  { ...named[0], color: palette[1], visible: true },
+  { ...named[1], color: palette[2], visible: true },
+  { id: '', name: 'Без категории', color: palette[0], visible: true },
+];
+assert.deepEqual(mapSnapshot(map), defaults);
+assert.deepEqual(mapSnapshot(create({ storage })), defaults);
+assert.equal(map.find(other).categoryId, '');
+assert.deepEqual(JSON.parse(JSON.stringify(map.categories())), named);
+map.mapCategories()[1].color = 'changed';
+assert.deepEqual(mapSnapshot(map), defaults);
+assert.equal(disk, legacyDisk);
+assert.equal(changes, 0);
+
+assert.throws(() => map.setMapCategory('removed-group', { visible: false }));
+assert.throws(() => map.setMapCategory(named[0].id, null));
+assert.throws(() => map.setMapCategory(named[0].id, { color: '#ffffff', visible: false }));
+assert.throws(() => map.setMapCategory(named[0].id, { color: palette[4], visible: 'false' }));
+assert.throws(() => map.setMapCategory('', { color: '#3272DC' }));
+assert.deepEqual(mapSnapshot(map), defaults);
+assert.equal(disk, legacyDisk);
+assert.equal(changes, 0);
+
+const updated = map.setMapCategory(named[0].id, { color: palette[4], visible: false });
+assert.equal(updated.visible, false);
+updated.visible = true;
+assert.equal(changes, 1);
+assert.deepEqual(observed, mapSnapshot(map));
+assert.equal(map.mapCategories()[0].visible, false);
+assert.equal(map.setMapCategory(named[0].id, { color: palette[5] }).visible, false);
+assert.equal(map.setMapCategory('', { visible: false }).color, palette[0]);
+assert.equal(map.setMapCategory('', { color: palette[7] }).visible, false);
+assert.equal(changes, 4);
+map.setMapCategory('', { color: palette[7], visible: false });
+assert.equal(changes, 4);
+
+const preferences = mapSnapshot(map);
+const settingsDisk = disk;
+full = true;
+assert.throws(() => map.setMapCategory(named[0].id, { color: palette[2], visible: true }));
+assert.throws(() => map.setMapCategory('', { visible: true }));
+assert.deepEqual(mapSnapshot(map), preferences);
+assert.equal(disk, settingsDisk);
+assert.equal(changes, 4);
+full = false;
+
+const museum = map.createCategory('Музеи');
+assert.deepEqual(Object.keys(museum), ['id', 'name']);
+assert.equal(map.mapCategories()[2].color, palette[1]);
+assert.equal(map.mapCategories()[2].visible, true);
+map.renameCategory(named[0].id, 'Деревья');
+map.save({ ...first, name: 'Лес' });
+map.setPinned('park', true);
+assert.equal(changes, 8);
+const mapReloaded = create({ storage });
+assert.deepEqual(mapSnapshot(mapReloaded), mapSnapshot(map));
+assert.equal(mapReloaded.find(first).name, 'Лес');
+assert.equal(mapReloaded.find(first).pinned, true);
+assert.equal(mapReloaded.mapCategories()[0].name, 'Деревья');
+assert.equal(mapReloaded.mapCategories()[0].color, palette[5]);
+assert.equal(mapReloaded.mapCategories()[0].visible, false);
+mapReloaded.removeCategory(named[0].id);
+assert.deepEqual(mapSnapshot(create({ storage })), mapSnapshot(map).slice(1));
+assert.equal(create({ storage }).find(first).categoryId, '');
+assert.throws(() => mapReloaded.setMapCategory(named[0].id, { visible: true }));
+
+disk = JSON.stringify({ version: 1, places: [], categories: [
+  { ...named[0], color: 'red', visible: false },
+  { ...named[1], color: palette[1], visible: 0 },
+  { id: named[1].id, name: 'Дубликат', color: palette[4] },
+  { id: '', name: 'Без категории', color: palette[4] },
+], uncategorized: { color: null, visible: false } });
+const invalidDisk = disk;
+const normalized = create({ storage });
+assert.equal(normalized.loadError, false);
+assert.deepEqual(mapSnapshot(normalized), [
+  { ...named[0], color: palette[2], visible: false },
+  { ...named[1], color: palette[1], visible: true },
+  { ...defaults[2], visible: false },
+]);
+assert.equal(disk, invalidDisk);
+
+disk = JSON.stringify({ ...JSON.parse(invalidDisk), mapEnabled: 'false' });
+const priorLayerDisk = disk;
+const layerChanges = [];
+const layer = create({ storage, onChange: () => layerChanges.push(layer.mapEnabled()) });
+assert.equal(layer.mapEnabled(), true);
+assert.throws(() => layer.setMapEnabled('false'));
+assert.equal(layer.setMapEnabled(true), true);
+assert.equal(disk, priorLayerDisk);
+assert.deepEqual(layerChanges, []);
+assert.equal(layer.setMapEnabled(false), false);
+assert.equal(create({ storage }).mapEnabled(), false);
+assert.deepEqual(mapSnapshot(layer), mapSnapshot(normalized));
+assert.deepEqual(layerChanges, [false]);
+const hiddenDisk = disk;
+full = true;
+assert.throws(() => layer.setMapEnabled(true));
+assert.equal(layer.mapEnabled(), false);
+assert.equal(disk, hiddenDisk);
+assert.deepEqual(layerChanges, [false]);
+full = false;
+layer.setMapCategory('', { visible: true });
+assert.equal(create({ storage }).mapEnabled(), false);
+layer.setMapEnabled(true);
+assert.equal(create({ storage }).mapEnabled(), true);
+assert.deepEqual(layerChanges, [false, false, true]);
+const categoryColors = mapSnapshot(layer).map(group => group.color);
+full = true;
+assert.throws(() => layer.setAllMapCategories(false));
+assert.ok(layer.mapCategories().some(group => group.visible));
+full = false;
+layer.setAllMapCategories(false);
+assert.equal(layerChanges.length, 4, 'All categories must update in one durable write');
+assert.ok(create({ storage }).mapCategories().every(group => !group.visible));
+assert.equal(layer.mapEnabled(), true);
+layer.setAllMapCategories(true);
+assert.deepEqual(mapSnapshot(create({ storage })).map(group => group.color), categoryColors);
+assert.ok(layer.mapCategories().every(group => group.visible));
+
+disk = 'bad';
+assert.throws(() => create({ storage }).setMapCategory('', { visible: false }));
+assert.throws(() => create({ storage }).setMapEnabled(false));
+assert.equal(disk, 'bad');
+console.log('Map bookmark settings OK: palette, read-only defaults, partial updates, layer visibility, reload and atomic writes');

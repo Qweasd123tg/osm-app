@@ -7,6 +7,7 @@ import org.json.JSONTokener;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.regex.Pattern;
 
 /** Bounded, durable state for bundled extensions; never an arbitrary preference bridge. */
 public final class ExtensionStateStore {
@@ -16,11 +17,15 @@ public final class ExtensionStateStore {
     public static final String JOURNEYS_KEY = "sloi-saved-journeys";
     public static final String ROUTE_MODE_KEY = "sloi-route-mode";
     public static final String HISTORY_KEY = "sloi-search-history";
+    public static final String LAYER_DISTANCES_KEY = "sloi-layer-distances";
     public static final int HISTORY_MAX_BYTES = 64 * 1024;
+    public static final int LAYER_DISTANCES_MAX_BYTES = 4096;
     public static final int JOURNEYS_MAX_BYTES = 192 * 1024;
     public static final int PLACES_MAX_BYTES = 256 * 1024;
     public static final int MODULES_MAX_BYTES = 512 * 1024;
     public static final int PRESETS_MAX_BYTES = 64 * 1024;
+    private static final Pattern MAP_COLOR = Pattern.compile("#[0-9a-fA-F]{6}");
+    private static final Pattern LAYER_DISTANCE_ID = Pattern.compile("[a-z][a-z0-9-]{0,79}");
 
     public interface Backend {
         String read(String key);
@@ -59,6 +64,7 @@ public final class ExtensionStateStore {
         if (JOURNEYS_KEY.equals(key)) return JOURNEYS_MAX_BYTES;
         if (ROUTE_MODE_KEY.equals(key)) return 7;
         if (HISTORY_KEY.equals(key)) return HISTORY_MAX_BYTES;
+        if (LAYER_DISTANCES_KEY.equals(key)) return LAYER_DISTANCES_MAX_BYTES;
         throw new IllegalArgumentException("Неизвестное хранилище расширений");
     }
 
@@ -93,6 +99,7 @@ public final class ExtensionStateStore {
             if (MODULES_KEY.equals(key)) validateModules(root);
             else if (PLACES_KEY.equals(key)) validatePlaces(root);
             else if (JOURNEYS_KEY.equals(key)) validateJourneys(root);
+            else if (LAYER_DISTANCES_KEY.equals(key)) validateLayerDistances(root);
             else validatePresets(root);
         } catch (Exception error) {
             throw new IllegalArgumentException("Повреждено состояние расширений", error);
@@ -117,6 +124,18 @@ public final class ExtensionStateStore {
                 Object item = settings.opt(setting);
                 if (item != JSONObject.NULL && !(item instanceof String) && !(item instanceof Number) && !(item instanceof Boolean)) throw new IllegalArgumentException();
             }
+        }
+    }
+
+    private static void validateLayerDistances(JSONObject root) {
+        JSONObject ranges = root.optJSONObject("ranges");
+        if (root.length() != 2 || ranges == null || ranges.length() > 32) throw new IllegalArgumentException();
+        for (java.util.Iterator<String> ids = ranges.keys(); ids.hasNext();) {
+            String id = ids.next();
+            Object value = ranges.opt(id);
+            if (!LAYER_DISTANCE_ID.matcher(id).matches() || !(value instanceof Number)) throw new IllegalArgumentException();
+            double distance = ((Number) value).doubleValue();
+            if (distance < -1 || distance > 100000 || distance != Math.rint(distance)) throw new IllegalArgumentException();
         }
     }
 
@@ -199,7 +218,9 @@ public final class ExtensionStateStore {
     }
 
     private static void validatePlaces(JSONObject root) {
-        // Older v1 collections have no categories, category references or pins.
+        // Older v1 collections can omit categories, pins and map settings.
+        if (root.has("mapEnabled") && !(root.opt("mapEnabled") instanceof Boolean)) throw new IllegalArgumentException();
+        if (root.has("uncategorized")) validatePlaceMapPreferences(root.optJSONObject("uncategorized"));
         HashSet<String> categories = new HashSet<>();
         if (root.has("categories")) {
             JSONArray groups = boundedArray(root, "categories", 200);
@@ -207,6 +228,7 @@ public final class ExtensionStateStore {
                 JSONObject group = groups.optJSONObject(i);
                 validateId(group, categories, 48);
                 validateText(group, "name", 48, false);
+                validatePlaceMapPreferences(group);
             }
         }
         JSONArray places = boundedArray(root, "places", 200);
@@ -227,6 +249,15 @@ public final class ExtensionStateStore {
             if (!"favorite".equals(role) && (!("home".equals(role) || "work".equals(role)) || !roles.add(role))) {
                 throw new IllegalArgumentException();
             }
+        }
+    }
+
+    private static void validatePlaceMapPreferences(JSONObject settings) {
+        if (settings == null) throw new IllegalArgumentException();
+        if (settings.has("visible") && !(settings.opt("visible") instanceof Boolean)) throw new IllegalArgumentException();
+        if (settings.has("color")) {
+            Object color = settings.opt("color");
+            if (!(color instanceof String) || !MAP_COLOR.matcher((String) color).matches()) throw new IllegalArgumentException();
         }
     }
 

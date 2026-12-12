@@ -1,9 +1,11 @@
 (function (root) {
   "use strict";
-  const MIN_ZOOM = 15, MAX_BYTES = 512 * 1024, EMPTY = () => ({ type: "FeatureCollection", features: [] });
+  const MIN_ZOOM = 15, MAX_BYTES = 512 * 1024, OVERVIEW_CELL_PX = 32;
+  const EMPTY = () => ({ type: "FeatureCollection", features: [] });
   let cached = null;
   const overlays = new WeakMap();
   const aborted = () => Object.assign(new Error("Загрузка отменена"), { name: "AbortError" });
+  const stopsVisible = view => Number.isFinite(view?.zoom) && (view.distanceVisible ?? (view.zoom >= MIN_ZOOM));
   function validate(data) {
     if (data?.version !== 1 || data.license !== "ODbL-1.0" || !Array.isArray(data.stops) || data.stops.length > 8000) throw new Error("Данные остановок повреждены");
     const seen = new Set();
@@ -38,9 +40,23 @@
     } catch (error) { await reader.cancel().catch(() => {}); throw error; }
     finally { reader.releaseLock(); }
   }
+  function thinOverview(stops, zoom) {
+    // Anchor the Web Mercator grid to the world so a small pan keeps the
+    // same stops in the cells already on screen.
+    const cellsPerWorld = 512 * 2 ** zoom / OVERVIEW_CELL_PX;
+    const cells = new Set();
+    return stops.filter(([, , lon, lat]) => {
+      const x = Math.floor((lon + 180) / 360 * cellsPerWorld);
+      const y = Math.floor((.5 - Math.asinh(Math.tan(lat * Math.PI / 180)) / (2 * Math.PI)) * cellsPerWorld);
+      const cell = `${x}:${y}`;
+      if (cells.has(cell)) return false;
+      cells.add(cell);
+      return true;
+    });
+  }
   function forView(stops, view, covered) {
     const bounds = view?.bounds;
-    if (!Number.isFinite(view?.zoom) || view.zoom < MIN_ZOOM || !Array.isArray(bounds) || bounds.length !== 2 || !bounds.flat().every(Number.isFinite)) return EMPTY();
+    if (!stopsVisible(view) || !Array.isArray(bounds) || bounds.length !== 2 || !bounds.flat().every(Number.isFinite)) return EMPTY();
     const [[west, south], [east, north]] = bounds;
     const visible = stops.filter(row => row[2] >= west && row[2] <= east && row[3] >= south && row[3] <= north);
     const labels = new Map();
@@ -53,7 +69,9 @@
       }
     }
     const dark = root.document?.documentElement?.dataset?.theme === "dark";
-    const features = visible.filter(row => !covered?.has(row[0])).slice(0, 512).map(([id, name, lon, lat]) => {
+    const uncovered = visible.filter(row => !covered?.has(row[0]));
+    const points = view.zoom < MIN_ZOOM ? thinOverview(uncovered, view.zoom) : uncovered;
+    const features = points.slice(0, 512).map(([id, name, lon, lat]) => {
       // Keep both platforms tappable. At a distance give opposite platforms
       // one shared caption, retaining each full stop name in its details.
       const caption = captionFor(name);
@@ -96,7 +114,7 @@
       renderedIds = ids;
     };
     function draw(stops, view) {
-      const route = overlay.route;
+      const route = view.routeVisible === false ? null : overlay.route;
       // Match once per direction, using the full snapshot so panning past
       // the edge of the viewport cannot transfer a match to another sign.
       if (route) route.covered ??= root.SloiStopRoutes.coveredStopIds(stops, route.stops);
@@ -105,13 +123,13 @@
     function redraw() {
       if (!cached || disposed || ctx.signal.aborted) return;
       const view = ctx.getView();
-      if (view.zoom >= MIN_ZOOM) draw(cached, view);
+      if (stopsVisible(view)) draw(cached, view);
     }
     overlay.redraw = redraw;
     async function update(view = ctx.getView()) {
       const current = ++generation; request?.abort(); request = null;
       if (disposed || ctx.signal.aborted) return;
-      if (view.zoom < MIN_ZOOM) { render(EMPTY()); return; }
+      if (!stopsVisible(view)) { render(EMPTY()); return; }
       const controller = new AbortController(); request = controller;
       try {
         const stops = await load(controller.signal);
