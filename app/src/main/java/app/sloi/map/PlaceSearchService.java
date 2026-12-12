@@ -10,6 +10,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Locale;
@@ -170,7 +171,7 @@ final class PlaceSearchService {
                 text = new String(output.toByteArray(), StandardCharsets.UTF_8);
                 fullyRead = true;
             }
-            String payload = normalize(text, limit);
+            String payload = normalize(text, limit, q);
             synchronized (this) {
                 checkCurrent(current);
                 cache.put(key, new Cached(payload));
@@ -191,7 +192,32 @@ final class PlaceSearchService {
         if (current != generation || Thread.currentThread().isInterrupted()) throw new IOException("Поиск отменён");
     }
 
-    static String normalize(String text, int limit) throws IOException {
+    private static String fold(String text) {
+        return text.toLowerCase(Locale.ROOT).replace('ё', 'е').replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
+    }
+
+    private static boolean matchesAddress(String[] tokens, String display) {
+        String[] words = fold(display).split(" ");
+        for (String token : tokens) {
+            boolean numeric = token.matches("[0-9]+"), found = false;
+            for (String word : words) {
+                if (numeric ? word.equals(token) : word.startsWith(token)) { found = true; break; }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    static String normalize(String text, int limit, String query) throws IOException {
+        // Match SloiTransitSearch.explicit, including bare route numbers.
+        String folded = fold(query.toLowerCase(Locale.ROOT)
+            .replaceAll("(^|\\s)пр-к?т(?=[.,\\s]|$)", " проспект ")
+            .replaceAll("(^|[\\s,])(?:д|дом)\\.?\\s*(?=\\d)", " "));
+        boolean explicit = folded.matches("(?:остановка|ост|метро|станция метро|ст м|м|автобус|трамвай|троллейбус)(?: .*|$)")
+            || folded.matches("(?:маршрут )?[0-9]{1,4}[а-яa-z]?");
+        String[] tokens = explicit || folded.isEmpty() ? new String[0] : folded.split(" ");
+        ArrayList<Integer> slots = new ArrayList<>();
+        ArrayList<JSONObject> addresses = new ArrayList<>(), stops = new ArrayList<>();
         try {
             JSONArray features = new JSONObject(text).getJSONArray("features"), result = new JSONArray();
             LinkedHashSet<String> seen = new LinkedHashSet<>();
@@ -223,7 +249,19 @@ final class PlaceSearchService {
                 place.put("name", title); place.put("display_name", display);
                 place.put("latitude", lat); place.put("longitude", lon);
                 result.put(place);
+                if (tokens.length == 0) continue;
+                String key = string(properties, "osm_key"), value = string(properties, "osm_value"), type = string(properties, "type");
+                if (key.equals("public_transport") || value.matches("bus_stop|tram_stop|halt|station|subway_entrance|bus_station|platform")) {
+                    slots.add(result.length() - 1); stops.add(place);
+                } else if ((type.equals("street") || type.equals("house") || (type.isEmpty() &&
+                    (key.equals("highway") || (string(properties, "name").isEmpty() && !address.isEmpty()))))
+                    && matchesAddress(tokens, display)) {
+                    slots.add(result.length() - 1); addresses.add(place);
+                }
             }
+            // Keep all unrelated POIs in their original Photon slots.
+            addresses.addAll(stops);
+            for (int i = 0; i < slots.size(); i++) result.put(slots.get(i), addresses.get(i));
             return result.toString();
         } catch (org.json.JSONException error) { throw new IOException("Поиск вернул повреждённые данные", error); }
     }

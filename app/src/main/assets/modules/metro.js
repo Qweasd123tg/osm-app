@@ -162,9 +162,10 @@
       const group = shared.get(station.id), id = group?.id || station.id;
       if (!entries.has(id)) entries.set(id, {
         id, name: group?.name || station.name, coordinates: station.coordinates,
-        aliases: [], lines: [], entrances: [], notes: [],
+        aliases: [], stationIds: [], lines: [], entrances: [], notes: [],
       });
       const entry = entries.get(id);
+      entry.stationIds.push(station.id);
       entry.aliases.push(station.name);
       entry.lines.push({ name: line.name, color: line.color, id: line.id });
       if (station.note) entry.notes.push(station.note);
@@ -419,5 +420,6 @@
     return host;
   }
   const controls = Object.freeze({ "spb-metro": Object.freeze([{ key: "entrances", label: "Показывать входы", type: "checkbox" }]) });
-  root.SloiMetro = Object.freeze({ register, controls, lines, catalog, stationIndex, journeyGeometry });
+  root.SloiMetro = Object.freeze({ register, controls, lines, catalog, stationIndex, journeyGeometry,
+    interchanges: freeze(interchanges) });
 })(typeof window !== "undefined" ? window : globalThis);

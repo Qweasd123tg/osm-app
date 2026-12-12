@@ -65,6 +65,7 @@ public final class MainActivity extends Activity {
     private ExtensionStateStore extensionStateStore;
     private OnDeviceSceneEngine sceneEngine;
     private CityPackStore cityPackStore;
+    private TransitPackController transitPacks;
     private OfflineBasemapStore offlineBasemapStore;
     private OfflinePlaceStore offlinePlaceStore;
     private CityStreetStore cityStreetStore;
@@ -184,6 +185,9 @@ public final class MainActivity extends Activity {
         File generatedDir = new File(getFilesDir(), "generated-scenes");
         File viewportDir = new File(getFilesDir(), "viewport-tiles");
         cityPackStore = new CityPackStore(getFilesDir());
+        transitPacks = new TransitPackController(this, savedInstanceState != null
+            && savedInstanceState.getBoolean("choosingTransitZip"), state ->
+            dispatchJavascript("window.SloiApp?.onTransitPack?.(" + state + ")"));
         offlineBasemapStore = new OfflineBasemapStore(getFilesDir());
         offlinePlaceStore = new OfflinePlaceStore(getFilesDir());
         cityStreetStore = new CityStreetStore(getFilesDir(), () -> getAssets().open("vendor/neva.gpb"));
@@ -239,6 +243,13 @@ public final class MainActivity extends Activity {
             new WebViewAssetLoader.InternalStoragePathHandler(this, offlineBasemapStore.directory());
         WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+            .addPathHandler("/transit-pack/", path -> {
+                InputStream file = transitPacks.open(path);
+                return file == null ? new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
+                    java.util.Collections.emptyMap(), null)
+                    : new WebResourceResponse("application/json", "UTF-8", 200, "OK",
+                        java.util.Collections.singletonMap("Cache-Control", "no-store"), file);
+            })
             .addPathHandler("/city-map/", path -> {
                 InputStream body = cityStreetStore.open(path);
                 if (body == null) return new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
@@ -452,6 +463,10 @@ public final class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == TransitPackController.IMPORT) {
+            transitPacks.picked(resultCode, data);
+            return;
+        }
         if (requestCode == CITY_PACK_IMPORT_REQUEST) {
             onCityPackImportResult(resultCode, data);
             return;
@@ -544,6 +559,7 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onSaveInstanceState(Bundle outState) {
+        outState.putBoolean("choosingTransitZip", transitPacks.choosing());
         webView.saveState(outState);
         super.onSaveInstanceState(outState);
     }
@@ -594,6 +610,7 @@ public final class MainActivity extends Activity {
         clearPendingLocationRequest(false);
         sceneEngine.close();
         cityPackStore.close();
+        transitPacks.close();
         placeSearch.close();
         offlinePlaceStore.close();
         cityStreetStore.close();
@@ -902,6 +919,12 @@ public final class MainActivity extends Activity {
     }
 
     public final class AndroidBridge {
+        @JavascriptInterface
+        public String getTransitPackState() { return transitPacks.state(); }
+
+        @JavascriptInterface
+        public void transitPackAction(String action) { transitPacks.request(action); }
+
         @JavascriptInterface
         public void planOfflineRoute(String requestId, String payload) { localRoute(requestId, payload); }
 

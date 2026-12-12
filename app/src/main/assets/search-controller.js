@@ -5,9 +5,13 @@
   const abortError = () => Object.assign(new Error("Поиск отменён"), { name: "AbortError" });
   const check = (signal) => { if (signal?.aborted) throw abortError(); };
 
-  function normalizePhoton(payload) {
+  const words = text => text.toLowerCase().replace(/ё/g, "е").match(/[\p{L}\p{N}]+/gu) || [];
+  function normalizePhoton(payload, query = "") {
     if (!payload || !Array.isArray(payload.features)) throw new Error("Поиск вернул повреждённые данные");
-    const places = [], seen = new Set();
+    const places = [], seen = new Set(), slots = [], addresses = [], stops = [];
+    const tokens = root.SloiTransitSearch?.explicit(query) ? [] : words(query.toLowerCase()
+      .replace(/(^|\s)пр-к?т(?=[.,\s]|$)/gu, " проспект ")
+      .replace(/(^|[\s,])(?:д|дом)\.?\s*(?=\d)/gu, " "));
     for (const feature of payload.features) {
       const coordinates = feature?.geometry?.coordinates, p = feature?.properties;
       if (feature?.geometry?.type !== "Point" || !Array.isArray(coordinates) || coordinates.length !== 2 || !p) continue;
@@ -20,9 +24,24 @@
       const display_name = [...new Set([name, address, ...["district", "city", "state", "country"].map(field)].filter(Boolean))].join(", ");
       const identity = `${display_name}|${longitude}|${latitude}`;
       if (seen.has(identity)) continue;
-      seen.add(identity); places.push({ name, display_name, latitude, longitude });
+      const place = { name, display_name, latitude, longitude };
+      seen.add(identity); places.push(place);
+      // Only exchange matching addresses and stops. Keep every other Photon rank intact.
+      if (tokens.length) {
+        const key = field("osm_key"), value = field("osm_value"), type = field("type");
+        if (key === "public_transport" || /^(bus_stop|tram_stop|halt|station|subway_entrance|bus_station|platform)$/.test(value)) {
+          slots.push(places.length - 1); stops.push(place);
+        } else if (type === "street" || type === "house" || (!type && (key === "highway" || (!field("name") && address)))) {
+          const parts = words(display_name);
+          if (tokens.every(token => parts.some(part => /^\d+$/.test(token) ? part === token : part.startsWith(token)))) {
+            slots.push(places.length - 1); addresses.push(place);
+          }
+        }
+      }
       if (places.length === 6) break;
     }
+    const ranked = addresses.concat(stops);
+    slots.forEach((slot, i) => { places[slot] = ranked[i]; });
     return places;
   }
 
@@ -57,7 +76,7 @@
       } catch (error) { await reader.cancel().catch(() => {}); throw error; }
       finally { reader.releaseLock(); }
       check(signal);
-      return normalizePhoton(JSON.parse(text));
+      return normalizePhoton(JSON.parse(text), clean(query));
     } finally { clearTimeout(timer); signal?.removeEventListener("abort", cancel); }
   }
 
@@ -117,11 +136,13 @@
       const update = () => emit(preview(query, location, providers, partial.size
         ? { ...entry, transport: new Map([...partial, ...entry.transport]) } : entry));
       const jobs = [];
-      if (entry.places === null) jobs.push(Promise.resolve().then(() => options.places(query, { signal: active.signal })).then(places => {
+      const loadPlaces = () => Promise.resolve().then(() => options.places(query, { signal: active.signal })).then(places => {
         if (!current()) return;
         entry.places = Array.isArray(places) ? places.slice(0, 6) : [];
         remember(key, entry); update();
-      }).catch(error => { if (current() && error?.name !== "AbortError") options.onError?.(error, "places"); }));
+      }).catch(error => { if (current() && error?.name !== "AbortError") options.onError?.(error, "places"); });
+      const localFirst = entry.places === null && options.localFirst?.(query);
+      if (entry.places === null && !localFirst) jobs.push(loadPlaces());
       for (const provider of providers) if (!entry.transport.has(provider.moduleId)) jobs.push(Promise.resolve().then(() => provider.search(query, {
         signal: active.signal,
         onPartial(items) {
@@ -134,9 +155,17 @@
         entry.transport.set(provider.moduleId, Array.isArray(items) ? items.slice(0, 6) : []);
         remember(key, entry); update();
       }).catch(error => { if (current() && error?.name !== "AbortError") options.onError?.(error, provider.moduleId); }));
-      options.onLoading?.(jobs.length > 0); update();
+      options.onLoading?.(jobs.length > 0 || !!localFirst); update();
       await Promise.all(jobs);
       if (!current()) return;
+      if (localFirst) {
+        if (providers.some(p => entry.transport.get(p.moduleId)?.length)) {
+          entry.places = []; remember(key, entry); update();
+        } else {
+          await loadPlaces();
+          if (!current()) return;
+        }
+      }
       controller = null; options.onLoading?.(false);
     }
     function input(value, immediate = false) {

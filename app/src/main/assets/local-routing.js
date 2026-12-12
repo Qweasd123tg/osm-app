@@ -4,6 +4,9 @@
   // A native route belongs to exactly one request and one edition of a city.
   // A callback can arrive after cancellation, replacement or a WebView reload.
   let graph = null, pending = null, sequence = 0;
+  // Adjacent services frequently share a platform. Keep short access walks
+  // in memory only, per direction, while comparing or changing filters.
+  const approaches = new Map();
   const aborted = () => Object.assign(new Error("Построение отменено"), { name: "AbortError" });
   const point = p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite)
     && Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 85;
@@ -19,6 +22,7 @@
       && bounds[0][0] < bounds[1][0] && bounds[0][1] < bounds[1][1];
     const key = valid ? JSON.stringify([record.id, record.version, bounds]) : null;
     if (key === (graph?.key || null)) return;
+    approaches.clear();
     graph = valid ? { key, bounds: bounds.map(p => [...p]) } : null;
     pending?.cancel(new Error("Пакет города изменился. Постройте маршрут ещё раз."));
   }
@@ -99,5 +103,21 @@
     return local(request);
   }
 
-  root.SloiLocalRouting = Object.freeze({ update, plan, deliver });
+  async function walk(from, to, signal) {
+    if (signal?.aborted) throw aborted();
+    const request = { from, to, mode: "walk", signal };
+    if (!reachable(request)) return null;
+    const current = graph, key = from.join() + ":" + to.join();
+    const saved = approaches.get(key);
+    if (saved && Date.now() >= saved.at && Date.now() - saved.at < 60000) return saved.leg;
+    const [route] = await local(request);
+    if (signal?.aborted) throw aborted();
+    const leg = { ...route.legs[0], type: "walk", startGap: route.startGap, endGap: route.endGap, drawbridge: route.drawbridge };
+    if (current === graph && !leg.drawbridge && leg.distance <= 1200 && leg.geometry.coordinates.length <= 512) {
+      approaches.set(key, { at: Date.now(), leg });
+      if (approaches.size > 32) approaches.delete(approaches.keys().next().value);
+    }
+    return leg;
+  }
+  root.SloiLocalRouting = Object.freeze({ update, plan, deliver, walk, get revision() { return graph?.key || null; } });
 })(typeof window !== "undefined" ? window : globalThis);

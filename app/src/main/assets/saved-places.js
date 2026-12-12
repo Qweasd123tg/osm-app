@@ -2,7 +2,7 @@
   "use strict";
 
   const key = "sloi-saved-places";
-  const roles = Object.freeze({ home: "Дом", work: "Работа", favorite: "Избранное" });
+  const roles = Object.freeze({ home: "Дом", work: "Работа", favorite: "Закладка" });
   const limit = 200;
   const clean = (text, max) => typeof text === "string" ? text.trim().replace(/\s+/g, " ").slice(0, max).replace(/[\uD800-\uDBFF]$/, "") : "";
   const valid = (lat, lon) => Number.isFinite(lat) && Math.abs(lat) <= 85 && Number.isFinite(lon) && Math.abs(lon) <= 180;
@@ -10,17 +10,20 @@
   const samePoint = (a, b) => a && b && Math.abs(a.latitude - b.latitude) < .000005 && Math.abs(a.longitude - b.longitude) < .000005;
   const idPattern = /^[a-zA-Z0-9_-]{1,48}$/;
   const fold = text => text.toLowerCase().replace(/ё/g, "е");
-  function normalize(value) {
+  const newId = () => root.crypto?.randomUUID?.() || ("p" + Date.now().toString(36) + Math.random().toString(36).slice(2));
+  function normalize(value, groups) {
     if (!value || typeof value.id !== "string" || !idPattern.test(value.id) || !Object.hasOwn(roles, value.role)
       || !valid(value.latitude, value.longitude)) return null;
     const address = clean(value.address, 240);
     const name = value.role === "favorite" ? clean(value.name, 80) : roles[value.role];
     if (!name) return null;
-    return { id: value.id, role: value.role, name, address, latitude: value.latitude, longitude: value.longitude };
+    const categoryId = groups.some(group => group.id === value.categoryId) ? value.categoryId : "";
+    return { id: value.id, role: value.role, name, address, latitude: value.latitude, longitude: value.longitude,
+      categoryId, pinned: value.pinned === true };
   }
 
   function create({ storage } = {}) {
-    let entries = [];
+    let entries = [], groups = [];
     let loadError = false;
     try {
       const raw = storage?.getItem(key);
@@ -28,21 +31,65 @@
         if (typeof raw !== "string" || raw.length > 256 * 1024) throw new Error();
         const data = JSON.parse(raw);
         if (data?.version !== 1 || !Array.isArray(data.places) || data.places.length > limit) throw new Error();
+        // Old version-1 collections have neither categories nor pin flags.
+        for (const group of Array.isArray(data.categories) ? data.categories : []) {
+          const name = clean(group?.name, 48);
+          if (groups.length < limit && name && typeof group.id === "string" && idPattern.test(group.id) && !groups.some(g => g.id === group.id)) {
+            groups.push({ id: group.id, name });
+          }
+        }
         for (const value of data.places) {
-          const item = normalize(value);
+          const item = normalize(value, groups);
           if (!item || entries.some(e => e.id === item.id || (item.role !== "favorite" && item.role === e.role))) continue;
           entries.push(item);
         }
       }
     } catch (_) { loadError = true; }
 
-    function commit(next) {
+    function commit(next, categories = groups) {
       if (loadError) throw new Error("Не удалось прочитать сохранённые места");
       if (next.length > limit) throw new Error("Сохранено 200 мест. Удалите одно из них");
       if (!storage) throw new Error("Хранилище мест недоступно");
-      try { storage.setItem(key, JSON.stringify({ version: 1, places: next })); }
+      try { storage.setItem(key, JSON.stringify({ version: 1, places: next, categories })); }
       catch (_) { throw new Error("Не удалось сохранить изменения на устройстве"); }
       entries = next;
+      groups = categories;
+    }
+
+    function categories() {
+      return groups.map(group => ({ ...group }));
+    }
+    function categoryName(value, except) {
+      const name = clean(value, 48);
+      if (!name) throw new Error("Введите название категории");
+      if (["все категории", "без категории"].includes(fold(name))
+        || groups.some(g => g.id !== except && fold(g.name) === fold(name))) throw new Error("Это название уже занято");
+      return name;
+    }
+    function createCategory(name) {
+      if (groups.length >= limit) throw new Error("Сохранено 200 категорий. Удалите одну из них");
+      const group = { id: newId(), name: categoryName(name) };
+      commit(entries, [...groups, group]);
+      return { ...group };
+    }
+    function renameCategory(id, name) {
+      if (!groups.some(group => group.id === id)) throw new Error("Категория не найдена");
+      const updated = { id, name: categoryName(name, id) };
+      commit(entries, groups.map(group => group.id === id ? updated : group));
+      return { ...updated };
+    }
+    function removeCategory(id) {
+      if (!groups.some(group => group.id === id)) return;
+      commit(entries.map(item => item.categoryId === id ? { ...item, categoryId: "" } : item),
+        groups.filter(group => group.id !== id));
+    }
+    function setPinned(id, pinned) {
+      const old = entries.find(item => item.id === id);
+      if (!old) throw new Error("Место не найдено");
+      if (typeof pinned !== "boolean") throw new Error("Проверьте настройку закрепления");
+      const updated = { ...old, pinned };
+      commit(entries.map(item => item.id === id ? updated : item));
+      return { ...updated };
     }
 
     function list() {
@@ -57,15 +104,18 @@
     function matching(query) {
       const tokens = fold(clean(query, 160)).match(/[\p{L}\p{N}]+/gu) || [];
       if (!tokens.length) return [];
+      const names = new Map(groups.map(group => [group.id, group.name]));
       return list().filter(item => {
-        const words = fold(item.name + " " + item.address).match(/[\p{L}\p{N}]+/gu) || [];
+        const words = fold([item.name, item.address, names.get(item.categoryId)].join(" ")).match(/[\p{L}\p{N}]+/gu) || [];
         return tokens.every(token => words.some(word => word.startsWith(token)));
       }).slice(0, 5);
     }
     function save(value, { replaceRole = false } = {}) {
       const old = value.id ? entries.find(item => item.id === value.id) : find(value);
-      const id = old?.id || root.crypto?.randomUUID?.() || ("p" + Date.now().toString(36) + Math.random().toString(36).slice(2));
-      const item = normalize({ ...value, id });
+      const id = old?.id || newId();
+      const categoryId = value.categoryId ?? old?.categoryId ?? "";
+      if (categoryId !== "" && !groups.some(group => group.id === categoryId)) throw new Error("Категория не найдена");
+      const item = normalize({ ...value, id, categoryId, pinned: value.pinned ?? old?.pinned }, groups);
       if (!item) throw new Error("Проверьте название и координаты");
       const conflict = item.role !== "favorite" && entries.find(e => e.role === item.role && e.id !== id);
       if (conflict && !replaceRole) throw new Error("Этот адрес уже задан");
@@ -76,7 +126,8 @@
       const next = entries.filter(item => item.id !== id);
       if (next.length !== entries.length) commit(next);
     }
-    return Object.freeze({ list, find, matching, save, remove, loadError });
+    return Object.freeze({ list, find, matching, save, remove, loadError, setPinned,
+      categories, createCategory, renameCategory, removeCategory });
   }
 
   function point(lat, lon, label = "") {

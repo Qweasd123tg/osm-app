@@ -50,7 +50,7 @@
     return line;
   }
 
-  function install({ storage, onRoute, onSave, onAssign, onSelect, onPick, onStartPick, onClose, onDismiss, onHaptic, onReturn }) {
+  function install({ storage, onRoute, onSave, onCategoryChange, onAssign, onSelect, onPick, onStartPick, onClose, onDismiss, onHaptic, onReturn }) {
     const card = $("place-card"), editor = $("save-place-form"), input = $("save-place-name");
     let current = null, role = "favorite", editing = null, confirmDelete = false;
     let timer = null;
@@ -59,6 +59,104 @@
     const isPicking = () => !$("point-picker").hidden;
     const native = root.AndroidHost;
     const closeButton = $("place-dismiss");
+    let filter = null;
+    const categoryBar = document.createElement("div");
+    const categoryField = document.createElement("div");
+    const pinLabel = document.createElement("label");
+    pinLabel.className = "bookmark-pin";
+    const pin = document.createElement("input");
+    pin.type = "checkbox"; pin.id = "save-place-pinned";
+    pinLabel.append(pin, "На главный экран");
+    input.after(categoryField, pinLabel);
+
+    function categoryControls(container, value) {
+      const inCard = container === categoryField;
+      const groups = storage.categories();
+      const selected = groups.find(group => group.id === value);
+      const select = document.createElement("select");
+      select.id = inCard ? "save-place-category" : "bookmark-category-filter";
+      select.setAttribute("aria-label", inCard ? "Категория места" : "Фильтр по категории");
+      if (!inCard) select.append(new Option("Все категории", "*"));
+      select.append(new Option("Без категории", ""));
+      for (const group of groups) select.append(new Option(group.name, group.id));
+      select.value = value ?? "*";
+      select.hidden = !inCard && !groups.length;
+      if (!inCard) select.addEventListener("change", () => {
+        filter = select.value === "*" ? null : select.value;
+        renderSaved(); onCategoryChange?.();
+        $("bookmark-category-filter").focus({ preventScroll: true });
+      });
+      const add = button(() => editCategory(container), "Создать категорию", "add", select.hidden ? "Создать категорию" : "");
+      container.className = "bookmark-categories";
+      container.replaceChildren(select);
+      if (!inCard && selected) {
+        container.append(button(() => editCategory(container, selected), "Изменить категорию", "edit"));
+      }
+      container.append(add);
+    }
+
+    function editCategory(container, group) {
+      const inCard = container === categoryField;
+      const controls = document.createElement("div");
+      controls.className = "bookmark-category-editor";
+      const name = document.createElement("input");
+      name.type = "text"; name.maxLength = 48; name.autocomplete = "off";
+      name.placeholder = "Название категории"; name.setAttribute("aria-label", name.placeholder);
+      name.value = group?.name || "";
+      const error = document.createElement("div");
+      error.setAttribute("role", "alert");
+      const cancel = button(backCategory, "Отменить изменение категории", "close");
+      function apply(remove = false) {
+        let updated;
+        try {
+          if (remove) storage.removeCategory(group.id);
+          else updated = group ? storage.renameCategory(group.id, name.value) : storage.createCategory(name.value);
+        } catch (failure) {
+          error.textContent = failure.message;
+          if (!remove) name.focus();
+          return;
+        }
+        if (inCard) categoryControls(categoryField, updated.id);
+        else filter = updated?.id ?? null;
+        renderSaved(); onCategoryChange?.();
+        const target = inCard ? categoryField : categoryBar;
+        target.querySelector("select:not([hidden]), button").focus({ preventScroll: true });
+      }
+      const accept = button(() => apply(), "Сохранить категорию", "check");
+      name.addEventListener("keydown", event => {
+        if (event.key === "Enter" && !event.isComposing) { event.preventDefault(); apply(); }
+      });
+      controls.append(name, accept, cancel);
+      if (group) {
+        const remove = button(() => {
+          const confirm = button(() => apply(true), "Подтвердить удаление категории", "trash", "Удалить");
+          confirm.classList.add("is-destructive");
+          const notice = document.createElement("span");
+          notice.textContent = "Закладки останутся без категории";
+          controls.replaceChildren(notice, confirm, cancel, error);
+          error.textContent = "";
+          cancel.focus();
+        }, "Удалить категорию", "trash");
+        remove.classList.add("is-destructive");
+        controls.append(remove);
+      }
+      controls.append(error);
+      controls.dataset.previous = container.querySelector("select").value;
+      container.replaceChildren(controls);
+      name.focus(); name.select();
+    }
+
+    function backCategory() {
+      for (const container of [categoryField, categoryBar]) {
+        const controls = container.querySelector(".bookmark-category-editor");
+        if (!controls?.getClientRects().length) continue;
+        categoryControls(container, container === categoryBar ? filter : controls.dataset.previous);
+        container.querySelector("select:not([hidden]), button").focus({ preventScroll: true });
+        return true;
+      }
+      return false;
+    }
+
     new ResizeObserver(() => {
       if (!card.hidden) document.body.style.setProperty("--place-height", card.offsetHeight + "px");
     }).observe(card);
@@ -182,6 +280,8 @@
       const label = current.address || current.name;
       input.value = (editing?.role === "favorite" ? editing.name : label.length > 42 ? splitLabel(label)[0] : label).slice(0, 80);
       $("remove-place").hidden = !editing;
+      pin.checked = editing?.pinned === true;
+      categoryControls(categoryField, editing?.categoryId ?? filter ?? "");
       chooseRole(preferred || editing?.role || "favorite");
       if (!input.hidden) { input.focus({ preventScroll: true }); input.select(); }
       else $("submit-place").focus({ preventScroll: true });
@@ -189,12 +289,19 @@
     editor.addEventListener("submit", event => {
       event.preventDefault();
       if (!isEditing() || !current) return;
+      const pending = categoryField.querySelector(".bookmark-category-editor input");
+      if (pending) { pending.focus(); return; }
       if (role === "favorite" && !input.value.trim()) { feedback("Введите название", true); input.focus(); return; }
       try {
         const item = storage.save({
           id: editing?.id, role, name: input.value, address: editing?.address || current.address || current.name,
           latitude: current.latitude, longitude: current.longitude,
+          categoryId: $("save-place-category").value, pinned: pin.checked,
         }, { replaceRole: !$("save-place-info").hidden });
+        if (filter !== null && filter !== item.categoryId) {
+          filter = item.categoryId || null;
+          onCategoryChange?.();
+        }
         Object.assign(current, item);
         toggleEditor(false); refresh(); onSave(current); onHaptic();
         feedback("Место сохранено");
@@ -210,7 +317,8 @@
         storage.remove(editing.id);
         current.name = editing.address || editing.name;
         delete current.id; delete current.role; delete current.address;
-        toggleEditor(false); refresh(); onSave(current); feedback("Удалено из избранного");
+        delete current.categoryId; delete current.pinned;
+        toggleEditor(false); refresh(); onSave(current); feedback("Закладка удалена");
       } catch (error) { feedback(error.message, true); }
     });
 
@@ -239,6 +347,7 @@
       document.body.classList.add("is-point-picking");
     }
     function back() {
+      if (backCategory()) return true;
       if (isPicking()) { hidePicker(); onReturn(); return true; }
       if (isEditing()) { toggleEditor(false); refresh(); return true; }
       if (isOpen()) { const dismissed = current; close(); onDismiss?.(dismissed); return true; }
@@ -262,10 +371,16 @@
     }
     function renderSaved() {
       const list = $("saved-places-list"), entries = storage.list();
-      const children = [];
+      const names = new Map(storage.categories().map(group => [group.id, group.name]));
+      if (filter && !names.has(filter)) filter = null;
+      categoryControls(categoryBar, filter);
+      const children = [categoryBar];
       for (const entry of entries) {
-        children.push(row({ name: entry.name, subtitle: entry.address || coordinates(entry), symbol: entry.role,
-          accessible: [entry.name, entry.address].filter(Boolean).join(", "),
+        if (filter !== null && filter !== entry.categoryId) continue;
+        const category = filter === null && names.get(entry.categoryId);
+        const subtitle = [category, entry.address || coordinates(entry)].filter(Boolean).join(" · ");
+        children.push(row({ name: entry.name, subtitle, symbol: entry.role,
+          accessible: [entry.name, category, entry.address].filter(Boolean).join(", "),
           action: () => onSelect(entry), edit: () => onSelect(entry, { edit: true }) }));
       }
       if (storage.loadError) {
@@ -279,7 +394,7 @@
       shortcuts($("search-shortcuts"));
     }
     return Object.freeze({ open, close, refresh, back, isOpen, isEditing, isPicking, startPicker, hidePicker,
-      renderSaved, actions, isCurrent: place => current && samePoint(current, place) });
+      renderSaved, backCategory, categoryFilter: () => filter, actions, isCurrent: place => current && samePoint(current, place) });
   }
 
   root.SloiPlacesUI = Object.freeze({ install, row, splitLabel });

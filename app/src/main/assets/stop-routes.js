@@ -18,6 +18,27 @@
     ? value.replace(/[\u0000-\u001f\u007f]/gu, " ").trim().replace(/\s+/gu, " ").slice(0, limit) : "";
   const knownType = value => typeof value === "string" && Object.hasOwn(types, value);
 
+  // Keep the source text for identification and boarding restrictions.
+  // The city feed also has all-caps labels and double-quoted terminal names.
+  function displayName(value) {
+    const original = clean(value, 240);
+    let name = original.replace(/^конечная станция\s+["«]?(.+?)["»]?(\s*\(.*\))?$/iu, "$1$2");
+    if (!/[а-яё]/u.test(name)) {
+      name = name.replace(/[А-ЯЁ]+/gu, (word, i) => {
+        if (/^(?:УЛ|ПР|ПЛ|ПЕР|НАБ|Ш|ПРОСП|СТ|Д|КОРП|ПОС|ИМ)$/u.test(word) && name[i + word.length] === ".") {
+          return i ? word.toLowerCase() : word[0] + word.slice(1).toLowerCase();
+        }
+        if (/^(?:И|НА|У|К|ПО|ДО|НЕТ|ВЫСАДКА|ПОСАДКА|ВЫСАДКИ|ПОСАДКИ|УГОЛ|УЛИЦА|ПЛОЩАДЬ|ПРОСПЕКТ|СТАНЦИЯ|МЕТРО)$/u.test(word) && i) {
+          return word.toLowerCase();
+        }
+        return word.length < 4 ? word : word[0] + word.slice(1).toLowerCase();
+      });
+    }
+    return name.replace(/(^|,\s*)(?:ст\.|станция)\s+метро\s+["«]([^"»]+)["»]?/giu,
+      (_, prefix, station) => prefix + (prefix ? "метро" : "Метро") + " «" + station[0].toUpperCase() + station.slice(1) + "»")
+      .replace(/"([^"]+)(?:"|$)/gu, "«$1»") || original;
+  }
+
   function idOf(value) {
     const id = Number.isSafeInteger(value) ? String(value) : value;
     return typeof id === "string" && /^[1-9]\d{0,15}$/u.test(id) ? id : "";
@@ -184,5 +205,5 @@
     return { kind: "choose", platforms: exact.length ? exact : nearby };
   }
 
-  root.SloiStopRoutes = Object.freeze({ load, types, matchPlatforms, platformOf });
+  root.SloiStopRoutes = Object.freeze({ load, types, matchPlatforms, platformOf, displayName });
 })(typeof window !== "undefined" ? window : globalThis);

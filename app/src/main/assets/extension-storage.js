@@ -4,13 +4,14 @@
     "sloi-modules-state": 512 * 1024,
     "sloi-transport-presets": 64 * 1024,
     "sloi-saved-places": 256 * 1024,
+    "sloi-saved-journeys": 192 * 1024,
   });
   function create({ native, fallback } = {}) {
     const durable = typeof native?.readExtensionState === "function" && typeof native?.writeExtensionState === "function";
     function checkKey(key) { if (!Object.hasOwn(limits, key)) throw new Error("Неизвестное хранилище расширения"); }
     function checkValue(key, value) {
       checkKey(key);
-      if (typeof value !== "string" || new TextEncoder().encode(value).length > limits[key]) throw new Error("Слишком большой объём настроек расширения");
+      if (typeof value !== "string" || value.length > limits[key] || new TextEncoder().encode(value).length > limits[key]) throw new Error("Слишком большой объём настроек расширения");
     }
     function writeNative(key, value) {
       if (native.writeExtensionState(key, value) !== true) throw new Error("Не удалось сохранить настройки на устройстве");
@@ -25,7 +26,9 @@
           if (previous !== null) { checkValue(key, previous); writeNative(key, previous); }
           return previous;
         }
-        return fallback?.getItem(key) ?? null;
+        const value = fallback?.getItem(key) ?? null;
+        if (value !== null) checkValue(key, value);
+        return value;
       },
       setItem(key, value) {
         checkValue(key, value);

@@ -89,12 +89,31 @@ public class PlaceSearchServiceTest {
 
     @Test public void normalizesAddressAndSkipsInvalidCoordinatesAndDuplicates() throws Exception {
         String invalid = FEATURE.replace("[30.3,59.9]", "[null,59.9]");
-        JSONArray places = new JSONArray(PlaceSearchService.normalize("{\"features\":[" + FEATURE + "," + FEATURE + "," + invalid + "]}", 6));
+        JSONArray places = new JSONArray(PlaceSearchService.normalize("{\"features\":[" + FEATURE + "," + FEATURE + "," + invalid + "]}", 6, "Невский"));
         assertEquals(1, places.length());
         assertEquals("Невский, Невский проспект 1, Петербург, Россия", places.getJSONObject(0).getString("display_name"));
         assertEquals(30.3, places.getJSONObject(0).getDouble("longitude"), .00001);
         assertEquals(59.9, places.getJSONObject(0).getDouble("latitude"), .00001);
-        assertThrows(IOException.class, () -> PlaceSearchService.normalize("{\"items\":[]}", 6));
+        assertThrows(IOException.class, () -> PlaceSearchService.normalize("{\"items\":[]}", 6, "Невский"));
+    }
+
+    @Test public void matchingAddressesTakeStopSlotsWithoutReorderingOtherPlaces() throws Exception {
+        String stop = FEATURE.replace("\"Невский\"", "\"Метро Невский\",\"osm_key\":\"railway\",\"osm_value\":\"station\"");
+        String street = FEATURE.replace("\"Невский\"", "\"Невский проспект\",\"type\":\"street\"").replace("\"housenumber\":\"1\",", "");
+        String house = FEATURE.replace("\"name\":\"Невский\"", "\"type\":\"house\"");
+        String mixed = "{\"features\":[" + stop + "," + FEATURE + "," + street + "," + house + "]}";
+        PlaceSearchService service = new PlaceSearchService(url -> new FakeConnection(url, mixed));
+        try {
+            JSONArray places = new JSONArray(service.search("Невск", 6, 59.9, 30.3, 15));
+            assertEquals("Невский проспект", places.getJSONObject(0).getString("name"));
+            assertEquals("Невский", places.getJSONObject(1).getString("name"));
+            assertEquals("Невский проспект 1", places.getJSONObject(2).getString("name"));
+            assertEquals("Метро Невский", places.getJSONObject(3).getString("name"));
+            assertEquals("Невский проспект 1", new JSONArray(service.search("Невский пр-т, д. 1", 6, 59.9, 30.3, 15)).getJSONObject(0).getString("name"));
+            for (String query : new String[]{"метро Невский", "ост. Невский", "01", "Садовая", "Невский 11"}) {
+                assertEquals(query, "Метро Невский", new JSONArray(service.search(query, 6, 59.9, 30.3, 15)).getJSONObject(0).getString("name"));
+            }
+        } finally { service.close(); }
     }
 
     @Test public void boundedCacheReusesQueriesButRespectsViewBiasAndEvictsOldest() throws Exception {

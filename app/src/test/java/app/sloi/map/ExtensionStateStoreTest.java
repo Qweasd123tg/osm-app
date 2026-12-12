@@ -46,6 +46,64 @@ public final class ExtensionStateStoreTest {
         assertEquals(2, memory.writes);
     }
 
+    @Test public void legacyPlacesCanGainCategoriesAndPinsWithoutLosingTheLastValidState() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.PLACES_KEY;
+        String previous = """
+                {"version":1,"places":[{"id":"p","role":"favorite","name":"Кафе","address":"","latitude":59,"longitude":30}]}
+                """.trim();
+        String category = "{\"id\":\"c\",\"name\":\"Обеды\"}";
+        String next = previous.replace("\"role\"", "\"categoryId\":\"c\",\"pinned\":true,\"role\"")
+                .replace("\"places\"", "\"categories\":[" + category + "],\"places\"");
+        assertTrue(store.write(key, previous));
+        assertEquals(previous, new ExtensionStateStore(memory).read(key));
+        assertTrue(store.write(key, next));
+        for (String invalid : new String[] {
+                next.replace("true", "1"), next.replace("true", "null"),
+                next.replace("\"categoryId\":\"c\"", "\"categoryId\":\"unknown\""),
+                next.replace("\"categoryId\":\"c\"", "\"categoryId\":null"),
+                next.replace("Обеды", " "), next.replace("Обеды", repeat("я", 49)),
+                next.replace(category, category + "," + category), next.replace(category, "null"),
+                next.replace("[" + category + "]", "{}"), next.replace(category, "")
+        }) assertFalse(invalid, store.write(key, invalid));
+        assertEquals(next, new ExtensionStateStore(memory).read(key));
+        assertTrue(store.write(key, next.replace(category, "").replace("\"c\"", "\"\"").replace("true", "false")));
+    }
+
+    @Test public void journeyBookmarksValidateCoordinatesPreferencesAndSnapshotBoundaries() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.JOURNEYS_KEY;
+        String point = "{\"longitude\":30.3,\"latitude\":59.9,\"name\":\"Дом\"}";
+        String entry = """
+                {"id":"j1","name":"Домой","categoryId":"c","pinned":true,"from":null,"to":%s,
+                 "mode":"transit","preferences":{"directOnly":false,"sort":"duration","transportTypes":["bus","tram"]}}
+                """.trim().replace("%s", point);
+        String root = "{\"version\":1,\"journeys\":[" + entry + "]}";
+        assertTrue(store.write(key, root.replace("null", point.replace("30.3", "30.6")).replace("transit", "walk")));
+        assertTrue(store.write(key, root));
+        for (String invalid : new String[] {
+                root.replace("\"journeys\"", "\"places\""), root.replace(entry, entry + "," + entry),
+                root.replace("j1", repeat("x", 65)), root.replace("Домой", repeat("x", 101)),
+                root.replace("\"c\"", "\"../\""), root.replace("true", "\"true\""), root.replace("transit", "car"),
+                root.replace("null", "{}"), root.replace("\"from\":null,", ""), root.replace(point, "null"),
+                root.replace("59.9", "86"), root.replace("30.3", "\"30\""), root.replace("Дом\"", "\""),
+                root.replace("false", "0"), root.replace("duration", "bad"), root.replace("tram", "bus"),
+                root.replace("bus", "car"), root.replace("\"bus\",\"tram\"", ""),
+                root.replace("\"sort\"", "\"departureTime\":\"10:30\",\"sort\""),
+                root.replace("\"mode\"", "\"geometry\":{},\"mode\"")
+        }) assertFalse(invalid, store.write(key, invalid));
+        assertEquals(root, new ExtensionStateStore(memory).read(key));
+        String exact = root + repeat(" ", 192 * 1024 - root.getBytes(java.nio.charset.StandardCharsets.UTF_8).length);
+        assertTrue(store.write(key, exact));
+        assertFalse(store.write(key, exact + " "));
+        assertEquals(exact, store.read(key));
+        memory.values.put(key, root.replace("transit", "bad"));
+        assertNull(store.read(key));
+        assertTrue(store.write(key, "{\"version\":1,\"journeys\":[]}"));
+    }
+
     @Test public void committedStateSurvivesStoreRecreationForModulesAndPresets() {
         Memory memory = new Memory();
         ExtensionStateStore store = new ExtensionStateStore(memory);

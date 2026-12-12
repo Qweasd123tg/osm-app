@@ -58,8 +58,48 @@
     });
   }
 
+  const catalogAvailable = () => root.SloiTransitCatalog?.available() === true;
+  const catalogRevision = () => root.SloiTransitCatalog?.revision;
+  const directories = new WeakMap();
+  const compareNumbers = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
+
+  function stopDirectory(index) {
+    if (directories.has(index)) return directories.get(index);
+    const platforms = new Map();
+    for (const { id, type, number, directions } of index.routes) {
+      for (const direction of directions) for (const stopId of direction.stops) {
+        if (!platforms.has(stopId)) {
+          const [name, lon, lat] = index.stops[stopId];
+          platforms.set(stopId, { id: stopId, name, type, coordinates: [lon, lat], routes: new Map() });
+        }
+        const routes = platforms.get(stopId).routes;
+        const existing = routes.get(id);
+        if (!existing) routes.set(id, { id, type, number, direction: direction.id });
+        else if (existing.direction !== direction.id) delete existing.direction;
+      }
+    }
+    directories.set(index, platforms);
+    return platforms;
+  }
+
+  async function catalogStopRoutes(stop, { signal } = {}) {
+    if (signal) aborted(signal);
+    const index = catalogAvailable() && await root.SloiTransitCatalog.index(signal);
+    if (!index || !root.SloiStopRoutes) return { kind: "missing" };
+    const platforms = stopDirectory(index);
+    const result = root.SloiStopRoutes.matchPlatforms(stop, platforms.values());
+    if (result.kind !== "matched") return result;
+    const { routes, ...platform } = result.platform;
+    return { kind: "routes", platform, routes: [...routes.values()].sort((a, b) =>
+      compareNumbers.compare(a.number, b.number) || a.type.localeCompare(b.type)) };
+  }
+
   async function savedStopRoutes({ id, name, coordinates }, { signal } = {}) {
     if (signal) aborted(signal);
+    if (catalogAvailable()) {
+      const local = await catalogStopRoutes({ id, name, coordinates }, { signal });
+      if (local.kind !== "missing") return local;
+    }
     const epoch = cacheEpoch;
     const result = await cacheRequest("stop", { stop: { id, name, coordinates } }, signal);
     if (signal) aborted(signal);
@@ -297,6 +337,34 @@
     return { number, types: type ? [type] : Object.keys(TYPES) };
   }
 
+  async function catalogMatches(number, types, signal) {
+    const index = await root.SloiTransitCatalog.index(signal);
+    if (!index) return [];
+    const matches = [];
+    for (const route of index.routes) {
+      const key = normalizeRouteNumber(route.number);
+      if (!types.includes(route.type) || !key.startsWith(number)) continue;
+      const { stops, id: direction } = route.directions[0];
+      const destination = [index.stops[stops[0]][0], index.stops[stops.at(-1)][0]].join(" — ");
+      matches.push({ id: route.id, type: route.type, name: route.number, key, destination, direction });
+    }
+    return matches;
+  }
+
+  async function catalogNumbers(type, signal) {
+    if (!catalogAvailable()) return [];
+    const index = await root.SloiTransitCatalog.index(signal);
+    if (!index) return [];
+    return [...new Set(index.routes.filter(route => route.type === type).map(route => route.number))]
+      .sort(compareNumbers.compare);
+  }
+
+  async function hasCatalogMatch(query, signal) {
+    const parsed = routeQuery(query);
+    if (!parsed || !catalogAvailable()) return false;
+    return (await catalogMatches(parsed.number, parsed.types, signal)).some(route => route.key === parsed.number);
+  }
+
   async function lookupRoutes(number, types, signal) {
     const letterOnly = /^А\.?$/u.test(number);
     if (letterOnly && !types.includes("tram")) return [];
@@ -333,11 +401,11 @@
 
   function suggestions(matches, number) {
     matches.sort((a, b) => Number(b.key === number) - Number(a.key === number) || a.key.localeCompare(b.key, "ru", { numeric: true }));
-    return matches.slice(0, 6).map(({ id, type, name, destination, savedAt }) => ({
+    return matches.slice(0, 6).map(({ id, type, name, destination, savedAt, direction = 1 }) => ({
       id: `${ROUTE_MODULE}:${type}:${id}`, moduleId: ROUTE_MODULE, transportType: type, title: `${TYPES[type].label} ${name}`,
       subtitle: savedAt ? savedLabel(savedAt) : String(destination).slice(0, 160),
       ...(savedAt ? { savedAt } : {}),
-      settings: { route: name, routeId: id, transportType: type, direction: 1, color: TYPES[type].color },
+      settings: { route: name, routeId: id, transportType: type, direction, color: TYPES[type].color },
     }));
   }
 
@@ -347,6 +415,11 @@
     signal ??= new AbortController().signal;
     aborted(signal);
     const { number, types } = parsed, epoch = cacheEpoch;
+    if (catalogAvailable()) {
+      const local = await catalogMatches(number, types, signal);
+      aborted(signal);
+      if (local.length) return suggestions(local, number);
+    }
     const online = root.navigator?.onLine === false ? { error: new Error("Нет сети для поиска маршрутов") }
       : lookupRoutes(number, types, signal).then(matches => ({ matches }), error => ({ error }));
     const rows = await cacheRequest("list");
@@ -374,7 +447,23 @@
       && normalizeRouteNumber(payload.Number) === number;
   }
 
-  async function exactRoute(type, number, id, signal) {
+  async function catalogRoute(type, number, id, signal) {
+    const payload = await root.SloiTransitCatalog.route(id, signal);
+    aborted(signal);
+    if (!matchRoute(payload, type, number, id)) return null;
+    try {
+      const view = routeView(payload, type, id);
+      const time = root.SloiTransitCatalog.savedAt;
+      if (time) view.savedAt = time;
+      return { payload, name: view.number, view, revision: catalogRevision() };
+    } catch (_) { return null; }
+  }
+
+  async function exactRoute(type, number, id, signal, useCatalog = true) {
+    if (useCatalog && catalogAvailable()) {
+      const local = await catalogRoute(type, number, id, signal);
+      if (local) return local;
+    }
     const payload = await fetchRoute(id, signal);
     aborted(signal);
     if (!payload) throw new Error(`Маршрут ${number} недоступен`);
@@ -386,18 +475,25 @@
     signal ??= new AbortController().signal;
     const type = selection?.type, id = routeId(selection?.id), number = normalizeRouteNumber(selection?.number);
     if (!Object.hasOwn(TYPES, type) || !id || !number) throw new Error("Маршрут не указан");
-    const epoch = cacheEpoch;
+    const epoch = cacheEpoch, revision = catalogRevision();
     const controller = new AbortController();
     const cancel = () => controller.abort();
     aborted(signal);
     signal.addEventListener("abort", cancel, { once: true });
     let timer;
     try {
+      if (catalogAvailable()) {
+        const packaged = await catalogRoute(type, number, id, signal);
+        if (packaged) {
+          previewRoute = packaged;
+          return packaged.view;
+        }
+      }
       // Avoid the portal timeout in a tunnel. A fast live response wins,
       // while a saved scheme can be opened even with a stalled connection.
       const local = cacheRequest("get", { type, id }).then(row =>
         row && epoch === cacheEpoch && matchRoute(row.payload, type, number, id) ? row : null);
-      const online = exactRoute(type, number, id, controller.signal)
+      const online = exactRoute(type, number, id, controller.signal, false)
         .then(route => ({ route, view: routeView(route.payload, type, id) }))
         .catch(error => ({ error }));
       const result = await Promise.race([online, local.then(row => {
@@ -412,7 +508,7 @@
       const view = result.view || routeView(route.payload, type, id);
       if (route.savedAt) view.savedAt = route.savedAt;
       else if (root.navigator?.onLine === false) view.savedAt = received.get(route.payload)?.time;
-      previewRoute = { payload: route.payload, name: view.number };
+      previewRoute = { payload: route.payload, name: view.number, revision };
       return view;
     } finally {
       clearTimeout(timer);
@@ -439,6 +535,16 @@
   }
 
   async function resolveRoute(type, number, savedId, signal) {
+    if (catalogAvailable()) {
+      const matches = (await catalogMatches(number, [type], signal)).filter(item => item.key === number);
+      const choice = matches.find(item => item.id === savedId) || (matches.length === 1 ? matches[0] : null);
+      if (choice) {
+        const local = await catalogRoute(type, number, choice.id, signal);
+        if (local) return local;
+      } else if (matches.length && !savedId) {
+        throw new Error(`У номера ${number} несколько вариантов. Выберите нужный через поиск.`);
+      }
+    }
     // Search returns a provider ID. Check its identity against the current
     // settings before trusting it, including after a manual edit or restore.
     if (savedId) {
@@ -469,7 +575,7 @@
       const { transportType, direction, stops, color } = ctx.settings;
       if (!route || !Object.hasOwn(TYPES, transportType) || ![1, 2].includes(direction)) throw new Error("Укажите номер маршрута, вид транспорта и направление");
       const id = routeId(ctx.settings.routeId);
-      const selected = ctx.preview && matchRoute(previewRoute?.payload, transportType, route, id) ? previewRoute : null;
+      const selected = ctx.preview && previewRoute?.revision === catalogRevision() && matchRoute(previewRoute?.payload, transportType, route, id) ? previewRoute : null;
       const load = ctx.preview ? exactRoute : resolveRoute;
       const { payload, name } = selected || await load(transportType, route, id, ctx.signal);
       aborted(ctx.signal);
@@ -499,5 +605,5 @@
   const searchProviders = Object.freeze([Object.freeze({ moduleId: ROUTE_MODULE, search: searchRoutes })]);
   function releaseRoute() { previewRoute = null; }
   root.SloiBundledModules = Object.freeze({ register, controls, parseRoute, loadRoute, searchProviders,
-    normalizeRouteNumber, releaseRoute, clearRouteCache, cachedRouteCount, savedStopRoutes, savedLabel });
+    normalizeRouteNumber, releaseRoute, clearRouteCache, cachedRouteCount, savedStopRoutes, catalogStopRoutes, catalogNumbers, hasCatalogMatch, savedLabel });
 })(typeof window !== "undefined" ? window : globalThis);

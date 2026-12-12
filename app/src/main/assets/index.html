@@ -13,6 +13,7 @@
     <link rel="stylesheet" href="routing.css">
     <link rel="stylesheet" href="transport.css">
     <link rel="stylesheet" href="places.css">
+    <link rel="stylesheet" href="journey-bookmarks.css">
 
   </head>
   <body>
@@ -34,6 +35,7 @@
       </div>
     </div>
 
+    <nav id="quick-bookmarks" aria-label="Закреплённые места и маршруты" hidden></nav>
     <header class="topbar">
       <button id="search-button" class="search-launch" type="button" aria-label="Поиск" aria-haspopup="dialog" aria-controls="search-sheet" aria-expanded="false">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="2"/><path d="m16 16 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
@@ -135,7 +137,7 @@
         </div>
         <div id="search-tabs" class="search-tabs" role="tablist" aria-label="Раздел поиска">
           <button id="search-results-tab" type="button" role="tab" aria-controls="search-results-panel" aria-selected="true">Поиск</button>
-          <button id="search-saved-tab" type="button" role="tab" aria-controls="search-saved-panel" aria-selected="false" tabindex="-1">Избранное</button>
+          <button id="search-saved-tab" type="button" role="tab" aria-controls="search-saved-panel" aria-selected="false" tabindex="-1">Закладки</button>
           <button id="search-history-tab" type="button" role="tab" aria-controls="search-history-panel" aria-selected="false" tabindex="-1">История</button>
         </div>
         <div id="search-results-panel" class="search-body" role="tabpanel" aria-labelledby="search-results-tab">
@@ -152,6 +154,7 @@
         </div>
         <div id="search-saved-panel" class="search-body" role="tabpanel" aria-labelledby="search-saved-tab" hidden>
           <div id="saved-places-list"></div>
+          <div id="saved-journeys-list"></div>
         </div>
         <div id="search-history-panel" class="search-body" role="tabpanel" aria-labelledby="search-history-tab" hidden>
           <button id="clear-search-history" type="button" hidden>Очистить историю</button>
@@ -310,8 +313,21 @@
       <button id="offline-route-retry" class="secondary-button" type="button" hidden>Повторить подготовку маршрутов</button>
       <button id="street-map-open" class="secondary-button" type="button" hidden>Показать город</button>
       <button id="street-map-retry" class="secondary-button" type="button" hidden>Повторить подготовку улиц</button>
-      <section id="saved-schemes" hidden>
+      <section id="transit-pack" hidden>
         <div class="section-label">Общественный транспорт</div>
+        <div class="saved-scheme-card">
+          <div class="city-pack-copy"><strong>Наземный транспорт Петербурга</strong>
+            <span id="transit-pack-status" role="status"></span></div>
+          <progress id="transit-pack-progress" aria-label="Подготовка транспорта" hidden></progress>
+          <div class="city-pack-actions">
+            <button type="button" class="primary-button" id="transit-pack-download">Скачать</button>
+            <button type="button" class="secondary-button" id="transit-pack-import">Из файла</button>
+            <button type="button" class="secondary-button" id="transit-pack-remove" hidden>Удалить</button>
+          </div>
+        </div>
+      </section>
+      <section id="saved-schemes" hidden>
+        <div class="section-label">Недавние маршруты</div>
         <div class="saved-scheme-card">
           <div class="city-pack-copy"><strong>Сохранённые схемы</strong><span id="saved-scheme-count" role="status"></span></div>
           <div class="city-pack-actions"><button type="button" id="clear-schemes" class="secondary-button">Очистить</button></div>
@@ -379,6 +395,8 @@
     <script src="geojson-motion.js"></script>
     <script src="module-host.js"></script>
     <script src="stop-spurs.js"></script>
+    <script src="transit-catalog.js"></script>
+    <script src="transit-pack-ui.js"></script>
     <script src="modules/bundled.js"></script>
     <script src="modules/live-transport.js"></script>
     <script src="modules/metro.js"></script>
@@ -394,12 +412,19 @@
     <script src="ui-icons.js"></script>
     <script src="saved-places.js"></script>
     <script src="places-ui.js"></script>
+    <script src="journey-bookmarks.js"></script>
     <script src="transit-search.js"></script>
     <script src="search-history.js"></script>
     <script src="search-controller.js"></script>
     <script src="place-names.js"></script>
     <script src="local-routing.js"></script>
+    <script src="offline-transit.js"></script>
+    <script src="offline-metro.js"></script>
+    <script src="road-cues.js"></script>
+    <script src="route-progress.js"></script>
+    <script src="transit-groups.js"></script>
     <script src="modules/routing.js"></script>
+    <script src="route-navigator.js"></script>
     <script src="routing-ui.js"></script>
     <script src="animated-disclosure.js"></script>
     <script src="stop-routes.js"></script>

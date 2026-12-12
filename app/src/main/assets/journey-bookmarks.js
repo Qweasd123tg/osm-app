@@ -1,0 +1,257 @@
+(function (root) {
+  "use strict";
+
+  const key = "sloi-saved-journeys";
+  const limit = 192 * 1024;
+  const modes = { walk: "Пешком", bicycle: "На велосипеде", transit: "Общественный транспорт" };
+  const types = ["bus", "tram", "trolley", "subway"];
+  const sorts = { recommended: "", walk: "Меньше пешком", transfers: "Меньше пересадок", duration: "Быстрее" };
+  const validId = id => typeof id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
+  const clean = (s, n) => typeof s === "string" ? s.trim().replace(/\s+/g, " ").slice(0, n).replace(/[\uD800-\uDBFF]$/, "") : "";
+  const fits = text => typeof text === "string" && text.length <= limit && new TextEncoder().encode(text).length <= limit;
+
+  function point(p) {
+    if (!Number.isFinite(p?.latitude) || Math.abs(p.latitude) > 85
+      || !Number.isFinite(p.longitude) || Math.abs(p.longitude) > 180) return null;
+    return { longitude: p.longitude, latitude: p.latitude, name: clean(p.name, 160) || "Точка на карте" };
+  }
+
+  // A null start is a request for a new location fix, never a cached GPS point.
+  // Rebuild from an allowlist so geometry and departure times cannot leak in.
+  function journey(value) {
+    if (typeof value?.mode !== "string" || !Object.hasOwn(modes, value.mode)) return null;
+    const from = point(value.from), to = point(value.to);
+    if ((!from && value.from !== null) || !to) return null;
+    const p = value.preferences || {};
+    const sort = p.sort ?? "recommended";
+    if (typeof sort !== "string" || !Object.hasOwn(sorts, sort)) return null;
+    const requested = value.mode === "transit" ? p.transportTypes ?? types : types;
+    if (!Array.isArray(requested) || !requested.length || requested.some(type => !types.includes(type))) return null;
+    const preferences = { directOnly: value.mode === "transit" && p.directOnly === true,
+      transportTypes: types.filter(type => requested.includes(type)), sort };
+    if (value.mode === "transit" && p.localOnly === true) preferences.localOnly = true;
+    return { from, to, mode: value.mode, preferences };
+  }
+
+  function record(value) {
+    const draft = journey(value);
+    const name = clean(value?.name, 100);
+    if (!draft || !name || !validId(value.id)) return null;
+    return { id: value.id, name, categoryId: validId(value.categoryId) ? value.categoryId : "",
+      pinned: value.pinned === true, ...draft };
+  }
+
+  const samePoint = (a, b) => a === b || !!(a && b && Math.abs(a.latitude - b.latitude) < .000005
+    && Math.abs(a.longitude - b.longitude) < .000005);
+  function same(a, b) {
+    return a.mode === b.mode && samePoint(a.from, b.from) && samePoint(a.to, b.to)
+      && a.preferences.localOnly === b.preferences.localOnly
+      && a.preferences.sort === b.preferences.sort && a.preferences.directOnly === b.preferences.directOnly
+      && a.preferences.transportTypes.join() === b.preferences.transportTypes.join();
+  }
+
+  function create({ storage } = {}) {
+    let entries = [], loadError = false;
+    try {
+      const raw = storage?.getItem(key);
+      if (raw != null) {
+        if (!fits(raw)) throw new Error();
+        const data = JSON.parse(raw);
+        if (data?.version !== 1 || !Array.isArray(data.journeys)) throw new Error();
+        for (const value of data.journeys) {
+          const item = record(value);
+          if (item && !entries.some(other => other.id === item.id || same(item, other))) entries.push(item);
+        }
+      }
+    } catch (_) { loadError = true; }
+
+    function commit(next) {
+      if (loadError) throw new Error("Не удалось прочитать сохранённые маршруты");
+      const text = JSON.stringify({ version: 1, journeys: next });
+      if (!fits(text)) throw new Error("Нет места для маршрута. Удалите ненужные закладки");
+      try { storage.setItem(key, text); }
+      catch (_) { throw new Error("Не удалось сохранить изменения на устройстве"); }
+      entries = next;
+    }
+    function find(value) {
+      const draft = journey(value);
+      return draft && record(entries.find(item => same(item, draft)));
+    }
+    function save(value) {
+      const existing = find(value);
+      const id = existing?.id || root.crypto?.randomUUID?.() || ("j" + Date.now().toString(36) + Math.random().toString(36).slice(2));
+      const item = record({ ...existing, ...value, id });
+      if (!item) throw new Error("Проверьте название и параметры маршрута");
+      if (value.id && value.id !== id) throw new Error("Маршрут изменился. Откройте его снова");
+      commit([item, ...entries.filter(other => other.id !== id)]);
+      return record(item);
+    }
+    function remove(id) {
+      const next = entries.filter(item => item.id !== id);
+      if (next.length !== entries.length) commit(next);
+    }
+    function setPinned(id, pinned) {
+      const existing = entries.find(item => item.id === id);
+      if (!existing || typeof pinned !== "boolean") return false;
+      if (existing.pinned !== pinned) commit(entries.map(item => item === existing ? { ...item, pinned } : item));
+      return true;
+    }
+    function reconcileCategories(ids) {
+      const missing = item => item.categoryId && !ids.has(item.categoryId);
+      if (entries.some(missing)) commit(entries.map(item => missing(item) ? { ...item, categoryId: "" } : item));
+    }
+    return Object.freeze({ list: () => entries.map(record), find, save, remove, setPinned, reconcileCategories, loadError });
+  }
+
+  function node(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text) el.textContent = text;
+    return el;
+  }
+  function install({ store, container, categories, onOpen, onChange }) {
+    let filter = null, editor = null;
+    const catalog = () => new Map(categories().map(item => [item.id, item.name]));
+    function refresh(categoryId = null) {
+      const names = catalog(), rows = [];
+      filter = categoryId === null || names.has(categoryId) ? categoryId : "";
+      let problem = store.loadError ? "Не удалось прочитать сохранённые маршруты" : "";
+      try { store.reconcileCategories(names); }
+      catch (error) { problem = error.message; }
+      for (const item of store.list()) {
+        const category = names.get(item.categoryId);
+        if (filter !== null && filter !== (category ? item.categoryId : "")) continue;
+        const subtitle = [modes[item.mode], item.preferences.localOnly && "Без сети", item.preferences.directOnly && "Без пересадок",
+          sorts[item.preferences.sort], category, item.pinned && "На главном экране"].filter(Boolean).join(" · ");
+        const row = root.SloiPlacesUI.row({ name: item.name, subtitle, symbol: "route",
+          accessible: item.name + ", " + subtitle, action: () => onOpen(item),
+          edit: () => edit(item, row.querySelector(".icon-button")), editLabel: "Изменить маршрут «" + item.name + "»" });
+        row.dataset.journeyId = item.id;
+        rows.push(row);
+      }
+      if (problem) rows.push(node("p", "is-error", problem));
+      container.hidden = !rows.length;
+      container.replaceChildren(...(rows.length ? [node("h3", "section-label", "Маршруты"), ...rows] : []));
+    }
+
+    function back() {
+      if (!editor) return false;
+      editor.cancel();
+      return true;
+    }
+
+    function edit(value, opener = document.activeElement) {
+      const draft = journey(value);
+      if (!draft) return false;
+      editor?.close();
+      const existing = store.find(draft);
+      const dialog = node("dialog", "journey-editor");
+      const form = node("form");
+      const heading = node("h2", "", existing ? "Изменить маршрут" : "Сохранить маршрут");
+      heading.id = "journey-editor-heading";
+      dialog.setAttribute("aria-labelledby", heading.id);
+      const nameLabel = node("label", "", "Название маршрута");
+      const input = node("input");
+      input.maxLength = 100;
+      input.autocomplete = "off";
+      input.dir = "auto";
+      input.value = existing?.name || clean(draft.from?.name || "Моё местоположение", 48) + " → " + clean(draft.to.name, 48);
+      nameLabel.append(input);
+      const categoryLabel = node("label", "", "Категория маршрута");
+      const select = node("select");
+      const names = catalog();
+      for (const [id, text] of [["", "Без категории"], ...names]) {
+        const option = node("option", "", text);
+        option.value = id;
+        select.append(option);
+      }
+      const categoryId = existing?.categoryId ?? filter;
+      select.value = names.has(categoryId) ? categoryId : "";
+      categoryLabel.append(select);
+      const pinLabel = node("label", "journey-pin");
+      const pin = node("input");
+      pin.type = "checkbox";
+      pin.checked = existing?.pinned === true;
+      pinLabel.append(pin, "На главный экран");
+      const feedback = node("div", "journey-error");
+      feedback.setAttribute("role", "alert");
+      const buttons = node("div", "journey-buttons");
+      const remove = node("button", "icon-button");
+      remove.type = "button";
+      remove.setAttribute("aria-label", "Удалить маршрут");
+      remove.append(root.SloiIcons.create("trash"));
+      const cancel = node("button", "text-action", "Отмена");
+      cancel.type = "button";
+      const save = node("button", "text-action journey-submit", "Сохранить");
+      save.type = "submit";
+      if (existing) buttons.append(remove);
+      buttons.append(cancel, save);
+      form.append(heading, nameLabel, categoryLabel, pinLabel, feedback, buttons);
+      dialog.append(form);
+      let deleting = false;
+      function confirmDelete(value) {
+        deleting = value;
+        heading.textContent = value ? "Удалить маршрут «" + existing.name + "»?" : "Изменить маршрут";
+        for (const field of [nameLabel, categoryLabel, pinLabel, remove]) field.hidden = value;
+        save.textContent = value ? "Удалить" : "Сохранить";
+        save.classList.toggle("is-delete", value);
+        feedback.textContent = "";
+        (value ? cancel : remove).focus({ preventScroll: true });
+      }
+      function fit() {
+        const view = root.visualViewport;
+        if (!view) return;
+        dialog.style.setProperty("--journey-bottom", Math.max(0, root.innerHeight - view.height - view.offsetTop) + "px");
+        dialog.style.setProperty("--journey-height", view.height + "px");
+      }
+      function escape(event) {
+        if (event.key !== "Escape" || event.isComposing) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        back();
+      }
+      function close() {
+        root.removeEventListener("keydown", escape, true);
+        root.visualViewport?.removeEventListener("resize", fit);
+        root.visualViewport?.removeEventListener("scroll", fit);
+        dialog.close();
+        dialog.remove();
+        editor = null;
+        if (opener?.isConnected) opener.focus({ preventScroll: true });
+      }
+      editor = { close, cancel: () => deleting ? confirmDelete(false) : close() };
+      cancel.addEventListener("click", back);
+      remove.addEventListener("click", () => confirmDelete(true));
+      dialog.addEventListener("cancel", event => { event.preventDefault(); back(); });
+      form.addEventListener("submit", event => {
+        event.preventDefault();
+        try {
+          if (deleting) store.remove(existing.id);
+          else store.save({ ...draft, id: existing?.id, name: input.value,
+            categoryId: catalog().has(select.value) ? select.value : "", pinned: pin.checked });
+        } catch (error) {
+          feedback.textContent = error.message;
+          feedback.scrollIntoView({ block: "nearest" });
+          return;
+        }
+        close();
+        refresh(filter);
+        onChange?.();
+      });
+      document.body.append(dialog);
+      root.addEventListener("keydown", escape, true);
+      root.visualViewport?.addEventListener("resize", fit);
+      root.visualViewport?.addEventListener("scroll", fit);
+      fit();
+      dialog.showModal();
+      input.focus({ preventScroll: true });
+      input.select();
+      return true;
+    }
+    refresh();
+    return Object.freeze({ edit, find: store.find, refresh, back,
+      dispose() { editor?.close(); container.replaceChildren(); container.hidden = true; } });
+  }
+
+  root.SloiJourneyBookmarks = Object.freeze({ create, install });
+})(typeof window !== "undefined" ? window : globalThis);

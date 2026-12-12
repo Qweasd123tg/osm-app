@@ -1,0 +1,280 @@
+(function (root) {
+  "use strict";
+
+  // The navigator owns a watch only while a selected journey is visible.
+  // It does not replace the user's saved pin or start another routing request.
+  function install({ map, panel, header, form, attribution, node, icon, iconButton, legIcon, legColor,
+    distance, duration, clock, buildLegList, clearStop, onFit, onBack, onFinish, onReplan }) {
+    let session = null, watch = null, generation = 0, marker = null;
+    const guide = node("div", "route-guide");
+    guide.hidden = true;
+    const turn = node("button", "guide-cue"); turn.type = "button";
+    const symbol = node("span", "guide-symbol");
+    const copy = node("span", "guide-copy");
+    const title = node("strong", "guide-title"); title.setAttribute("aria-live", "polite");
+    const detail = node("span", "guide-detail"); copy.append(title, detail);
+    turn.append(symbol, copy, icon("next"));
+    const list = node("div", "guide-stops"); list.id = "guide-stops"; list.hidden = true;
+    const runs = node("div", "guide-runs"); runs.setAttribute("role", "group");
+    runs.setAttribute("aria-label", "Рейсы на этом пути");
+    const progress = node("progress", "guide-progress"); progress.max = 1; progress.value = 0;
+    progress.setAttribute("aria-label", "Пройденная часть пути");
+    const tools = node("div", "guide-tools");
+    const back = iconButton("guide-back", "back", "К вариантам маршрута");
+    const full = iconButton("guide-fit", "fit", "Показать весь маршрут");
+    const locate = iconButton("guide-follow", "locate", "Следовать за мной");
+    const close = iconButton("guide-stop", "close", "Завершить навигацию");
+    const metrics = node("div", "guide-metrics");
+    const left = node("strong", "guide-left"), total = node("span", "guide-total");
+    metrics.append(left, total); tools.append(back, metrics, full, locate, close);
+    const notice = node("div", "guide-notice");
+    const hint = node("span"); hint.setAttribute("role", "status");
+    const recovery = node("button", "guide-recovery"); recovery.type = "button";
+    notice.append(hint, recovery); notice.hidden = true;
+    guide.append(turn, runs, list, notice, progress, tools);
+    panel.insertBefore(guide, attribution);
+
+    const reduced = () => root.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    function resize() {
+      if (!session) return;
+      const inset = Math.max(0, root.innerHeight - panel.offsetTop) + 12;
+      document.body.style.setProperty("--guide-inset", inset + "px");
+      if (session.follow && session.state?.state === "on-route" && session.centered) {
+        showPosition(session.state);
+      }
+    }
+    const observer = new ResizeObserver(resize);
+    function setFollowing(value) {
+      if (!session) return;
+      session.follow = value;
+      locate.setAttribute("aria-pressed", String(value));
+    }
+    function untether() { setFollowing(false); }
+    function setMessage(text = "", action = "", label = "") {
+      if (hint.textContent !== text) hint.textContent = text;
+      notice.hidden = !text; recovery.hidden = !action;
+      recovery.dataset.action = action; recovery.textContent = label;
+    }
+
+    function cue(state) {
+      const { route, destination, tracker } = session;
+      const index = state?.legIndex ?? 0;
+      const leg = route.legs[index], next = route.legs.slice(index + 1).find(item => item.mode === "transit");
+      const meters = state?.legRemaining ?? leg.distance;
+      if (state?.state === "arrived") {
+        return { kind: "check", primary: route.endGap >= 10 ? "Конец пути" : "Вы на месте",
+          secondary: route.endGap >= 10 ? distance(route.endGap) + " до цели" : destination };
+      }
+      const label = stop => root.SloiStopRoutes.displayName(stop.name);
+      if (leg.mode === "transit") {
+        const stop = leg.stops[state?.nextStopIndex ?? 1];
+        const last = leg.stops.at(-1);
+        const gap = Number.isFinite(state?.nextStopMeters) ? distance(state.nextStopMeters) : "";
+        const secondary = stop && stop !== last ? "Далее · " + label(stop) + (gap ? " · " + gap : "")
+          : stop && !gap ? "Выход на следующей остановке" : (gap || distance(meters)) + " до выхода";
+        return { kind: legIcon(leg), primary: leg.label + (last ? " → " + label(last) : ""), secondary };
+      }
+      if (route.mode === "transit") {
+        const toward = next?.stops?.length ? label(next.stops[0]) : next ? next.label : destination;
+        const remainingWalk = route.legs.slice(index + 1, next ? route.legs.indexOf(next) : undefined)
+          .reduce((sum, item) => sum + item.distance, meters);
+        return { kind: "walk", primary: "Пешком → " + toward,
+          secondary: distance(remainingWalk) + (next ? " · " + next.label : " до цели") };
+      }
+      const instruction = root.SloiRoadCues.next(route.cues, (state?.progress || 0) * tracker.total);
+      if (instruction && instruction.icon !== "arrive") {
+        return { kind: instruction.icon, primary: instruction.text,
+          secondary: instruction.distance < 8 ? "Сейчас" : "Через " + distance(instruction.distance) };
+      }
+      return { kind: legIcon(leg), primary: destination,
+        secondary: route.drawbridge ? "Уточните время разводки моста" : leg.label + " · " + distance(meters) };
+    }
+
+    function render() {
+      const { state, route } = session, done = state?.state === "arrived";
+      const { kind, primary, secondary } = cue(state);
+      if (symbol.dataset.kind !== kind) {
+        symbol.replaceChildren(icon(kind)); symbol.dataset.kind = kind;
+      }
+      if (title.textContent !== primary) title.textContent = primary;
+      detail.textContent = secondary;
+      const segment = route.legs[state?.legIndex ?? 0];
+      guide.style.setProperty("--guide-color", legColor(segment));
+      progress.value = state?.progress ?? 0;
+      left.textContent = done ? "Готово" : "≈ " + duration(state?.remainingSeconds ?? route.duration);
+      const arrival = Number.isFinite(route.arrivalTime) ? " · к " + clock.format(route.arrivalTime)
+        : route.mode === "transit" && route.local ? " · без ожидания" : "";
+      total.textContent = done ? "" : distance(state?.remaining ?? route.distance) + arrival;
+      guide.dataset.status = state?.state || "waiting";
+      for (const [index, row] of [...list.querySelectorAll(".routing-steps > li")].entries()) {
+        row.classList.toggle("is-current", index === (state?.legIndex ?? 0));
+      }
+    }
+
+    function showPosition(state, focus = false) {
+      if (!marker) {
+        const element = node("div", "guide-position");
+        element.setAttribute("aria-label", "Текущее местоположение");
+        marker = new root.maplibregl.Marker({ element, anchor: "center" }).setLngLat(state.position).addTo(map);
+      } else marker.setLngLat(state.position);
+      if (!focus && (!session.follow || state.state === "off-route")) return;
+      const canvas = root.SloiMapCamera.syncCanvas(map);
+      const center = Math.max(48, (panel.offsetTop - canvas.getBoundingClientRect().top) / 2);
+      const point = map.project(state.position);
+      if (!focus && session.centered && Math.hypot(point.x - canvas.clientWidth / 2, point.y - center) < 14) return;
+      const leg = session.route.legs[state.legIndex];
+      const zoom = leg.mode === "walk" ? 16.8 : leg.mode === "bicycle" ? 16.2 : 15.3;
+      // A second location fix or a panel resize may arrive mid-animation.
+      // Keep the requested zoom, not the intermediate frame under the pin.
+      if (!session.centered || focus) session.targetZoom = Math.max(map.getZoom(), zoom);
+      map.easeTo({ center: state.position, offset: [0, center - canvas.clientHeight / 2],
+        zoom: session.targetZoom,
+        duration: reduced() ? 0 : session.centered ? 360 : 520 }, { sloiGuidance: true });
+      session.centered = true;
+    }
+
+    function stopWatch() {
+      ++generation;
+      if (watch != null) root.navigator.geolocation?.clearWatch?.(watch);
+      watch = null;
+    }
+    function startWatch() {
+      stopWatch();
+      if (!session || session.finished || document.hidden) return;
+      const token = generation;
+      const current = () => !!session && generation === token && !document.hidden;
+      const geo = root.navigator.geolocation;
+      if (typeof geo?.watchPosition !== "function") {
+        setFollowing(false); setMessage("Геолокация недоступна"); return;
+      }
+      setMessage("Определяю местоположение…");
+      try {
+        const id = geo.watchPosition(fix => {
+          if (!current() || !fix?.coords) return;
+          if (Number.isFinite(fix.timestamp) && Date.now() - fix.timestamp > 30000) return;
+          const result = session.tracker.update(fix.coords);
+          if (result.state === "uncertain") { setMessage("Низкая точность GPS"); return; }
+          session.state = result;
+          render(); showPosition(result);
+          if (result.state === "off-route") {
+            setMessage("Вы вне маршрута", "replan", "От меня");
+          } else if (result.state === "arrived") {
+            session.finished = true; setMessage(); stopWatch(); setFollowing(false);
+          } else setMessage();
+        }, error => {
+          if (!current()) return;
+          if (error.code === 1) {
+            stopWatch(); setFollowing(false);
+            const settings = !!root.AndroidHost?.openAppSettings;
+            setMessage("Нет доступа к геопозиции", settings ? "settings" : "retry", settings ? "Настройки" : "Повторить");
+          } else {
+            let disabled = false;
+            try { disabled = JSON.parse(root.AndroidHost?.getLocationState?.() || "{}").enabled === false; } catch (_) {}
+            if (disabled && root.AndroidHost?.openLocationSettings) setMessage("Геолокация выключена", "gps", "Включить");
+            else setMessage("Нет сигнала GPS", "retry", "Повторить");
+          }
+        }, { enableHighAccuracy: true, maximumAge: 4000, timeout: 18000 });
+        if (current()) watch = id; else geo.clearWatch?.(id);
+      } catch (_) { setFollowing(false); setMessage("Геолокация недоступна", "retry", "Повторить"); }
+    }
+
+    function collapse() {
+      list.hidden = true; turn.setAttribute("aria-expanded", "false"); clearStop();
+    }
+    function showRun(route, tracker) {
+      const current = session;
+      current.route = route; current.tracker = tracker; current.state = null; current.finished = false;
+      current.centered = false;
+      marker?.remove(); marker = null;
+      list.replaceChildren(); collapse();
+      const transit = route.mode === "transit";
+      turn.disabled = !transit;
+      if (transit) {
+        turn.setAttribute("aria-controls", list.id);
+        turn.setAttribute("aria-label", "Участки и остановки маршрута");
+      } else {
+        turn.removeAttribute("aria-controls"); turn.removeAttribute("aria-expanded"); turn.removeAttribute("aria-label");
+      }
+      for (const [index, button] of [...runs.children].entries()) {
+        button.setAttribute("aria-pressed", String(current.routes[index] === route));
+      }
+      render(); resize(); startWatch();
+    }
+    function start(routes, route, destination, select) {
+      const tracker = root.SloiRouteProgress.create(route);
+      session = { routes, destination };
+      setFollowing(true);
+      guide.hidden = false; header.hidden = true; form.hidden = true;
+      panel.classList.add("is-guiding"); panel.setAttribute("aria-label", "Навигация");
+      panel.removeAttribute("aria-labelledby");
+      document.body.classList.add("is-guiding");
+      runs.replaceChildren(); runs.hidden = routes.length < 2;
+      if (!runs.hidden) for (const alternative of routes) {
+        const rides = alternative.legs.filter(leg => leg.mode === "transit");
+        const button = node("button", "guide-run"); button.type = "button";
+        const numbers = rides.map(leg => leg.routeNumber || leg.label).join(" → ");
+        const times = Number.isFinite(alternative.departureTime) ? clock.format(alternative.departureTime) : duration(alternative.duration);
+        button.append(icon(legIcon(rides[0])), node("strong", "", numbers), node("span", "", times));
+        button.setAttribute("aria-label", rides.map(leg => leg.label).join(" → ") + ", " + times);
+        button.addEventListener("click", () => {
+          if (!session || session.route === alternative) return;
+          const next = root.SloiRouteProgress.create(alternative);
+          stopWatch(); select(alternative); showRun(alternative, next);
+          button.scrollIntoView({ block: "nearest", inline: "nearest" });
+        });
+        runs.append(button);
+      }
+      observer.observe(panel);
+      showRun(route, tracker);
+      back.focus({ preventScroll: true });
+      runs.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+
+    function stop() {
+      if (!session) return;
+      session = null; stopWatch(); observer.disconnect();
+      marker?.remove(); marker = null; clearStop();
+      document.body.classList.remove("is-guiding"); document.body.style.removeProperty("--guide-inset");
+      panel.classList.remove("is-guiding"); panel.removeAttribute("aria-label");
+      panel.setAttribute("aria-labelledby", "routing-title");
+      guide.hidden = true; header.hidden = false; form.hidden = false;
+      list.replaceChildren(); runs.replaceChildren();
+    }
+    function showAll() { untether(); collapse(); resize(); onFit(); }
+    function goBack() { if (!list.hidden) collapse(); else onBack(); }
+    function visibility() { if (!session) return; if (document.hidden) stopWatch(); else startWatch(); }
+    turn.addEventListener("click", () => {
+      if (!session || turn.disabled) return;
+      if (!list.hidden) { collapse(); return; }
+      if (!list.childElementCount) list.append(buildLegList(session.route));
+      list.hidden = false; turn.setAttribute("aria-expanded", "true");
+      render();
+    });
+    recovery.addEventListener("click", () => {
+      if (!session) return;
+      switch (recovery.dataset.action) {
+        case "settings": root.AndroidHost?.openAppSettings?.(); break;
+        case "gps": root.AndroidHost?.openLocationSettings?.(); break;
+        case "replan": onReplan(session.state.position); break;
+        default: startWatch();
+      }
+    });
+    locate.addEventListener("click", () => {
+      if (!session) return;
+      clearStop(); collapse(); setFollowing(true);
+      if (session.state) showPosition(session.state, true);
+      if (watch == null && !session.finished) startWatch();
+    });
+    back.addEventListener("click", onBack);
+    full.addEventListener("click", showAll);
+    close.addEventListener("click", onFinish);
+    document.addEventListener("visibilitychange", visibility);
+    root.addEventListener("pagehide", stopWatch);
+    return { start, stop, isActive: () => !!session, back: goBack, untether,
+      dispose() {
+        stop(); observer.disconnect(); document.removeEventListener("visibilitychange", visibility);
+        root.removeEventListener("pagehide", stopWatch); guide.remove();
+      } };
+  }
+  root.SloiRouteNavigator = Object.freeze({ install });
+})(window);

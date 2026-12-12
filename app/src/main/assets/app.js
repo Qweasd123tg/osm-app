@@ -15,6 +15,8 @@ let fallbackStorage;
 try { fallbackStorage = localStorage; } catch (_) {}
 const appStorage = window.SloiExtensionStorage.create({ native: window.AndroidHost, fallback: fallbackStorage });
 const savedPlaces = savedPlacesApi.create({ storage: appStorage });
+const savedJourneys = window.SloiJourneyBookmarks.create({ storage: appStorage });
+let journeyBookmarks = null;
 const transitSearch = window.SloiTransitSearch.create({ getCenter: () => map?.getCenter(), getZoom: () => map?.getZoom() });
 let navigationGeneration = 0;
 let cameraInputGeneration = 0;
@@ -178,6 +180,7 @@ window.SloiApp = {
     return true;
   },
   closeTransientUi() {
+    if (journeyBookmarks?.back()) return true;
     if (!$("settings-page").hidden) {
       backSettingsPage();
       return true;
@@ -882,8 +885,10 @@ function showCustomPopup(event) {
     reposition();
     try {
       const options = { signal: controller.signal };
-      let result;
-      if (!saved) {
+      let result = await window.SloiBundledModules.catalogStopRoutes?.(stop, options);
+      const fromCatalog = result && result.kind !== "missing";
+      if (fromCatalog) saved = false;
+      else if (!saved) {
         try { result = await load(stop, options); }
         catch (failure) {
           if (!current()) return;
@@ -2007,7 +2012,8 @@ function setSearchTab(value) {
     cancelSearch();
     setPendingSaveRole(null);
     searchNeedsRefresh ||= pending && Boolean(elements.placeQuery.value.trim());
-    if (searchTab === "history") renderSearchHistory(); else placesUI.renderSaved();
+    if (searchTab === "history") renderSearchHistory();
+    else { placesUI.renderSaved(); renderSavedJourneys(); }
   }
 }
 
@@ -2045,6 +2051,16 @@ function renderSearchResults(result) {
   const saved = savedPlaces.matching(result.query);
   const routes = result.transport.filter(item => item.settings?.route && !pendingSaveRole);
   const stations = result.transport.filter(item => ["metro_station", "bus_stop"].includes(item.kind));
+  const transitFirst = window.SloiTransitSearch.explicit(result.query);
+  const rest = places.filter(place => !saved.some(entry => savedPlacesApi.samePoint(place, entry))
+    && (!transitFirst || !stations.some(entry => savedPlacesApi.samePoint(place, entry))));
+  function renderAddresses() {
+    if (saved.length) heading("Закладки");
+    for (const entry of saved) placeRow(entry, entry.role, entry.address);
+    if (rest.length && (transitFirst && (stations.length || routes.length) || saved.length)) heading("Места");
+    for (const place of rest) placeRow(place, "place", place.name === "Точка на карте" ? savedPlacesApi.coordinates(place) : "");
+  }
+  if (!transitFirst) renderAddresses();
   if (routes.length || stations.length) heading("Транспорт");
   for (const route of routes) {
     const transportType = route.transportType;
@@ -2081,11 +2097,7 @@ function renderSearchResults(result) {
   for (const station of stations) {
     placeRow(station, window.SloiTransportSymbols.create(station.kind === "metro_station" ? "metro" : "bus"), station.subtitle);
   }
-  if (saved.length) heading("Избранное");
-  for (const entry of saved) placeRow(entry, entry.role, entry.address);
-  const rest = places.filter(place => ![...stations, ...saved].some(entry => savedPlacesApi.samePoint(place, entry)));
-  if (rest.length && (stations.length || routes.length || saved.length)) heading("Места");
-  for (const place of rest) placeRow(place, "place", place.name === "Точка на карте" ? savedPlacesApi.coordinates(place) : "");
+  if (transitFirst) renderAddresses();
   $("clear-query").hidden = !elements.placeQuery.value;
   $("search-start").hidden = Boolean(result.query);
   visibleSearchCount = fragment.querySelectorAll("button").length;
@@ -2148,10 +2160,15 @@ function queryPlaceSuggestions(query, { signal }) {
 
 function placeSearchController() {
   if (!searchController) searchController = window.SloiSearch.create({
-    places: queryPlaceSuggestions,
+    localFirst: window.SloiTransitSearch.localPlace,
+    async places(query, options) {
+      // A known line number in a downloaded catalogue needs no geocoder.
+      if (!pendingSaveRole && await window.SloiBundledModules.hasCatalogMatch(query, options.signal)) return [];
+      return queryPlaceSuggestions(query, options);
+    },
     contextKey: () => {
       const center = map?.getCenter();
-      return `${navigator.onLine}|${offlinePlaceRevision}|${center ? `${center.lng.toFixed(2)},${center.lat.toFixed(2)},${Math.round(map.getZoom())}` : ""}`;
+      return `${navigator.onLine}|${offlinePlaceRevision}|${window.SloiTransitCatalog.revision}|${center ? `${center.lng.toFixed(2)},${center.lat.toFixed(2)},${Math.round(map.getZoom())}` : ""}`;
     },
     providers: () => [...(window.SloiBundledModules.searchProviders || []), transitSearch],
     debounceMs: 125,
@@ -3584,7 +3601,7 @@ function closeSheet(restoreFocus = true) {
 }
 
 function setMapInert(inert) {
-  for (const node of document.querySelectorAll("#map, .topbar, #place-card, #point-picker, .map-actions, .bottom-nav, #time-card, .routing-chip")) {
+  for (const node of document.querySelectorAll("#map, .topbar, #quick-bookmarks, #place-card, #point-picker, .map-actions, .bottom-nav, #time-card, .routing-chip")) {
     node.inert = inert;
   }
 }
@@ -3680,6 +3697,16 @@ applyControls();
 showFrame(state.frame);
 requestCityPacks();
 try { window.AndroidHost?.listOfflinePlaces?.(); } catch (error) { console.debug("Offline search unavailable", error); }
+window.SloiTransitPackUI.install({
+  host: window.AndroidHost, callbacks: window.SloiApp, formatBytes, countLabel,
+  onChange() {
+    routingUI?.invalidateSearchData();
+    const query = elements.placeQuery.value.trim();
+    if (!query) return;
+    if (activePanel === "search" && searchTab === "results") searchPlaces(query, true);
+    else searchNeedsRefresh = true;
+  },
+});
 let schemeListVersion = 0, clearSchemeTimer;
 function disarmSchemes() {
   clearTimeout(clearSchemeTimer);
@@ -3829,7 +3856,7 @@ for (const button of document.querySelectorAll("#theme-options button")) button.
   applyTheme();
 });
 elements.closeLayers.addEventListener("click", closeSheet);
-elements.closeSearch.addEventListener("click", closeSheet);
+elements.closeSearch.addEventListener("click", () => { if (!placesUI.backCategory()) closeSheet(); });
 elements.scrim.addEventListener("click", closeSheet);
 elements.mode2d.addEventListener("click", () => {
   state.mode = "2d";
@@ -3925,8 +3952,30 @@ $("clear-search-history").addEventListener("click", () => {
   renderSearchHistory();
   $("search-history-tab").focus({ preventScroll: true });
 });
+function renderSavedJourneys() {
+  journeyBookmarks?.refresh(placesUI.categoryFilter());
+}
+function renderQuickBookmarks() {
+  const rail = $("quick-bookmarks");
+  const content = document.createDocumentFragment();
+  function pin(item, symbol, launch) {
+    const button = document.createElement("button"); button.type = "button";
+    button.dataset.bookmark = item.id;
+    button.setAttribute("aria-label", (symbol === "route" ? "Построить маршрут " : "Маршрут до места ") + item.name);
+    const label = document.createElement("span"); label.dir = "auto"; label.textContent = item.name;
+    button.append(window.SloiIcons.create(symbol), label);
+    button.addEventListener("click", () => { haptic(); launch(); }); content.append(button);
+  }
+  for (const item of savedPlaces.list()) if (item.pinned) {
+    pin(item, item.role, () => routingUI?.openSaved({ from: null, to: item, mode: routingUI.lastMode() }));
+  }
+  for (const item of savedJourneys.list()) if (item.pinned) pin(item, "route", () => routingUI?.openSaved(item));
+  rail.replaceChildren(content); rail.hidden = !rail.childElementCount;
+}
+
 placesUI = window.SloiPlacesUI.install({
   storage: savedPlaces, onHaptic: haptic, onSelect: choosePlace,
+  onCategoryChange() { renderSavedJourneys(); renderQuickBookmarks(); },
   onRoute(place, key) { routingUI?.openForPlace(place, key); },
   onClose() { if (routingUI?.isActive()) setLayerVisibility("selected-location", false); },
   onDismiss(place) {
@@ -3937,7 +3986,7 @@ placesUI = window.SloiPlacesUI.install({
   onSave(place) {
     selectedPlaceNameRequest?.abort();
     elements.regionName.textContent = place.name;
-    placesUI.renderSaved();
+    placesUI.renderSaved(); renderSavedJourneys(); renderQuickBookmarks();
   },
   onAssign(role) {
     resetSearchDraft(); setPendingSaveRole(role); setSearchTab("results");
@@ -3948,6 +3997,12 @@ placesUI = window.SloiPlacesUI.install({
   onPick() { pointFromMap(map.getCenter()); },
   onReturn() { openSheet("search", { focusSearch: true }); },
 });
+journeyBookmarks = window.SloiJourneyBookmarks.install({
+  store: savedJourneys, container: $("saved-journeys-list"), categories: () => savedPlaces.categories(),
+  onOpen: trip => routingUI?.openSaved(trip),
+  onChange() { routingUI?.refreshBookmark(); renderQuickBookmarks(); },
+});
+renderQuickBookmarks();
 placesUI.renderSaved();
 renderSearchHistory();
 $("clear-query").addEventListener("click", () => {
@@ -3998,7 +4053,7 @@ document.addEventListener("keydown", (event) => {
   if (!surface) return;
   if (event.key === "Escape") {
     event.preventDefault();
-    if (settingsOpen) backSettingsPage(); else closeSheet();
+    if (settingsOpen) backSettingsPage(); else if (!placesUI.backCategory()) closeSheet();
   } else if (event.key === "Tab") {
     const focusable = [...surface.querySelectorAll("button, input, select, summary, [tabindex='0']")]
       .filter((node) => {
@@ -4249,6 +4304,7 @@ try {
     restoreCustomLayers();
     initializeModules();
     routingUI = window.SloiRoutingUI.install({ map, lineAnchor: "live-vehicles-anchor",
+      bookmarks: journeyBookmarks,
       getDestination: () => selectedPlace?.kind === "gps" ? null : selectedPlace,
       getSavedPlaces: () => savedPlaces.list(),
       placeProviders: [transitSearch],
@@ -4301,7 +4357,7 @@ try {
   const vehicleLayers = ["bus", "tram", "trolley"].flatMap(type =>
     ["vehicle-icon", "point", "label"].map(suffix => `module-spb-live:${type}-${suffix}`));
   const pointGesture = window.SloiMapSelection.install(map, {
-    enabled: () => mapReady && !routingUI?.isPicking?.() && !placesUI.isEditing() && !activePanel
+    enabled: () => mapReady && !routingUI?.isPicking?.() && !routingUI?.isGuiding() && !placesUI.isEditing() && !activePanel
       && !mapTouchActive && $("settings-page").hidden,
     onPick: pointFromMap,
     movingTarget(point) {
@@ -4312,7 +4368,7 @@ try {
     },
   });
   map.on("click", (event) => {
-    if (!mapReady || routingUI?.isPicking?.() || pointGesture.consumed() || placesUI.isEditing()) return;
+    if (!mapReady || routingUI?.isPicking?.() || routingUI?.isGuiding() || pointGesture.consumed() || placesUI.isEditing()) return;
     if (placesUI.isPicking()) { pointFromMap(event.lngLat); return; }
     const features = map.queryRenderedFeatures(event.point);
     if (selectedPlace && features.some(feature => feature.layer.id === "selected-location")) {

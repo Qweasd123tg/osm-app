@@ -148,6 +148,54 @@ def main():
             page.wait_for_timeout(620)
             cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
             assert not page.locator("#place-card").is_visible(), "Pan must not select a point"
+            # Test a category without any places first. It may already contain trips.
+            page.set_viewport_size({"width": 320, "height": 650})
+            open_panel(page, "search")
+            page.locator("#search-saved-tab").click()
+            saved = page.locator("#saved-places-list")
+            saved.get_by_role("button", name="Создать категорию").click()
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            assert saved.is_visible() and saved.locator("input").count() == 0
+            saved.get_by_role("button", name="Создать категорию").click()
+            name = saved.get_by_role("textbox", name="Название категории")
+            name.fill("Прогулки")
+            name.press("Enter")
+            categories = page.locator("#bookmark-category-filter")
+            group = categories.input_value()
+            assert group and group != "*"
+            assert saved.locator(".place-row").count() == 0
+            page.locator("#add-saved-place").click()
+            field.fill("59.93, 30.3")
+            page.locator("#place-results button").first.click()
+            assert page.locator("#save-place-category").input_value() == group
+            page.locator("#save-place-form").get_by_role("button", name="Создать категорию").click()
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            assert page.locator("#save-place-category").input_value() == group
+            page.locator("#save-place-name").fill("Сквер")
+            page.locator("#save-place-pinned").check()
+            page.locator("#submit-place").click()
+            page.wait_for_function("savedPlaces.list().some(p => p.name === 'Сквер' && p.pinned)")
+            page.reload()
+            wait_for_map(page)
+            open_panel(page, "search")
+            page.locator("#search-saved-tab").click()
+            categories.select_option(label="Без категории")
+            assert saved.locator(".place-row strong").all_text_contents() == ["Дом"]
+            categories.select_option(value=group)
+            assert saved.locator(".place-row strong").all_text_contents() == ["Сквер"]
+            saved.get_by_role("button", name="Изменить категорию").click()
+            name.fill("Выходные <парк>")
+            assert saved.evaluate("n => n.scrollWidth <= n.clientWidth")
+            saved.get_by_role("button", name="Сохранить категорию").click()
+            # Дом was saved at «Вход/выход №1», so the prefix also matches its address.
+            assert page.evaluate("savedPlaces.matching('выход').map(p => p.name)") == ["Дом", "Сквер"]
+            assert page.evaluate("savedPlaces.matching('выходные парк').map(p => p.name)") == ["Сквер"]
+            assert page.evaluate("savedPlaces.matching('прогулки').length") == 0
+            saved.get_by_role("button", name="Изменить категорию").click()
+            saved.get_by_role("button", name="Удалить категорию").click()
+            saved.get_by_role("button", name="Подтвердить удаление категории").click()
+            assert saved.locator(".place-row strong").all_text_contents() == ["Дом", "Сквер"]
+            assert page.evaluate("savedPlaces.list().some(p => p.name === 'Сквер' && p.pinned && !p.categoryId)")
             assert not errors, errors
             browser.close()
     finally:

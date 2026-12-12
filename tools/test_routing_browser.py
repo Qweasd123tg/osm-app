@@ -325,6 +325,7 @@ def main():
             card_camera = camera(page)
             request_count = len(requested)
             cards.nth(1).click()
+            assert page.locator(".route-guide").is_visible() and page.locator(".routing-form").is_hidden()
             assert cards.nth(1).get_attribute("aria-pressed") == "true"
             assert cards.nth(0).get_attribute("aria-pressed") == "false"
             assert page.evaluate("map.getSource('route-plan-source')._data.features[0].geometry.coordinates[1]") == [30.36, 59.879]
@@ -340,6 +341,8 @@ def main():
             page.wait_for_timeout(500)
             assert camera(page) == manual_camera, "A manual pan must never trigger another route fit"
             assert len(requested) == request_count, "Switching an alternative uses its current geometry without an HTTP request"
+            assert page.evaluate("SloiApp.closeTransientUi()")
+            assert page.locator(".routing-form").is_visible()
             page.locator(".routing-close").click()
             assert page.locator("#routing-panel").is_hidden()
             assert page.locator(".routing-chip").is_visible()
@@ -351,13 +354,10 @@ def main():
             page.wait_for_function("map.queryRenderedFeatures({layers:['route-plan-line']}).some(f=>f.properties.kind==='bicycle'&&f.properties.routeColor==='#168a85')")
             assert page.evaluate("map.getPaintProperty('route-plan-line','line-color')") == ['get', 'routeColor']
             page.locator('[data-mode="transit"]').click(); page.locator(".routing-submit").click()
-            page.locator(".routing-itinerary > summary").wait_for()
+            page.locator(".routing-option").first.wait_for()
             assert_route_in_view(page)
-            assert not page.locator(".routing-itinerary").evaluate("node=>node.open")
+            assert page.get_by_text("Поездка по шагам", exact=True).count() == 0
             assert_cards_visible(page)
-            page.locator(".routing-itinerary > summary").click()
-            assert "Автобус 26" in page.locator(".routing-steps").inner_text()
-            assert "Начальная → Конечная" in page.locator(".routing-steps").inner_text()
             assert page.evaluate("map.getLayer('route-plan-stops').minzoom") == 15
             assert page.evaluate("map.getSource('route-plan-source')._data.features.find(f=>f.properties.kind==='stop').geometry.coordinates") == [30.321, 59.851]
             assert page.locator(".routing-option").count() == 2
@@ -372,10 +372,14 @@ def main():
             assert "Без пересадок" in page.locator(".routing-option").first.inner_text()
             assert "1 пересадка" in page.locator(".routing-option").nth(1).inner_text()
             assert "К 10:20" in page.locator(".routing-option").first.inner_text()
-            assert page.locator(".routing-option").nth(1).locator("svg").count() == 3
+            assert page.locator(".routing-option").nth(1).locator(".routing-leg-badge svg").count() == 3
             assert page.locator(".routing-option").nth(1).locator(".routing-leg-badge").last.evaluate(
                 "n=>n.style.getPropertyValue('--route-color')") == page.evaluate("SloiMetro.lines[1].color")
+            page.locator(".routing-option").first.click()
             assert page.locator(".routing-stop").count() == 0
+            page.locator(".guide-cue").click()
+            assert "Автобус 26" in page.locator(".routing-steps").inner_text()
+            assert "Начальная → Конечная" in page.locator(".routing-steps").inner_text()
             page.locator(".routing-stop-list > summary").click()
             rows = page.locator(".routing-stop")
             expect(rows).to_have_text(["Начальная", "Промежуточная", "Конечная"])
@@ -384,11 +388,11 @@ def main():
             assert rows.nth(1).get_attribute("aria-pressed") == "true"
             stop_pin = page.locator(".routing-stop-pin").bounding_box()
             assert stop_pin["y"] > 0 and stop_pin["y"] < page.locator("#routing-panel").bounding_box()["y"]
-            page.locator(".routing-fit").click()
+            page.locator(".guide-fit").click()
             assert_route_in_view(page)
             assert not page.locator(".routing-stop-pin").count()
             assert rows.nth(1).get_attribute("aria-pressed") == "false"
-            page.locator(".routing-itinerary > summary").click()
+            page.locator(".guide-back").click()
             page.locator(".routing-form").evaluate("node=>{node.scrollTop=0}")
             # Cards must be visible in full, not merely present under a clipped
             # grid row. Keep this geometric check alongside the screenshot.
@@ -403,6 +407,7 @@ def main():
                     page.evaluate("map.jumpTo({pitch:55,bearing:43});document.querySelector('.routing-option').click()")
                     assert not page.evaluate("map.isMoving()"), "Reduced motion should fit without animation"
                     assert_route_in_view(page)
+                    page.locator(".guide-back").click()
                     page.emulate_media(reduced_motion="no-preference")
             page.set_viewport_size({"width": 390, "height": 844})
             assert_cards_visible(page)
@@ -489,6 +494,7 @@ def main():
             assert camera(page) == manually_moved
 
             page.locator(".routing-option").nth(1).click()
+            page.locator(".guide-back").click()
             page.wait_for_function("!map.isMoving()")
             old_route_data = page.evaluate("JSON.stringify(map.getSource('route-plan-source')._data)")
             block["value"] = True

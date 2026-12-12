@@ -3,6 +3,15 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 
 const code = fs.readFileSync(new URL('../app/src/main/assets/stop-routes.js', import.meta.url), 'utf8');
+const display = {};
+vm.runInNewContext(code, { window: display });
+const label = display.SloiStopRoutes.displayName;
+assert.equal(label('Конечная станция "Ст. метро "Старая Деревня"'), 'Метро «Старая Деревня»');
+assert.equal(label('Конечная станция "Ул. Есенина" (посадки и высадки нет)'), 'Ул. Есенина (посадки и высадки нет)');
+assert.equal(label('СТ. МЕТРО "НЕВСКИЙ ПР."'), 'Метро «Невский пр.»');
+assert.equal(label('СТ. МЕТРО "ПЛОЩАДЬ ВОССТАНИЯ"'), 'Метро «Площадь Восстания»');
+assert.equal(label('УЛ. ГАЛСТЯНА'), 'Ул. Галстяна');
+assert.equal(label('Конечная станция "Завод "Северная верфь"'), 'Завод «Северная верфь»');
 const portal = 'https://transport.orgp.spb.ru/api/visary/stop';
 const north = { Id: 39881, Name: 'УЛ. ГАЛСТЯНА', Latitude: 59.841115, Longitude: 30.319456, TransportType: 'bus' };
 const south = { Id: 39882, Name: 'УЛ. ГАЛСТЯНА', Latitude: 59.840687, Longitude: 30.319708, TransportType: 'bus' };

@@ -4,7 +4,7 @@
   const providers = new Map();
   const MAX_BYTES = 4 * 1024 * 1024;
   const MAX_POINTS = 80000;
-  const MAX_ALTERNATIVES = 5;
+  const MAX_ROAD_ALTERNATIVES = 5;
   const TRANSPORT_TYPES = Object.freeze(["bus", "tram", "trolley", "subway"]);
   const canonicalTransport = value => ({ trolleybus: "trolley", metro: "subway" }[value] || value);
   function transportTypes(value) {
@@ -32,7 +32,7 @@
   function registerProvider(provider) {
     if (!provider || typeof provider.id !== "string" || !Array.isArray(provider.modes)
       || !provider.modes.length || provider.modes.some(mode => !["walk", "bicycle", "transit"].includes(mode))
-      || (provider.preferences != null && (!Array.isArray(provider.preferences) || provider.preferences.some(value => !["directOnly", "transportTypes", "departureTime"].includes(value))))
+      || (provider.preferences != null && (!Array.isArray(provider.preferences) || provider.preferences.some(value => !["directOnly", "transportTypes", "departureTime", "localOnly"].includes(value))))
       || typeof provider.plan !== "function" || providers.has(provider.id)) throw new Error("Некорректный источник маршрутов");
     providers.set(provider.id, Object.freeze({ ...provider, modes: Object.freeze([...provider.modes]), preferences: Object.freeze([...(provider.preferences || [])]) }));
   }
@@ -105,10 +105,11 @@
     const payload = await readJson(url.href, signal);
     if (payload?.code === "NoRoute" || payload?.code === "NoSegment") throw new Error("Между этими точками маршрут не найден");
     if (payload?.code !== "Ok" || !Array.isArray(payload.routes)) throw new Error("Сервис не смог построить маршрут");
-    return payload.routes.slice(0, MAX_ALTERNATIVES).map(route => {
+    return payload.routes.slice(0, MAX_ROAD_ALTERNATIVES).map(route => {
       if (!number(route.distance) || !number(route.duration) || route.geometry?.type !== "LineString") throw new Error("Сервис вернул некорректный маршрут");
       const geometry = line(route.geometry.coordinates);
       return { provider: "osrm", mode, distance: route.distance, duration: route.duration, geometry,
+        cues: root.SloiRoadCues?.fromOSRM(route) || [],
         legs: [{ mode, distance: route.distance, duration: route.duration, geometry, label: mode === "walk" ? "Пешком" : "На велосипеде", stops: [] }],
         attribution: [{ title: "© OpenStreetMap", url: "https://www.openstreetmap.org/copyright" },
           { title: "OSRM / FOSSGIS", url: "https://routing.openstreetmap.de/about.html" },
@@ -126,56 +127,73 @@
     const timestamp = Date.parse(/(?:Z|[+-]\d\d:?\d\d)$/.test(value) ? value : `${value}+03:00`);
     return Number.isFinite(timestamp) ? timestamp : null;
   }
+  function normalizeTrip(route) {
+    if (!number(route?.sumTime) || !number(route.sumDistance) || !Array.isArray(route.stages) || !route.stages.length) throw new Error("Сервис вернул некорректную поездку");
+    let points = 0;
+    const legs = route.stages.map(stage => {
+      if (!number(stage?.time) || !number(stage.distance) || !Array.isArray(stage.path)) throw new Error("Сервис вернул некорректный участок поездки");
+      const coordinates = stage.path.map(point => [point?.longitude, point?.latitude]);
+      points += coordinates.length;
+      if (points > MAX_POINTS) throw new Error("Маршрут слишком большой");
+      let geometry = line(coordinates);
+      const stops = (Array.isArray(stage.stops) ? stage.stops : []).slice(0, 500).filter(Boolean).map(stop => ({
+        id: stop.stopID == null ? "" : String(stop.stopID).slice(0, 64),
+        name: String(stop.stopName || "Остановка").slice(0, 200), coordinates: [stop.stopLongitude, stop.stopLatitude],
+      })).filter(stop => coordinate(stop.coordinates));
+      const mode = ["walk", "pathwaytransfer", "transfer", "subwaytransfer"].includes(stage.type) ? "walk" : "transit";
+      const type = canonicalTransport(String(stage.type || "transit"));
+      if (mode === "transit" && ["bus", "tram", "trolley"].includes(type)) {
+        geometry = line(root.SloiStopSpurs.clean(geometry.coordinates, stops.slice(1, -1).map(stop => stop.coordinates)));
+      }
+      const routeNumber = stage.routeNumber == null ? "" : String(stage.routeNumber).slice(0, 40);
+      const routeId = ["string", "number"].includes(typeof stage.routeID) ? String(stage.routeID).slice(0, 64) : "";
+      return { mode, type, routeNumber, routeId, distance: stage.distance, duration: stage.time,
+        geometry, stops, label: `${transitNames[canonicalTransport(stage.type)] || "Транспорт"}${routeNumber ? ` ${routeNumber}` : ""}` };
+    });
+    const vehicleLegs = legs.filter(leg => leg.mode === "transit").length;
+    const reportedTransfers = Number.isInteger(route.numTransfers) && route.numTransfers >= 0 ? route.numTransfers : 0;
+    const transfers = Math.max(Math.max(0, vehicleLegs - 1), reportedTransfers);
+    // This API has no documented interlining/stay-on-vehicle marker. Separate
+    // vehicle stages therefore count as separate boardings, even with equal
+    // route numbers; claiming a direct journey would otherwise be unsafe.
+    const departureTime = transitTime(route.startTime), endTime = transitTime(route.endTime);
+    const arrivalTime = departureTime !== null && endTime !== null && endTime >= departureTime ? endTime : null;
+    return { provider: "spb-transit", mode: "transit", distance: route.sumDistance, duration: route.sumTime,
+      walkingDistance: legs.reduce((sum, leg) => sum + (leg.mode === "walk" ? leg.distance : 0), 0),
+      geometry: { type: "MultiLineString", coordinates: legs.map(leg => leg.geometry.coordinates) }, legs,
+      transfers, departureTime, arrivalTime,
+      attribution: [{ title: "Транспорт Санкт-Петербурга", url: "https://transport.orgp.spb.ru/" }],
+    };
+  }
+
+  function ordered(routes, sort) {
+    if (!["duration", "walk", "transfers"].includes(sort)) return routes.slice();
+    const metric = sort === "walk" ? "walkingDistance" : sort;
+    return routes.slice().sort((a, b) => a[metric] - b[metric] || a.duration - b.duration
+      || a.transfers - b.transfers || a.walkingDistance - b.walkingDistance);
+  }
+
   function normalizeTransit(payload, { directOnly = false, transportTypes: requestedTypes } = {}) {
     const allowedTypes = transportTypes(requestedTypes);
     const allTypes = allowedTypes.length === TRANSPORT_TYPES.length;
-    if (payload?.success !== true || !Array.isArray(payload.result) || !payload.result.length) throw new Error("На это время поездка общественным транспортом не найдена");
-    // Filter before the display cap: a valid direct alternative can follow
-    // faster journeys with transfers. The response byte limit bounds this work.
-    const routes = payload.result.map(route => {
-      if (!number(route.sumTime) || !number(route.sumDistance) || !Array.isArray(route.stages) || !route.stages.length) throw new Error("Сервис вернул некорректную поездку");
-      let points = 0;
-      const legs = route.stages.map(stage => {
-        if (!number(stage.time) || !number(stage.distance) || !Array.isArray(stage.path)) throw new Error("Сервис вернул некорректный участок поездки");
-        const coordinates = stage.path.map(point => [point?.longitude, point?.latitude]);
-        points += coordinates.length;
-        if (points > MAX_POINTS) throw new Error("Маршрут слишком большой");
-        let geometry = line(coordinates);
-        const stops = (Array.isArray(stage.stops) ? stage.stops : []).slice(0, 500).map(stop => ({
-          name: String(stop.stopName || "Остановка").slice(0, 200), coordinates: [stop.stopLongitude, stop.stopLatitude],
-        })).filter(stop => coordinate(stop.coordinates));
-        const mode = ["walk", "pathwaytransfer", "transfer", "subwaytransfer"].includes(stage.type) ? "walk" : "transit";
-        const type = canonicalTransport(String(stage.type || "transit"));
-        if (mode === "transit" && ["bus", "tram", "trolley"].includes(type)) {
-          geometry = line(root.SloiStopSpurs.clean(geometry.coordinates, stops.slice(1, -1).map(stop => stop.coordinates)));
-        }
-        const routeNumber = stage.routeNumber == null ? "" : String(stage.routeNumber).slice(0, 40);
-        const routeId = ["string", "number"].includes(typeof stage.routeID) ? String(stage.routeID).slice(0, 64) : "";
-        return { mode, type, routeNumber, routeId, distance: stage.distance, duration: stage.time,
-          geometry, stops, label: `${transitNames[canonicalTransport(stage.type)] || "Транспорт"}${routeNumber ? ` ${routeNumber}` : ""}` };
-      });
-      const vehicleLegs = legs.filter(leg => leg.mode === "transit").length;
-      const reportedTransfers = Number.isInteger(route.numTransfers) && route.numTransfers >= 0 ? route.numTransfers : 0;
-      const transfers = Math.max(Math.max(0, vehicleLegs - 1), reportedTransfers);
-      // This API has no documented interlining/stay-on-vehicle marker. Separate
-      // vehicle stages therefore count as separate boardings, even with equal
-      // route numbers; claiming a direct journey would otherwise be unsafe.
-      const departureTime = transitTime(route.startTime), endTime = transitTime(route.endTime);
-      const arrivalTime = departureTime !== null && endTime !== null && endTime >= departureTime ? endTime : null;
-      return { provider: "spb-transit", mode: "transit", distance: route.sumDistance, duration: route.sumTime,
-        geometry: { type: "MultiLineString", coordinates: legs.map(leg => leg.geometry.coordinates) }, legs,
-        transfers, departureTime, arrivalTime,
-        attribution: [{ title: "Транспорт Санкт-Петербурга", url: "https://transport.orgp.spb.ru/" }],
-      };
-    });
-    // Restrict the complete journey, never drop a disallowed vehicle leg from
-    // its geometry. Keep unfamiliar future types only with the default all-types
-    // choice; a restricted request must not silently include another vehicle.
-    const matching = routes.filter(route => (!directOnly || route.transfers === 0)
-      && (allTypes || route.legs.every(leg => leg.mode === "walk" || allowedTypes.includes(leg.type))));
-    if (!matching.length && !allTypes) throw new Error(`Среди вариантов сервиса нет поездки с выбранными видами транспорта${directOnly ? " без пересадок" : ""}`);
-    if (!matching.length && directOnly) throw new Error("Среди вариантов сервиса нет маршрута без пересадок");
-    return matching.slice(0, MAX_ALTERNATIVES);
+    const routes = [];
+    let invalid = null, accepted = 0;
+    if (payload?.success === true && Array.isArray(payload.result)) for (const item of payload.result) {
+      let route;
+      try { route = normalizeTrip(item); }
+      catch (error) { invalid ??= error; continue; }
+      accepted++;
+      const rides = route.legs.filter(leg => leg.mode === "transit");
+      if (!rides.length || (directOnly && route.transfers > 0)) continue;
+      if (!allTypes && !rides.every(leg => allowedTypes.includes(leg.type))) continue;
+      routes.push(route);
+    }
+    if (routes.length) return routes;
+    if (!accepted && invalid) throw invalid;
+    let message = "На это время поездка общественным транспортом не найдена";
+    if (accepted && !allTypes) message = `Среди вариантов сервиса нет поездки с выбранными видами транспорта${directOnly ? " без пересадок" : ""}`;
+    else if (accepted && directOnly) message = "Среди вариантов сервиса нет маршрута без пересадок";
+    throw Object.assign(new Error(message), { name: "NoJourneyError" });
   }
 
   async function detailMetroGeometry(route, signal) {
@@ -227,16 +245,89 @@
     return { startTime: date.slice(0, 11) + value + ":00+03:00", tomorrow };
   }
 
-  async function transitPlan({ from, to, signal, preferences }) {
-    if (root.navigator?.onLine === false) throw new Error("Для расчёта поездки на транспорте нужен интернет");
-    const url = new URL("https://transport.orgp.spb.ru/transit-api-otp/routes");
-    url.search = new URLSearchParams({ fromLat: from[1], fromLon: from[0], toLat: to[1], toLon: to[0],
-      transports: transportTypes(preferences?.transportTypes).join(","), startTime: departureInfo(preferences?.departureTime).startTime }).toString();
-    // The city wrapper exposes transports/time, not OTP's generic maxTransfers.
-    // Enforce the selected constraint against all returned journeys instead of
-    // sending an unsupported query argument that the wrapper could ignore.
-    const routes = normalizeTransit(await readJson(url.href, signal), preferences);
-    return Promise.all(routes.map(route => detailMetroGeometry(route, signal)));
+  // Both sources use the same cancellable pedestrian graph. Run them in
+  // sequence and never combine journeys from different package editions.
+  async function localTransitPlan(input, networkError) {
+    const { signal, preferences: { transportTypes: types } } = input;
+    const graph = root.SloiLocalRouting?.revision, catalog = root.SloiTransitCatalog?.revision;
+    const surface = types.some(type => type !== "subway");
+    const sources = [];
+    if (types.includes("subway") && root.SloiOfflineMetro) sources.push(root.SloiOfflineMetro);
+    if (surface && root.SloiTransitCatalog?.available() && root.SloiOfflineTransit) sources.push(root.SloiOfflineTransit);
+    const results = [];
+    let failure;
+    for (const source of sources) {
+      check(signal);
+      try { results.push(...await source.plan(input)); }
+      catch (error) {
+        if (error.name === "AbortError") throw error;
+        failure = error;
+      }
+      check(signal);
+      if (catalog !== root.SloiTransitCatalog?.revision || graph !== root.SloiLocalRouting?.revision) {
+        throw new Error("Пакет изменился. Постройте маршрут ещё раз");
+      }
+    }
+    if (results.length) {
+      // Without a timetable, saving a minute is a poor reason to send
+      // someone through a transfer. This affects the default order only.
+      const cost = r => r.duration + (r.transfers || 0) * 300;
+      return results.sort((a, b) => cost(a) - cost(b) || a.walkingDistance - b.walkingDistance);
+    }
+    if (networkError || failure) throw networkError || failure;
+    if (surface && !root.SloiTransitCatalog?.available()) {
+      throw new Error("Для расчёта поездки нужен интернет или пакет наземного транспорта");
+    }
+    throw new Error(graph ? "По схеме метро подходящая поездка не найдена"
+      : "Выберите станции метро или скачайте пакет города для пеших подходов");
+  }
+
+  async function transitPlan(input) {
+    const { signal, preferences } = input;
+    if (preferences.localOnly || root.navigator?.onLine === false) return localTransitPlan(input);
+    if (preferences.departureTime) departureInfo(preferences.departureTime);
+    try { return await scheduledPlan(input); }
+    catch (error) {
+      check(signal);
+      // An empty timetable is different from a network outage. Never imply
+      // that a night service exists solely because the line is on the map.
+      if (error.name === "NoJourneyError" || error.name === "AbortError") throw error;
+      return localTransitPlan(input, error);
+    }
+  }
+
+  async function scheduledPlan({ from, to, signal, preferences, offerAlternatives }) {
+    const startTime = departureInfo(preferences?.departureTime).startTime;
+    const allowed = transportTypes(preferences?.transportTypes);
+    const surface = allowed.filter(type => type !== "subway");
+    const mixed = surface.length > 0 && allowed.includes("subway");
+    async function request(types) {
+      const url = new URL("https://transport.orgp.spb.ru/transit-api-otp/routes");
+      url.search = new URLSearchParams({ fromLat: from[1], fromLon: from[0], toLat: to[1], toLon: to[0],
+        transports: types.join(","), startTime }).toString();
+      const payload = await readJson(url.href, signal);
+      const routes = normalizeTransit(payload, { ...preferences, transportTypes: types });
+      return Promise.all(routes.map(route => detailMetroGeometry(route, signal)));
+    }
+
+    let routes;
+    try { routes = await request(allowed); }
+    catch (error) {
+      // The fastest mixed journeys can all require a transfer to the metro.
+      // Check for a direct surface service before declaring that none exists.
+      if (error.name !== "NoJourneyError" || !preferences.directOnly || !mixed) throw error;
+      try { return await request(surface); }
+      catch (extra) { throw extra.name === "NoJourneyError" ? error : extra; }
+    }
+    if (mixed && offerAlternatives) {
+      // A combined query can return only the dominant mode. Add at most one
+      // complementary request, using the very same departure instant and signal.
+      // Never delay the initial route, or replace it after the user has set off.
+      const usesMetro = route => route.legs.some(leg => leg.type === "subway");
+      const other = routes.every(usesMetro) ? surface : !routes.some(usesMetro) ? ["subway"] : null;
+      if (other) offerAlternatives(() => request(other));
+    }
+    return routes;
   }
 
   async function plan(request) {
@@ -245,7 +336,11 @@
     const provider = [...providers.values()].find(item => item.modes.includes(request.mode));
     if (!provider) throw new Error("Этот способ передвижения недоступен");
     const preferences = { directOnly: request.mode === "transit" && request.preferences?.directOnly === true };
-    if (request.mode === "transit") preferences.transportTypes = transportTypes(request.preferences?.transportTypes);
+    if (request.mode === "transit") {
+      preferences.transportTypes = transportTypes(request.preferences?.transportTypes);
+      preferences.localOnly = request.preferences?.localOnly === true;
+      if (preferences.localOnly && !provider.preferences.includes("localOnly")) throw new Error("Источник маршрутов недоступен без сети");
+    }
     if (request.mode === "transit" && request.preferences?.departureTime != null) {
       if (!provider.preferences.includes("departureTime")) throw new Error("Источник маршрутов не поддерживает выбор времени");
       preferences.departureTime = request.preferences.departureTime;
@@ -260,6 +355,6 @@
 
   registerProvider({ id: "osrm", modes: ["walk", "bicycle"],
     plan: request => root.SloiLocalRouting ? root.SloiLocalRouting.plan(request, roadPlan) : roadPlan(request) });
-  registerProvider({ id: "spb-transit", modes: ["transit"], preferences: ["directOnly", "transportTypes", "departureTime"], plan: transitPlan });
-  root.SloiRouting = Object.freeze({ plan, registerProvider, listProviders: () => [...providers.values()].map(({ id, modes }) => ({ id, modes: [...modes] })), normalizeTransit, petersburgTime, departureInfo });
+  registerProvider({ id: "spb-transit", modes: ["transit"], preferences: ["directOnly", "transportTypes", "departureTime", "localOnly"], plan: transitPlan });
+  root.SloiRouting = Object.freeze({ plan, ordered, registerProvider, listProviders: () => [...providers.values()].map(({ id, modes }) => ({ id, modes: [...modes] })), normalizeTransit, petersburgTime, departureInfo });
 })(typeof window !== "undefined" ? window : globalThis);

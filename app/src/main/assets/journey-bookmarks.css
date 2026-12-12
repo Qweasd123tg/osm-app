@@ -1,0 +1,55 @@
+[data-journey-id] .place-row-icon { color: var(--accent-strong); background: var(--accent-soft); }
+#quick-bookmarks {
+  position: fixed; z-index: 10; left: 0; right: 0; bottom: calc(max(16px, var(--navigation-inset)) + 58px);
+  display: flex; gap: 7px; padding: 5px 12px; overflow-x: auto; overscroll-behavior-x: contain;
+  scrollbar-width: none; scroll-padding-inline: 12px;
+}
+#quick-bookmarks button {
+  flex: none; display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 14px;
+  border: 0; background: var(--surface-solid); color: var(--ink); box-shadow: var(--shadow); border-radius: 16px;
+  font-size: 14px; font-weight: 550;
+}
+#quick-bookmarks svg { color: var(--accent-strong); width: 20px; height: 20px; }
+#quick-bookmarks span { max-width: min(180px, 48vw); white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+body:is(.has-place,.has-transport-route,.has-transport-panel,.has-scene,.is-point-picking,.is-picking-route,.is-guiding) #quick-bookmarks,
+body:has(.routing-panel:not([hidden]),.routing-chip:not([hidden])) #quick-bookmarks { display: none; }
+@media (max-width: 799px) {
+  body:has(#quick-bookmarks:not([hidden])):not(.has-place,.has-transport-route,.has-transport-panel,.has-scene,.is-guiding,.is-picking-route,.is-point-picking):not(:has(.routing-panel:not([hidden]),.routing-chip:not([hidden]))) :is(.map-scale,.map-actions) {
+    bottom: calc(max(16px, var(--navigation-inset)) + 118px);
+  }
+}
+@media (min-width: 800px) {
+  #quick-bookmarks { left: 12px; width: 424px; bottom: calc(max(24px, var(--navigation-inset)) + 58px); }
+}
+.journey-editor {
+  position: fixed; inset: auto 0 calc(var(--journey-bottom, 0px) + var(--bottom-inset));
+  width: min(440px, 100% - 20px); max-width: none;
+  max-height: calc(var(--journey-height, 100dvh) - var(--bottom-inset) - 12px);
+  margin: 0 auto; padding: 0; overflow-y: auto; overscroll-behavior: contain;
+  border: 0; border-radius: 24px; color: var(--ink);
+  background: var(--surface-solid); box-shadow: var(--shadow);
+}
+.journey-editor::backdrop { background: var(--scrim); }
+.journey-editor form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 16px; }
+.journey-editor h2 { margin: 0 0 2px; font-size: 19px; font-weight: 600; overflow-wrap: anywhere; }
+.journey-editor label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
+.journey-editor input:not([type="checkbox"]), .journey-editor select {
+  min-width: 0; width: 100%; min-height: 44px; padding: 9px 12px;
+  font-size: 16px; border: 0; border-radius: 15px; color: var(--ink); background: var(--container);
+}
+.journey-editor select { text-overflow: ellipsis; }
+.journey-editor :is(input, select):focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.journey-editor .journey-pin {
+  display: flex; align-items: center; min-height: 44px; gap: 10px; font-size: 15px; color: var(--ink);
+}
+.journey-pin input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
+.journey-buttons { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
+.journey-buttons .icon-button { margin-right: auto; color: var(--error); }
+.journey-buttons .journey-submit { color: var(--on-accent); background: var(--accent); }
+.journey-buttons .journey-submit.is-delete { color: var(--surface-solid); background: var(--error); }
+.journey-error { color: var(--error); font-size: 14px; }
+.journey-error:empty { display: none; }
+@media (max-width: 360px), (max-height: 400px) {
+  .journey-editor form { gap: 6px; padding: 12px; }
+  .journey-buttons .text-action { padding-inline: 10px; }
+}

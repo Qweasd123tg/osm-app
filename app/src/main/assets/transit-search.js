@@ -16,7 +16,7 @@
   }
 
   function create({ getCenter, getZoom, metro = root.SloiMetro, stops = root.SloiBusStops } = {}) {
-    let metroIndex, stopIndex;
+    let metroIndex, stopIndex, stopRevision;
     async function stations(signal) {
       if (!metroIndex) {
         const items = await metro.stationIndex({ signal });
@@ -34,14 +34,20 @@
       return metroIndex;
     }
     async function platforms(signal) {
-      if (!stopIndex) {
-        const items = await stops.catalog({ signal });
+      const catalog = root.SloiTransitCatalog;
+      const revision = catalog?.revision;
+      if (!stopIndex || stopRevision !== revision) {
+        const index = catalog?.available() && await catalog.index(signal);
+        const items = index ? Object.entries(index.stops).map(([id, fields]) => [id, ...fields]) : await stops.catalog({ signal });
         if (signal.aborted) throw abort();
-        stopIndex = items.map(([id, name, longitude, latitude]) => {
+        if (revision !== catalog?.revision) throw abort();
+        const updated = items.map(([id, name, longitude, latitude]) => {
           const normal = fold(name);
-          return { normal, words: normal.split(" "), place: { id, name, longitude, latitude, kind: "bus_stop",
+          return { normal, words: normal.split(" "), place: { id, name, longitude, latitude, kind: "bus_stop", ...(index ? { stopId: id } : {}),
             subtitle: "Остановка · Санкт-Петербург", display_name: name + ", Остановка · Санкт-Петербург" } };
         });
+        if (catalog?.available() && !index) return updated;
+        stopIndex = updated; stopRevision = revision;
       }
       return stopIndex;
     }
@@ -61,7 +67,7 @@
       const tokens = full.split(" ");
       const sources = [];
       if (!explicitStop && metro?.stationIndex) sources.push(stations(signal));
-      if (!explicitMetro && (explicitStop || full.length >= 3) && stops?.catalog) sources.push(platforms(signal));
+      if (!explicitMetro && (explicitStop || full.length >= 3) && (stops?.catalog || root.SloiTransitCatalog?.available())) sources.push(platforms(signal));
       const settled = await Promise.allSettled(sources);
       if (signal.aborted) throw abort();
       const available = settled.filter(result => result.status === "fulfilled");
@@ -79,6 +85,10 @@
         if (result.some(other => other.kind === hit.place.kind && fold(other.name) === hit.normal
           && distance(other, { lng: hit.place.longitude, lat: hit.place.latitude }) < .00059)) continue;
         const place = { ...hit.place };
+        if (place.kind === "bus_stop" && place.stopId && root.SloiStopRoutes?.displayName) {
+          place.name = root.SloiStopRoutes.displayName(place.name);
+          place.display_name = place.name + ", " + place.subtitle;
+        }
         if (place.kind === "bus_stop" && nearby) {
           const meters = Math.round(hit.distance * 111200);
           place.subtitle = "Остановка · " + (meters < 1000 ? meters + " м" : (meters / 1000).toFixed(1).replace(".", ",") + " км") + " от центра карты";
@@ -94,5 +104,17 @@
     }
     return Object.freeze({ moduleId: "spb-local-transit", search, station });
   }
-  root.SloiTransitSearch = Object.freeze({ create });
+  // A street or house can also be the name of a stop. Explicit transport
+  // requests keep their own priority, including a bare route number.
+  function explicit(text) {
+    const query = fold(String(text || ""));
+    return /^(?:остановка|ост|метро|станция метро|ст м|м|автобус|трамвай|троллейбус)(?:\s|$)/u.test(query)
+      || /^(?:маршрут )?\d{1,4}[а-яa-z]?$/u.test(query);
+  }
+  // A named stop or station can be resolved by the local transport module.
+  // Bare street names still need address results, even if a stop matches.
+  function localPlace(text) {
+    return /^(?:остановка|ост|метро|станция метро|ст м|м)\s+.{2}/u.test(fold(String(text || "")));
+  }
+  root.SloiTransitSearch = Object.freeze({ create, explicit, localPlace });
 })(typeof window !== "undefined" ? window : globalThis);

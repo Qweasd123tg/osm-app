@@ -11,7 +11,9 @@ const context={window:{fetch:async(url,options)=>{
   if(zoom!==null&&!/^\d+$/.test(zoom))return new Response('{"zoom":"TYPE_CONVERSION_FAILED"}',{status:400});
   return new Response(JSON.stringify(photon));
 }},URL,URLSearchParams,AbortController,TextDecoder,setTimeout,clearTimeout};
-vm.createContext(context);vm.runInContext(source,context);
+vm.createContext(context);
+vm.runInContext(fs.readFileSync(new URL('../app/src/main/assets/transit-search.js',import.meta.url),'utf8'),context);
+vm.runInContext(source,context);
 const api=context.window.SloiSearch;
 const plain=value=>JSON.parse(JSON.stringify(value));
 assert.deepEqual(plain(api.normalizePhoton(photon)),[{name:'Невский',display_name:'Невский, Невский проспект 1, Петербург, Россия',longitude:30.3,latitude:59.9}]);
@@ -25,6 +27,27 @@ for(const [zoom,expected]of [[15,15],[14.781,15],[19,18],[100,18],[-10,0],[0,0],
   await api.webPlaces('Московская',{center:[30.32,59.9],zoom});
   assert.equal(new URL(requests.at(-1).url).searchParams.get('zoom'),String(expected));
 }
+const original=photon.features;
+const feature=properties=>({geometry:original[0].geometry,properties});
+photon.features=[
+  feature({name:'Садовая',osm_key:'railway',osm_value:'station'}),
+  feature({name:'Садовая аптека',type:'other',street:'Садовая улица',housenumber:'9'}),
+  feature({name:'Садовая остановка',osm_key:'highway',osm_value:'bus_stop'}),
+  feature({name:'Садовая улица',type:'street'}),
+  feature({name:'Дальняя улица',type:'street'}),
+  feature({street:'Садовая улица',housenumber:'12',type:'house'}),
+];
+const names=async query=>plain(await api.webPlaces(query)).map(place=>place.name);
+assert.deepEqual(await names('Садов'),['Садовая улица','Садовая аптека','Садовая улица 12','Садовая','Дальняя улица','Садовая остановка']);
+assert.equal((await names('ул. Садовая, д. 12'))[0],'Садовая улица 12');
+assert.equal(api.normalizePhoton({features:[photon.features[0],
+  feature({street:'Невский проспект',housenumber:'1',type:'house'})]}, 'Невский пр-т, д. 1')[0].name, 'Невский проспект 1');
+assert.equal((await names('Садовая 1'))[0],'Садовая');
+assert.equal((await names('12'))[0],'Садовая');
+for(const query of ['метро Садовая','ост. Садовая','ст. м. Садовая','49','49А','Другая улица']) {
+  assert.equal((await names(query))[0],'Садовая',query);
+}
+photon.features=original;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const letterCalls=[];
 const letterSearch=api.create({places:()=>{throw Error('Single-letter route must not search addresses');},
@@ -87,6 +110,18 @@ await sleep(12);assert.equal(instantCalls.length,2);
 instantCalls[1].resolve([]);resolveTransport([]);await sleep(1);
 instant.input('Невский');assert.equal(instantResults.at(-1).places.length,0,'Authoritative cached empty result remains empty');
 instant.dispose();
+
+const fallbackCalls=[], localMatches=[];
+const nearby=api.create({localFirst:context.window.SloiTransitSearch.localPlace,
+  places:async q=>{fallbackCalls.push(q);return [{name:q}]},
+  providers:()=>[{moduleId:'local',search:async q=>q.includes('Купчино')?[{name:'Местная станция'}]:[]}],
+  onResults:value=>localMatches.push(plain(value))});
+await nearby.submit('метро Купчино');
+assert.equal(localMatches.at(-1).transport[0].name,'Местная станция');
+await nearby.submit('Купчино');
+await nearby.submit('остановка Незнакомая');
+assert.deepEqual(fallbackCalls,['Купчино','остановка Незнакомая']);
+nearby.dispose();
 
 let partialCalls=0;
 const partial=api.create({places:async()=>{partialCalls++;return[{name:'Париж'}]},

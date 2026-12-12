@@ -8,6 +8,7 @@ const context = { URL, URLSearchParams, AbortController, TextDecoder, Intl, Date
 };
 vm.createContext(context);
 vm.runInContext(fs.readFileSync(new URL("../app/src/main/assets/stop-spurs.js", import.meta.url), "utf8"), context);
+vm.runInContext(fs.readFileSync(new URL("../app/src/main/assets/transit-groups.js", import.meta.url), "utf8"), context);
 vm.runInContext(fs.readFileSync(new URL("../app/src/main/assets/modules/routing.js", import.meta.url), "utf8"), context);
 const routing = context.SloiRouting;
 const from = [30.32, 59.85], to = [30.335, 59.934];
@@ -79,6 +80,7 @@ for (const type of ['bus', 'tram', 'trolleybus', 'walk', 'subway']) {
   stage.stops = [spurPath[0], platform, spurPath.at(-1)].map(([stopLongitude, stopLatitude], index) => ({
     stopName: `Остановка ${index}`, stopLongitude, stopLatitude,
   }));
+  if (type === "walk") payload.result[0].stages.push(plain(transit.result[0].stages[1]));
   const raw = plain(payload);
   const result = routing.normalizeTransit(payload)[0];
   const leg = result.legs[1];
@@ -101,10 +103,14 @@ const transfer = plain(direct);
 transfer.stages.push(plain(transfer.stages[1]));
 transfer.numTransfers = 0;
 const alternatives = { success: true, result: [transfer, transfer, transfer, transfer, transfer, direct] };
-assert.equal(routing.normalizeTransit(alternatives).length, 5);
+assert.equal(routing.normalizeTransit(alternatives).length, 6);
+assert.equal(context.SloiTransitGroups.group(routing.normalizeTransit(alternatives)).length, 2);
+assert.equal(routing.normalizeTransit({ success: true, result: [null, { stages: [] }, direct] }).length, 1);
+assert.throws(() => routing.normalizeTransit({ success: true, result: [{ ...direct, stages: [direct.stages[0]] }] }), /не найдена/);
+assert.equal(routing.normalizeTransit({ success: true, result: [direct] })[0].walkingDistance, 100);
 assert.equal(routing.normalizeTransit(alternatives)[0].transfers, 1);
 const filtered = routing.normalizeTransit(alternatives, { directOnly: true });
-assert.equal(filtered.length, 1, "Filter all supplied itineraries before the five-card display cap");
+assert.equal(filtered.length, 1, "A direct trip after five connections survives");
 assert.equal(filtered[0].transfers, 0);
 assert.equal(filtered[0].arrivalTime, Date.parse(direct.endTime));
 const noCount = plain(transfer); delete noCount.numTransfers;
@@ -120,6 +126,7 @@ const preferred = await routing.plan({ from, to, mode: "transit", preferences: {
 assert.equal(preferred.length, 1);
 assert.equal(preferred[0].transfers, 0);
 assert.equal(new URL(calls.at(-1).url).searchParams.has("maxTransfers"), false, "The city wrapper does not expose generic OTP maxTransfers");
+replies.push(() => json({ success: true, result: [transfer] }));
 replies.push(() => json({ success: true, result: [transfer] }));
 await assert.rejects(routing.plan({ from, to, mode: "transit", preferences: { directOnly: true } }), /нет маршрута без пересадок/);
 
@@ -144,6 +151,35 @@ const metroOnly = await routing.plan({ from, to, mode: "transit", preferences: {
 assert.equal(new URL(calls.at(-1).url).searchParams.get("transports"), "subway");
 assert.equal(metroOnly.length, 1);
 assert.equal(metroOnly[0].legs[1].type, "subway");
+// A common corridor returns metro only for an all-mode query. Only the UI
+// can choose to fetch the extra surface result, and both must use the same time.
+let extra;
+const selectMore = fetchMore => { extra = fetchMore; };
+replies.push(() => json({ success: true, result: [metro] }));
+const firstOnly = await routing.plan({ from, to, mode: "transit", offerAlternatives: selectMore,
+  preferences: { departureTime: "07:15", transportTypes: ["subway", "bus"] } });
+assert.equal(firstOnly.length, 1);
+const original = new URL(calls.at(-1).url);
+assert.equal(original.searchParams.get("transports"), "bus,subway");
+replies.push(() => json({ success: true, result: [{}, direct] }));
+assert.equal((await extra())[0].legs[1].type, "bus");
+const supplementary = new URL(calls.at(-1).url);
+assert.equal(supplementary.searchParams.get("transports"), "bus");
+assert.equal(supplementary.searchParams.get("startTime"), original.searchParams.get("startTime"));
+const discard = new AbortController();
+replies.push(() => json(transit));
+await routing.plan({ from, to, mode: "transit", signal: discard.signal, offerAlternatives: selectMore });
+const beforeDiscard = calls.length;
+discard.abort();
+await assert.rejects(extra(), { name: "AbortError" });
+assert.equal(calls.length, beforeDiscard);
+extra = null;
+replies.push(() => json(transit));
+await routing.plan({ from, to, mode: "transit", preferences: { transportTypes: ["bus"] }, offerAlternatives: selectMore });
+assert.equal(extra, null);
+replies.push(() => json({ success: true, result: [mixed] }), () => json(transit));
+assert.equal((await routing.plan({ from, to, mode: "transit", preferences: { directOnly: true } }))[0].transfers, 0);
+assert.equal(new URL(calls.at(-1).url).searchParams.get("transports"), "bus,tram,trolley");
 const beforeInvalidTypes = calls.length;
 for (const transportTypes of [[], ["train"], "bus"]) {
   await assert.rejects(routing.plan({ from, to, mode: "transit", preferences: { transportTypes } }), /вид транспорта/);

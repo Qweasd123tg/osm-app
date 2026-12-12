@@ -23,4 +23,50 @@ assert.throws(()=>store.setItem(key,'я'.repeat(32769)),/объём/);assert.equ
 const fallback=create({fallback:local});fallback.setItem(key,old);assert.equal(fallback.getItem(key),old);
 assert.throws(()=>create().setItem(key,old),/недоступно/);
 fail=false;create({native,fallback:{setItem(){throw Error('quota')}}}).setItem(key,fresh);assert.equal(disk.getItem(key),fresh,'Failed mirror cannot discard an acknowledged native commit');
-console.log('Extension storage OK: native disk acknowledgement, local migration, restart with empty/stale WebView storage, failed-write isolation, key/UTF8 limits and browser fallback');
+
+// Migrate a real v1 place through both JS modules, then discard the WebView.
+for (const filename of ['saved-places.js', 'journey-bookmarks.js']) {
+  vm.runInContext(fs.readFileSync(new URL('../app/src/main/assets/' + filename, import.meta.url), 'utf8'), sandbox);
+}
+const placeKey = 'sloi-saved-places', journeyKey = 'sloi-saved-journeys';
+const place = {id:'fav-1',role:'home',name:'Дом',address:'Невский, 20',latitude:59.9,longitude:30.3};
+const previousPlaces = JSON.stringify({version:1,places:[place]});
+local.setItem(placeKey, previousPlaces);
+const storage = create({native,fallback:local});
+const places = sandbox.window.SloiSavedPlaces.create({storage});
+assert.equal(disk.getItem(placeKey), previousPlaces);
+assert.equal(places.list()[0].pinned, false);
+assert.equal(places.list()[0].categoryId, '');
+const group = places.createCategory('Семья');
+places.save({...place,categoryId:group.id});
+places.setPinned(place.id,true);
+const reopened = create({native,fallback:memory()});
+const restored = sandbox.window.SloiSavedPlaces.create({storage:reopened});
+assert.equal(restored.list()[0].categoryId,group.id);
+assert.equal(restored.list()[0].pinned,true);
+assert.equal(restored.categories()[0].name,'Семья');
+
+const journeys = sandbox.window.SloiJourneyBookmarks.create({storage});
+const trip = journeys.save({name:'Домой',from:null,to:place,mode:'transit',categoryId:group.id,pinned:true,
+  preferences:{directOnly:true,sort:'duration',transportTypes:['bus'],departureTime:'12:00'}});
+const recovered = sandbox.window.SloiJourneyBookmarks.create({storage:reopened});
+assert.deepEqual(recovered.list()[0],trip);
+assert.equal(recovered.list()[0].from,null);
+assert.ok(!disk.getItem(journeyKey).includes('departureTime'));
+const committed = disk.getItem(journeyKey);
+fail=true;
+assert.throws(()=>journeys.remove(trip.id),/сохранить/);
+assert.equal(disk.getItem(journeyKey),committed);
+assert.equal(local.getItem(journeyKey),committed);
+assert.equal(journeys.list().length,1);
+fail=false;
+const exact = committed + ' '.repeat(192*1024 - new TextEncoder().encode(committed).length);
+storage.setItem(journeyKey,exact);
+assert.equal(reopened.getItem(journeyKey),exact);
+const before = writes;
+assert.throws(()=>storage.setItem(journeyKey,exact+' '),/объём/);
+assert.throws(()=>fallback.setItem(journeyKey,'я'.repeat(96*1024+1)),/объём/);
+local.setItem(journeyKey,exact+' ');
+assert.throws(()=>fallback.getItem(journeyKey),/объём/);
+assert.equal(writes,before);
+console.log('Extension storage OK: v1 place migration, categories, pins, journey restart, failed-write isolation and UTF-8 limits');

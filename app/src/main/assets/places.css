@@ -208,3 +208,25 @@ body.has-place .map-scale { bottom: calc(var(--bottom-inset) + var(--place-heigh
   #compass, #compass.is-north { transition: none; }
   .place-card, #save-place-form, .picker-controls, #locate svg { animation: none; }
 }
+
+/* The same category controls fit the saved tab and the narrower place editor. */
+.bookmark-categories, .bookmark-category-editor, .bookmark-pin {
+  display: flex; align-items: center; min-width: 0; gap: 4px;
+}
+.bookmark-categories { margin-block: 6px; }
+#save-place-form .bookmark-categories { margin-top: 10px; }
+.bookmark-categories select, .bookmark-category-editor input {
+  flex: 1; width: 0; min-width: 0; min-height: 44px; padding: 9px 12px; border: 0;
+  border-radius: 16px; color: var(--ink); background: var(--container); font-size: 16px;
+  text-overflow: ellipsis;
+}
+.bookmark-categories > button, .bookmark-category-editor button:first-of-type { color: var(--accent-strong); }
+.bookmark-categories > .text-action { flex: 1; }
+.bookmark-category-editor { width: 100%; flex-wrap: wrap; }
+.bookmark-category-editor > span { flex: 1; font-size: 13px; color: var(--ink); }
+.bookmark-category-editor [role="alert"] { flex-basis: 100%; font-size: 13px; padding: 4px; }
+.bookmark-category-editor [role="alert"]:empty { display: none; }
+.bookmark-category-editor [role="alert"], .bookmark-category-editor button.is-destructive { color: var(--error); }
+.bookmark-pin { gap: 10px; padding-inline: 6px; min-height: 44px; color: var(--ink); font-size: 14px; }
+.bookmark-pin input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
+.bookmark-pin + #save-place-info[hidden] + .save-place-buttons { margin-top: 4px; }

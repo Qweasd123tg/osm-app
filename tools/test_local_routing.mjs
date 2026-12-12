@@ -33,7 +33,30 @@ function fixture(online = false, response) {
   }
   const { update, deliver } = context.SloiLocalRouting;
   update(graph);
-  return { calls, cancelled, network, timers, fire, update, deliver, plan: context.SloiRouting.plan };
+  return { calls, cancelled, network, timers, fire, update, deliver, plan: context.SloiRouting.plan,
+    walk: context.SloiLocalRouting.walk };
+}
+
+{
+  const { calls, update, deliver, walk } = fixture();
+  const shorter = { ...result, distance: 300, drawbridge: false };
+  const first = walk(from, to);
+  deliver(calls[0].id, shorter);
+  const leg = await first;
+  assert.equal(await walk(from, to), leg);
+  const cancel = new AbortController(); cancel.abort();
+  await assert.rejects(walk(from, to, cancel.signal), { name: "AbortError" });
+  assert.equal(calls.length, 1);
+  const reverse = walk(to, from);
+  deliver(calls[1].id, { ...shorter, coordinates: [...shorter.coordinates].reverse() });
+  await reverse;
+  update({ ...graph, version: "v2" });
+  for (let i = 2; i <= 3; ++i) {
+    const fresh = walk(from, to);
+    assert.equal(calls.length, i + 1, "A new graph and a drawbridge both require recalculation");
+    deliver(calls[i].id, { ...shorter, drawbridge: true });
+    await fresh;
+  }
 }
 
 {

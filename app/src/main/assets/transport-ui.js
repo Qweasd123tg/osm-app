@@ -87,7 +87,7 @@
 
     function terminal(direction) {
       const name = direction?.stops.at(-1)?.name || "";
-      return name.replace(/^конечная станция\s+/iu, "")
+      return root.SloiStopRoutes.displayName(name)
         .replace(/\s*\(?посадки(?:\s*[-–]\s*|\s+(?:и\s+)?)высадки\s+нет\)?$/iu, "").trim();
     }
 
@@ -189,7 +189,7 @@
           row.setAttribute("aria-label", `${stop.name}, остановка посадки`);
         }
         row.setAttribute("aria-pressed", "false");
-        row.append(node("span", "transport-route-stop-dot"), node("span", "", stop.name));
+        row.append(node("span", "transport-route-stop-dot"), node("span", "", root.SloiStopRoutes.displayName(stop.name)));
         item.append(row);
         stops.append(item);
       }
@@ -640,6 +640,24 @@
       const name = node("input"); name.type = "text"; name.name = "name"; name.maxLength = 48; name.required = true; name.autocomplete = "off"; name.value = existing?.name || ""; name.placeholder = "Например, На работу";
       name.setAttribute("aria-label", "Название набора"); nameLabel.append(name);
       const routes = node("div", "transport-edit-routes"); const fields = [];
+      // All fields of a given mode share a single local list for this editor.
+      const lists = new Map();
+      function suggestNumbers(type, number) {
+        if (!root.SloiTransitCatalog?.available()) { number.removeAttribute("list"); return; }
+        if (!lists.has(type)) {
+          const list = node("datalist");
+          list.id = "preset-numbers-" + type;
+          lists.set(type, list);
+          form.append(list);
+          root.SloiBundledModules.catalogNumbers(type).then(numbers => {
+            if (currentEditor !== editorEpoch || disposed) return;
+            for (const value of numbers) {
+              const option = node("option"); option.value = value; list.append(option);
+            }
+          });
+        }
+        number.setAttribute("list", lists.get(type).id);
+      }
       const add = button("secondary-button transport-add-route", "Добавить маршрут", () => addRoute()); add.dataset.addTransportRoute = "";
       function updateRouteLabels() {
         fields.forEach((field, index) => {
@@ -654,6 +672,8 @@
         for (const [id, label] of Object.entries(TYPES)) { const choice = node("option", "", label); choice.value = id; type.append(choice); }
         type.value = value.type || "bus";
         const number = node("input"); number.type = "text"; number.inputMode = "text"; number.autocomplete = "off"; number.maxLength = 12; number.required = true; number.placeholder = "Номер"; number.value = value.number || "";
+        type.addEventListener("change", () => suggestNumbers(type.value, number));
+        suggestNumbers(type.value, number);
         const color = node("input", "transport-route-color"); color.type = "color"; color.value = value.color || COLORS[fields.length % COLORS.length];
         const remove = button("transport-remove-route", "×", () => {
           const index = fields.findIndex(field => field.row === row); if (index >= 0) fields.splice(index, 1);
