@@ -49,4 +49,31 @@ zoom=2;
 assert.equal((await search.search('Садовая'))[0].kind,'metro_station');
 const partial=env.SloiTransitSearch.create({metro:env.SloiMetro,stops:{catalog(){throw Error('unavailable')}}});
 assert.equal((await partial.search('Садовая'))[0].kind,'metro_station');
+// Platforms often sit across the road, share a public name and have a
+// different abbreviated spelling. Surface their actual lines and next stop.
+vm.runInContext(fs.readFileSync(assets('stop-routes.js'),'utf8'),env);
+const local = {
+  stops:{1:['СТ. МЕТРО "НЕВСКИЙ ПР."',30.326,59.935],2:['Ст. метро "Невский проспект"',30.326,59.9352],
+    3:['Литейный пр.',30.35,59.94],4:['Большая Конюшенная ул.',30.31,59.939]},
+  routes:[{number:'191',type:'bus',directions:[{stops:['1','3']}]},
+    {number:'24',type:'bus',directions:[{stops:['1','3']},{stops:['2','4']}]},
+    {number:'27',type:'bus',directions:[{stops:['1','3']}]}],
+};
+center={lng:30.326,lat:59.935};
+env.SloiTransitCatalog={revision:1,available:()=>true,index:async()=>local};
+const closeStops=await search.search('остановка Невский пр-т');
+assert.equal(closeStops.length,2);
+assert.equal(closeStops[0].stopId,'1');
+assert.equal(closeStops[0].transportType,'bus');
+assert.match(closeStops[0].subtitle,/24, 27, 191 → Литейный пр\./);
+assert.match(closeStops[1].subtitle,/24 → Большая Конюшенная/);
+assert.equal((await search.search('остановка Невский проспект'))[0].stopId,'1');
+local.routes.push({number:'5',type:'trolley',directions:[{stops:['1','4']}]});
+env.SloiTransitCatalog.revision++;
+const mixed=(await search.search('остановка Невский проспект'))[0];
+assert.equal(mixed.transportType,undefined);
+assert.match(mixed.subtitle,/Тб 5, А 24, А 27, А 191/);
+assert.ok(!mixed.subtitle.includes('→'), 'No single direction when services diverge');
+env.SloiTransitCatalog={revision:3,available:()=>false};
+assert.ok((await search.search('остановка Капитанская улица')).every(r=>!r.stopId));
 console.log('Local transit search OK: stations, entrances, transfers, 70 m platforms, aliases, travel, cancellation');

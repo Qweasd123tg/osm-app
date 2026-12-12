@@ -254,6 +254,9 @@
     const sources = [];
     if (types.includes("subway") && root.SloiOfflineMetro) sources.push(root.SloiOfflineMetro);
     if (surface && root.SloiTransitCatalog?.available() && root.SloiOfflineTransit) sources.push(root.SloiOfflineTransit);
+    // Start the shared local file read while metro access paths are checked.
+    // Pedestrian requests themselves must remain sequential.
+    if (sources.length > 1) root.SloiTransitCatalog.index?.(signal).catch(() => {});
     const results = [];
     let failure;
     for (const source of sources) {

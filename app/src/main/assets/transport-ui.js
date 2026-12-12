@@ -88,7 +88,7 @@
     function terminal(direction) {
       const name = direction?.stops.at(-1)?.name || "";
       return root.SloiStopRoutes.displayName(name)
-        .replace(/\s*\(?посадки(?:\s*[-–]\s*|\s+(?:и\s+)?)высадки\s+нет\)?$/iu, "").trim();
+        .replace(/[\s,–—-]*\(?(?:посадки[\sи/–—-]+высадки|высадки[\sи/–—-]+посадки)\s+нет\)?$/iu, "").trim();
     }
 
     function updateHeader(current) {

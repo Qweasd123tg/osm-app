@@ -527,7 +527,7 @@
         if (!point || seen.has(point)) continue;
         seen.add(point);
         const name = placeName(place), address = place.display_name || "";
-        const symbol = place.kind === "metro_station" ? "subway" : place.kind === "bus_stop" ? "bus" : "pin";
+        const symbol = place.kind === "metro_station" ? "subway" : place.kind === "bus_stop" ? place.transportType || "bus" : "pin";
         remote.push({ place, icon: symbol, subtitle: address.startsWith(`${name}, `) ? address.slice(name.length + 2) : address === name ? "" : address });
       }
       const previous = matches[highlighted]?.place;

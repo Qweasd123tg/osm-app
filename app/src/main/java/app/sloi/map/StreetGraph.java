@@ -59,7 +59,50 @@ final class StreetGraph implements AutoCloseable {
     boolean drawbridge(int arc) { return (data.getInt(arcBase + ARC * arc) & DRAWBRIDGE) != 0; }
     int cost(int arc, boolean cycling) { return data.get(arcBase + ARC * arc + (cycling ? 5 : 4)) & 255; }
 
-    @Override public void close() { data = null; }
+    // A bounded, per-graph cache of ordered source vertices. A source is
+    // retained if any directed arc can reach the padded query rectangle.
+    static final class SnapArea {
+        final double x, y, radiusX, radiusY;
+        private int[] sources = new int[512];
+        private int size;
+
+        SnapArea(double x, double y, double radiusX, double radiusY) {
+            this.x = x;
+            this.y = y;
+            this.radiusX = radiusX;
+            this.radiusY = radiusY;
+        }
+
+        boolean add(int vertex) {
+            // Eight arrays of at most 64 KiB. Discard a dense area in full;
+            // the caller still evaluates the remaining vertices on this miss.
+            if (size == 16_384) return false;
+            if (size == sources.length) sources = Arrays.copyOf(sources, size * 2);
+            sources[size++] = vertex;
+            return true;
+        }
+
+        int size() { return size; }
+        int source(int index) { return sources[index]; }
+    }
+
+    private final SnapArea[] areas = new SnapArea[8];
+    private int nextArea;
+
+    synchronized SnapArea area(double x, double y) {
+        for (SnapArea a : areas) {
+            if (a != null && Math.abs(x - a.x) <= a.radiusX && Math.abs(y - a.y) <= a.radiusY) return a;
+        }
+        return null;
+    }
+
+    synchronized void remember(SnapArea area) {
+        if (data == null) return;
+        areas[nextArea] = area;
+        nextArea = (nextArea + 1) % areas.length;
+    }
+
+    @Override public synchronized void close() { data = null; Arrays.fill(areas, null); }
 
     private static void checkInterrupted() throws InterruptedIOException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Работа с графом прервана");

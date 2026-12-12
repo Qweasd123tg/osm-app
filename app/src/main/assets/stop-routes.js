@@ -25,6 +25,8 @@
     let name = original.replace(/^конечная станция\s+["«]?(.+?)["»]?(\s*\(.*\))?$/iu, "$1$2");
     if (!/[а-яё]/u.test(name)) {
       name = name.replace(/[А-ЯЁ]+/gu, (word, i) => {
+        if (word === "ЦПКИО") return "ЦПКиО";
+        if ((word === "АЛ" || word === "БОЛ") && name[i + word.length] === ".") return word[0] + word.slice(1).toLowerCase();
         if (/^(?:УЛ|ПР|ПЛ|ПЕР|НАБ|Ш|ПРОСП|СТ|Д|КОРП|ПОС|ИМ)$/u.test(word) && name[i + word.length] === ".") {
           return i ? word.toLowerCase() : word[0] + word.slice(1).toLowerCase();
         }

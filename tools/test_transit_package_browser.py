@@ -73,6 +73,7 @@ def check(page, external):
     expect(page.locator("#place-results button").first).to_contain_text("Невский проспект 28")
     query.fill("остановка Невский проспект")
     expect(page.locator("#place-results button").first).to_have_attribute("data-place-kind", "bus_stop")
+    expect(page.locator("#place-results button").first).to_contain_text("24, 27, 191 → Литейный")
     expect(page.locator("#place-results")).to_have_attribute("aria-busy", "false")
     assert not page.evaluate("queries.includes('остановка Невский проспект')")
     query.fill("метро Купчино")

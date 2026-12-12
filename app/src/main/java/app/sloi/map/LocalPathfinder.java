@@ -12,6 +12,7 @@ final class LocalPathfinder {
     private static final double E7 = 10_000_000;
     private static final double METRES = Math.PI * 6_371_008.8 / (180 * E7);
     private static final double MAX_GAP = 110;
+    private static final double SNAP_RADIUS = 325;
     private static final double RETRY_GAP = 16;
     private static final int MAX_POINTS = 20_000;
     private static final int PAGE = 1024;
@@ -126,25 +127,61 @@ final class LocalPathfinder {
         boolean canRetry() { return gap > 2 && gap < RETRY_GAP && bidirectionalCost() > 100; }
     }
 
+    private static boolean overlaps(StreetGraph graph, int u, double left, double right,
+                                    double bottom, double top) throws IOException {
+        int x = graph.lonE7(u), y = graph.latE7(u);
+        if (x >= left && x <= right && y >= bottom && y <= top) return true;
+        for (int arc = graph.start(u), end = graph.start(u + 1); arc < end; arc++) {
+            if ((arc & 1023) == 0) checkCancelled();
+            int v = graph.target(arc);
+            if ((y < bottom && graph.latE7(v) < bottom) || (y > top && graph.latE7(v) > top)) continue;
+            if ((x < left && graph.lonE7(v) < left) || (x > right && graph.lonE7(v) > right)) continue;
+            return true;
+        }
+        return false;
+    }
+
     private static Snap snap(StreetGraph graph, boolean cycling, double lon, double lat,
                              Set<Integer> excluded, boolean avoidDrawbridges) throws IOException {
         double x = lon * E7, y = lat * E7;
         double scale = METRES * Math.cos(Math.toRadians(lat));
-        // The source of a one-way arc can be far outside the snap radius.
-        double dy = graph.maxLatDeltaE7() + MAX_GAP / METRES;
+        // Avoid widening an already narrow search on small-segment graphs.
+        double radius = Math.min(SNAP_RADIUS, Math.min(graph.maxLatDeltaE7() * METRES,
+                graph.maxLonDeltaE7() * scale) / 4);
+        StreetGraph.SnapArea cached = graph.area(x, y);
+        double radiusY = radius / METRES, radiusX = radius / scale;
+        // Pad to the most poleward latitude in the area. The extra E7 unit
+        // absorbs rounding at rectangle boundaries. Long one-way arcs may
+        // enter this rectangle even when their source is far outside it.
+        double pole = (Math.abs(y) + radiusY) / E7;
+        double padX = pole >= 90 ? Double.POSITIVE_INFINITY
+                : radiusX + MAX_GAP / (METRES * Math.cos(Math.toRadians(pole))) + 1;
+        double padY = radiusY + MAX_GAP / METRES + 1;
+        double dy = graph.maxLatDeltaE7() + padY;
         double dx = graph.maxLonDeltaE7() == Integer.MAX_VALUE ? Double.POSITIVE_INFINITY
-                : graph.maxLonDeltaE7() + MAX_GAP / scale;
+                : graph.maxLonDeltaE7() + padX;
         int low = 0, high = graph.vertices();
-        while (low < high) {
-            int mid = (low + high) >>> 1;
-            if (graph.latE7(mid) < y - dy) low = mid + 1;
-            else high = mid;
+        StreetGraph.SnapArea fresh = null;
+        if (cached == null) {
+            fresh = new StreetGraph.SnapArea(x, y, radiusX, radiusY);
+            while (low < high) {
+                int mid = (low + high) >>> 1;
+                if (graph.latE7(mid) < y - dy) low = mid + 1;
+                else high = mid;
+            }
         }
         Snap point = new Snap();
         double nearest = excluded == null ? MAX_GAP * MAX_GAP : RETRY_GAP * RETRY_GAP;
-        for (int u = low; u < graph.vertices() && graph.latE7(u) <= y + dy; u++) {
-            if ((u & 1023) == 0) checkCancelled();
-            if (Math.abs(graph.lonE7(u) - x) > dx) continue;
+        int limit = cached == null ? graph.vertices() : cached.size();
+        for (int pos = low; pos < limit; pos++) {
+            if ((pos & 1023) == 0) checkCancelled();
+            int u = cached == null ? pos : cached.source(pos);
+            if (cached == null) {
+                if (graph.latE7(u) > y + dy) break;
+                if (Math.abs(graph.lonE7(u) - x) > dx
+                        || !overlaps(graph, u, x - padX, x + padX, y - padY, y + padY)) continue;
+                if (fresh != null && !fresh.add(u)) fresh = null;
+            }
             for (int arc = graph.start(u), end = graph.start(u + 1); arc < end; arc++) {
                 if ((arc & 1023) == 0) checkCancelled();
                 int cost = graph.cost(arc, cycling);
@@ -186,6 +223,7 @@ final class LocalPathfinder {
             }
         }
         checkCancelled();
+        if (fresh != null) graph.remember(fresh);
         point.gap = Math.sqrt(nearest);
         return point.a < 0 ? null : point;
     }

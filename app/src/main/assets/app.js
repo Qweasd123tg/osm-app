@@ -2095,7 +2095,7 @@ function renderSearchResults(result) {
     fragment.append(row);
   }
   for (const station of stations) {
-    placeRow(station, window.SloiTransportSymbols.create(station.kind === "metro_station" ? "metro" : "bus"), station.subtitle);
+    placeRow(station, window.SloiTransportSymbols.create(station.kind === "metro_station" ? "metro" : station.transportType || "bus"), station.subtitle);
   }
   if (transitFirst) renderAddresses();
   $("clear-query").hidden = !elements.placeQuery.value;
