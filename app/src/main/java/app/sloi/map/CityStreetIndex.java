@@ -24,6 +24,7 @@ final class CityStreetIndex {
     interface Progress { void update(long scanned, long total) throws IOException; }
     interface WaterAsset { InputStream open() throws IOException; }
 
+    static final int OVERVIEW_ZOOM = 10;
     private static final int GRID = 1 << 14;
     private static final double TILE_PAD = 10.0 / 512;
     private static final int MAX_BLOB = 512 * 1024;
@@ -305,7 +306,7 @@ final class CityStreetIndex {
         }
     }
 
-    private static int type(ByteBuffer data) {
+    static int type(ByteBuffer data) {
         int order = data.get();
         if (order != 0 && order != 1) return -1;
         return data.order(order == 1 ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN).getInt();
@@ -362,31 +363,42 @@ final class CityStreetIndex {
         return b;
     }
 
-    private static String query(Bounds b, int z) {
+    private static String query(Bounds b, int z, boolean overview) {
+        // Use the existing minZoom-ordered index, including tertiary at z11.
+        // Filter before materializing blobs so polygons never reach the preview.
+        int detail = overview ? CityTileEncoder.roadMinZoom("tertiary") : z;
+        String columns = overview ? "id,kind,NULL,geom" : "id,kind,name,geom";
+        String roads = overview ? " AND kind IN ('motorway','trunk','primary','secondary','tertiary')" : "";
         // Each cell is a bounded (cell,id) seek. IN eliminates duplicates and probes
         // features by primary key, in minZoom order without sorting geometry blobs.
         return "WITH RECURSIVE xs(x) AS (VALUES(" + b.left + ") UNION ALL SELECT x+1 FROM xs WHERE x<" + b.right
                 + "),ys(y) AS (VALUES(" + b.top + ") UNION ALL SELECT y+1 FROM ys WHERE y<" + b.bottom
-                + ") SELECT id,kind,name,geom FROM features WHERE id IN (SELECT cells.id FROM xs CROSS JOIN ys"
-                + " CROSS JOIN cells WHERE cells.cell=y*" + GRID + "+x AND cells.id<" + ((z + 1) << ID_SHIFT)
-                + ") AND west<=" + (long) Math.ceil(b.east * E7) + " AND east>=" + (long) Math.floor(b.west * E7)
+                + ") SELECT " + columns + " FROM features WHERE id IN (SELECT cells.id FROM xs CROSS JOIN ys"
+                + " CROSS JOIN cells WHERE cells.cell=y*" + GRID + "+x AND cells.id<" + ((detail + 1) << ID_SHIFT)
+                + ")" + roads + " AND west<=" + (long) Math.ceil(b.east * E7) + " AND east>=" + (long) Math.floor(b.west * E7)
                 + " AND south<=" + (long) Math.ceil(b.north * E7) + " AND north>=" + (long) Math.floor(b.south * E7)
                 + " AND length(geom)<=" + MAX_BLOB + " ORDER BY id LIMIT 20000";
     }
 
-    static byte[] tile(File index, int z, int x, int y) throws IOException {
+    static byte[] tile(File index, int z, int x, int y, boolean overview) throws IOException {
+        if (overview && z != OVERVIEW_ZOOM) throw new IOException("Некорректный масштаб обзора");
         Bounds bounds = bounds(z, x, y);
         CityTileEncoder encoder = new CityTileEncoder(z, x, y);
-        WKBReader reader = new WKBReader();
+        WKBReader reader = overview ? null : new WKBReader();
         int remaining = 6 * 1024 * 1024;
         try (SQLiteDatabase db = readOnly(index);
-             Cursor rows = db.rawQuery(query(bounds, z), null)) {
+             Cursor rows = db.rawQuery(query(bounds, z, overview), null)) {
             while (rows.moveToNext()) {
                 if (Thread.currentThread().isInterrupted()) throw new IOException("Запрос тайла отменён");
                 byte[] wkb = rows.getBlob(3);
                 if ((remaining -= wkb.length) < 0) break;
                 long id = rows.getLong(0);
-                String kind = rows.getString(1), name = rows.getString(2);
+                String kind = rows.getString(1);
+                if (overview) {
+                    encoder.addOverviewRoad(id, kind, wkb);
+                    continue;
+                }
+                String name = rows.getString(2);
                 Geometry geometry = reader.read(wkb);
                 if (geometry.getDimension() == 0) encoder.addPlace(id, kind, name, geometry);
                 else if (geometry.getDimension() == 2) encoder.addArea(id, kind, name, geometry);

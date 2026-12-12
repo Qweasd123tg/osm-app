@@ -29,6 +29,7 @@ let offlineBasemap = null;
 let outsideSavedMap = false;
 let basemapWarning = "";
 let refreshWorldTheme;
+let streetPreview;
 let offlinePlaceState = null;
 let offlinePlaceRevision = "";
 let searchNeedsRefresh = false;
@@ -205,8 +206,14 @@ window.SloiApp = {
 offlineBasemap = window.SloiOfflineBasemap.install({
   host: window.AndroidHost, getMap: () => map, document, callbacks: window.SloiApp,
   formatBytes,
+  onPreview: (record, online) => streetPreview?.setRecord(record, online),
   onUseChange() {
-    if (mapReady) scheduleViewportTiles();
+    if (mapReady) {
+      updateBuildingVisibility();
+      const color = buildingColors();
+      for (const ids of [sceneLayers, ...viewportLayers()]) setPaintIfChanged(ids.extrusion, "fill-extrusion-color", color.roof);
+      scheduleViewportTiles();
+    }
   },
   onCoverage(outside) {
     if (outsideSavedMap === outside) return;
@@ -749,6 +756,25 @@ function attachCustomLayer(entry) {
   controls.detail.append(actions, detailStatus);
 }
 
+// On the first frame after a pan MapLibre can hit the bus line while its
+// stop sprites are still waiting for placement. Resolve that tap against
+// the same loaded geometry, without drawing an extra circle under the icon.
+function routeStopAt(line, point) {
+  if (line?.source !== "module-spb-bus:route-source" || line.properties.kind !== "route") return null;
+  const icon = map.getLayer("module-spb-bus:route-point-icon");
+  if (!icon || map.getZoom() < icon.minzoom || map.getLayoutProperty(icon.id, "visibility") === "none") return null;
+  let nearest = null, distance = 12;
+  for (const candidate of map.querySourceFeatures(line.source, { filter: ["==", ["get", "kind"], "stop"] })) {
+    if (candidate.geometry.type !== "Point") continue;
+    const pixels = map.project(candidate.geometry.coordinates).dist(point);
+    if (pixels < distance) {
+      nearest = { source: line.source, geometry: candidate.geometry, properties: candidate.properties };
+      distance = pixels;
+    }
+  }
+  return nearest;
+}
+
 function showCustomPopup(event) {
   if (routingUI?.isPicking?.() || placesUI?.isPicking()) return;
   const feature = event.features?.[0];
@@ -828,6 +854,9 @@ function showCustomPopup(event) {
   }
   if (!isStop) return;
 
+  opened.addClassName("stop-card");
+  opened.setMaxWidth("300px");
+  const fitStop = window.SloiMapCamera.fitStopPopup(map, opened);
   const section = document.createElement("div");
   section.className = "stop-routes";
   const status = document.createElement("div");
@@ -842,7 +871,11 @@ function showCustomPopup(event) {
   const pinned = event.selectedStop;
   const current = () => popup === opened && !controller.signal.aborted;
   // The answer can grow the popup after MapLibre has chosen its anchor.
-  const reposition = () => { if (current()) opened.setLngLat(opened.getLngLat()); };
+  const reposition = () => {
+    if (!current()) return;
+    opened.setLngLat(opened.getLngLat());
+    fitStop();
+  };
   const action = (label, handler) => {
     const button = document.createElement("button");
     button.type = "button";
@@ -2266,17 +2299,23 @@ function queryPlaceSuggestions(query, { signal }) {
   });
 }
 
+const placeSearchOptions = {
+  placeCache: window.SloiSearch.createPlaceCache(() =>
+    [offlinePlaceRevision, window.SloiTransitCatalog.revision, typeof window.AndroidHost?.searchPlaces]),
+  contextKey() {
+    const center = map?.getCenter();
+    return center ? `${center.lng.toFixed(2)},${center.lat.toFixed(2)},${Math.round(map.getZoom())}` : "";
+  },
+};
+
 function placeSearchController() {
   if (!searchController) searchController = window.SloiSearch.create({
+    ...placeSearchOptions,
     localFirst: window.SloiTransitSearch.localPlace,
     async places(query, options) {
       // A known line number in a downloaded catalogue needs no geocoder.
       if (!pendingSaveRole && await window.SloiBundledModules.hasCatalogMatch(query, options.signal)) return [];
       return queryPlaceSuggestions(query, options);
-    },
-    contextKey: () => {
-      const center = map?.getCenter();
-      return `${navigator.onLine}|${offlinePlaceRevision}|${window.SloiTransitCatalog.revision}|${center ? `${center.lng.toFixed(2)},${center.lat.toFixed(2)},${Math.round(map.getZoom())}` : ""}`;
     },
     providers: () => [...(window.SloiBundledModules.searchProviders || []), transitSearch],
     debounceMs: 125,
@@ -2493,69 +2532,97 @@ function requestCityPacks() {
   }
 }
 
-const buildingDetail = Object.freeze({ fullScaleMeters: 100, flatScaleMeters: 250 });
+const buildingDetail = Object.freeze({ fullScaleMeters: 200, flatScaleMeters: 250 });
 const viewportMaxTiles = 96;
+const sceneLayers = { flat: "buildings-flat", extrusion: "buildings-3d", numbers: "building-numbers" };
+
+function viewportLayers() {
+  return [...viewport.loaded.values()].map(entry => entry.layers).filter(Boolean);
+}
+
 // Insert directly into the current buildings group even if a user moved it
-// above or below another layer. This avoids reordering the map for every tile.
+// above or below another layer. Empty cells have no MapLibre resources.
 function viewportInsertBeforeLayer() {
-  const previous = [...viewport.loaded.keys()].at(-1);
-  const after = previous ? viewportLayerIds(previous).extrusion : "buildings-3d";
+  const after = viewportLayers().at(-1)?.extrusion || sceneLayers.extrusion;
   const order = map.getLayersOrder();
   const index = order.indexOf(after);
   return index < 0 ? "module-anchor" : order[index + 1];
 }
 
 function buildingColors() {
-  const dark = state.basemap === "dark";
-  return { fill: state.confidence ? confidenceColor : dark ? "#39434b" : neutralBuildingColor,
-    outline: dark ? "#45505b" : "#b7c1ce" };
+  const palette = window.SloiBasemap.buildingPalette(state.basemap, offlineBasemap.isUsingStreets() ? 1 : state.buildingOpacity);
+  if (state.confidence) palette.fill = palette.roof = confidenceColor;
+  return palette;
 }
 
-function buildingHeights() {
-  const scale = window.SloiMapCamera.scaleMeters(map.getCenter().lat, 0);
-  const flat = Math.log2(scale / buildingDetail.flatScaleMeters);
-  const full = Math.log2(scale / buildingDetail.fullScaleMeters);
-  return value => ["interpolate", ["linear"], ["zoom"], flat, 0, full, value];
+// Data-driven heights are physical metres. Assign once, since replacing them
+// invalidates the source's entire tile cache, even for invisible layers.
+function extrusionPaint(vector = false) {
+  const meters = field => ["max", 0, ["min", 850, ["to-number", ["get", field], 0]]];
+  return {
+    "fill-extrusion-color": buildingColors().roof,
+    "fill-extrusion-height": vector ? meters("render_height") : ["get", "height"],
+    "fill-extrusion-base": vector ? meters("render_min_height") : ["get", "min_height"],
+    "fill-extrusion-opacity": buildingAlpha(),
+    "fill-extrusion-opacity-transition": { duration: 0, delay: 0 },
+    "fill-extrusion-vertical-gradient": false,
+  };
 }
 
-function buildings3dVisible() {
-  return mapReady && state.mode === "3d"
-    && window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom()) < buildingDetail.flatScaleMeters;
+function buildingScale() {
+  return window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom());
+}
+
+function buildingAlpha(scale = buildingScale()) {
+  const { flatScaleMeters: far, fullScaleMeters: near } = buildingDetail;
+  if (scale <= near || state.mode !== "3d") return state.buildingOpacity;
+  const t = Math.max(0, (far - scale) / (far - near));
+  // Only the narrow fade band can issue paint writes during a gesture.
+  return state.buildingOpacity * (Math.round(48 * t * t * (3 - 2 * t)) / 48);
 }
 
 function needsLocalBuildings() {
-  // OpenMapTiles already has flat footprints. The city street source contains
-  // roads, water and parks only, so use the pack's footprints in 2D as well.
+  // The local city street source has no footprints. The online map does.
   return mapReady && (state.mode === "3d" || offlineBasemap.isUsingStreets())
-    && window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom()) < buildingDetail.flatScaleMeters;
+    && buildingScale() < buildingDetail.flatScaleMeters;
+}
+
+function buildingView() {
+  const scale = buildingScale();
+  const near = state.buildings && scale < buildingDetail.flatScaleMeters;
+  const volume = near && state.mode === "3d";
+  const flat = near && state.mode === "2d";
+  const localFlat = flat && offlineBasemap.isUsingStreets();
+  const hasScene = Boolean(data?.buildings.features.length);
+  const bounds = (volume || localFlat) && (hasScene || viewport.loaded.size) ? viewportBounds() : null;
+  const fromViewport = bounds && hasViewportBuildings(bounds);
+  const sceneCoversView = hasScene && bounds && boundsIntersect(bounds, {
+    west: data.region.bounds[0][0], south: data.region.bounds[0][1],
+    east: data.region.bounds[1][0], north: data.region.bounds[1][1],
+  });
+  return { volume, flat, localFlat, fromViewport, alpha: buildingAlpha(scale),
+    base: volume && !sceneCoversView && !fromViewport };
 }
 
 let buildingViewKey = "";
 function updateBuildingVisibility(force = false) {
   if (!mapReady) return;
-  const near = window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom()) < buildingDetail.flatScaleMeters;
-  const volume = state.buildings && state.mode === "3d" && near;
-  const flat = state.buildings && state.mode === "2d" && near;
-  const fromViewport = hasViewportBuildings();
-  const sceneCoversView = Boolean(data?.buildings.features.length && volume && boundsIntersect(viewportBounds(), {
-    west: data.region.bounds[0][0], south: data.region.bounds[0][1],
-    east: data.region.bounds[1][0], north: data.region.bounds[1][1],
-  }));
-  const key = [volume, flat, fromViewport, sceneCoversView, viewport.loaded.size].join("/");
+  const { volume, flat, localFlat, fromViewport, alpha, base } = buildingView();
+  const key = [volume, flat, localFlat, Boolean(fromViewport), base, alpha].join("/");
   if (!force && key === buildingViewKey) return;
   buildingViewKey = key;
-  setLayerVisibility("basemap-volumes", volume && !sceneCoversView && !viewport.loaded.size);
-  const pairs = [{ flat: "buildings-flat", extrusion: "buildings-3d", numbers: "building-numbers", scene: true },
-    ...[...viewport.loaded.keys()].map(viewportLayerIds).filter(Boolean)];
-  for (const ids of pairs) {
-    const available = !ids.scene || !fromViewport;
-    for (const [id, visible] of [[ids.flat, flat && available], [ids.extrusion, volume && available],
-      [ids.numbers, (flat || volume) && available]]) {
-      const visibility = visible ? "visible" : "none";
-      if (map.getLayer(id) && map.getLayoutProperty(id, "visibility") !== visibility) map.setLayoutProperty(id, "visibility", visibility);
-    }
+  setLayerVisibility("basemap-volumes", base);
+  setPaintIfChanged("basemap-volumes", "fill-extrusion-opacity", alpha);
+  for (const ids of [sceneLayers, ...viewportLayers()]) {
+    const scene = ids === sceneLayers;
+    const available = !scene || !fromViewport;
+    const footprint = scene ? flat : localFlat;
+    setLayerVisibility(ids.flat, footprint && available);
+    setLayerVisibility(ids.extrusion, volume && available);
+    setLayerVisibility(ids.numbers, (footprint || volume) && available);
+    setPaintIfChanged(ids.extrusion, "fill-extrusion-opacity", alpha);
   }
-  if (!volume && !(flat && offlineBasemap.isUsingStreets()) && viewport.requestId) {
+  if (!volume && !localFlat && viewport.requestId) {
     cancelViewportRequest();
     viewport.signature = null;
   }
@@ -2738,9 +2805,59 @@ function discardViewportTiles(cancel = false) {
   elements.dataStatus.textContent = sceneDataStatus;
 }
 
-function hasViewportBuildings() {
-  return viewport.loaded.size > 0 || Boolean(activeInstalledPack() && mapReady
-    && needsLocalBuildings() && boundsIntersect(viewportBounds(), activeInstalledPack().bounds));
+function hasViewportBuildings(bounds) {
+  for (const entry of viewport.loaded.values()) {
+    if (entry.ready && boundsIntersect(entry.bounds, bounds)) return true;
+  }
+  return false;
+}
+
+// Adding a GeoJSON source starts an asynchronous worker. Keep the current
+// buildings until a tile carrying actual geometry becomes renderable.
+function viewportSourceReady(event) {
+  if (!event.sourceId?.startsWith("viewport-buildings-")) return;
+  const id = event.sourceId.slice("viewport-buildings-".length).replaceAll("-", "/");
+  const entry = viewport.loaded.get(id);
+  if (!entry?.layers || entry.ready) return;
+  if (event.tile?.hasData() && Object.keys(event.tile.buckets || {}).length) entry.hasGeometry = true;
+  // A single city cell can span several worker tiles at street zoom. Keep
+  // the fallback while another visible portion of this cell is still loading.
+  if (!entry.hasGeometry || !map.isSourceLoaded(event.sourceId)) return;
+  entry.ready = true;
+  updateBuildingVisibility();
+}
+
+function buildingBounds(buildings) {
+  const bounds = { west: 180, east: -180, north: -90, south: 90 };
+  function include(ring) {
+    for (const [x, y] of ring) {
+      bounds.west = Math.min(bounds.west, x);
+      bounds.east = Math.max(bounds.east, x);
+      bounds.south = Math.min(bounds.south, y);
+      bounds.north = Math.max(bounds.north, y);
+    }
+  }
+  for (const { geometry } of buildings.features) {
+    if (geometry.type === "Polygon") include(geometry.coordinates[0]);
+    else for (const polygon of geometry.coordinates) include(polygon[0]);
+  }
+  return bounds;
+}
+
+// MapLibre 4.7 consults hasTile for each source before asking the worker
+// to build buckets. Restrict this GeoJSON source to the geometry envelope
+// plus its 128/512 buffer. Ownership by interior point means the footprint
+// can extend beyond the original z15 cell, including into a neighbour.
+function restrictBuildingTiles(source, bounds) {
+  const west = longitudeToTileX(bounds.west, 0), east = longitudeToTileX(bounds.east, 0);
+  const north = latitudeToTileY(bounds.north, 0), south = latitudeToTileY(bounds.south, 0);
+  source.hasTile = id => {
+    const { x, y, z } = id.canonical;
+    const size = 2 ** z;
+    return y + 1.25 >= north * size && y - .25 <= south * size
+      && (x + 1.25 >= west * size && x - .25 <= east * size
+        || x === 0 && 1.25 >= (1 - east) * size || x === size - 1 && 1.25 >= west * size);
+  };
 }
 
 function updateViewportStatus() {
@@ -2807,41 +2924,43 @@ function addViewportTile(tileId, payload) {
     removeViewportTile(tileId);
     viewport.loaded.delete(tileId);
   }
+  if (!payload.featureCount) {
+    viewport.loaded.set(tileId, { featureCount: 0, byteSize: 0 });
+    updateBuildingVisibility();
+    return true;
+  }
   const before = viewportInsertBeforeLayer();
-  const color = buildingColors(), height = buildingHeights();
-  const near = state.buildings && window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom()) < buildingDetail.flatScaleMeters;
-  map.addSource(ids.source, { type: "geojson", data: payload.buildings });
+  const color = buildingColors();
+  const { localFlat, volume } = buildingView();
+  const bounds = buildingBounds(payload.buildings);
+  map.addSource(ids.source, { type: "geojson", data: payload.buildings, buffer: 128 });
+  restrictBuildingTiles(map.getSource(ids.source), bounds);
   map.addLayer({
     id: ids.flat,
     type: "fill",
     source: ids.source,
-    layout: { visibility: near && state.mode === "2d" ? "visible" : "none" },
+    layout: { visibility: localFlat ? "visible" : "none" },
     paint: { "fill-color": color.fill, "fill-opacity": state.buildingOpacity, "fill-outline-color": color.outline },
   }, before);
   map.addLayer({
     id: ids.extrusion,
     type: "fill-extrusion",
     source: ids.source,
-    layout: { visibility: near && state.mode === "3d" ? "visible" : "none" },
-    paint: {
-      "fill-extrusion-color": color.fill,
-      "fill-extrusion-height": height(["get", "height"]),
-      "fill-extrusion-base": height(["get", "min_height"]),
-      "fill-extrusion-opacity": state.buildingOpacity,
-      "fill-extrusion-vertical-gradient": true,
-    },
+    layout: { visibility: volume ? "visible" : "none" },
+    paint: extrusionPaint(),
   }, before);
   if (payload.buildings.features.some(feature => feature.properties?.house_number)) {
     const numbers = window.SloiBuildingInfo.labelLayer(ids.numbers, ids.source, state.basemap);
-    numbers.layout.visibility = near ? "visible" : "none";
+    numbers.layout.visibility = volume || localFlat ? "visible" : "none";
     map.addLayer(numbers, "building-numbers");
   }
-  for (const layerId of [ids.flat, ids.extrusion]) {
-    map.on("mouseenter", layerId, viewportBuildingEnter);
-    map.on("mouseleave", layerId, viewportBuildingLeave);
+  if (window.matchMedia("(any-hover: hover)").matches) {
+    for (const layerId of [ids.flat, ids.extrusion]) {
+      map.on("mouseenter", layerId, viewportBuildingEnter);
+      map.on("mouseleave", layerId, viewportBuildingLeave);
+    }
   }
-  viewport.loaded.set(tileId, { featureCount: payload.featureCount, byteSize });
-  if (viewport.loaded.size === 1) updateBuildingVisibility(true);
+  viewport.loaded.set(tileId, { featureCount: payload.featureCount, byteSize, bounds, layers: ids, ready: false });
   return true;
 }
 
@@ -2907,10 +3026,11 @@ function refreshViewportTiles() {
   const center = map.getCenter();
   const tiles = [...desired.values()]
     .filter((tile) => !viewport.loaded.has(tile.id))
-    .sort((left, right) => viewportTileCenterDistance(left, center) - viewportTileCenterDistance(right, center)
+    .sort((left, right) => Number(boundsIntersect(right.bounds, bounds)) - Number(boundsIntersect(left.bounds, bounds))
+      || viewportTileCenterDistance(left, center) - viewportTileCenterDistance(right, center)
       || left.id.localeCompare(right.id));
+  updateBuildingVisibility();
   if (!tiles.length) {
-    updateBuildingVisibility(true);
     updateViewportStatus();
     return;
   }
@@ -3232,7 +3352,6 @@ function shadowCollection(geometry) {
   };
 }
 
-const neutralBuildingColor = "#c7cdd0";
 const confidenceColor = [
   "match",
   ["get", "height_source"],
@@ -3291,16 +3410,7 @@ function updateScale() {
 function updateMapDetail() {
   if (!mapReady) return;
   updateScale();
-  const height = buildingHeights();
-  for (const [property, field] of [["height", "render_height"], ["base", "render_min_height"]]) {
-    const meters = ["max", 0, ["min", 850, ["to-number", ["get", field], 0]]];
-    setPaintIfChanged("basemap-volumes", "fill-extrusion-" + property, height(meters));
-  }
-  for (const id of ["buildings-3d", ...[...viewport.loaded.keys()].map((tile) => viewportLayerIds(tile)?.extrusion).filter(Boolean)]) {
-    setPaintIfChanged(id, "fill-extrusion-height", height(["get", "height"]));
-    setPaintIfChanged(id, "fill-extrusion-base", height(["get", "min_height"]));
-  }
-  updateBuildingVisibility(true);
+  updateBuildingVisibility();
 }
 
 function applyControls() {
@@ -3387,15 +3497,15 @@ function initializeLayerRuntime() {
           { id: "sun-line", opacityProperty: "line-opacity" },
           { id: "sun-head", opacityProperty: "circle-opacity", extraOpacityProperties: ["circle-stroke-opacity"] },
         ];
+        const view = buildingView();
         const bindings = [
-          { id: "buildings-flat", opacityProperty: "fill-opacity", visible: () => !hasViewportBuildings() && state.mode === "2d" && window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom()) < buildingDetail.flatScaleMeters },
-          { id: "buildings-3d", opacityProperty: "fill-extrusion-opacity", visible: () => !hasViewportBuildings() && buildings3dVisible() },
+          { id: sceneLayers.flat, opacityProperty: "fill-opacity", visible: () => view.flat && !view.fromViewport },
+          { id: sceneLayers.extrusion, visible: () => view.volume && !view.fromViewport },
         ];
-        for (const tileId of viewport.loaded.keys()) {
-          const ids = viewportLayerIds(tileId);
-          if (ids) bindings.push(
-            { id: ids.flat, opacityProperty: "fill-opacity", visible: () => state.mode === "2d" && window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom()) < buildingDetail.flatScaleMeters },
-            { id: ids.extrusion, opacityProperty: "fill-extrusion-opacity", visible: buildings3dVisible },
+        for (const ids of viewportLayers()) {
+          bindings.push(
+            { id: ids.flat, opacityProperty: "fill-opacity", visible: () => view.localFlat },
+            { id: ids.extrusion, visible: () => view.volume },
           );
         }
         return bindings;
@@ -3422,26 +3532,26 @@ function applyMapState() {
     renderedShadowGeometry = undefined;
   }
   window.SloiBasemap.applyTheme(map, state.basemap, { buildings: state.buildings });
+  streetPreview?.setTheme(state.basemap);
   refreshWorldTheme?.();
   const alpha = state.buildingOpacity;
   setPaintIfChanged("base-" + state.basemap + ":building", "fill-opacity",
     ["interpolate", ["linear"], ["zoom"], 13, alpha * .24, 15, alpha]);
-  setPaintIfChanged("basemap-volumes", "fill-extrusion-opacity", alpha);
-  setPaintIfChanged("basemap-volumes", "fill-extrusion-color", state.basemap === "dark" ? "#424d5a" : "#d6dce5");
   setPaintIfChanged("ground-shadows", "fill-color", state.basemap === "dark" ? "#09110e" : "#17231f");
   const color = buildingColors();
-  const pairs = [{ flat: "buildings-flat", extrusion: "buildings-3d", numbers: "building-numbers" },
-    ...[...viewport.loaded.keys()].map(viewportLayerIds).filter(Boolean)];
-  for (const ids of pairs) {
+  setPaintIfChanged("basemap-volumes", "fill-extrusion-color",
+    window.SloiBasemap.buildingPalette(state.basemap, alpha).roof);
+  for (const ids of [sceneLayers, ...viewportLayers()]) {
     setPaintIfChanged(ids.flat, "fill-color", color.fill);
     setPaintIfChanged(ids.flat, "fill-outline-color", color.outline);
-    setPaintIfChanged(ids.extrusion, "fill-extrusion-color", color.fill);
+    setPaintIfChanged(ids.extrusion, "fill-extrusion-color", color.roof);
     if (map.getLayer(ids.numbers)) for (const [name, value] of Object.entries(window.SloiBuildingInfo.numberPaint(state.basemap))) {
       setPaintIfChanged(ids.numbers, name, value);
     }
   }
   layerRuntime.apply(state, currentLayerOrder(), { anchor: "module-anchor" });
-  updateMapDetail();
+  updateScale();
+  updateBuildingVisibility(true);
 }
 
 function applyCameraMode(animate) {
@@ -3577,7 +3687,8 @@ function showSettingsPanel(panel, { detail = null, focus = null } = {}) {
   $("nav-module-settings").setAttribute("aria-pressed", String(panel === "module-settings"));
   if (panel === "offline") {
     offlineBasemap.prepare();
-    refreshSavedSchemes();
+    refreshSchemeCache();
+    refreshJourneyCache();
   }
   focusSettingsControl(focus, $("settings-back"));
 }
@@ -3817,35 +3928,53 @@ window.SloiTransitPackUI.install({
     else searchNeedsRefresh = true;
   },
 });
-let schemeListVersion = 0, clearSchemeTimer;
-function disarmSchemes() {
-  clearTimeout(clearSchemeTimer);
-  $("clear-schemes").classList.remove("is-armed");
-  $("clear-schemes").textContent = "Очистить";
-}
-async function refreshSavedSchemes() {
-  disarmSchemes();
-  const version = ++schemeListVersion;
-  const count = await window.SloiBundledModules.cachedRouteCount();
-  if (version !== schemeListVersion) return;
-  $("saved-schemes").hidden = !count;
-  $("saved-scheme-count").textContent = countLabel(count, "маршрут", "маршрута", "маршрутов");
-}
-$("clear-schemes").addEventListener("click", async event => {
-  const button = event.currentTarget;
-  if (!button.classList.contains("is-armed")) {
-    button.textContent = "Удалить схемы?"; button.classList.add("is-armed");
-    clearSchemeTimer = setTimeout(disarmSchemes, 4200);
-    return;
+function cacheControls(panel, status, button, options) {
+  let version = 0, timer;
+  function disarm() {
+    clearTimeout(timer);
+    button.classList.remove("is-armed");
+    button.textContent = "Очистить";
   }
-  ++schemeListVersion;
-  disarmSchemes(); button.disabled = true;
-  const cleared = await window.SloiBundledModules.clearRouteCache();
-  button.disabled = false;
-  if (!cleared) { $("saved-scheme-count").textContent = "Не удалось очистить схемы"; return; }
-  searchController?.dispose(); searchController = null;
-  resetSearchDraft();
-  refreshSavedSchemes();
+  async function refresh() {
+    disarm();
+    const current = ++version, count = await options.count();
+    if (version !== current) return;
+    panel.hidden = !count;
+    status.textContent = options.label(count);
+  }
+  button.addEventListener("click", async () => {
+    if (!button.classList.contains("is-armed")) {
+      button.textContent = options.confirm;
+      button.classList.add("is-armed");
+      timer = setTimeout(disarm, 4200);
+      return;
+    }
+    version++;
+    disarm();
+    button.disabled = true;
+    const cleared = await options.clear();
+    button.disabled = false;
+    if (!cleared) { status.textContent = options.error; return; }
+    options.onClear?.();
+    refresh();
+  });
+  return refresh;
+}
+const refreshSchemeCache = cacheControls($("saved-schemes"), $("saved-scheme-count"), $("clear-schemes"), {
+  count: window.SloiBundledModules.cachedRouteCount,
+  label: count => countLabel(count, "маршрут", "маршрута", "маршрутов"),
+  confirm: "Удалить схемы?", error: "Не удалось очистить схемы",
+  clear: window.SloiBundledModules.clearRouteCache,
+  onClear() {
+    searchController?.dispose(); searchController = null;
+    resetSearchDraft();
+  },
+});
+const refreshJourneyCache = cacheControls($("cached-journeys"), $("cached-journey-count"), $("clear-journeys"), {
+  count: window.SloiJourneyStore.count,
+  label: count => countLabel(count, "запись", "записи", "записей") + " · до 7 дней",
+  confirm: "Очистить кэш?", error: "Не удалось очистить кэш",
+  clear: window.SloiJourneyCache.clear,
 });
 $("offline-place-retry").addEventListener("click", () => window.AndroidHost?.prepareOfflinePlaces?.());
 $("street-map-open").addEventListener("click", () => offlineBasemap.focusCity());
@@ -4148,6 +4277,7 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("online", wakeShadowViewport);
 function refreshSearchAfterConnectivity() {
+  routingUI?.invalidateSearchData();
   for (const { button, card } of cityPackControls.values()) {
     if (card.dataset.status !== "downloading" && card.dataset.status !== "deleting") button.disabled = !navigator.onLine;
   }
@@ -4194,6 +4324,8 @@ try {
     container: "map",
     pixelRatio: renderPixelRatio(),
     maxTileCacheSize: 64,
+    // Finish in-flight parent tiles while more detailed children load.
+    cancelPendingTileRequestsWhileZooming: false,
     fadeDuration: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 180,
     ...(savedCamera || window.SloiMapCamera.defaultCamera),
     pitch: storedPitch,
@@ -4292,6 +4424,7 @@ try {
     map.off("styledata", compactAttribution);
   };
   map.on("sourcedata", compactAttribution);
+  map.on("sourcedata", viewportSourceReady);
   map.on("styledata", compactAttribution);
   compactAttribution();
 
@@ -4331,30 +4464,23 @@ try {
       id: "basemap-volumes", type: "fill-extrusion", source: "openmaptiles", "source-layer": "building",
       filter: ["all", [">", ["to-number", ["get", "render_height"], 0], 0], ["!=", ["get", "hide_3d"], true]],
       layout: { visibility: "none" },
-      paint: { "fill-extrusion-height": 0, "fill-extrusion-base": 0,
-        "fill-extrusion-opacity": state.buildingOpacity, "fill-extrusion-vertical-gradient": true },
+      paint: extrusionPaint(true),
     });
     map.addLayer({
       id: "buildings-flat",
       type: "fill",
       source: "buildings",
       paint: {
-        "fill-color": neutralBuildingColor,
+        "fill-color": buildingColors().fill,
         "fill-opacity": state.buildingOpacity,
-        "fill-outline-color": "#8b928c",
+        "fill-outline-color": buildingColors().outline,
       },
     });
     map.addLayer({
       id: "buildings-3d",
       type: "fill-extrusion",
       source: "buildings",
-      paint: {
-        "fill-extrusion-color": neutralBuildingColor,
-        "fill-extrusion-height": ["get", "height"],
-        "fill-extrusion-base": ["get", "min_height"],
-        "fill-extrusion-opacity": state.buildingOpacity,
-        "fill-extrusion-vertical-gradient": true,
-      },
+      paint: extrusionPaint(),
     });
     map.addLayer({
       id: "wind-line",
@@ -4408,6 +4534,7 @@ try {
     map.addLayer(buildingInfo.labelLayer("building-numbers", "buildings", state.basemap), "route-lines-anchor");
     for (const id of buildingInfo.baseNumberLayers) map.moveLayer(id, "building-numbers");
     mapReady = true;
+    streetPreview = window.SloiStreetPreview.install(map, state.basemap);
     refreshWorldTheme = window.SloiWorldOverview.install(map, () => state.basemap, elements.locate);
     offlineBasemap.refresh();
     initializeLayerRuntime();
@@ -4425,7 +4552,7 @@ try {
       onSearchChoice: (place, query) => rememberSearch(placeHistoryEntry(place, query)),
       placeProviders: [transitSearch],
       getCurrentPosition,
-      searchPlaces: queryPlaceSuggestions,
+      searchPlaces: queryPlaceSuggestions, placeSearchOptions,
       onOpen() {
         leavePlaceSurface(); transportUI?.close(); closeSheet(false); cancelSearch(); invalidateLocation();
         setLayerVisibility("selected-location", false);
@@ -4506,7 +4633,7 @@ try {
     }
     const moduleFeature = (navigator.onLine && pointGesture.takeTarget(event.point))
       || features.find(feature => /^(?:module|custom)-/.test(feature.layer.id));
-    if (moduleFeature) showCustomPopup({ features: [moduleFeature], lngLat: event.lngLat });
+    if (moduleFeature) showCustomPopup({ features: [routeStopAt(moduleFeature, event.point) || moduleFeature], lngLat: event.lngLat });
     else {
       const buildings = features.filter(feature => window.SloiBuildingInfo.isBuildingLayer(feature.layer.id));
       if (buildings.length) buildingPopup(event, buildings);

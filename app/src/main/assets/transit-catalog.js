@@ -102,6 +102,6 @@
   root.SloiTransitCatalog = Object.freeze({
     update, available: () => Boolean(version), index: signal => get("index", signal),
     route: (id, signal) => get(numericId(String(id)) ? String(id) : "", signal),
-    get revision() { return revision; }, get savedAt() { return savedAt; },
+    get revision() { return revision; }, get version() { return version; }, get savedAt() { return savedAt; },
   });
 })(typeof window !== "undefined" ? window : globalThis);

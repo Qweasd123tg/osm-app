@@ -14,6 +14,7 @@ import org.locationtech.jts.geom.TopologyException;
 import org.locationtech.jts.operation.overlayng.OverlayNG;
 
 import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -103,6 +104,29 @@ final class CityTileEncoder {
         if (emit("place", id, 1, kind, text, null, null)) placesLeft--;
     }
 
+    // The index stores only flat 2D LineStrings for roads. Project their WKB
+    // directly into the same clipping and MVT buffers as the detailed source.
+    void addOverviewRoad(long id, String kind, byte[] wkb) {
+        if (linesLeft <= 0 || pointsLeft < 2 || bytesLeft <= 0 || roadMinZoom(kind) > 11
+                || wkb == null || wkb.length < 9) return;
+        ByteBuffer data = ByteBuffer.wrap(wkb);
+        if (CityStreetIndex.type(data) != 2) return;
+        int count = data.getInt();
+        if (count < 2 || count > MAX_FEATURE_POINTS || data.remaining() != count * 16) return;
+        resetPath();
+        double ax = 0, ay = 0;
+        for (int i = 0; i < count; i++) {
+            double lon = data.getDouble(), lat = data.getDouble();
+            if (!(Math.abs(lon) <= 180 && Math.abs(lat) <= 85.051129)) return;
+            double bx = x(lon), by = y(lat);
+            if (i > 0) segment(ax, ay, bx, by);
+            ax = bx;
+            ay = by;
+        }
+        flushLine();
+        if (points <= MAX_FEATURE_POINTS && emit("transportation", id, 2, kind, null, null, null)) linesLeft--;
+    }
+
     void addRoad(long id, String highway, String name, Geometry g) {
         if (zoom < roadMinZoom(highway) || !encodeLines(g)) return;
         String road = switch (highway) {
@@ -154,9 +178,13 @@ final class CityTileEncoder {
         return trimmed.isEmpty() ? null : trimmed;
     }
 
-    private boolean begin(Geometry g) {
+    private void resetPath() {
         size = cursorX = cursorY = points = 0;
         commands.reset();
+    }
+
+    private boolean begin(Geometry g) {
+        resetPath();
         return pointsLeft >= 2 && bytesLeft > 0 && g != null && !g.isEmpty()
             && g.getNumPoints() <= MAX_FEATURE_POINTS;
     }

@@ -155,4 +155,73 @@ const partial=api.create({places:async()=>{partialCalls++;return[{name:'Пари
   providers:()=>[{moduleId:'failed-bus',search:async()=>{throw Error('Bus unavailable')}}]});
 await partial.submit('Париж');await partial.submit('Париж');
 assert.equal(partialCalls,1,'A failed module cannot invalidate a successful location response');partial.dispose();
+// One positive-only geocoder cache, separate transport providers and request lifetimes.
+context.window.navigator = { onLine: true };
+let revision = 1, transitRevision = 1, area = '30.32,59.91,15', now = 1000;
+context.Date = { now: () => now };
+const placeCache = api.createPlaceCache(() => [revision, transitRevision]);
+const shared = { placeCache, contextKey: () => area };
+const firstFrames = [], secondFrames = [], requestsByField = [], blocked = [];
+const make = (field, frames) => api.create({ ...shared,
+  onResults: value => frames.push(plain(value)),
+  providers: () => [{moduleId:'local', search: async () => [{name: field}]}],
+  places(query, {signal}) {
+    requestsByField.push([field,query]);
+    if (query.startsWith('Ждать')) return new Promise(resolve => blocked.push({signal,resolve}));
+    if (query === 'Пусто' || !context.window.navigator.onLine) return [];
+    if (query === 'Ошибка') throw Error('Offline');
+    return [{name:query, longitude:30.3, latitude:59.9}];
+  },
+});
+const first = make('main',firstFrames), second = make('route',secondFrames);
+await first.submit('Большая 45');
+second.input('большая');
+assert.equal(secondFrames.at(-1).places[0].name,'Большая 45');
+for (const q of ['45','Большая 4','трамвай 45']) {
+  second.input(q);
+  assert.deepEqual(secondFrames.at(-1).places,[],q);
+}
+second.input('  БОЛЬШАЯ   45  ');
+assert.equal(secondFrames.at(-1).places[0].name,'Большая 45');
+assert.deepEqual(secondFrames.at(-1).transport,[]);
+await second.submit('Большая 45');
+assert.equal(secondFrames.at(-1).transport[0].name,'route');
+assert.equal(requestsByField.length,1);
+await second.submit('45'); await first.submit('45');
+assert.equal(requestsByField.length,3,'Do not bypass the route catalogue with a numeric endpoint hit');
+for (const q of ['Пусто','Ошибка']) {
+  const before = requestsByField.length;
+  await first.submit(q); await first.submit(q); await second.submit(q);
+  assert.equal(requestsByField.length,before+3,'No negative cache');
+}
+for (const change of [()=>area='30.32,59.91,16', ()=>area='30.98,59.91,16', ()=>revision++, ()=>transitRevision++,
+                       ()=>context.window.navigator.onLine=false, ()=>context.window.navigator.onLine=true]) {
+  change();
+  const before = requestsByField.length;
+  second.input('Большая 45');
+  assert.deepEqual(secondFrames.at(-1).places,[]);
+  await second.submit('Большая 45');
+  assert.equal(requestsByField.length,before+1);
+}
+for (const query of ['Ждать отмены','Ждать смены']) {
+  const pending = first.submit(query); await sleep(0);
+  if (query === 'Ждать отмены') first.cancel(); else revision++;
+  blocked.at(-1).resolve([{name:query}]); await pending;
+  assert(blocked.at(-1).signal.aborted);
+  second.input(query);
+  assert.deepEqual(secondFrames.at(-1).places,[]);
+  second.cancel();
+}
+for (let i=0;i<32;i++) await first.submit('Дом '+i);
+second.input('Дом 0'); second.cancel();
+await first.submit('Дом 32');
+first.dispose();
+second.input('Дом 0');
+assert.equal(secondFrames.at(-1).places[0].name,'Дом 0','A hit updates LRU order and survives disposal of a single consumer');
+second.input('Дом 1');
+assert.deepEqual(secondFrames.at(-1).places,[],'The oldest address was evicted');
+now += 300001;
+second.input('Дом 0');
+assert.deepEqual(secondFrames.at(-1).places,[],'Reads do not extend the five-minute TTL');
+second.dispose();
 console.log('Search controller OK: immediate context-aware exact/prefix cache, independent partial caches, debounce/IME, abort/stale suppression and Photon addresses');

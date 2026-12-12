@@ -119,5 +119,5 @@
     }
     return leg;
   }
-  root.SloiLocalRouting = Object.freeze({ update, plan, deliver, walk, get revision() { return graph?.key || null; } });
+  root.SloiLocalRouting = Object.freeze({ update, plan, deliver, walk, reachable, get revision() { return graph?.key || null; } });
 })(typeof window !== "undefined" ? window : globalThis);

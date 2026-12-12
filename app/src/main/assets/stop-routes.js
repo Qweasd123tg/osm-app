@@ -209,7 +209,7 @@
 
   // OSM and the timetable use different IDs. A line can replace only the
   // closest matching sign, never an entire group of opposite platforms.
-  function coveredStopIds(rows, routeStops) {
+  function matchedSigns(rows, routeStops) {
     const matches = [], bands = new Map();
     for (const stop of routeStops) {
       // This snapshot contains road signs. A tram island can share their
@@ -217,7 +217,7 @@
       if (stop.properties.transportType === "tram") continue;
       const point = stop.geometry.coordinates, key = nameKey(stop.properties.name);
       if (!key) continue;
-      const match = { point, key, best: Infinity, second: Infinity };
+      const match = { stop, point, key, best: Infinity, second: Infinity };
       matches.push(match);
       // Index the short line, then visit the city snapshot just once. Include
       // both sides of each band boundary within the 25 m matching distance.
@@ -226,7 +226,7 @@
         bands.get(band).push(match);
       }
     }
-    if (!matches.length) return new Set();
+    if (!matches.length) return [];
     for (const row of rows) {
       const nearby = bands.get(Math.floor(row[3] * 1000));
       if (!nearby) continue;
@@ -239,8 +239,18 @@
         else match.second = Math.min(match.second, meters);
       }
     }
-    return new Set(matches.filter(m => m.nearest && m.second - m.best > 2).map(m => m.nearest));
+    return matches.filter(m => m.nearest && m.second - m.best > 2);
   }
 
-  root.SloiStopRoutes = Object.freeze({ load, types, matchPlatforms, platformOf, displayName, coveredStopIds });
+  function coveredStopIds(rows, routeStops) {
+    return new Set(matchedSigns(rows, routeStops).map(m => m.nearest));
+  }
+
+  function signedJourneyStops(signs, stops) {
+    const rows = signs.filter(f => f.properties.kind === "bus_stop" || f.properties.kind === "stop")
+      .map(f => [f, f.properties.name, ...f.geometry.coordinates]);
+    return new Set(matchedSigns(rows, stops.filter(f => !f.properties.metro)).map(m => m.stop));
+  }
+
+  root.SloiStopRoutes = Object.freeze({ load, types, matchPlatforms, platformOf, displayName, coveredStopIds, signedJourneyStops });
 })(typeof window !== "undefined" ? window : globalThis);

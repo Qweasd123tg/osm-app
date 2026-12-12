@@ -94,7 +94,7 @@
   }
 
   function install({ host, getMap, document, callbacks, formatBytes, onUseChange = () => {},
-    onCoverage = () => {}, onAreaChanged = () => {}, onLocate = () => {} }) {
+    onCoverage = () => {}, onAreaChanged = () => {}, onLocate = () => {}, onPreview = () => {} }) {
     const panel = document.getElementById("offline-basemap");
     const status = document.getElementById("offline-basemap-status");
     const download = document.getElementById("offline-basemap-download");
@@ -172,6 +172,9 @@
       const changed = usingOffline !== local || sourceUrl !== url;
       usingOffline = local;
       if (sourceUrl !== url) { sourceUrl = url; source.setUrl(url); }
+      // A saved area needs no background. In city mode the detailed local
+      // source is primary already, so only keep the coarse overview warm.
+      onPreview(url === onlineUrl || chosen === streets ? streets : null, url === onlineUrl);
       if (changed) onUseChange(local);
       clearTimeout(connectTimer);
       if (!local && !bypass && cityVisible && !source.loaded?.()) {

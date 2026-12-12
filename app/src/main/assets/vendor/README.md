@@ -10,22 +10,34 @@ The files are vendored so the Android WebView can start without downloading its
 map engine from a CDN. They were downloaded from the published
 `maplibre-gl@4.7.1` npm package via unpkg.
 
-The engine bundle carries one version-locked placement patch. When a moving
-vehicle badge bucket reloads, a symbol layer marked with metadata
+The engine bundle carries two version-locked patches.
+
+When a moving vehicle badge bucket reloads, a symbol layer marked with metadata
 `sloi:place-on-reload: true` requests the engine's normal full collision
 placement in that frame. This lets the engine apply its reload `skipFade`
 before drawing the new bucket. Street labels retain their ordinary 180 ms
 placement fade; moving badges retain collision handling and do not disappear
 between geometry updates. Other layers use the upstream scheduling unchanged.
 
-Apply the patch to the original 4.7.1 npm bundle with
-`node tools/patch_maplibre_placement.mjs`; verify it with `--check`.
-The script verifies the upstream SHA-256 and an exact single replacement,
-including reverse verification of the patched file. The original license is
-unchanged. The motion browser regression measures body and badge pixels over
-many source updates. Forced placement has the same full-pass bound as the
-previous global `fadeDuration: 0` policy; dense physical-device performance
-remains a separate check.
+The motion browser regression measures body and badge pixels over many source
+updates. Dense physical-device performance remains a separate check.
+
+For `openmaptiles` and `city-street-preview`, `SourceCache._updateRetainedTiles` can reuse a loaded
+parent from the inactive tile cache while a child is loading. Upstream checks
+active parents at that stage but skips cached ones. The extra branch requires
+a cache hit, so `_addTile` takes the cached tile without a network request.
+Normal retention releases the parent when detailed tiles cover the view.
+`tools/test_basemap_parent_browser.py` checks the rendered features before and
+after the child arrives, the exact XYZ request counts and an unmodified control
+source. Areas never loaded at any zoom still require data.
+
+Run `node tools/patch_maplibre_placement.mjs` on the original 4.7.1 npm bundle
+or the placement-only bundle from 0.7.5. Run
+`node tools/patch_maplibre_placement.mjs --check` to verify both changes
+without writing. The script reverses the changes in memory, checks the upstream
+SHA-256, and requires exactly one match for each replacement. The original
+license is unchanged. The patched bundle has SHA-256
+`73fc657005bc394711f35d7fef9a11834c4dc0ab3439d84e7d72664f544216fc`.
 
 The application gesture adapter in
 `../map-gestures.js` uses the exported `TwoFingersTouchRotateHandler` for

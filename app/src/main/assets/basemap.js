@@ -27,16 +27,36 @@
   function themeName(theme) { return theme === "dark" ? "dark" : "light"; }
   function clone(value) { return JSON.parse(JSON.stringify(value)); }
 
+  // A near-overhead light keeps the roof at the same tone through rotation.
+  // MapLibre 4.7 adds .03 of ambient light *before* directional shading.
+  const buildingLight = { anchor: "viewport", position: [1, 210, 20], color: "#ffffff", intensity: .18 };
+  function buildingPalette(theme, underlay = 1) {
+    const dark = theme === "dark";
+    const fill = dark ? "#3d4651" : "#c7ced6";
+    const outline = dark ? "#414b55" : "#b6c1cd";
+    const ground = dark ? "#1d232b" : "#f3f3f1";
+    // With vector streets, the translucent footprint still lies under the
+    // roof. Match its composited colour so switching to 3D doesn't paint it
+    // twice as brightly. Local streets have no footprint underneath.
+    const shade = 1 - buildingLight.intensity * (1 - Math.cos(buildingLight.position[2] * Math.PI / 180));
+    const roof = "#" + [1, 3, 5].map(i => {
+      const base = parseInt(ground.slice(i, i + 2), 16);
+      const top = parseInt(fill.slice(i, i + 2), 16);
+      return Math.round((base + underlay * (top - base)) / shade - .03 * 255).toString(16).padStart(2, "0");
+    }).join("");
+    return { fill, outline, roof };
+  }
+
   // Keep streets legible on a phone, with detail appearing only as it becomes useful.
   function styleForPhone(layer, mode) {
     const dark = mode === "dark";
     const colors = dark ? {
       ground: "#1d232b", residential: "#20272e", park: "#20362e", water: "#143850",
-      building: "#3d4651", outline: "#414b55", road: "#454a60", minor: "#363e4d",
+      road: "#454a60", minor: "#363e4d",
       casing: "#343949", path: "#394842", text: "#c5ccd7", secondary: "#9baabb", halo: "#1d232b",
     } : {
       ground: "#f3f3f1", residential: "#edeef1", park: "#d8ead7", water: "#b4d8ed",
-      building: "#c7ced6", outline: "#b6c1cd", road: "#fbfaf7", minor: "#fafbfd",
+      road: "#fbfaf7", minor: "#fafbfd",
       casing: "#ced3da", path: "#c9d2cb", text: "#465263", secondary: "#687789", halo: "#f7f8fa",
     };
     const id = layer.id;
@@ -56,9 +76,10 @@
     if (id === "water") paint["fill-color"] = colors.water;
     if (id === "waterway") paint["line-color"] = colors.water;
     if (id === "building") {
+      const building = buildingPalette(mode);
       layer.minzoom = 13;
-      paint["fill-color"] = colors.building;
-      paint["fill-outline-color"] = colors.outline;
+      paint["fill-color"] = building.fill;
+      paint["fill-outline-color"] = building.outline;
       paint["fill-opacity"] = ["interpolate", ["linear"], ["zoom"], 13, .25, 15, 1];
     }
     if (layer.type === "line" && /^(highway_|tunnel_|aeroway-)/.test(id)) {
@@ -162,6 +183,7 @@
     const style = {
       version: 8,
       name: "Слои · OpenFreeMap",
+      light: clone(buildingLight),
       sources: clone(templates.light.sources),
       glyphs: templates.light.glyphs,
       sprite: new URL("vendor/ofm-sprite", root.location.href).href,
@@ -186,6 +208,10 @@
       numbers.layout.visibility = mode === active ? "visible" : "none";
       style.layers.push(numbers);
     }
+    // Both themes share the local street preview. Keep their backgrounds
+    // below it so a theme change doesn't require moving or recreating tiles.
+    const backgrounds = style.layers.filter(layer => layer.type === "background");
+    style.layers = backgrounds.concat(style.layers.filter(layer => layer.type !== "background"));
     return style;
   }
 
@@ -204,5 +230,5 @@
     }
   }
 
-  root.SloiBasemap = Object.freeze({ createStyle, applyTheme, transformRequest });
+  root.SloiBasemap = Object.freeze({ createStyle, applyTheme, transformRequest, buildingPalette });
 })(typeof window !== "undefined" ? window : globalThis);

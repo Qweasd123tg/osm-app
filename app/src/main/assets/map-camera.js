@@ -76,13 +76,13 @@
     return canvas;
   }
 
-  function panelViewport(canvas, panel) {
+  function panelViewport(canvas, panel, inset = 20) {
     const frame = canvas.getBoundingClientRect();
     // offsetTop gives the final position during the sheet's entrance animation.
-    const side = root.getComputedStyle(panel).getPropertyValue("--route-side").trim() === "1";
+    const side = panel && root.getComputedStyle(panel).getPropertyValue("--route-side").trim() === "1";
     let area = side
       ? { left: panel.offsetLeft + panel.offsetWidth - frame.left, top: 0, right: frame.width, bottom: frame.height }
-      : { left: 0, top: 0, right: frame.width, bottom: Math.min(frame.height, panel.offsetTop - frame.top) };
+      : { left: 0, top: 0, right: frame.width, bottom: panel ? Math.min(frame.height, panel.offsetTop - frame.top) : frame.height };
     const size = box => (box.right - box.left) * (box.bottom - box.top);
     const usable = box => box.right - box.left >= 32 && box.bottom - box.top >= 32;
     for (const control of root.document.querySelectorAll(".bottom-nav, .connection.is-visible, .map-toolbar:not([hidden]), .map-actions, .topbar, .map-scale, .maplibregl-ctrl-attrib")) {
@@ -98,8 +98,64 @@
       area = available.reduce((largest, box) => size(box) > size(largest) ? box : largest);
     }
     if (!usable(area)) return null;
-    const margin = Math.min(20, (area.right - area.left) / 8, (area.bottom - area.top) / 8);
+    const margin = Math.min(inset, (area.right - area.left) / 8, (area.bottom - area.top) / 8);
     return { left: area.left + margin, top: area.top + margin, right: area.right - margin, bottom: area.bottom - margin };
+  }
+
+  // MapLibre positions a popup against the entire canvas. Keep its natural
+  // anchor where possible, shifting just the card when a sheet covers it.
+  function fitStopPopup(map, popup) {
+    const canvas = map.getCanvas(), container = popup.getElement();
+    const card = container.querySelector(".maplibregl-popup-content");
+    const panels = [...root.document.querySelectorAll("#transport-route-panel, #routing-panel, #transport-panel")];
+    let frameId, dx = 0, dy = 0;
+    function shift(x, y) {
+      dx = x; dy = y;
+      container.style.left = x + "px";
+      container.style.top = y + "px";
+      container.classList.toggle("shifted", Math.abs(x) + Math.abs(y) > 8);
+    }
+    function position() {
+      frameId = null;
+      if (!container.isConnected || map.isMoving()) return;
+      const panel = panels.find(node => node.offsetWidth && node.offsetHeight);
+      const area = panelViewport(canvas, panel, 8);
+      if (!area) return;
+      container.style.setProperty("--stop-width", Math.floor(area.right - area.left) + "px");
+      container.style.setProperty("--stop-height", Math.floor(area.bottom - area.top) + "px");
+      const bounds = card.getBoundingClientRect(), frame = canvas.getBoundingClientRect();
+      const x = bounds.left - frame.left - dx, y = bounds.top - frame.top - dy;
+      shift(Math.round(Math.max(area.left - x, Math.min(0, area.right - x - bounds.width))),
+        Math.round(Math.max(area.top - y, Math.min(0, area.bottom - y - bounds.height))));
+    }
+    function schedule() {
+      frameId ??= root.requestAnimationFrame(position);
+    }
+    function reset() { shift(0, 0); }
+    function settle(event) {
+      // Rotation can project a stop outside the resized map. Keep its card
+      // readable there, but dismiss it after a user pans away from the stop.
+      if (event.originalEvent && event.originalEvent.type !== "resize") {
+        const { x, y } = map.project(popup.getLngLat());
+        if (x < 0 || x > canvas.clientWidth || y < 0 || y > canvas.clientHeight) {
+          popup.remove();
+          return;
+        }
+      }
+      schedule();
+    }
+    const observer = new ResizeObserver(schedule);
+    for (const node of [canvas, card, ...panels]) observer.observe(node);
+    map.on("movestart", reset);
+    map.on("moveend", settle);
+    popup.once("close", () => {
+      map.off("movestart", reset);
+      map.off("moveend", settle);
+      observer.disconnect();
+      if (frameId != null) root.cancelAnimationFrame(frameId);
+    });
+    schedule();
+    return schedule;
   }
 
   function fitBounds(map, bounds, { padding = 0, minZoom = map.getMinZoom(), maxZoom = map.getMaxZoom(), duration = 450, eventData } = {}) {
@@ -170,5 +226,5 @@
     };
   }
 
-  root.SloiMapCamera = Object.freeze({ defaultCamera, normalize, load, save, scaleMeters, syncCanvas, panelViewport, fitBounds, createPitchController });
+  root.SloiMapCamera = Object.freeze({ defaultCamera, normalize, load, save, scaleMeters, syncCanvas, panelViewport, fitStopPopup, fitBounds, createPitchController });
 })(typeof window !== "undefined" ? window : globalThis);

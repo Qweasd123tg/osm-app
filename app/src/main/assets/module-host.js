@@ -552,8 +552,13 @@
           }
           const pointAlpha = pointOpacity === null ? opacity : ["*", opacity, ["min", 1, ["max", 0, ["to-number", ["get", pointOpacity], 1]]]];
           const pointIconImage = ["get", "__modulePointIconImage"];
-          // Keep the ordinary point if the entrance symbol cannot be drawn.
-          const circleAlpha = pointIcons && (pointIcon === "metro-plain" || pointIconBackground === "rounded")
+          // A plate or metro emblem replaces the point. Exclude it from both
+          // drawing and hit testing, keeping the fallback if its sprite failed.
+          const replacesPoint = pointIcons && (pointIcon === "metro-plain" || pointIconBackground === "rounded");
+          const pointFilter = ["==", ["geometry-type"], "Point"];
+          const circleFilter = replacesPoint && pointIconMinZoom === pointMinZoom
+            ? ["all", pointFilter, ["==", pointIconImage, ""]] : pointFilter;
+          const circleAlpha = replacesPoint && pointIconMinZoom > pointMinZoom
             ? ["step", ["zoom"], pointAlpha, pointIconMinZoom, ["case", ["==", pointIconImage, ""], pointAlpha, 0]]
             : pointAlpha;
           const id = `module-${entry.manifest.id}:${localId}`;
@@ -586,7 +591,7 @@
                   layout: { "icon-image": ["get", "__moduleVehicleBodyImage"], "icon-size": .95, "icon-anchor": "center", "icon-rotate": ["get", "__moduleVehicleHeading"],
                     "icon-rotation-alignment": "map", "icon-pitch-alignment": "viewport", "icon-keep-upright": false, "icon-allow-overlap": true, "icon-ignore-placement": true },
                   paint: { "icon-opacity": pointAlpha } }
-                  : { id: record.layers[2], type: "circle", source, minzoom: pointMinZoom, maxzoom: pointMaxZoom, filter: ["==", ["geometry-type"], "Point"],
+                  : { id: record.layers[2], type: "circle", source, minzoom: pointMinZoom, maxzoom: pointMaxZoom, filter: circleFilter,
                     paint: { "circle-color": paintColor, "circle-opacity": circleAlpha, "circle-radius": pointRadius, "circle-stroke-color": "#ffffff",
                       "circle-stroke-width": 1.5, "circle-stroke-opacity": circleAlpha, "circle-pitch-alignment": "viewport", "circle-pitch-scale": "viewport" } },
               ];
@@ -642,14 +647,14 @@
                 throw new Error("Пиктограмму источника нельзя менять без перезапуска модуля");
               }
 
-              for (const [index, property] of ["fill", "line", "circle"].entries()) {
-                if (index === 2 && vehicleMarkers) continue;
+              for (const [index, property] of ["fill", "line"].entries()) {
                 this.map.setPaintProperty(record.layers[index], `${property}-color`, property === "line" ? lineColor : paintColor);
                 this.map.setPaintProperty(record.layers[index], `${property}-opacity`, index === 0 ? opacity * 0.4 : opacity);
               }
               if (vehicleMarkers) {
                 this.map.setPaintProperty(record.layers[2], "icon-opacity", pointAlpha);
               } else {
+                this.map.setPaintProperty(record.layers[2], "circle-color", paintColor);
                 this.map.setPaintProperty(record.layers[2], "circle-opacity", circleAlpha);
                 this.map.setPaintProperty(record.layers[2], "circle-stroke-opacity", circleAlpha);
                 this.map.setPaintProperty(record.layers[2], "circle-radius", pointRadius);

@@ -11,6 +11,50 @@ from playwright.sync_api import Error, sync_playwright
 from test_browser import QuietHandler, open_extension, open_panel, wait_for_map
 
 
+def shared_suggestions(page, context):
+    # Run at a fixed bias without selecting an address or submitting a form.
+    # Read the DOM in the input event's own task, before any debounce/timers.
+    def type_now(selector, value):
+        return page.locator(selector).evaluate("""(field, value) => {
+            field.focus(); field.value = value;
+            field.dispatchEvent(new Event('input', {bubbles:true}));
+            const list = field.id === 'place-query' ? '#place-results' : '.routing-suggestions';
+            return document.querySelector(list).textContent;
+        }""", value)
+
+    def count(query):
+        return page.evaluate("query => searchRequests.filter(r=>r.query===query).length", query)
+
+    page.locator("#place-query").fill("Малая 45")
+    page.locator(".place-result").filter(has_text="Малая 45 · результат").wait_for()
+    assert count("Малая 45") == 1
+    page.evaluate("closeSheet()")
+    page.locator("#route-open").click()
+    assert "Малая 45 · результат" in type_now("#routing-from", "Малая 45")
+    assert "Малая 45 · результат" in type_now("#routing-to", "Малая")
+    assert "Малая 45" not in type_now("#routing-to", "45")
+    assert "Малая 45 · результат" in type_now("#routing-to", "Малая 45")
+    page.wait_for_timeout(260)
+    assert count("Малая 45") == 1
+    type_now("#routing-to", "Обратная")
+    page.locator(".routing-suggestion").filter(has_text="Обратная · результат").wait_for()
+    page.locator(".routing-close").click()
+    open_panel(page, "search")
+    assert "Обратная · результат" in type_now("#place-query", "Обратная")
+    page.wait_for_timeout(260)
+    assert count("Обратная") == 1
+    page.evaluate("closeSheet()")
+    page.locator("#route-open").click()
+    context.set_offline(True)
+    type_now("#routing-to", "Возврат сети")
+    page.wait_for_function("searchRequests.some(r=>r.query==='Возврат сети')")
+    page.wait_for_function("!document.querySelector('.routing-suggestions').textContent")
+    context.set_offline(False)
+    page.locator(".routing-suggestion").filter(has_text="Возврат сети · результат").wait_for()
+    assert count("Возврат сети") == 2
+    assert not page.evaluate("searchHistory.list().length")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromium")
@@ -30,7 +74,8 @@ def main():
                 window.AndroidHost={
                   listCityPacks:()=>{},isDarkTheme:()=>false,setSystemBarTheme:()=>{},
                   searchPlaces:text=>{const r=JSON.parse(text);searchRequests.push(r);
-                    if(r.query==='Ошибка')queueMicrotask(()=>SloiApp.onPlacesError(r.requestId,'Нет соединения'));
+                    if(r.query==='Возврат сети'&&!navigator.onLine)queueMicrotask(()=>SloiApp.onPlacesReady(r.requestId,[]));
+                    else if(r.query==='Ошибка')queueMicrotask(()=>SloiApp.onPlacesError(r.requestId,'Нет соединения'));
                     else if(!['Поздний','Невс'].includes(r.query))queueMicrotask(()=>SloiApp.onPlacesReady(r.requestId,[{display_name:r.query+' · результат',latitude:59.9,longitude:30.3}]));
                   },cancelPlaceSearch:()=>cancelSearchCalls++
                 };
@@ -387,6 +432,7 @@ def main():
             page.locator('#my-location').click()
             page.wait_for_function("document.querySelector('#place-status').textContent.includes('Разрешите')")
             assert page.locator('#search-results-panel').is_visible(), 'Location errors must leave the hidden History tab'
+            shared_suggestions(page, context)
             assert not errors, errors
             browser.close()
     finally:

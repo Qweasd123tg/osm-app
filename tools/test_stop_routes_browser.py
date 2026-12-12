@@ -35,6 +35,30 @@ def click_stop(page, coordinates):
     return popup
 
 
+def check_stop_bounds(page, popup):
+    # The map fills the screen underneath the transport sheet. Screen
+    # containment alone cannot tell whether the last rows are tappable.
+    inside = """() => {
+        const panel = document.querySelector('#transport-route-panel');
+        const card = document.querySelector('.stop-card .maplibregl-popup-content');
+        if (!card || !panel) return false;
+        const area = SloiMapCamera.panelViewport(map.getCanvas(), panel, 8);
+        const box = card.getBoundingClientRect();
+        return area && box.x >= area.left - 1 && box.y >= area.top - 1
+            && box.right <= area.right + 1 && box.bottom <= area.bottom + 1;
+    }"""
+    for width, height in [(390, 844), (320, 568), (780, 360), (390, 844)]:
+        page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_function(inside)
+        popup.locator(".transport-route-chip").last.scroll_into_view_if_needed()
+        page.wait_for_function("""() => {
+            const node = document.querySelector('.stop-card .transport-route-chip:last-child');
+            const r = node.getBoundingClientRect();
+            return node.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
+        }""")
+        expect(page.locator(".stop-card .maplibregl-popup-close-button")).to_be_in_viewport()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromium")
@@ -209,11 +233,30 @@ def main():
             }""", BUSY_POINT)
             projected = page.evaluate("point => map.project(point).y", BUSY_POINT)
             assert 109 <= projected <= 111, projected
+            # Reproduce the first post-pan frame deterministically. Rendered
+            # symbols lag the line, but the platform already exists in its
+            # loaded tile. Keep the real click and map projection.
+            page.wait_for_function("""p => map.queryRenderedFeatures(map.project(p))
+                .some(f=>f.layer.id==='module-spb-bus:route-line')""", arg=BUSY_POINT)
+            page.evaluate("""() => {
+                const query = map.queryRenderedFeatures;
+                window.hitLineOnly = false;
+                map.queryRenderedFeatures = function(point, options) {
+                    const hits = query.apply(this, arguments);
+                    if (options || !Number.isFinite(point?.x)
+                        || !hits.some(f=>f.layer.id==='module-spb-bus:route-line')) return hits;
+                    map.queryRenderedFeatures = query;
+                    window.hitLineOnly = true;
+                    return hits.filter(f=>f.layer.id==='module-spb-bus:route-line');
+                };
+            }""")
             popup = click_stop(page, BUSY_POINT)
+            assert page.evaluate("hitLineOnly")
             expect(popup.locator(".transport-route-chip")).to_have_count(24)
             box = page.locator(".maplibregl-popup-content").bounding_box()
             assert box and box["y"] >= 0 and box["y"] + box["height"] <= 844, box
             expect(popup.locator("strong")).to_have_text("У края карты")
+            check_stop_bounds(page, popup)
             page.locator(".maplibregl-popup-close-button").click()
             expect(popup).to_have_count(0)
             # Search -> boarding point -> line. Two Back actions collapse and

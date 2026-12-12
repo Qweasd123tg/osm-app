@@ -64,7 +64,9 @@ def hold_result(page, pending):
         const original = window.SloiRouting;
         window.SloiRouting = {...original, async plan(request) {
             window.SloiRouting = original;
-            const routes = await original.plan(request);
+            // Always exercise an in-flight provider response, including on
+            // the second cancellation of the same Alpha → Gamma pair.
+            const routes = await original.plan({...request, refresh:true});
             await new Promise(resolve => { window.releaseResult = resolve; });
             return routes;
         }};
@@ -193,7 +195,9 @@ def place_directions(page, pending):
     expect(recent).to_contain_text("Бета центр")
     quiet(page, pending, gps=1)
     recent.tap()
-    reply_road(page, road_request(page, pending, "foot", "Альфа", "Бета"))
+    # Acquire GPS again after closing the panel. Only an identical fresh
+    # fix can reuse the recent in-memory result.
+    expect(page.locator(".routing-option")).to_have_count(2)
     quiet(page, pending, gps=2)
 
 
@@ -220,7 +224,8 @@ def cancellation(page, pending):
     suggestion(page, "from", "Альфа").tap()
     hold_result(page, pending)
     suggestion(page, "to", "Бета").tap()
-    reply_road(page, road_request(page, pending, "foot", "Альфа", "Бета"))
+    # The explicit Alpha → Beta direction survived the WebView reload.
+    expect(page.locator(".routing-option")).to_have_count(2)
     release_result(page)
     quiet(page, pending)
     expect(page.locator(".routing-option").first).to_contain_text("11 мин")

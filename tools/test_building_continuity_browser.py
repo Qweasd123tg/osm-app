@@ -8,6 +8,17 @@ from playwright.sync_api import sync_playwright
 from test_browser import QuietHandler, wait_for_map
 
 
+def assert_meter_heights(page):
+    expressions = page.evaluate("""() => {
+        const layers = ['buildings-3d', ...[...viewport.loaded.keys()].map(id => viewportLayerIds(id).extrusion)
+            .filter(id => map.getLayer(id))];
+        return Object.fromEntries(layers.map(id => [id, ['height', 'base'].map(
+            key => map.getPaintProperty(id, 'fill-extrusion-' + key))]));
+    }""")
+    for layer, paint in expressions.items():
+        assert paint == [["get", "height"], ["get", "min_height"]], (layer, paint)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromium")
@@ -43,6 +54,12 @@ def main():
             assert page.evaluate("state.buildingOpacity") == .85, "Migration must not override later choices"
             page.evaluate("""() => {
                 window.buildingRequests=[];
+                window.heightWrites=[];
+                const paint=map.setPaintProperty.bind(map);
+                map.setPaintProperty=(id,key,...args)=>{
+                    if (key==='fill-extrusion-height' || key==='fill-extrusion-base') heightWrites.push([id,key]);
+                    return paint(id,key,...args);
+                };
                 window.AndroidHost={requestViewportBuildings(text){buildingRequests.push(JSON.parse(text))},cancelViewportBuildings(){}};
                 window.zoomForScale=meters=>Math.log2(SloiMapCamera.scaleMeters(59.9,0)/meters);
                 map.jumpTo({center:[30.32,59.9],zoom:zoomForScale(100),pitch:40});
@@ -51,7 +68,7 @@ def main():
                 const tile=[...viewport.desired.values()].find(t=>t.bounds.west<=30.32 && t.bounds.east>30.32 && t.bounds.south<=59.9 && t.bounds.north>59.9);
                 window.fixtureTile=tile.id;
                 addViewportTile(tile.id,{featureCount:1,buildings:{type:'FeatureCollection',features:[{
-                    type:'Feature',properties:{height:24,min_height:0},geometry:{type:'Polygon',coordinates:[[
+                    type:'Feature',properties:{height:24,min_height:4,house_number:'24'},geometry:{type:'Polygon',coordinates:[[
                         [30.3197,59.8998],[30.3203,59.8998],[30.3203,59.9002],[30.3197,59.9002],[30.3197,59.8998]
                     ]]}
                 }]}});
@@ -68,11 +85,7 @@ def main():
             page.wait_for_function("map.isSourceLoaded(fixtureIds.source)")
             assert page.evaluate("map.getPaintProperty(fixtureIds.extrusion,'fill-extrusion-opacity')") == .65
             assert page.evaluate("map.queryRenderedFeatures({layers:[fixtureIds.extrusion]}).length") > 0
-            height = page.evaluate("map.getPaintProperty(fixtureIds.extrusion,'fill-extrusion-height')")
-            scales = page.evaluate("stops=>stops.map(zoom=>SloiMapCamera.scaleMeters(59.9,zoom))", [height[3], height[5]])
-            assert abs(scales[0] - 250) < 1e-8
-            assert abs(scales[1] - 100) < 1e-8
-            assert height[4] == 0 and height[6] == ["get", "height"]
+            assert_meter_heights(page)
             # Stream adjacent tiles as separate bridge replies. They must enter
             # the active layer group in their final style, with no full style
             # serialization or reshuffling as individual chunks arrive.
@@ -111,7 +124,11 @@ def main():
             }""")
             assert streamed["count"] == 5 and streamed["visible"] and not streamed["error"], streamed
             assert streamed["passes"] == streamed["moves"] == streamed["serializations"] == 0, streamed
-            for scale in [80, 175, 251, 600, 100]:
+            assert_meter_heights(page)
+            opacity = {}
+            # Animated centre round-trips can change latitude by ~1e-12°.
+            # Approach the cutoff from the hidden side by one micrometre.
+            for scale in [80, 175, 251, 600, 250.000001, 240, 225, 210, 200, 100]:
                 requests_before = page.evaluate("buildingRequests.length")
                 page.evaluate("scale=>map.zoomTo(zoomForScale(scale),{duration:180})", scale)
                 page.wait_for_function("!map.isMoving()")
@@ -120,13 +137,22 @@ def main():
                 assert page.evaluate("map.getSource(fixtureIds.source)===originalBuildingSource")
                 assert page.evaluate("map.getSource(fixtureIds.source)._data.features.length") == 1
                 assert abs(page.evaluate("map.getPitch()") - 40) < .01
+                assert_meter_heights(page)
                 if scale >= 250:
-                    assert page.evaluate("buildingRequests.length") == requests_before
+                    actual = page.evaluate("SloiMapCamera.scaleMeters(map.getCenter().lat,map.getZoom())")
+                    assert actual >= 250, actual
+                    assert page.evaluate("buildingRequests.length") == requests_before, (scale, actual)
                     assert page.evaluate("viewport.requestId") is None
                     assert page.evaluate("map.getLayoutProperty(fixtureIds.extrusion,'visibility')") == "none"
                     assert page.evaluate("map.queryRenderedFeatures({layers:[fixtureIds.extrusion]}).length") == 0
                 else:
                     assert page.evaluate("map.getLayoutProperty(fixtureIds.extrusion,'visibility')") == "visible"
+                    opacity[scale] = page.evaluate("map.getPaintProperty(fixtureIds.extrusion,'fill-extrusion-opacity')")
+                    effective = page.evaluate("map.getLayer(fixtureIds.extrusion).paint.get('fill-extrusion-opacity')")
+                    assert abs(effective - opacity[scale]) < 1e-6, (scale, effective, opacity)
+                    if scale <= 200:
+                        assert abs(opacity[scale] - .65) < 1e-6, opacity
+            assert 0 < opacity[240] < opacity[225] < opacity[210] < opacity[200], opacity
             assert page.evaluate("distantDrawFrames") == 0
             requests_before = page.evaluate("buildingRequests.length")
             page.evaluate("state.mode='2d';applyMapState();refreshViewportTiles()")
@@ -134,16 +160,25 @@ def main():
             assert page.evaluate("buildingRequests.length") == requests_before
             assert page.evaluate("map.getLayoutProperty(fixtureIds.extrusion,'visibility')") == "none"
             assert page.evaluate("map.getSource(fixtureIds.source)===originalBuildingSource")
+            assert page.evaluate("""() => {
+                const layers = [...viewport.loaded.keys()].map(viewportLayerIds)
+                    .flatMap(ids => [ids.flat, ids.numbers]).filter(id => map.getLayer(id));
+                return navigator.onLine && !offlineBasemap.isUsingStreets()
+                    && layers.includes(fixtureIds.flat) && layers.includes(fixtureIds.numbers)
+                    && layers.every(id => map.getLayoutProperty(id, 'visibility') === 'none')
+                    && !map.queryRenderedFeatures({layers}).length;
+            }"""), "Local footprints or house numbers remained over the online 2D map"
             page.evaluate("state.mode='3d';applyMapState();refreshViewportTiles()")
             assert page.evaluate("map.getLayoutProperty(fixtureIds.extrusion,'visibility')") == "visible"
             page.evaluate("disableViewportForCurrentSignature('synthetic replacement failure')")
             assert page.evaluate("map.getSource(fixtureIds.source)===originalBuildingSource")
             assert page.evaluate("missingBuildingFrames") == 0
+            assert not page.evaluate("heightWrites"), page.evaluate("heightWrites")
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
-    print("Buildings OK: translucent defaults/migration, 100–250m detail, no distant/2D work or drawing, stable camera and ready sources")
+    print("Buildings OK: fixed metric heights, 250–200m fade, opacity migration, no distant/2D work, stable camera and sources")
 
 
 if __name__ == "__main__":

@@ -122,37 +122,64 @@
     };
   }
 
+  // Only completed geocoder hits cross UI boundaries. A source change
+  // replaces the map so a late reply cannot repopulate the new catalogue.
+  function createPlaceCache(sourceKey = () => "") {
+    let version, entries;
+    return () => {
+      const next = JSON.stringify([root.navigator?.onLine, sourceKey()]);
+      if (next !== version) { entries?.clear(); version = next; entries = new Map(); }
+      return entries;
+    };
+  }
+
+  const valid = entry => entry && Date.now() - entry.at < 5 * 60 * 1000;
+  function remember(cache, key, value) {
+    cache.delete(key); cache.set(key, { ...value, at: Date.now() });
+    while (cache.size > 32) cache.delete(cache.keys().next().value);
+  }
+  function read(cache, key) {
+    const entry = cache.get(key);
+    cache.delete(key);
+    if (!valid(entry)) return null;
+    cache.set(key, entry);
+    return entry;
+  }
+
   function create(options) {
     if (typeof options?.places !== "function") throw new Error("Источник поиска не задан");
     let timer = null, mergeTimer = null, controller = null, sequence = 0, composing = false, disposed = false;
-    const cache = new Map();
+    const geocoder = options.placeCache || createPlaceCache();
+    const local = new Map();
+    let placesCache;
     const fold = value => clean(value).toLocaleLowerCase().replace(/ё/g, "е");
     const context = () => String(options.contextKey?.() || "");
     const keyFor = (query, location) => `${location}\n${fold(query)}`;
-    const valid = entry => entry && Date.now() - entry.at < 5 * 60 * 1000;
     const emit = (value) => options.onResults?.(value);
-    function remember(key, entry) {
-      entry.at = Date.now(); cache.delete(key); cache.set(key, entry);
-      while (cache.size > 32) cache.delete(cache.keys().next().value);
-    }
     function cached(query, location) {
-      const key = keyFor(query, location), entry = cache.get(key);
-      if (valid(entry)) { cache.delete(key); cache.set(key, entry); return entry; }
-      cache.delete(key); return null;
+      const current = geocoder();
+      if (placesCache !== current) { local.clear(); placesCache = current; }
+      const key = keyFor(query, location), own = read(local, key);
+      // Main search can suppress geocoding for an exact line number, while
+      // an endpoint field searches for an address. Never share those decisions.
+      const address = !root.SloiTransitSearch?.explicit(query) && !/^(?:geo:|https?:)/i.test(query)
+        && (!/\d/.test(query) || /\p{L}{3}/u.test(query));
+      const hit = address ? read(placesCache, key) : own;
+      return { address, places: query.length < 2 ? [] : hit?.places || null, transport: own?.transport || new Map() };
     }
     function preview(query, location, providers, entry) {
       const result = { query, places: entry?.places || [], transport: providers.flatMap(provider => entry?.transport.get(provider.moduleId) || []) };
-      if (entry?.places !== null && entry?.places !== undefined) return result;
+      if (entry.places !== null || !entry.address) return result;
       const tokens = fold(query).match(/[\p{L}\p{N}]+/gu) || [];
       if (!tokens.length || query.length < 2) return result;
       const seen = new Set();
       // Only already received, text-matching places are useful as instant
       // suggestions. Never relabel an unrelated old query as a new result.
-      for (const candidate of [...cache.values()].reverse()) {
+      for (const candidate of [...placesCache.values()].reverse()) {
         if (candidate.context !== location || !valid(candidate) || !candidate.places) continue;
         for (const place of candidate.places) {
           const words = fold(place.display_name || place.name).match(/[\p{L}\p{N}]+/gu) || [];
-          if (!tokens.every(token => words.some(word => word.startsWith(token)))) continue;
+          if (!tokens.every(token => words.some(word => /^\d+$/.test(token) ? word === token : word.startsWith(token)))) continue;
           const identity = `${place.longitude}|${place.latitude}|${place.display_name || place.name}`;
           if (seen.has(identity)) continue;
           seen.add(identity); result.places.push(place);
@@ -170,9 +197,13 @@
     async function run(query, preferAddress) {
       if (disposed || composing) return;
       const generation = sequence, active = controller = new AbortController();
-      const current = () => !disposed && generation === sequence && !active.signal.aborted;
       const providers = options.providers?.() || [], location = context(), key = keyFor(query, location);
-      const entry = cached(query, location) || { context: location, places: query.length < 2 ? [] : null, transport: new Map(), at: Date.now() };
+      const entry = cached(query, location), source = placesCache;
+      function current() {
+        if (disposed || generation !== sequence || active.signal.aborted) return false;
+        if (source === geocoder()) return true;
+        cancel(); return false;
+      }
       // A provider can show its local copy while checking the network. These
       // transitory hits belong to one search, never to the fresh-response LRU.
       const partial = new Map();
@@ -197,7 +228,10 @@
       const loadPlaces = () => Promise.resolve().then(() => options.places(query, { signal: active.signal })).then(places => {
         if (!current()) return;
         entry.places = Array.isArray(places) ? places.slice(0, 6) : [];
-        remember(key, entry);
+        if (entry.places.length) {
+          if (entry.address) remember(source, key, { context: location, places: entry.places });
+          else remember(local, key, entry);
+        }
       }).catch(error => { if (current() && error?.name !== "AbortError") options.onError?.(error, "places"); })
         .finally(releaseTransport);
       const localFirst = entry.places === null && options.localFirst?.(query);
@@ -212,14 +246,16 @@
         if (!current()) return;
         partial.delete(provider.moduleId);
         entry.transport.set(provider.moduleId, Array.isArray(items) ? items.slice(0, 6) : []);
-        remember(key, entry); update();
+        remember(local, key, { transport: entry.transport,
+          places: !entry.address && entry.places?.length ? entry.places : null });
+        update();
       }).catch(error => { if (current() && error?.name !== "AbortError") options.onError?.(error, provider.moduleId); }));
       options.onLoading?.(jobs.length > 0 || !!localFirst); update();
       await Promise.all(jobs);
       if (!current()) return;
       if (localFirst) {
         if (providers.some(p => entry.transport.get(p.moduleId)?.length)) {
-          entry.places = []; remember(key, entry); update();
+          entry.places = []; update();
         } else {
           await loadPlaces();
           if (!current()) return;
@@ -233,7 +269,7 @@
       const shortTransportQuery = /^(?:\d|[аa])$/iu.test(query) && (options.providers?.() || []).length > 0;
       if (query.length < 2 && !shortTransportQuery) { emit({ query, places: [], transport: [] }); return; }
       const providers = options.providers?.() || [], location = context(), entry = cached(query, location);
-      const missing = !entry || entry.places === null || providers.some(provider => !entry.transport.has(provider.moduleId));
+      const missing = entry.places === null || providers.some(provider => !entry.transport.has(provider.moduleId));
       options.onLoading?.(missing);
       const preferAddress = !!root.SloiOfflinePlacesRevision && query.length >= 2 &&
         entry?.places == null && !root.SloiTransitSearch?.explicit(query);
@@ -249,9 +285,9 @@
     return Object.freeze({ input, submit: (value) => input(value, true), cancel,
       compositionStart() { composing = true; cancel(); },
       compositionEnd(value) { composing = false; input(value); },
-      dispose() { disposed = true; cancel(); cache.clear(); },
+      dispose() { disposed = true; cancel(); local.clear(); if (!options.placeCache) placesCache?.clear(); placesCache = null; },
     });
   }
 
-  root.SloiSearch = Object.freeze({ create, webPlaces, normalizePhoton, holdResults });
+  root.SloiSearch = Object.freeze({ create, createPlaceCache, webPlaces, normalizePhoton, holdResults });
 })(typeof window !== "undefined" ? window : globalThis);

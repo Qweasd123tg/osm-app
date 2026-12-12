@@ -11,11 +11,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
+import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -26,7 +28,7 @@ final class CityStreetStore {
     private static final String ORIGIN = "https://appassets.androidplatform.net/city-map/";
     private static final long MAX_FILE = 128L * 1024 * 1024;
     private static final int MAX_CACHE = 6 * 1024 * 1024, MAX_ENTRIES = 80;
-    private static final Pattern TILE = Pattern.compile("tiles/([89]|1[0-4])/(0|[1-9][0-9]{0,4})/(0|[1-9][0-9]{0,4})\\.pbf");
+    private static final Pattern TILE = Pattern.compile("(tiles|overview)/([89]|1[0-4])/(0|[1-9][0-9]{0,4})/(0|[1-9][0-9]{0,4})\\.pbf");
     private static final byte[] HEADER = "SQLite format 3\0".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] EMPTY = new byte[0];
     private final File directory;
@@ -34,6 +36,12 @@ final class CityStreetStore {
     private final Renderer renderer;
     private final Semaphore workers = new Semaphore(2, true);
     private final LinkedHashMap<String, byte[]> cache = new LinkedHashMap<>(64, .75f, true);
+    // Guarded by this, like the LRU. Readers share a byte array, never a stream.
+    private final HashMap<String, Pending> pending = new HashMap<>();
+    private static final class Pending {
+        byte[] bytes;
+        IOException failure;
+    }
     private int cachedBytes;
     private volatile Snapshot active;
     private volatile boolean closed;
@@ -41,7 +49,7 @@ final class CityStreetStore {
     private String allowed;
 
     interface Builder { long build(OfflinePlaceStore.Source source, File target, CityStreetIndex.Progress progress) throws IOException; }
-    interface Renderer { byte[] tile(File index, int zoom, int x, int y) throws IOException; }
+    interface Renderer { byte[] tile(File index, int zoom, int x, int y, boolean overview) throws IOException; }
 
     private static final class Snapshot {
         final String token;
@@ -156,6 +164,8 @@ final class CityStreetStore {
 
     private void reset() {
         cache.clear(); cachedBytes = 0; active = null;
+        pending.clear();
+        notifyAll();
     }
 
     synchronized void close() { closed = true; cancel(); reset(); }
@@ -174,7 +184,8 @@ final class CityStreetStore {
         if ("tilejson.json".equals(name)) return new ByteArrayInputStream(snapshot.tileJson);
         Matcher tile = TILE.matcher(name);
         if (!tile.matches()) return null;
-        int z = Integer.parseInt(tile.group(1)), x = Integer.parseInt(tile.group(2)), y = Integer.parseInt(tile.group(3));
+        int z = Integer.parseInt(tile.group(2)), x = Integer.parseInt(tile.group(3)), y = Integer.parseInt(tile.group(4));
+        if ("overview".equals(tile.group(1)) && z != CityStreetIndex.OVERVIEW_ZOOM) return null;
         int width = 1 << z;
         if (x >= width || y >= width) return null;
         if (!snapshot.bounds.intersects(new CityPackStore.Bbox(latitude(y + 1, width), x * 360d / width - 180,
@@ -192,11 +203,9 @@ final class CityStreetStore {
                     if (readStarted) throw new IOException("Не удалось прочитать карту");
                     readStarted = true;
                     try {
-                        workers.acquire();
-                        try {
-                            if (cancelled || snapshot != active) throw new IOException("Область карты изменилась");
-                            payload = new ByteArrayInputStream(tileBytes(snapshot, name, z, x, y));
-                        } finally { workers.release(); }
+                        byte[] bytes = tileBytes(snapshot, name, z, x, y, () -> cancelled);
+                        if (bytes == null || cancelled || snapshot != active) throw new IOException("Область карты изменилась");
+                        payload = new ByteArrayInputStream(bytes);
                     } catch (InterruptedException failure) {
                         Thread.currentThread().interrupt();
                         throw new IOException("Запрос карты отменён", failure);
@@ -207,7 +216,12 @@ final class CityStreetStore {
 
             @Override public int read() throws IOException { return body().read(); }
             @Override public int read(byte[] buffer, int offset, int count) throws IOException { return body().read(buffer, offset, count); }
-            @Override public void close() { cancelled = true; }
+            @Override public void close() {
+                cancelled = true;
+                if (payload == null) synchronized (CityStreetStore.this) {
+                    if (pending.containsKey(name)) CityStreetStore.this.notifyAll();
+                }
+            }
         };
     }
 
@@ -215,13 +229,52 @@ final class CityStreetStore {
         return Math.toDegrees(Math.atan(Math.sinh(Math.PI * (1 - 2.0 * tile / width))));
     }
 
-    private byte[] tileBytes(Snapshot snapshot, String name, int z, int x, int y) throws IOException {
+    private byte[] tileBytes(Snapshot snapshot, String name, int z, int x, int y, BooleanSupplier cancelled)
+            throws IOException, InterruptedException {
+        Pending job;
         synchronized (this) {
-            if (snapshot != active) throw new IOException("Область карты изменилась");
-            byte[] cached = cache.get(name);
-            if (cached != null) return cached;
+            while (true) {
+                if (snapshot != active || cancelled.getAsBoolean()) throw new IOException("Область карты изменилась");
+                byte[] cached = cache.get(name);
+                if (cached != null) return cached;
+                job = pending.get(name);
+                if (job == null) {
+                    job = new Pending();
+                    pending.put(name, job);
+                    break;
+                }
+                while (pending.get(name) == job && !cancelled.getAsBoolean()) wait();
+                if (snapshot != active || cancelled.getAsBoolean()) throw new IOException("Область карты изменилась");
+                if (job.failure != null) throw new IOException(job.failure.getMessage(), job.failure);
+                if (job.bytes != null) return job.bytes;
+                // The producer was cancelled before rendering. Elect another reader.
+            }
         }
-        byte[] bytes = renderer.tile(snapshot.file, z, x, y);
+        try {
+            workers.acquire();
+            try {
+                if (snapshot != active || cancelled.getAsBoolean()) return null;
+                // Once started, finish for other readers even if the first stream closes.
+                job.bytes = render(snapshot, name, z, x, y);
+                return job.bytes;
+            } finally { workers.release(); }
+        } catch (IOException | RuntimeException failure) {
+            if (!Thread.currentThread().isInterrupted()) {
+                job.failure = failure instanceof IOException ? (IOException) failure
+                    : new IOException("Не удалось открыть участок карты", failure);
+            }
+            throw failure;
+        } finally {
+            synchronized (this) {
+                // A new snapshot can have an in-flight tile with the same XYZ.
+                pending.remove(name, job);
+                notifyAll();
+            }
+        }
+    }
+
+    private byte[] render(Snapshot snapshot, String name, int z, int x, int y) throws IOException {
+        byte[] bytes = renderer.tile(snapshot.file, z, x, y, name.startsWith("overview/"));
         if (bytes == null || bytes.length > 4 * 1024 * 1024) throw new IOException("Слишком большой участок карты");
         synchronized (this) {
             if (snapshot != active) throw new IOException("Область карты изменилась");

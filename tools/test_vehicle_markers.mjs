@@ -180,11 +180,12 @@ const ids = sources.get('module-caps:entrances-source').data.features.map(f=>f.p
 assert(ids.every(Boolean));
 assert.equal(new Set(ids).size, 1, 'Entrances share the same blue emblem');
 assert.deepEqual(images.get(ids[0]).calls, metroEntrance);
-assert.deepEqual(plain(entranceCircle.paint['circle-opacity']),
-  ['step', ['zoom'], .8, 15, ['case', ['==', ['get', '__modulePointIconImage'], ''], .8, 0]]);
+const missingIcon = ['all', ['==', ['geometry-type'], 'Point'], ['==', ['get', '__modulePointIconImage'], '']];
+assert.deepEqual(plain(entranceCircle.filter), missingIcon);
+assert.deepEqual(plain(layers.get('module-caps:rounded-stops-point').filter), missingIcon);
+assert.equal(entranceCircle.paint['circle-opacity'], .8);
 context.setGeoJson('entrances', stop, {...entranceOptions, opacity: .4});
-assert.deepEqual(plain(entranceCircle.paint['circle-stroke-opacity']),
-  ['step', ['zoom'], .4, 15, ['case', ['==', ['get', '__modulePointIconImage'], ''], .4, 0]]);
+assert.equal(entranceCircle.paint['circle-stroke-opacity'], .4);
 assert.equal(entranceLayer.paint['icon-opacity'], .4);
 assert(images.has(ids[0]), 'An opacity change keeps the same texture');
 assert.throws(()=>context.setGeoJson('bad', stop, {pointIcon:'unsupported'}), /пиктограмма/);
@@ -213,6 +214,12 @@ host.disable('caps');
 assert.equal(images.size,2); assert.equal(images.get(currentMetroId),replacement); assert.equal(images.get('module-caps:vehicle-0'),foreign);
 assert.equal(sources.size,0);assert.equal(layers.size,0);
 assert.throws(()=>render([feature(0)]),{name:'AbortError'});
+await host.enable('caps');
+context.setGeoJson('overview', stop, { ...entranceOptions, pointMinZoom: 10, pointIconMinZoom: 15 });
+assert.deepEqual(plain(layers.get('module-caps:overview-point').paint['circle-opacity']),
+  ['step', ['zoom'], .8, 15, ['case', ['==', ['get', '__modulePointIconImage'], ''], .8, 0]],
+  'Only a zoom range without an emblem keeps its overview point');
+host.disable('caps');
 sandbox.window.Path2D = undefined;
 await host.enable('caps');
 assert.equal(renderer.icon('metro-plain'),null);

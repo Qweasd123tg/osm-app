@@ -8,6 +8,7 @@ import threading
 from playwright.sync_api import sync_playwright
 from test_browser import QuietHandler, wait_for_map
 from test_stop_routes_browser import PORTAL
+from test_navigation_browser import GEO
 
 
 # Two separate platforms in the bundled OSM catalogue. The city feed places
@@ -34,6 +35,7 @@ def verify_platforms(page):
             icons.some(f => map.project(f.geometry.coordinates).dist(map.project(point)) < 3));
     }"""
     page.wait_for_function(both, arg=[WEST, EAST])
+    assert not page.evaluate("map.queryRenderedFeatures({layers:['module-spb-stops:stops-point']}).length")
     # Keep the camera stationary so opening or closing the line itself must
     # refresh the nearby stops even without a subsequent map move.
     result = page.evaluate("""moduleHost.setPreview('spb-bus', {enabled:true, settings:{
@@ -53,12 +55,61 @@ def verify_platforms(page):
             .map(f => f.properties.stopId || f.properties.name));
     }""", [WEST, EAST, OFFICIAL])
     assert visible == [[], ["Товарищеский проспект"], ["41000"]], visible
+    assert not page.evaluate("map.queryRenderedFeatures({layers:['module-spb-bus:route-point']}).length")
     labels = page.evaluate("""map.queryRenderedFeatures({layers:['module-spb-bus:route-label']})
         .filter(f=>f.properties.stopId==='41000').map(f=>f.properties.label)""")
     assert labels == ["Товарищеский пр."], labels
     page.evaluate("moduleHost.setPreview('spb-bus', null)")
     page.wait_for_function("!map.getSource('module-spb-bus:route-source')")
     page.wait_for_function(both, arg=[WEST, EAST])
+
+
+def journey():
+    points = [("Начальная", [30.488, 59.9086]), ("Товарищеский пр.", OFFICIAL),
+              ("Без знака", [30.491, 59.9092]), ("Конечная", [30.493, 59.912])]
+    return {"success": True, "result": [{"sumTime": 720, "sumDistance": 1100, "numTransfers": 0,
+        "stages": [{"type": "bus", "routeNumber": "11", "time": 720, "distance": 1100,
+                    "stops": [{"stopName": name, "stopLongitude": x, "stopLatitude": y}
+                              for name, (x, y) in points],
+                    "path": [{"longitude": x, "latitude": y} for _, (x, y) in points]}]}]}
+
+
+def verify_journey(page):
+    page.locator("#route-open").tap()
+    page.locator('[data-mode="transit"]').tap()
+    page.evaluate("""() => {
+        routingUI.openForPlace({name:'Начальная',longitude:30.488,latitude:59.9086}, 'from');
+        routingUI.openForPlace({name:'Конечная',longitude:30.493,latitude:59.912}, 'to');
+    }""")
+    page.locator(".routing-option").first.wait_for()
+    page.wait_for_function("!map.isMoving()")
+    page.evaluate("map.jumpTo({center:[30.4911,59.9087],zoom:16,pitch:0,bearing:0})")
+    rings = """expected => {
+        const stops = map.queryRenderedFeatures({layers:['route-plan-stops']});
+        const sign = stops.find(f=>f.properties.name.includes('Товарищеский'));
+        const other = stops.find(f=>f.properties.name === 'Без знака');
+        return sign && other && !!sign.state.covered === expected && !other.state.covered;
+    }"""
+    page.wait_for_function(rings, arg=True)
+    # At z17 the same platform's city coordinates fall outside its OSM
+    # icon. The name/position match must prevent a second marker here too.
+    page.evaluate("map.jumpTo({center:[30.4906,59.9089],zoom:17,pitch:20,bearing:11})")
+    page.wait_for_function(rings, arg=True)
+    page.evaluate("moduleHost.disable('spb-stops')")
+    page.wait_for_function(rings, arg=False)
+    page.evaluate("moduleHost.enable('spb-stops')")
+    page.wait_for_function(rings, arg=True)
+    page.emulate_media(color_scheme="dark")
+    page.wait_for_function("""document.documentElement.dataset.theme === 'dark'
+        && map.queryRenderedFeatures({layers:['module-spb-stops:stops-point-icon']})
+            .some(f => f.properties.labelColor === '#aac3d6')""")
+    page.wait_for_function(rings, arg=True)
+    assert not page.evaluate("map.queryRenderedFeatures({layers:['module-spb-stops:stops-point']}).length")
+    page.locator(".routing-option").first.tap()
+    page.locator(".guide-cue").tap()
+    page.locator(".routing-stop-list > summary").tap()
+    page.locator(".routing-stop").nth(1).tap()
+    page.locator(".routing-stop-pin.has-symbol svg").wait_for()
 
 
 def main():
@@ -75,6 +126,8 @@ def main():
         url = route.request.url
         if url.startswith(origin + "/"):
             route.continue_()
+        elif "/transit-api-otp/routes" in url:
+            route.fulfill(json=journey())
         elif url.startswith(PORTAL + "stop/byRoute?"):
             route.fulfill(json=LINE)
         else:
@@ -89,15 +142,17 @@ def main():
             page.set_default_timeout(8000)
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.route("**/*", intercept)
+            page.add_init_script(GEO)
             page.goto(origin)
             wait_for_map(page)
             verify_platforms(page)
+            verify_journey(page)
             assert not errors, errors
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
-    print("Route stops OK: matched platform, visible opposite platform, normalized label and restoration")
+    print("Route stops OK: platform signs, labels, journey fallback, theme switch and focused stop")
 
 
 if __name__ == "__main__":

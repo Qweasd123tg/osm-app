@@ -237,10 +237,17 @@ def main():
             publish(page, status="installed", revision="city-cache-1")
             page.evaluate("""()=>{
               window.cacheTile='15/19143/9523';
-              addViewportTile(cacheTile,{featureCount:0,buildings:{type:'FeatureCollection',features:[]}});
+              window.emptyTile='15/19144/9523';
+              addViewportTile(emptyTile,{featureCount:0,buildings:{type:'FeatureCollection',features:[]}});
+              const {west:x, south:y} = parseViewportTileId(cacheTile).bounds;
+              addViewportTile(cacheTile,{featureCount:1,buildings:{type:'FeatureCollection',features:[{
+                type:'Feature', properties:{height:20,min_height:0}, geometry:{type:'Polygon',
+                coordinates:[[[x,y],[x+.0004,y],[x,y+.0005],[x,y]]]}}]}});
               viewport.requestId='old-native-request';viewport.signature='old-signature';
               viewport.blockedSignature='old-blocked';viewport.pack={id:cityFixture.id};viewport.packRevision='old-revision';
             }""")
+            assert page.evaluate("""viewport.loaded.has(emptyTile) && !map.getSource(viewportLayerIds(emptyTile).source)
+                && !map.getLayer(viewportLayerIds(emptyTile).flat) && !map.getLayer(viewportLayerIds(emptyTile).extrusion)""")
             assert page.evaluate("!!map.getSource(viewportLayerIds(cacheTile).source)")
             snapshot = camera_and_pin(page)
             publish(page, revision="city-cache-2")

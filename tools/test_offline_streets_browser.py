@@ -63,6 +63,8 @@ def main():
             requests.append(url)
             route.fulfill(body=street_tile() if url.endswith("14/9572/4763.pbf") else b"",
                           content_type="application/x-protobuf", headers=headers)
+        elif url.startswith(prefix + "overview/10/"):
+            route.fulfill(body=b"", content_type="application/x-protobuf", headers=headers)
         else:
             remote.append(url)
             route.abort()

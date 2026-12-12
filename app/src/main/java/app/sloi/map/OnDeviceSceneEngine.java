@@ -25,7 +25,9 @@ import java.net.URL;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.charset.CodingErrorAction;
+import java.security.DigestInputStream;
 import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
@@ -44,6 +46,7 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 
 /** Offline-first OSM building and shadow calculator.  It deliberately has no Android UI dependency. */
@@ -52,13 +55,13 @@ public final class OnDeviceSceneEngine {
     static final double EARTH_RADIUS_M = 6378137d;
     static final double MAX_SHADOW_M = 350d;
     private static final int CACHE_VERSION = 1;
-    private static final int SCENE_ID_VERSION = 4;
+    private static final int SCENE_ID_VERSION = 5;
     private static final int MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
     private static final int MAX_SCENE_BUILDINGS = 5000;
     private static final long RAW_CACHE_BYTES = 64L * 1024 * 1024;
     private static final long GENERATED_CACHE_BYTES = 24L * 1024 * 1024;
     private static final int VIEWPORT_FORMAT_VERSION = 1;
-    private static final int VIEWPORT_CACHE_VERSION = 2;
+    private static final int VIEWPORT_CACHE_VERSION = 3;
     private static final int MAX_VIEWPORT_RESPONSE_BYTES = 4 * 1024 * 1024;
     private static final long VIEWPORT_CACHE_BYTES = 96L * 1024 * 1024;
     private static final long STALE_TEMP_MS = 60L * 60L * 1000L;
@@ -73,6 +76,9 @@ public final class OnDeviceSceneEngine {
     private final File cacheDir;
     private final File generatedDir;
     private final File viewportDir;
+    // Keep only checksums of native output and fully parsed disk hits. The WebView
+    // reads the original file, so neither JSON trees nor tile bodies stay on heap.
+    private final PinnedLruCache<byte[]> verifiedTiles = new PinnedLruCache<>(128);
     private final CityPackStore cityPackStore;
     private final OfflineBasemapStore offlineBasemapStore;
     interface ConnectionFactory { HttpsURLConnection open(String address) throws IOException; }
@@ -191,7 +197,7 @@ public final class OnDeviceSceneEngine {
             : cityPackStore.loadBuildings(query.south, query.west, query.north, query.east);
         if (city != null) {
             progress(listener, "buildings", 2, 4);
-            return new SceneBuildings(parseBuildings(city, request.latitude, request.longitude),
+            return new SceneBuildings(parseBuildings(city),
                 "city-pack:" + city.id, city.revision, true, true, false);
         }
 
@@ -231,7 +237,7 @@ public final class OnDeviceSceneEngine {
         checkInterrupted();
         progress(listener, "buildings", 2, 4);
         // Older responses include an extra margin. It must not consume the scene's building budget.
-        List<Building> buildings = visibleBuildings(parseBuildings(raw, request.latitude, request.longitude), query);
+        List<Building> buildings = visibleBuildings(parseBuildings(raw), query);
         return new SceneBuildings(buildings, "on-device-openstreetmap-overpass", String.valueOf(rawFile.lastModified()),
             cacheHit, true, false);
     }
@@ -289,6 +295,38 @@ public final class OnDeviceSceneEngine {
     public void prepareViewportBatch() { prepareViewportBatch(viewportDir, VIEWPORT_CACHE_BYTES); }
     static void prepareViewportBatch(File directory, long quotaBytes) { pruneDirectory(directory, quotaBytes); }
 
+    private static MessageDigest tileDigest() {
+        try { return MessageDigest.getInstance("SHA-256"); }
+        catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    }
+
+    boolean cachedViewport(File file, String revision, ViewportTile tile) {
+        if (!file.isFile() || file.length() > MAX_VIEWPORT_RESPONSE_BYTES) return false;
+        checkInterrupted();
+        String key = tile.id() + "|" + revision;
+        byte[] known = verifiedTiles.get(key);
+        MessageDigest digest = tileDigest();
+        try (DigestInputStream input = new DigestInputStream(new FileInputStream(file), digest)) {
+            if (known != null) {
+                // A replacement may preserve both length and timestamp. Verify all
+                // bytes before skipping the parser, including the revision and ID.
+                byte[] buffer = new byte[16384];
+                int total = 0, n;
+                while ((n = input.read(buffer)) != -1) {
+                    checkInterrupted();
+                    if ((total += n) > MAX_VIEWPORT_RESPONSE_BYTES) return false;
+                }
+                return MessageDigest.isEqual(known, digest.digest());
+            }
+            JSONObject cached = new JSONObject(readLimited(input, MAX_VIEWPORT_RESPONSE_BYTES));
+            if (!isViewportCache(cached, revision, tile)) return false;
+            verifiedTiles.putCandidate(key, digest.digest());
+            return true;
+        } catch (IOException | org.json.JSONException invalid) {
+            return false;
+        }
+    }
+
     /** Builds only one local building tile. It never accesses scene contexts, shadows, wind, or HTTP. */
     public ViewportTileBuildResult buildViewportTile(ViewportTile tile) throws IOException {
         if (tile == null) throw new IllegalArgumentException("Viewport tile is required");
@@ -299,8 +337,7 @@ public final class OnDeviceSceneEngine {
         String revision = cityPackStore.installedViewportRevision();
         if (revision == null) throw new ViewportException("NOT_INSTALLED", "City pack is not installed");
         File output = new File(viewportDir, viewportCacheFileName(revision, tile));
-        JSONObject cached = readJson(output, MAX_VIEWPORT_RESPONSE_BYTES);
-        if (isViewportCache(cached, revision, tile)) {
+        if (cachedViewport(output, revision, tile)) {
             output.setLastModified(System.currentTimeMillis());
             return new ViewportTileBuildResult(tile.id(), output.getName(), true);
         }
@@ -320,7 +357,7 @@ public final class OnDeviceSceneEngine {
             JSONObject tags = new JSONObject();
             for (Map.Entry<String, String> entry : feature.tags.entrySet()) p(tags, entry.getKey(), entry.getValue());
             if (feature.name != null && !feature.name.trim().isEmpty() && !tags.has("name")) p(tags, "name", feature.name.trim());
-            Height height = height(tags, geometry, (bounds.south + bounds.north) / 2d, (bounds.west + bounds.east) / 2d);
+            Height height = height(tags, geometry);
             JSONObject properties = new JSONObject();
             p(properties, "id", String.valueOf(feature.featureId));
             p(properties, "source", "city-pack:" + pack.id);
@@ -352,7 +389,8 @@ public final class OnDeviceSceneEngine {
         p(root, "schemaVersion", VIEWPORT_FORMAT_VERSION); p(root, "tile", tileJson); p(root, "pack", packJson);
         p(root, "featureCount", count); p(root, "buildings", collection);
         checkInterrupted();
-        writeAtomicLimited(output, root.toString(), MAX_VIEWPORT_RESPONSE_BYTES);
+        byte[] bytes = writeAtomicLimited(output, root.toString(), MAX_VIEWPORT_RESPONSE_BYTES);
+        verifiedTiles.putCandidate(tile.id() + "|" + pack.revision, tileDigest().digest(bytes));
         return new ViewportTileBuildResult(tile.id(), output.getName(), false);
     }
 
@@ -393,6 +431,7 @@ public final class OnDeviceSceneEngine {
             if (closed) return;
             cancelActiveRequests();
             closed = true;
+            verifiedTiles.clear();
             disconnectExecutor.shutdown();
         }
     }
@@ -486,7 +525,7 @@ public final class OnDeviceSceneEngine {
         } finally { disconnectOwned(c); }
     }
 
-    private static List<Building> parseBuildings(JSONObject raw, double centerLat, double centerLon) {
+    private static List<Building> parseBuildings(JSONObject raw) {
         JSONArray elements = raw.optJSONArray("elements"); if (elements == null) return Collections.emptyList();
         Map<Long, Coordinate> nodes = new HashMap<>(); Map<Long, JSONObject> ways = new HashMap<>(); List<JSONObject> relations = new ArrayList<>();
         for (int i=0;i<elements.length();i++) { JSONObject e=elements.optJSONObject(i); if(e==null)continue; String type=e.optString("type"); long id=e.optLong("id");
@@ -496,17 +535,13 @@ public final class OnDeviceSceneEngine {
         ArrayList<Building> out=new ArrayList<>(); Set<Long> memberWays=new HashSet<>(); Set<String> seen=new HashSet<>();
         for(JSONObject relation:relations) if(isBuilding(relation.optJSONObject("tags"))) {
             JSONArray ms=relation.optJSONArray("members"); if(ms!=null) for(int j=0;j<ms.length();j++){JSONObject m=ms.optJSONObject(j);if(m!=null&&"way".equals(m.optString("type")))memberWays.add(m.optLong("ref"));}
-            addBuilding(out,seen,relationGeometry(relation,ways,nodes),relation.optJSONObject("tags"),"relation/"+relation.optLong("id"),centerLat,centerLon);
+            addBuilding(out,seen,relationGeometry(relation,ways,nodes),relation.optJSONObject("tags"),"relation/"+relation.optLong("id"));
         }
-        for(JSONObject way:ways.values()) if(isBuilding(way.optJSONObject("tags"))&&!memberWays.contains(way.optLong("id"))) addBuilding(out,seen,wayGeometry(way,nodes),way.optJSONObject("tags"),"way/"+way.optLong("id"),centerLat,centerLon);
+        for(JSONObject way:ways.values()) if(isBuilding(way.optJSONObject("tags"))&&!memberWays.contains(way.optLong("id"))) addBuilding(out,seen,wayGeometry(way,nodes),way.optJSONObject("tags"),"way/"+way.optLong("id"));
         return out;
     }
 
-    private static List<Building> parseBuildings(
-        CityPackStore.PackSelection pack,
-        double centerLat,
-        double centerLon
-    ) {
+    private static List<Building> parseBuildings(CityPackStore.PackSelection pack) {
         ArrayList<Building> out = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         for (CityPackStore.PackedFeature feature : pack.features) {
@@ -523,9 +558,7 @@ public final class OnDeviceSceneEngine {
                 seen,
                 feature.geometry,
                 tags,
-                feature.source,
-                centerLat,
-                centerLon
+                feature.source
             );
         }
         return out;
@@ -539,10 +572,10 @@ public final class OnDeviceSceneEngine {
     }
     private static List<Polygon> memberPolygons(JSONObject relation,Map<Long,JSONObject> ways,Map<Long,Coordinate> nodes,String... roles){Set<String> allowed=new HashSet<>(Arrays.asList(roles));ArrayList<LineString> lines=new ArrayList<>();JSONArray ms=relation.optJSONArray("members");if(ms==null)return Collections.emptyList();for(int i=0;i<ms.length();i++){JSONObject m=ms.optJSONObject(i);if(m==null||!"way".equals(m.optString("type"))||!allowed.contains(m.optString("role")))continue;JSONObject w=ways.get(m.optLong("ref"));JSONArray ns=w==null?null:w.optJSONArray("nodes");if(ns==null||ns.length()<2)continue;Coordinate[] cs=new Coordinate[ns.length()];boolean ok=true;for(int j=0;j<cs.length;j++){cs[j]=nodes.get(ns.optLong(j));if(cs[j]==null)ok=false;}if(ok)lines.add(GF.createLineString(cs));} Polygonizer p=new Polygonizer();p.add(lines);ArrayList<Polygon> answer=new ArrayList<>();for(Object g:p.getPolygons())if(g instanceof Polygon&&g!=null&&!((Polygon)g).isEmpty())answer.add((Polygon)g);return answer;}
     private static void addBuilding(List<Building> out, Set<String> seen, Geometry geometry,
-                                    JSONObject tags, String source, double lat, double lon) {
+                                    JSONObject tags, String source) {
         geometry = polygonal(geometry);
         if (geometry.isEmpty() || !seen.add(geometry.norm().toText())) return;
-        Height h = height(tags, geometry, lat, lon);
+        Height h = height(tags, geometry);
         JSONObject properties = new JSONObject();
         p(properties, "height", h.height);
         p(properties, "min_height", h.minHeight);
@@ -563,7 +596,7 @@ public final class OnDeviceSceneEngine {
         copyBuildingTag(properties, "building_use", tags, "building:use", 40);
         copyBuildingTag(properties, "levels", tags, "building:levels", 8);
         String rawHeight = tags.optString("height", "").trim();
-        if (rawHeight.matches("(?i)[0-9]+(?:[.,][0-9]+)?\\s*(?:m|м|ft|feet|foot)?")) {
+        if (MEASURED_HEIGHT.matcher(rawHeight).matches()) {
             double height = number(rawHeight);
             if (height > 0 && height <= 10000) p(properties, "building_height", height);
         }
@@ -575,9 +608,52 @@ public final class OnDeviceSceneEngine {
         if (!value.isEmpty() && value.length() <= limit) p(properties, field, value);
     }
 
-    static Height height(JSONObject tags, Geometry g, double lat, double lon) { double value=number(tags==null?null:tags.opt("height"));String src="height";if(!(value>0)){value=number(tags==null?null:tags.opt("building:levels"));if(value>0){value=Math.max(3,Math.min(120,value*3));src="levels";}else{String t=tags==null?"":tags.optString("building",tags.optString("building:part", ""));value=defaultHeight(t,project(g,new Projection(lat,lon)).getArea());src="default";}}value=Math.min(value,180);double min=minimumHeight(tags==null?null:tags.opt("min_height"),tags==null?null:tags.opt("building:min_level"));return new Height(value,Math.min(min,Math.max(0,value-.1)),src); }
+    private static final Pattern NUMBER = Pattern.compile("-?\\d+(?:[.,]\\d+)?");
+    private static final Pattern MEASURED_HEIGHT = Pattern.compile("(?i)[0-9]+(?:[.,][0-9]+)?\\s*(?:m|м|ft|feet|foot)?");
+
+    static Height height(JSONObject tags, Geometry geometry) {
+        String raw = tags == null ? "" : tags.optString("height", "").trim();
+        double value = number(raw);
+        String source = "height";
+        if (value > 0) {
+            // Match the vector basemap for measured towers. Keep the old
+            // defensive limit for ambiguous text that only contains a number.
+            value = Math.min(value, MEASURED_HEIGHT.matcher(raw).matches() ? 850 : 180);
+        } else {
+            double levels = number(tags == null ? null : tags.opt("building:levels"));
+            if (levels > 0) {
+                value = Math.max(3, Math.min(120, levels * 3));
+                source = "levels";
+            } else {
+                String type = tags == null ? "" : tags.optString("building", tags.optString("building:part", ""));
+                value = defaultHeight(type, footprintArea(geometry));
+                source = "default";
+            }
+        }
+        double min = minimumHeight(tags == null ? null : tags.opt("min_height"),
+            tags == null ? null : tags.opt("building:min_level"));
+        return new Height(value, Math.min(min, Math.max(0, value - .1)), source);
+    }
+
+    static double footprintArea(Geometry geometry) {
+        // Projection is affine. Scale the area instead of copying every point.
+        // Anchor latitude to the footprint: tile and scene centres differ.
+        Envelope box = geometry.getEnvelopeInternal();
+        Projection scale = new Projection((box.getMinY() + box.getMaxY()) * .5, 0);
+        return geometry.getArea() * scale.lonScale * scale.latScale;
+    }
+
     static double minimumHeight(Object rawHeight,Object rawLevels){double min=number(rawHeight);if(min>=0)return min;double levels=number(rawLevels);return levels>=0?levels*3:0;}
-    static double number(Object value){if(value==null)return Double.NaN;java.util.regex.Matcher m=java.util.regex.Pattern.compile("-?\\d+(?:[.,]\\d+)?").matcher(String.valueOf(value));if(!m.find())return Double.NaN;double n=Double.parseDouble(m.group().replace(',','.'));if(n<0||!Double.isFinite(n))return Double.NaN;String s=String.valueOf(value).toLowerCase(Locale.US);return (s.contains("ft")||s.contains("feet")||s.contains("foot"))?n*.3048:n;}
+    static double number(Object value) {
+        if (value == null) return Double.NaN;
+        String text = String.valueOf(value);
+        java.util.regex.Matcher match = NUMBER.matcher(text);
+        if (!match.find()) return Double.NaN;
+        double n = Double.parseDouble(match.group().replace(',', '.'));
+        if (n < 0 || !Double.isFinite(n)) return Double.NaN;
+        String unit = text.toLowerCase(Locale.US);
+        return unit.contains("ft") || unit.contains("feet") || unit.contains("foot") ? n * .3048 : n;
+    }
     static double defaultHeight(String type,double area){if("garage".equals(type)||"garages".equals(type)||"shed".equals(type)||"kiosk".equals(type))return 3;if("house".equals(type))return 8;if("residential".equals(type))return 16;if("apartments".equals(type))return 24;if("commercial".equals(type))return 18;if("office".equals(type))return 22;if("retail".equals(type))return 14;if("church".equals(type))return 28;if("cathedral".equals(type))return 36;return area<80?3:area<250?4:area<700?6:area<1500?9:14;}
 
     private static List<FrameMeta> frameMetadata(SceneRequest request, int initial) {
@@ -738,8 +814,48 @@ public final class OnDeviceSceneEngine {
         }
     }
     static void pruneDirectory(File directory, long quotaBytes) { pruneDirectory(directory, quotaBytes, Collections.<File>emptySet()); }
-    static void pruneDirectory(File directory, long quotaBytes, Set<File> pinned) { if(directory==null)return;File[] all=directory.listFiles(File::isFile);if(all==null)return;long staleBefore=System.currentTimeMillis()-STALE_TEMP_MS;for(File file:all)if(file.getName().endsWith(".tmp")&&file.lastModified()<staleBefore)file.delete();File[] candidates=directory.listFiles(file -> file.isFile() && !file.getName().endsWith(".tmp"));if(candidates==null)return;long size=0;for(File file:candidates)size+=Math.max(0,file.length());if(size<=quotaBytes)return;Arrays.sort(candidates,Comparator.comparingLong(File::lastModified));for(File file:candidates){if(size<=quotaBytes)break;if(pinned!=null&&pinned.contains(file))continue;long length=Math.max(0,file.length());if(file.delete())size-=length;} }
-    private static File requireDirectory(File f,String n){if(f==null)throw new IllegalArgumentException(n+" is required");if(!f.exists()&&!f.mkdirs())throw new IllegalArgumentException("Cannot create "+n);if(!f.isDirectory())throw new IllegalArgumentException(n+" is not a directory");return f;}private static void writeAtomic(File f,String text)throws IOException{File t=new File(f.getParentFile(),f.getName()+".tmp");try(FileOutputStream o=new FileOutputStream(t)){o.write(text.getBytes(StandardCharsets.UTF_8));o.getFD().sync();}if(!t.renameTo(f)){if(!f.delete()||!t.renameTo(f))throw new IOException("Cannot atomically replace "+f);}}private static void writeAtomicLimited(File f,String text,int maxBytes)throws IOException{byte[]bytes=text.getBytes(StandardCharsets.UTF_8);if(bytes.length>maxBytes)throw new ViewportException("TOO_DENSE","Viewport tile JSON exceeds the "+maxBytes+" byte safety limit");File t=new File(f.getParentFile(),f.getName()+".tmp");try(FileOutputStream o=new FileOutputStream(t)){o.write(bytes);o.getFD().sync();}if(!t.renameTo(f)){if(!f.delete()||!t.renameTo(f))throw new IOException("Cannot atomically replace "+f);}}private static JSONObject readJson(File f){return readJson(f,MAX_RESPONSE_BYTES);}private static JSONObject readJson(File f,int max){try{return f.isFile()?new JSONObject(readText(f,max)):null;}catch(Exception e){return null;}}private static String readText(File f,int max)throws IOException{try(FileInputStream i=new FileInputStream(f)){return readLimited(i,max);}}private static String readLimited(java.io.InputStream in,int max)throws IOException{BufferedInputStream b=new BufferedInputStream(in);byte[] buf=new byte[8192];int n,total=0;java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();while((n=b.read(buf))!=-1){checkInterrupted();total+=n;if(total>max)throw new IOException("Response exceeds "+max+" bytes");out.write(buf,0,n);}return out.toString("UTF-8");}private static String readLimited(java.io.InputStream in,int max,ProgressListener listener,int expectedTotal)throws IOException{BufferedInputStream b=new BufferedInputStream(in);byte[] buf=new byte[8192];int n,total=0,next=0;java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();progress(listener,"download-bytes",0,expectedTotal);while((n=b.read(buf))!=-1){checkInterrupted();total+=n;if(total>max)throw new IOException("Response exceeds "+max+" bytes");out.write(buf,0,n);if(total>=next){progress(listener,"download-bytes",total,expectedTotal);next=total+256*1024;}}progress(listener,"download-bytes",total,expectedTotal);return out.toString("UTF-8");}private static JSONObject p(JSONObject o,String key,Object value){try{o.put(key,value);return o;}catch(Exception e){throw new IllegalStateException("JSON write failed",e);}}private static JSONArray a(JSONArray array,Object value){try{array.put(value);return array;}catch(Exception e){throw new IllegalStateException("JSON write failed",e);}}static String cacheKey(Bbox bounds) {
+    static void pruneDirectory(File directory, long quotaBytes, Set<File> pinned) {
+        File[] files = directory == null ? null : directory.listFiles(File::isFile);
+        if (files == null) return;
+        long staleBefore = System.currentTimeMillis() - STALE_TEMP_MS, size = 0;
+        int count = 0;
+        for (File file : files) {
+            if (file.getName().endsWith(".tmp")) {
+                if (file.lastModified() < staleBefore) file.delete();
+            } else {
+                size += Math.max(0, file.length());
+                files[count++] = file;
+            }
+        }
+        if (size <= quotaBytes) return;
+        // File.lastModified() is a filesystem call. Sample once per file, not
+        // twice per comparison, and keep a stable ordering while readers hit.
+        Map<File, Long> times = new HashMap<>();
+        for (int i = 0; i < count; i++) times.put(files[i], files[i].lastModified());
+        Arrays.sort(files, 0, count, Comparator.comparingLong(times::get));
+        for (int i = 0; i < count && size > quotaBytes; i++) {
+            File file = files[i];
+            if (pinned != null && pinned.contains(file)) continue;
+            long length = Math.max(0, file.length());
+            if (file.delete()) size -= length;
+        }
+    }
+    private static File requireDirectory(File f,String n){if(f==null)throw new IllegalArgumentException(n+" is required");if(!f.exists()&&!f.mkdirs())throw new IllegalArgumentException("Cannot create "+n);if(!f.isDirectory())throw new IllegalArgumentException(n+" is not a directory");return f;}private static void writeAtomic(File f,String text)throws IOException{File t=new File(f.getParentFile(),f.getName()+".tmp");try(FileOutputStream o=new FileOutputStream(t)){o.write(text.getBytes(StandardCharsets.UTF_8));o.getFD().sync();}if(!t.renameTo(f)){if(!f.delete()||!t.renameTo(f))throw new IOException("Cannot atomically replace "+f);}}
+    private static byte[] writeAtomicLimited(File file, String text, int maxBytes) throws IOException {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > maxBytes) throw new ViewportException("TOO_DENSE",
+            "Viewport tile JSON exceeds the " + maxBytes + " byte safety limit");
+        File temp = new File(file.getParentFile(), file.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(temp)) {
+            out.write(bytes);
+            out.getFD().sync();
+        }
+        if (!temp.renameTo(file) && (!file.delete() || !temp.renameTo(file))) {
+            throw new IOException("Cannot atomically replace " + file);
+        }
+        return bytes;
+    }
+    private static JSONObject readJson(File f){return readJson(f,MAX_RESPONSE_BYTES);}private static JSONObject readJson(File f,int max){try{return f.isFile()?new JSONObject(readText(f,max)):null;}catch(Exception e){return null;}}private static String readText(File f,int max)throws IOException{try(FileInputStream i=new FileInputStream(f)){return readLimited(i,max);}}private static String readLimited(java.io.InputStream in,int max)throws IOException{BufferedInputStream b=new BufferedInputStream(in);byte[] buf=new byte[8192];int n,total=0;java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();while((n=b.read(buf))!=-1){checkInterrupted();total+=n;if(total>max)throw new IOException("Response exceeds "+max+" bytes");out.write(buf,0,n);}return out.toString("UTF-8");}private static String readLimited(java.io.InputStream in,int max,ProgressListener listener,int expectedTotal)throws IOException{BufferedInputStream b=new BufferedInputStream(in);byte[] buf=new byte[8192];int n,total=0,next=0;java.io.ByteArrayOutputStream out=new java.io.ByteArrayOutputStream();progress(listener,"download-bytes",0,expectedTotal);while((n=b.read(buf))!=-1){checkInterrupted();total+=n;if(total>max)throw new IOException("Response exceeds "+max+" bytes");out.write(buf,0,n);if(total>=next){progress(listener,"download-bytes",total,expectedTotal);next=total+256*1024;}}progress(listener,"download-bytes",total,expectedTotal);return out.toString("UTF-8");}private static JSONObject p(JSONObject o,String key,Object value){try{o.put(key,value);return o;}catch(Exception e){throw new IllegalStateException("JSON write failed",e);}}private static JSONArray a(JSONArray array,Object value){try{array.put(value);return array;}catch(Exception e){throw new IllegalStateException("JSON write failed",e);}}static String cacheKey(Bbox bounds) {
         return "bounds-" + shortHash(boundsIdentity(bounds));
     }
     private static String boundsIdentity(Bbox bounds) {

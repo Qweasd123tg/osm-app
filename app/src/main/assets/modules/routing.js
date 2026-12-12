@@ -247,7 +247,7 @@
 
   // Both sources use the same cancellable pedestrian graph. Run them in
   // sequence and never combine journeys from different package editions.
-  async function localTransitPlan(input, networkError) {
+  async function localTransitPlan(input, networkError, partial) {
     const { signal, preferences: { transportTypes: types } } = input;
     const graph = root.SloiLocalRouting?.revision, catalog = root.SloiTransitCatalog?.revision;
     const surface = types.some(type => type !== "subway");
@@ -272,6 +272,7 @@
       }
     }
     if (results.length) {
+      if (failure) partial?.();
       // Without a timetable, saving a minute is a poor reason to send
       // someone through a transfer. This affects the default order only.
       const cost = r => r.duration + (r.transfers || 0) * 300;
@@ -285,9 +286,26 @@
       : "Выберите станции метро или скачайте пакет города для пеших подходов");
   }
 
+  function reuse(kind, input, load) {
+    return root.SloiJourneyCache ? root.SloiJourneyCache.run(kind, input, load) : load();
+  }
+
+  async function offlinePlan(input, networkError) {
+    try { return await reuse("local", input, partial => localTransitPlan(input, networkError, partial)); }
+    catch (error) {
+      check(input.signal);
+      if (error.name === "AbortError") throw error;
+      // A previous path can still be useful without GTFS or connectivity.
+      // Never report an old departure or override an empty timetable.
+      const saved = await root.SloiJourneyCache?.offlinePath(input);
+      if (saved) return saved;
+      throw error;
+    }
+  }
+
   async function transitPlan(input) {
     const { signal, preferences } = input;
-    if (preferences.localOnly || root.navigator?.onLine === false) return localTransitPlan(input);
+    if (preferences.localOnly || root.navigator?.onLine === false) return offlinePlan(input);
     if (preferences.departureTime) departureInfo(preferences.departureTime);
     try { return await scheduledPlan(input); }
     catch (error) {
@@ -295,16 +313,24 @@
       // An empty timetable is different from a network outage. Never imply
       // that a night service exists solely because the line is on the map.
       if (error.name === "NoJourneyError" || error.name === "AbortError") throw error;
-      return localTransitPlan(input, error);
+      return offlinePlan(input, error);
     }
   }
 
-  async function scheduledPlan({ from, to, signal, preferences, offerAlternatives }) {
+  async function scheduledPlan(input) {
+    const { from, to, signal, preferences, offerAlternatives } = input;
     const startTime = departureInfo(preferences?.departureTime).startTime;
     const allowed = transportTypes(preferences?.transportTypes);
     const surface = allowed.filter(type => type !== "subway");
     const mixed = surface.length > 0 && allowed.includes("subway");
-    async function request(types) {
+    // Cache the two mode queries independently so loading a saved primary
+    // route never loses the secondary surface/metro alternatives.
+    function request(types) {
+      return reuse("schedule", { ...input, preferences: { ...preferences, transportTypes: types },
+        departureSlot: preferences.departureTime ? startTime.slice(0, 16) : "" }, () => fetchTrips(types));
+    }
+    async function fetchTrips(types) {
+      if (root.navigator?.onLine === false) throw new Error("Нет соединения с городским порталом");
       const url = new URL("https://transport.orgp.spb.ru/transit-api-otp/routes");
       url.search = new URLSearchParams({ fromLat: from[1], fromLon: from[0], toLat: to[1], toLon: to[0],
         transports: types.join(","), startTime }).toString();
@@ -357,7 +383,11 @@
   }
 
   registerProvider({ id: "osrm", modes: ["walk", "bicycle"],
-    plan: request => root.SloiLocalRouting ? root.SloiLocalRouting.plan(request, roadPlan) : roadPlan(request) });
+    plan(input) {
+      const local = root.navigator?.onLine === false && root.SloiLocalRouting?.reachable?.(input);
+      return reuse(local ? "local" : "road", input,
+        () => root.SloiLocalRouting ? root.SloiLocalRouting.plan(input, roadPlan) : roadPlan(input));
+    } });
   registerProvider({ id: "spb-transit", modes: ["transit"], preferences: ["directOnly", "transportTypes", "departureTime", "localOnly"], plan: transitPlan });
   root.SloiRouting = Object.freeze({ plan, ordered, registerProvider, listProviders: () => [...providers.values()].map(({ id, modes }) => ({ id, modes: [...modes] })), normalizeTransit, petersburgTime, departureInfo });
 })(typeof window !== "undefined" ? window : globalThis);

@@ -333,6 +333,12 @@
           <div class="city-pack-actions"><button type="button" id="clear-schemes" class="secondary-button">Очистить</button></div>
         </div>
       </section>
+      <section id="cached-journeys" hidden>
+        <div class="saved-scheme-card">
+          <div class="city-pack-copy"><strong>Построенные маршруты</strong><span id="cached-journey-count" role="status"></span></div>
+          <div class="city-pack-actions"><button type="button" id="clear-journeys" class="secondary-button">Очистить</button></div>
+        </div>
+      </section>
 
       </div>
       <div id="panel-settings" class="settings-panel" hidden>
@@ -407,6 +413,7 @@
     <script src="building-info.js"></script>
     <script src="basemap.js"></script>
     <script src="basemap-recovery.js"></script>
+    <script src="street-preview.js"></script>
     <script src="offline-basemap.js"></script>
     <script src="world-overview.js"></script>
     <script src="ui-icons.js"></script>
@@ -423,6 +430,8 @@
     <script src="road-cues.js"></script>
     <script src="route-progress.js"></script>
     <script src="transit-groups.js"></script>
+    <script src="journey-store.js"></script>
+    <script src="journey-cache.js"></script>
     <script src="modules/routing.js"></script>
     <script src="route-navigator.js"></script>
     <script src="routing-ui.js"></script>

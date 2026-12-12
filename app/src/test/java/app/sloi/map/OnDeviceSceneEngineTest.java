@@ -352,9 +352,104 @@ public final class OnDeviceSceneEngineTest {
         OnDeviceSceneEngine.ViewportTile tile = new OnDeviceSceneEngine.ViewportTile(16, 38100, 18800);
         String oldName = OnDeviceSceneEngine.viewportCacheFileName("171234-100-10", tile);
         String newName = OnDeviceSceneEngine.viewportCacheFileName("171235-100-10", tile);
-        assertTrue(oldName.startsWith("viewport-v2-r171234-100-10-"));
+        assertTrue(oldName.startsWith("viewport-v3-r171234-100-10-"));
         assertTrue(oldName.contains("16-38100-18800"));
         assertFalse(oldName.equals(newName));
+    }
+
+    @Test public void hotTileChecksContentEvenIfTimestampAndLengthAreUnchanged() throws Exception {
+        File root = Files.createTempDirectory("sloi-verified-viewport").toFile();
+        File folder = new File(root, "tiles");
+        OnDeviceSceneEngine engine = new OnDeviceSceneEngine(new File(root, "raw"), new File(root, "generated"), folder, null);
+        OnDeviceSceneEngine.ViewportTile tile = new OnDeviceSceneEngine.ViewportTile(15, 19147, 9528);
+        File file = new File(folder, OnDeviceSceneEngine.viewportCacheFileName("rev", tile));
+        String original = new org.json.JSONObject().put("schemaVersion", 1)
+            .put("pack", new org.json.JSONObject().put("revision", "rev"))
+            .put("tile", new org.json.JSONObject().put("id", tile.id()))
+            .put("featureCount", 0).put("buildings", new org.json.JSONObject()
+                .put("type", "FeatureCollection").put("features", new org.json.JSONArray())).toString();
+        try {
+            assertFalse(engine.cachedViewport(file, "rev", tile));
+            Files.write(file.toPath(), original.getBytes(StandardCharsets.UTF_8));
+            assertTrue(engine.cachedViewport(file, "rev", tile));
+            assertTrue(engine.cachedViewport(file, "rev", tile));
+            assertFalse(engine.cachedViewport(file, "bad", tile));
+            assertFalse(engine.cachedViewport(file, "rev", new OnDeviceSceneEngine.ViewportTile(15, 19148, 9528)));
+            long time = file.lastModified(), size = file.length();
+            // Still valid JSON with the same metadata. Only a content check detects it.
+            Files.write(file.toPath(), original.replace("FeatureCollection", "WrongXXCollection").getBytes(StandardCharsets.UTF_8));
+            assertEquals(size, file.length());
+            assertTrue(file.setLastModified(time));
+            assertFalse(engine.cachedViewport(file, "rev", tile));
+            Files.write(file.toPath(), original.getBytes(StandardCharsets.UTF_8));
+            assertTrue(engine.cachedViewport(file, "rev", tile));
+            Files.write(file.toPath(), new byte[]{123});
+            assertFalse(engine.cachedViewport(file, "rev", tile));
+            try (java.io.RandomAccessFile oversized = new java.io.RandomAccessFile(file, "rw")) {
+                oversized.setLength(4 * 1024 * 1024 + 1);
+            }
+            assertFalse(engine.cachedViewport(file, "rev", tile));
+            Files.delete(file.toPath());
+            assertFalse(engine.cachedViewport(file, "rev", tile));
+        } finally { engine.close(); }
+    }
+
+    @Test public void measuredTowersUseVectorHeightLimitAndPreserveBases() throws Exception {
+        Polygon tower = rectangle(30.31, 59.94, 30.311, 59.941);
+        org.json.JSONObject tags = new org.json.JSONObject().put("height", "462 м")
+            .put("building:levels", "87").put("min_height", "220");
+        OnDeviceSceneEngine.Height height = OnDeviceSceneEngine.height(tags, tower);
+        assertEquals("height", height.source);
+        assertEquals(462, height.height, 0);
+        assertEquals(220, height.minHeight, 0);
+        assertEquals(304.8, OnDeviceSceneEngine.height(tags.put("height", "1000 ft"), tower).height, 1e-8);
+        assertEquals(850, OnDeviceSceneEngine.height(tags.put("height", "5000"), tower).height, 0);
+        assertEquals(180, OnDeviceSceneEngine.height(tags.put("height", "220;227"), tower).height, 0);
+        tags.remove("height");
+        height = OnDeviceSceneEngine.height(tags, tower);
+        assertEquals("levels", height.source);
+        assertEquals(120, height.height, 0);
+        assertEquals(119.9, height.minHeight, 1e-8);
+    }
+
+    @Test public void areaFallbackIsStableAcrossViewportAndShiftedShadowScenes() throws Exception {
+        double lat = 59.93575, lon = 30.32;
+        OnDeviceSceneEngine.Projection local = new OnDeviceSceneEngine.Projection(lat, lon);
+        double dx = 17.5 / local.lonScale, dy = 10.0001 / local.latScale;
+        Polygon shape = rectangle(lon - dx, lat - dy, lon + dx, lat + dy);
+        assertEquals(700.007, OnDeviceSceneEngine.footprintArea(shape), .00001);
+        org.json.JSONObject tags = new org.json.JSONObject().put("building", "yes");
+        OnDeviceSceneEngine.Height viewport = OnDeviceSceneEngine.height(tags, shape);
+        assertEquals(9, viewport.height, 0);
+        org.json.JSONArray elements = new org.json.JSONArray(), nodes = new org.json.JSONArray();
+        Coordinate[] points = shape.getCoordinates();
+        for (int i = 0; i < points.length - 1; i++) {
+            elements.put(new org.json.JSONObject().put("type", "node").put("id", i + 1)
+                .put("lon", points[i].x).put("lat", points[i].y));
+            nodes.put(i + 1);
+        }
+        elements.put(new org.json.JSONObject().put("type", "way").put("id", 30)
+            .put("nodes", nodes.put(1)).put("tags", tags));
+        File root = Files.createTempDirectory("sloi-building-height").toFile();
+        File cache = new File(root, "raw"), generated = new File(root, "generated");
+        OnDeviceSceneEngine engine = new OnDeviceSceneEngine(cache, generated);
+        try {
+            for (double center : new double[]{lat - .005, lat + .005}) {
+                OnDeviceSceneEngine.Bbox bounds = new OnDeviceSceneEngine.Bbox(center - .006, lon - .004, center + .006, lon + .004);
+                org.json.JSONObject raw = new org.json.JSONObject().put("cacheVersion", 1)
+                    .put("queryBounds", bounds.expand(OnDeviceSceneEngine.MAX_SHADOW_M).json()).put("elements", elements);
+                Files.write(new File(cache, "osm-v1-" + OnDeviceSceneEngine.cacheKey(bounds) + ".json").toPath(),
+                    raw.toString().getBytes(StandardCharsets.UTF_8));
+                OnDeviceSceneEngine.SceneBuildResult result = engine.buildScene(new OnDeviceSceneEngine.SceneRequest(
+                    "stable", bounds, "2026-07-17", 180, 900, "Тест"), null);
+                assertTrue(result.cacheHit);
+                org.json.JSONObject properties = new org.json.JSONObject(new String(
+                    Files.readAllBytes(new File(generated, result.file).toPath()), StandardCharsets.UTF_8))
+                    .getJSONObject("buildings").getJSONArray("features").getJSONObject(0).getJSONObject("properties");
+                assertEquals(viewport.height, properties.getDouble("height"), 0);
+                assertEquals("default", properties.getString("height_source"));
+            }
+        } finally { engine.close(); }
     }
 
     @Test public void buildingDetailsPreserveOnlyThePublishedTags() throws Exception {

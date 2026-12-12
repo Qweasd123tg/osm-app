@@ -734,7 +734,7 @@
     swap.addEventListener("click", () => {
       const fix = useLocation && gpsOrigin();
       const origin = fromPlace || (fix && {
-        name: "Моё место", longitude: fix[0], latitude: fix[1],
+        name: "Моё место", kind: "gps", longitude: fix[0], latitude: fix[1],
       });
       if (!origin || !toPlace) return;
       abort(); stopSearch(); cancelPlaceName("from"); cancelPlaceName("to");
@@ -858,7 +858,7 @@
     const search = root.SloiSearch.create({ places: options.searchPlaces, providers: () => options.placeProviders || [],
       localFirst: root.SloiTransitSearch.localPlace,
       debounceMs: 130,
-      contextKey: () => { const centre = map.getCenter(); return `${root.SloiOfflinePlacesRevision || ""}|${root.SloiTransitCatalog.revision}|${centre.lng.toFixed(2)},${centre.lat.toFixed(2)},${Math.round(map.getZoom())}`; },
+      ...options.placeSearchOptions,
       onResults(value) { if (!suggestionPress.defer(value)) applySuggestions(value); },
       onLoading(loading) { searchLoading = loading; renderSearchMessage(); },
       onError(_error, provider) {
@@ -940,11 +940,39 @@
       const seen = new Set();
       for (const leg of route.legs) for (const stop of leg.stops || []) {
         const key = stop.coordinates.join(","); if (seen.has(key)) continue; seen.add(key);
-        features.push({ type: "Feature", properties: { kind: "stop", name: stop.name, routeColor: legColor(leg),
-          metro: leg.type === "subway" }, geometry: { type: "Point", coordinates: stop.coordinates } });
+        features.push({ type: "Feature", id: seen.size, properties: { kind: "stop", name: stop.name, routeColor: legColor(leg),
+          transportType: leg.type, metro: leg.type === "subway" }, geometry: { type: "Point", coordinates: stop.coordinates } });
       }
       for (const [index, point] of [from, to].entries()) features.push({ type: "Feature", properties: { kind: "endpoint", number: index + 1 }, geometry: { type: "Point", coordinates: point } });
       return { type: "FeatureCollection", features };
+    }
+
+    // The journey and the city catalogue use separate stop IDs and can
+    // disagree by a few metres. Suppress rings matched by platform or overlapping a sign,
+    // including changes of zoom, metro entrances or disabled stop layers.
+    const signLayers = ["module-spb-stops:stops-point-icon", "module-spb-bus:route-point-icon",
+      "module-spb-metro:stations-point-icon", "module-spb-metro:entrances-point-icon"];
+    const ringSources = new Set([SOURCE, ...signLayers.map(id => id.replace(/-point-icon$/, "-source"))]);
+    let ringsPending = false;
+    function queueStopRings(event) {
+      if (ringsPending || selectedRoute?.mode !== "transit" || (event.sourceId && !ringSources.has(event.sourceId))) return;
+      ringsPending = true;
+      map.once("render", syncStopRings);
+    }
+    function syncStopRings() {
+      ringsPending = false;
+      if (disposed || selectedRoute?.mode !== "transit" || !source || map.getSource(SOURCE) !== source || map.isMoving()) return;
+      const stops = map.queryRenderedFeatures({ layers: [LAYERS[3], LAYERS[5]] });
+      if (!stops.length) return;
+      const layers = signLayers.filter(id => map.getLayer(id));
+      const signs = layers.length ? map.queryRenderedFeatures({ layers }) : [];
+      const matched = root.SloiStopRoutes.signedJourneyStops(signs, stops);
+      const pixels = signs.map(f => map.project(f.geometry.coordinates));
+      for (const stop of stops) {
+        const point = map.project(stop.geometry.coordinates);
+        const covered = matched.has(stop) || pixels.some(sign => point.dist(sign) <= 13);
+        if (covered !== !!stop.state?.covered) map.setFeatureState({ source: SOURCE, id: stop.id }, { covered });
+      }
     }
 
     function stationPaint() {
@@ -981,7 +1009,11 @@
         id: LAYERS[2], type: "line", source: SOURCE, filter: ["all", isLine, walkConnector], layout: roundedLine,
         paint: { "line-color": lineColor, "line-width": 4, "line-dasharray": [1, 1.4] },
       }, beforeLines);
-      map.addLayer({ id: LAYERS[3], type: "circle", source: SOURCE, minzoom: 15, filter: ["==", ["get", "kind"], "stop"], paint: { "circle-color": "#ffffff", "circle-radius": 4, "circle-stroke-color": ["get", "routeColor"], "circle-stroke-width": 2 } }, beforePoints);
+      const ringOpacity = ["case", ["boolean", ["feature-state", "covered"], false], 0, 1];
+      const ring = { "circle-color": "#ffffff", "circle-stroke-color": ["get", "routeColor"], "circle-stroke-width": 2,
+        "circle-opacity": ringOpacity, "circle-stroke-opacity": ringOpacity, "circle-pitch-alignment": "viewport" };
+      map.addLayer({ id: LAYERS[3], type: "circle", source: SOURCE, minzoom: 15,
+        filter: ["==", ["get", "kind"], "stop"], paint: { ...ring, "circle-radius": 4 } }, beforePoints);
       // Reserve the footprint of the DOM badges in MapLibre's label collision index.
       map.addLayer({ id: LAYERS[4], type: "symbol", source: SOURCE, filter: ["==", ["get", "kind"], "endpoint"],
         layout: { "text-field": ["match", ["get", "number"], 1, "А", "Б"], "text-size": 13,
@@ -991,8 +1023,7 @@
       const metro = ["==", ["get", "metro"], true];
       const beforeVehicles = map.getLayer("transport-icons-anchor") ? "transport-icons-anchor" : LAYERS[3];
       map.addLayer({ id: LAYERS[5], type: "circle", source: SOURCE, minzoom: 8.75, maxzoom: 15, filter: metro,
-        paint: { "circle-color": "#fff", "circle-radius": ["interpolate", ["linear"], ["zoom"], 9, 2.3, 14, 4],
-          "circle-stroke-width": 2, "circle-stroke-color": ["get", "routeColor"], "circle-pitch-alignment": "viewport" } }, beforeVehicles);
+        paint: { ...ring, "circle-radius": ["interpolate", ["linear"], ["zoom"], 9, 2.3, 14, 4] } }, beforeVehicles);
       map.addLayer({ id: LAYERS[6], type: "symbol", source: SOURCE, minzoom: 9.5, maxzoom: 15, filter: metro,
         layout: { "text-field": ["get", "name"], "text-font": ["Noto Sans Bold"],
           "text-size": ["interpolate", ["linear"], ["zoom"], 9.5, 11, 13, 12.5], "text-padding": 3,
@@ -1010,7 +1041,9 @@
     function showRoute(route, from, to, group, guiding = false) {
       const hadRoute = Boolean(selectedRoute);
       selectedGroup = group;
-      ensureSource(); source.setData(routeFeatures(route, from, to)); selectedRoute = route; routePoints = [from, to]; updateDraftMarkers();
+      ensureSource();
+      if (selectedRoute?.mode === "transit") map.removeFeatureState({ source: SOURCE });
+      source.setData(routeFeatures(route, from, to)); selectedRoute = route; routePoints = [from, to]; updateDraftMarkers();
       const primaryLeg = route.legs.find(leg => leg.mode === "transit") || route.legs[0];
       resume.replaceChildren(icon(legIcon(primaryLeg)), node("span", "", `${route.local ? "≈ " : ""}${duration(route.duration)} · ${distance(route.distance)}`));
       resume.setAttribute("aria-label", `Открыть маршрут, ${duration(route.duration)}, ${distance(route.distance)}`);
@@ -1145,12 +1178,15 @@
         duration: root.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : duration });
     }
 
-    function focusStop(stop, row, color) {
+    function focusStop(stop, row, leg) {
       if (disposed || !opened || !row.isConnected) return;
       guide.untether();
       clearFocusedStop();
       focusedStop = row; row.setAttribute("aria-pressed", "true");
-      const pin = node("div", "transport-route-stop-pin routing-stop-pin");
+      const pin = node("div", "transport-route-stop-pin routing-stop-pin has-symbol");
+      const color = legColor(leg);
+      pin.style.color = root.SloiVehicleMarkers?.foreground?.(color) || "#fff";
+      pin.append(icon(legIcon(leg)));
       pin.style.setProperty("--route-color", color); pin.setAttribute("aria-hidden", "true");
       stopMarker = new root.maplibregl.Marker({ element: pin }).setLngLat(stop.coordinates).addTo(map);
       centerStop(400);
@@ -1160,7 +1196,6 @@
       const group = node("details", "routing-stop-list");
       group.append(node("summary", "", (leg.type === "subway" ? "Станции" : "Остановки") + " · " + leg.stops.length));
       const rows = node("div", "routing-stop-rows");
-      const color = legColor(leg);
       group.append(rows);
       // Populate only the legs the user expands. Opening the itinerary alone
       // should not create hundreds of stop buttons for long journeys.
@@ -1170,7 +1205,7 @@
         for (const stop of leg.stops) {
           const row = node("button", "routing-stop", root.SloiStopRoutes.displayName(stop.name));
           row.type = "button"; row.setAttribute("aria-pressed", "false");
-          row.addEventListener("click", () => focusStop(stop, row, color));
+          row.addEventListener("click", () => focusStop(stop, row, leg));
           fragment.append(row);
         }
         rows.append(fragment);
@@ -1187,7 +1222,7 @@
       clearFocusedStop();
       details.replaceChildren();
       if (route.local && route.mode === "transit") {
-        details.append(node("div", "routing-local-note", "Офлайн · без учёта ожидания"));
+        details.append(node("div", "routing-local-note", route.cachedPath ? "Сохранённый путь · без расписания" : "Офлайн · без учёта ожидания"));
       }
       if (route.local) {
         const gaps = [];
@@ -1232,6 +1267,7 @@
       guide.stop(); alternatives = []; selectedGroup = null;
       clearFocusedStop();
       const hadRoute = Boolean(selectedRoute);
+      if (selectedRoute?.mode === "transit" && map.getSource(SOURCE) === source) map.removeFeatureState({ source: SOURCE });
       results.replaceChildren(); details.replaceChildren(); attribution.replaceChildren();
       selectedRoute = null; routePoints = null; chip.hidden = true; fit.hidden = true; panel.classList.remove("has-route");
       if (source && map.getSource(SOURCE) === source) source.setData(empty());
@@ -1284,12 +1320,12 @@
       setStatus(origin ? "Строю маршрут…" : "Определяем местоположение…", "pending");
       const run = () => {
         planTimer = null;
-        if (active === request && opened && !disposed) void calculate(request, current, origin, destination, requestMode, preferences);
+        if (active === request && opened && !disposed) void calculate(request, current, origin, destination, requestMode, preferences, !automatic);
       };
       if (delay) planTimer = setTimeout(run, delay);
       else run();
     }
-    async function calculate(request, current, origin, destination, requestMode, preferences) {
+    async function calculate(request, current, origin, destination, requestMode, preferences, refresh) {
       let locating = !origin;
       try {
         if (locating) {
@@ -1305,6 +1341,7 @@
         }
         let expand;
         const routes = await root.SloiRouting.plan({ from: origin, to: destination, mode: requestMode, preferences,
+          refresh, dynamicLocation: useLocation || fromPlace?.kind === "gps" || toPlace?.kind === "gps",
           signal: request.signal, offerAlternatives: fetchMore => { expand = fetchMore; } });
         if (disposed || !opened || request.signal.aborted || current !== generation) return;
         active = null; renderRoutes(routes, origin, destination);
@@ -1328,6 +1365,7 @@
         }
       } catch (error) {
         if (current === generation && !request.signal.aborted) {
+          if (error?.name === "NoJourneyError") clearResults();
           const message = error?.message || "Не удалось построить маршрут";
           if (locating) {
             locationProblem = `${message.replace(/[.!?]+$/, "")}. Можно выбрать начало на карте.`;
@@ -1483,6 +1521,7 @@
         else if (cameraTarget === "stop") centerStop(0);
       });
     }
+    for (const event of ["sourcedata", "styledata", "moveend"]) map.on(event, queueStopRings);
     map.on("move", cameraMoved);
     map.on("resize", reflow);
     const canvas = map.getCanvas();
@@ -1498,6 +1537,8 @@
         if (source && map.getSource(SOURCE) === source) map.removeSource(SOURCE);
       }
       document.removeEventListener("keydown", keydown, true); map.off("remove", onRemove);
+      for (const event of ["sourcedata", "styledata", "moveend"]) map.off(event, queueStopRings);
+      map.off("render", syncStopRings);
       map.off("move", cameraMoved); map.off("resize", positionTarget);
       map.off("resize", reflow); root.cancelAnimationFrame(layoutFrame);
       canvas.removeEventListener("pointerdown", manualMove); canvas.removeEventListener("wheel", manualMove);

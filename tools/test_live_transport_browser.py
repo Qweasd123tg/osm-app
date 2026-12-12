@@ -110,6 +110,7 @@ def main():
               map.jumpTo({center:moskovskayaExit.geometry.coordinates,zoom:15.7,pitch:40,bearing:23});
             }""")
             page.wait_for_function("map.queryRenderedFeatures({layers:['module-spb-metro:entrances-point-icon']}).length>0")
+            assert not page.evaluate("map.queryRenderedFeatures({layers:['module-spb-metro:entrances-point']}).length")
             assert page.evaluate("map.queryRenderedFeatures({layers:['module-spb-metro:entrances-label','module-spb-metro:stations-point-icon','module-spb-metro:stations-label']}).length") == 0
             assert page.evaluate("map.getSource('module-spb-metro:entrances-source')._data.features.filter(f=>Boolean(f.properties.__moduleLabelImage)).length") == 118
             page.evaluate("map.jumpTo({zoom:16.2})")
@@ -149,11 +150,13 @@ def main():
             page.evaluate("map.jumpTo({zoom:16})")
             page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-metro:stations-label']})
               .some(f=>f.properties.name==='Сенная площадь / Садовая / Спасская')""")
+            assert not page.evaluate("map.queryRenderedFeatures({layers:['module-spb-metro:stations-point']}).length")
             assert page.evaluate("map.queryRenderedFeatures({layers:['module-spb-metro:entrances-point-icon']}).length") == 0
             page.evaluate("moduleHost.configure('spb-metro', {entrances:true})")
             page.wait_for_function("moduleHost.get('spb-metro').status==='ready'")
             page.evaluate("""map.jumpTo({center:map.getSource('module-spb-metro:stations-source')._data.features.find(f=>f.properties.line==='2').geometry.coordinates,zoom:13,pitch:0,bearing:0})""")
             page.wait_for_function("map.queryRenderedFeatures({layers:['module-spb-metro:stations-label']}).length>0 && map.queryRenderedFeatures({layers:['module-spb-metro:stations-point-icon']}).length>0")
+            assert not page.evaluate("map.queryRenderedFeatures({layers:['module-spb-metro:stations-point']}).length")
             assert page.evaluate("map.queryRenderedFeatures({layers:['module-spb-metro:entrances-point-icon']}).length") == 0
             page.evaluate("map.jumpTo({zoom:11})")
             page.wait_for_function("map.queryRenderedFeatures({layers:['module-spb-metro:stations-label']}).length>0 && map.queryRenderedFeatures({layers:['module-spb-metro:stations-point-icon']}).length>0")

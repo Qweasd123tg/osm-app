@@ -362,12 +362,12 @@ body.has-scene .map-scale { bottom: calc(var(--bottom-inset) + 220px); }
 .offline-area .area-open small { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
 .offline-area svg { width: 20px; height: 20px; flex: none; }
 .offline-area .area-open svg { color: var(--accent-strong); }
-.offline-area .area-remove.is-armed, #clear-schemes.is-armed { color: var(--error); background: var(--container-high); }
+.offline-area .area-remove.is-armed, .saved-scheme-card .is-armed { color: var(--error); background: var(--container-high); }
 .offline-area button:disabled { opacity: .45; }
 .city-pack, .saved-scheme-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-items: center; padding: 15px; border-radius: 20px; background: var(--container); }
 .saved-scheme-card { display: flex; justify-content: space-between; flex-wrap: wrap; }
 #transit-pack:not([hidden]) + #saved-schemes > .section-label { display: none; }
-#transit-pack:not([hidden]) + #saved-schemes { margin-top: 8px; }
+#transit-pack:not([hidden]) + #saved-schemes, #cached-journeys { margin-top: 8px; }
 #transit-pack .saved-scheme-card { display: grid; }
 #transit-pack-progress { width: 100%; height: 6px; accent-color: var(--accent); }
 #transit-pack .secondary-button { background: var(--surface-solid); }

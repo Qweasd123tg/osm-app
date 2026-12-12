@@ -1,6 +1,8 @@
 package app.sloi.map;
 
 import org.junit.Test;
+import org.locationtech.jts.io.ByteOrderValues;
+import org.locationtech.jts.io.WKBWriter;
 import org.locationtech.jts.geom.Coordinate;
 import org.locationtech.jts.geom.GeometryFactory;
 import org.locationtech.jts.geom.LineString;
@@ -47,6 +49,52 @@ public final class CityTileEncoderTest {
         Feature canal = tile.get("waterway").get(0);
         assertEquals(2, canal.type);
         assertEquals("Канал Грибоедова", canal.tags.get("name"));
+    }
+
+    @Test public void overviewIncludesTertiaryAndMatchesRegularLineClippingWithoutLabels() {
+        int x = X >> 4, y = Y >> 4;
+        CityTileEncoder regular = new CityTileEncoder(10, x, y);
+        CityTileEncoder preview = new CityTileEncoder(10, x, y);
+        LineString crossing = line(-40000, 200, 0, 400, 35000, 3000, 0, 2600);
+        byte[] little = new WKBWriter(2, ByteOrderValues.LITTLE_ENDIAN).write(crossing);
+        byte[] big = new WKBWriter(2, ByteOrderValues.BIG_ENDIAN).write(crossing);
+        int id = 0;
+        for (String kind : new String[]{"motorway", "trunk", "primary", "secondary", "tertiary",
+                "residential", "primary_link", "service", "footway", "river", "wood"}) {
+            regular.addRoad(++id, kind, "Улица", crossing);
+            preview.addOverviewRoad(id, kind, id % 2 == 0 ? little : big);
+        }
+        List<Feature> detail = decode(regular.finish()).get("transportation");
+        Map<String, List<Feature>> tile = decode(preview.finish());
+        assertEquals(1, tile.size());
+        List<Feature> roads = tile.get("transportation");
+        assertEquals(4, detail.size());
+        assertEquals(5, roads.size());
+        assertEquals("tertiary", roads.get(4).tags.get("class"));
+        for (Feature road : roads) {
+            assertEquals(2, road.type);
+            assertEquals(1, road.tags.size());
+            assertEquals(detail.get(0).paths, road.paths);
+        }
+    }
+
+    @Test public void malformedOverviewRoadsDoNotLeakIntoFollowingFeatures() {
+        CityTileEncoder preview = new CityTileEncoder(10, X >> 4, Y >> 4);
+        WKBWriter writer = new WKBWriter(2, ByteOrderValues.BIG_ENDIAN);
+        byte[] line = writer.write(line(200, 200, 600, 300, 1200, 400));
+        byte[] nan = line.clone();
+        ByteBuffer.wrap(nan).putDouble(nan.length - 8, Double.NaN);
+        byte[] badCount = line.clone();
+        ByteBuffer.wrap(badCount).putInt(5, Integer.MAX_VALUE);
+        for (byte[] malformed : new byte[][]{null, new byte[8], new byte[12], nan, badCount,
+                Arrays.copyOf(line, line.length - 1), writer.write(GF.createPolygon(rect(10, 10, 1000, 1000)))}) {
+            preview.addOverviewRoad(1, "primary", malformed);
+        }
+        assertEquals(0, preview.finish().length);
+        preview.addOverviewRoad(2, "primary", line);
+        CityTileEncoder clean = new CityTileEncoder(10, X >> 4, Y >> 4);
+        clean.addOverviewRoad(2, "primary", line);
+        assertArrayEquals(clean.finish(), preview.finish());
     }
 
     @Test public void placesUseNamedPointsAndNumericCityAttributes() {

@@ -44,6 +44,28 @@ body:has(.transport-preset + .transport-preset) { --transport-size: 380px; }
 .stop-routes .transport-route-chip { min-height: 36px; border: 0; color: var(--ink); font-size: 14px; font-weight: 650; }
 .stop-routes .transport-route-chip svg { color: var(--route-color); }
 .stop-route-list, .stop-platforms { max-height: 180px; overflow-y: auto; overscroll-behavior: contain; }
+.stop-card.shifted .maplibregl-popup-tip { visibility: hidden; }
+.stop-card .maplibregl-popup-content {
+  min-width: 0; width: min(300px, var(--stop-width, 90vw)); padding: 12px !important;
+  background: var(--surface-solid) !important; border-radius: 20px !important;
+}
+.stop-card .stop-popup {
+  max-height: calc(var(--stop-height, 54dvh) - 24px);
+  overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+}
+.stop-card .stop-popup > strong {
+  position: sticky; top: 0; margin: 0; padding-right: 24px;
+  background: var(--surface-solid); z-index: 1;
+}
+.stop-card .maplibregl-popup-close-button { z-index: 2; }
+.stop-card :is(.stop-route-list, .stop-platforms) { max-height: none; overflow: visible; }
+.stop-card .place-actions { flex-wrap: wrap; }
+@media (max-height: 520px) {
+  .stop-card .place-actions { margin-top: 0; }
+  .stop-card .stop-routes { margin-top: 4px; }
+  .stop-card .stop-routes-status:empty + div:not(:empty) { margin-top: 0; }
+  .stop-card .stop-route-list { row-gap: 4px; }
+}
 .stop-platforms { display: grid; gap: 4px; }
 .stop-platform { display: flex; align-items: center; gap: 6px; min-height: 44px; text-align: left; }
 .stop-platform svg { width: 18px; height: 18px; flex: none; }

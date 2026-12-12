@@ -21,6 +21,16 @@ assert.deepEqual(covered([sign('road', 10)], 'ТОВАРИЩЕСКИЙ ПР.', '
 assert.deepEqual(covered([sign('one', 8), sign('two', -9)]), [], 'Keep both platforms on an ambiguous match');
 assert.deepEqual(covered([sign('unknown', 4)], 'Остановка без имени'), []);
 assert.deepEqual(covered([sign('station', 10, 'Станция метро «Приморская»')], 'СТ. МЕТРО "ПРИМОРСКАЯ"'), ['station']);
+// An A→B journey keeps the city point when the nearby sign serves a
+// different mode. Opposite platforms at the same distance are ambiguous.
+const journeyStop = { properties: { name: 'ТОВАРИЩЕСКИЙ ПР.', transportType: 'bus' }, geometry: { coordinates: [30.49, 60] } };
+const renderedSign = meters => ({ properties: { kind: 'bus_stop', name: 'Товарищеский проспект' },
+  geometry: { coordinates: sign('osm', meters).slice(2) } });
+const signed = display.SloiStopRoutes.signedJourneyStops;
+assert(signed([renderedSign(7)], [journeyStop]).has(journeyStop));
+assert.equal(signed([renderedSign(7), renderedSign(-8)], [journeyStop]).size, 0);
+assert.equal(signed([renderedSign(7)], [{ ...journeyStop, properties: { ...journeyStop.properties, metro: true } }]).size, 0);
+assert.equal(signed([renderedSign(7)], [{ ...journeyStop, properties: { ...journeyStop.properties, transportType: 'tram' } }]).size, 0);
 assert.equal(label('Конечная станция "Завод "Северная верфь"'), 'Завод «Северная верфь»');
 const portal = 'https://transport.orgp.spb.ru/api/visary/stop';
 const north = { Id: 39881, Name: 'УЛ. ГАЛСТЯНА', Latitude: 59.841115, Longitude: 30.319456, TransportType: 'bus' };

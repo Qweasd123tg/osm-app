@@ -155,8 +155,10 @@ def assert_place_inputs(page, requested, pending, block, editor_screenshot):
     page.locator(".routing-swap").click()
     assert start.input_value() == "Парк" and end.input_value() == "Дом"
     expect(cards).to_have_count(2)
+    reverse_requests = len(requested)
     page.locator(".routing-swap").click()
     expect(cards).to_have_count(2)
+    assert len(requested) == reverse_requests, "Returning to the original direction should reuse both options"
     end.fill("Мос")
     expect(page.locator(".routing-suggestion strong").first).to_have_text("Работа")
     local_metro = page.get_by_role("option", name="Московская линия 2", exact=True)
@@ -183,7 +185,9 @@ def assert_place_inputs(page, requested, pending, block, editor_screenshot):
     assert len(requested) == requests_before and page.evaluate("locationCalls") == gps_before + 1
     page.evaluate("window.locationFailure=0")
     block["value"] = True
-    page.evaluate("routingTestUI.openForPlace({name:'Дом',longitude:30.32,latitude:59.85}, 'from')")
+    # Same label but a different entrance. The first Дом → Московская
+    # result is already cached and must not answer this request.
+    page.evaluate("routingTestUI.openForPlace({name:'Дом',longitude:30.3209,latitude:59.85}, 'from')")
     expect(start).not_to_have_attribute("aria-invalid", "true")
     page.wait_for_function("document.querySelector('.routing-status').textContent==='Строю маршрут…'")
     wait_for_pending_route(page, pending)
