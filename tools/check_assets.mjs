@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const assets = path.join(root, "app", "src", "main", "assets");
+const extensions = path.join(root, "extensions");
 const htmlPath = path.join(assets, "index.html");
 const dataPath = path.join(root, "tools", "fixtures", "map-data.js");
 const activityPath = path.join(root, "app", "src", "main", "java", "app", "sloi", "map", "MainActivity.java");
@@ -83,6 +84,7 @@ for (const relative of [
   "place-names.js",
   "geojson-motion.js",
   "module-host.js",
+  "extension-loader.js",
   "extension-storage.js",
   "transport-symbols.js",
   "vehicle-markers.js",
@@ -125,6 +127,27 @@ for (const relative of [
     new vm.Script(fs.readFileSync(path.join(assets, relative), "utf8"), { filename: relative });
     if (relative !== "route-cache.js" && !html.includes(`src="${relative}"`)) {
       throw new Error(`Required runtime script is not loaded by index.html: ${relative}`);
+    }
+  }
+}
+
+const optionalAssets = {
+  wind: ["wind.js", "wind.css", "wind-field.js", "wind-forecast.js", "wind-render.js", "wind-overlay.js"],
+  skate: ["skate.js", "skate.css"],
+};
+const coreEntries = new Set(fs.readdirSync(assets, { recursive: true }).map((entry) => path.basename(entry)));
+for (const [extension, requiredFiles] of Object.entries(optionalAssets)) {
+  const directory = path.join(extensions, extension, "src", "main", "assets");
+  for (const file of requiredFiles) {
+    const source = fs.readFileSync(path.join(directory, file), "utf8");
+    if (!source.trim()) {
+      throw new Error(`Empty ${extension} extension asset: ${file}`);
+    }
+    if (file.endsWith(".js")) {
+      new vm.Script(source, { filename: `extensions/${extension}/${file}` });
+    }
+    if (coreEntries.has(file)) {
+      throw new Error(`Optional ${extension} asset present in the main app: ${file}`);
     }
   }
 }

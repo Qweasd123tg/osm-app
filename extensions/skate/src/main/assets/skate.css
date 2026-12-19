@@ -1,0 +1,217 @@
+.skate-settings, .skate-list {
+  display: grid;
+  gap: 8px;
+}
+.skate-settings { margin-top: 12px; }
+.skate-settings > button { justify-self: start; }
+.skate-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 8px 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.skate-swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.skate-swatch::before {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--skate-color);
+}
+.skate-swatch[data-kind]::before {
+  width: 18px;
+  height: 4px;
+  border-radius: 2px;
+}
+.skate-swatch[data-kind="road"]::before {
+  background: repeating-linear-gradient(90deg, var(--skate-color) 0 6px, transparent 6px 9px);
+}
+.skate-list-row {
+  display: grid;
+  gap: 3px;
+  min-height: 48px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--container);
+  color: var(--ink);
+  text-align: start;
+  font-size: 13px;
+}
+.skate-list-note {
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.skate-empty {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.skate-panel {
+  position: fixed;
+  z-index: 16;
+  right: max(8px, env(safe-area-inset-right));
+  bottom: calc(max(8px, var(--navigation-inset)) + 20px);
+  left: max(8px, env(safe-area-inset-left));
+  width: min(100% - 16px, 400px);
+  max-width: calc(100% - max(8px, env(safe-area-inset-left)) - max(8px, env(safe-area-inset-right)));
+  max-height: 65dvh;
+  margin-inline: auto;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 12px 12px;
+  border-radius: 16px;
+  background: var(--surface-solid);
+  box-shadow: var(--shadow);
+  color: var(--ink);
+  font-size: 13px;
+}
+.skate-panel:focus { outline: none; }
+.skate-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 47px;
+}
+.skate-panel-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+.skate-close {
+  flex: 0 0 44px;
+  align-self: stretch;
+  padding: 0;
+  border: 0;
+  border-radius: 10px;
+  background: none;
+  color: var(--muted);
+  font-size: 26px;
+  line-height: 1;
+}
+
+.skate-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+}
+.skate-panel-actions > button {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-inline: 9px;
+  white-space: nowrap;
+}
+.skate-panel-actions > .primary-button { flex-grow: 2; }
+.skate-danger {
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 11px;
+  background: var(--container);
+  color: var(--error);
+  font-size: 13px;
+  font-weight: 550;
+}
+.skate-guidance, .skate-note, .skate-problem, .skate-progress {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+.skate-guidance, .skate-progress { color: var(--muted); }
+.skate-progress:empty { display: none; }
+.skate-panel[data-skate-stage="points"] .skate-progress { color: var(--ink); font-weight: 600; }
+.skate-note { white-space: pre-wrap; }
+.skate-problem { color: var(--error); }
+
+.skate-panel-field {
+  min-inline-size: 0;
+  margin: 0 0 6px;
+  padding: 0;
+  border: 0;
+}
+.skate-panel-field > legend, .skate-note-field {
+  margin-bottom: 3px;
+  padding: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.skate-choices {
+  display: flex;
+  gap: 4px;
+}
+.skate-choice {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  cursor: pointer;
+}
+.skate-choice > input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.skate-choice > span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  gap: 4px;
+  padding: 4px 3px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: var(--container);
+  text-align: center;
+  font-size: 12px;
+}
+.skate-choice > input:checked + span {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.skate-choice > input:focus-visible + span {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.skate-note-field { display: block; }
+.skate-note-field textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  margin-top: 3px;
+  resize: none;
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--container-low);
+  color: var(--ink);
+  font: inherit;
+  font-size: 16px;
+}
+.skate-note-field textarea:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+
+@media (orientation: landscape) and (max-height: 520px) {
+  .skate-panel {
+    left: auto;
+    width: min(310px, 49vw);
+    min-width: min(280px, 60vw);
+    max-height: calc(100dvh - max(8px, env(safe-area-inset-top)) - max(8px, var(--navigation-inset)));
+    bottom: max(8px, var(--navigation-inset));
+  }
+  .skate-choice .skate-swatch::before { width: 6px; height: 6px; }
+}

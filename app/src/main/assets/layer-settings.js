@@ -25,17 +25,6 @@
       max: 1,
     }),
     Object.freeze({
-      id: "wind",
-      title: "Ветер",
-      source: "Open-Meteo",
-      dataType: "geojson",
-      opacityKey: "windOpacity",
-      defaultOpacity: 0.85,
-      defaultEnabled: true,
-      min: 0.1,
-      max: 1,
-    }),
-    Object.freeze({
       id: "sun",
       title: "Солнце",
       source: "Положение солнца",

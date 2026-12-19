@@ -178,7 +178,6 @@ public final class OnDeviceSceneEngine {
             initial,
             dataset.cacheHit,
             dataset.source,
-            null,
             initialPayload
         );
         if (dataset.limitedCoverage) p(bundle, "limitedCoverage", true);
@@ -481,22 +480,6 @@ public final class OnDeviceSceneEngine {
             && (response.isNull("remark") || response.optString("remark").trim().isEmpty());
     }
 
-    private WindInfo fetchWind(double latitude, double longitude) {
-        try {
-            String u = String.format(Locale.US, "https://api.open-meteo.com/v1/forecast?latitude=%.6f&longitude=%.6f&current=wind_speed_10m,wind_direction_10m&wind_speed_unit=ms&timezone=auto", latitude, longitude);
-            JSONObject root = new JSONObject(httpsGet(u, "GET", null, 5000, 8000)); JSONObject now = root.optJSONObject("current");
-            if (now == null || !Double.isFinite(now.optDouble("wind_speed_10m", Double.NaN))) return null;
-            JSONObject out = new JSONObject(); double from = now.optDouble("wind_direction_10m", Double.NaN);
-            p(out,"speedMps",now.getDouble("wind_speed_10m")); p(out,"directionFromDeg",from);
-            String observed = now.optString("time", "");
-            p(out,"directionToDeg",normalize(from + 180)); p(out,"observedAt",observed);
-            double offsetSeconds = root.optDouble("utc_offset_seconds", Double.NaN);
-            int offsetMinutes = Double.isFinite(offsetSeconds) ? (int) Math.round(offsetSeconds / 60d) : Integer.MIN_VALUE;
-            String localDate = observed.length() >= 10 ? observed.substring(0, 10) : null;
-            return new WindInfo(out, localDate, offsetMinutes);
-        } catch (Exception ignored) { return null; }
-    }
-
     private String httpsGet(String address, String method, String body, int connectTimeoutMs, int readTimeoutMs) throws IOException {
         return httpsGet(address, method, body, connectTimeoutMs, readTimeoutMs, null);
     }
@@ -747,7 +730,7 @@ public final class OnDeviceSceneEngine {
     private static Geometry translated(Geometry g,Coordinate delta){Geometry copy=g.copy();copy.apply(new org.locationtech.jts.geom.CoordinateFilter(){@Override public void filter(Coordinate c){c.x+=delta.x;c.y+=delta.y;}});copy.geometryChanged();return copy;}
     static Coordinate bearing(double d,double bearing){double a=Math.toRadians(bearing);return new Coordinate(d*Math.sin(a),d*Math.cos(a));}
 
-    private static JSONObject bundle(SceneRequest r,SceneContext c,List<Building>b,int initial,boolean cacheHit,String dataSource,JSONObject wind,FramePayload initialPayload){JSONObject root=new JSONObject();p(root,"schemaVersion",1);p(root,"sceneId",c.sceneId);p(root,"cacheHit",cacheHit);JSONObject region=c.display.mapRegion(c.sceneId,r.name,r.latitude,r.longitude);p(root,"region",region);p(root,"buildings",buildingFeatures(b));JSONObject layers=new JSONObject(),shadows=new JSONObject();p(shadows,"initialFrameIndex",initial);p(shadows,"localDate",r.localDate);p(shadows,"timezoneOffsetMinutes",r.timezoneOffsetMinutes);JSONArray fs=new JSONArray();for(FrameMeta f:c.frames)a(fs,f.json(f.index==initial?initialPayload:null,f.index==initial||f.altitude<=.5));p(shadows,"frames",fs);p(layers,"shadows",shadows);if(wind!=null)p(layers,"wind",wind);p(root,"layers",layers);p(root,"source",dataSource);return root;}
+    private static JSONObject bundle(SceneRequest r,SceneContext c,List<Building>b,int initial,boolean cacheHit,String dataSource,FramePayload initialPayload){JSONObject root=new JSONObject();p(root,"schemaVersion",1);p(root,"sceneId",c.sceneId);p(root,"cacheHit",cacheHit);JSONObject region=c.display.mapRegion(c.sceneId,r.name,r.latitude,r.longitude);p(root,"region",region);p(root,"buildings",buildingFeatures(b));JSONObject layers=new JSONObject(),shadows=new JSONObject();p(shadows,"initialFrameIndex",initial);p(shadows,"localDate",r.localDate);p(shadows,"timezoneOffsetMinutes",r.timezoneOffsetMinutes);JSONArray fs=new JSONArray();for(FrameMeta f:c.frames)a(fs,f.json(f.index==initial?initialPayload:null,f.index==initial||f.altitude<=.5));p(shadows,"frames",fs);p(layers,"shadows",shadows);p(root,"layers",layers);p(root,"source",dataSource);return root;}
     private static List<Building> visibleBuildings(List<Building> source,Bbox display){Geometry bounds=GF.toGeometry(new Envelope(display.west,display.east,display.south,display.north));ArrayList<Building> visible=new ArrayList<>();for(Building b:source)if(b.geometry.intersects(bounds))visible.add(b);return visible;}
 
     private static JSONObject buildingFeatures(List<Building> buildings) {
@@ -1073,5 +1056,5 @@ public final class OnDeviceSceneEngine {
         final double altitude, azimuth;
         FrameMeta(int i,int m,String t,String l,double a,double z){index=i;minutes=m;time=t;label=l;altitude=a;azimuth=z;}
         JSONObject json(FramePayload payload,boolean computed){JSONObject o=new JSONObject();p(o,"time",time);p(o,"label",label);p(o,"minutes",minutes);p(o,"altitude",round(altitude));p(o,"azimuth",round(azimuth));p(o,"shadow_bearing",round(normalize(azimuth+180)));p(o,"computed",computed);p(o,"geometry",payload==null?JSONObject.NULL:payload.geometry);p(o,"polygon_count",payload==null?0:payload.polygonCount);return o;}
-    }static final class FramePayload {final JSONObject geometry;final int polygonCount;FramePayload(JSONObject g,int p){geometry=g;polygonCount=p;}}static final class WindInfo {final JSONObject layer;final String localDate;final int utcOffsetMinutes;WindInfo(JSONObject value,String date,int offset){layer=value;localDate=date;utcOffsetMinutes=offset;}}public static final class Bbox {public final double south,west,north,east;public Bbox(double s,double w,double n,double e){south=s;west=w;north=n;east=e;}static Bbox around(double lat,double lon,double r){Projection p=new Projection(lat,lon);return new Bbox(lat-r/p.latScale,lon-r/p.lonScale,lat+r/p.latScale,lon+r/p.lonScale);}Bbox expand(double m){double lat=(south+north)/2;Projection p=new Projection(lat,(west+east)/2);return new Bbox(south-m/p.latScale,west-m/p.lonScale,north+m/p.latScale,east+m/p.lonScale);}JSONObject json(){JSONObject o=new JSONObject();p(o,"south",south);p(o,"west",west);p(o,"north",north);p(o,"east",east);return o;}JSONObject mapRegion(String id,String name,double lat,double lon){JSONObject o=new JSONObject();p(o,"id",id);p(o,"name",name==null||name.trim().isEmpty()?"Выбранный район":name.trim());JSONArray center=new JSONArray();a(center,lon);a(center,lat);p(o,"center",center);JSONArray bounds=new JSONArray();JSONArray sw=new JSONArray();a(sw,west);a(sw,south);JSONArray ne=new JSONArray();a(ne,east);a(ne,north);a(bounds,sw);a(bounds,ne);p(o,"bounds",bounds);return o;}}static final class CancelledException extends RuntimeException {CancelledException(){super("Scene calculation cancelled");}}
+    }static final class FramePayload {final JSONObject geometry;final int polygonCount;FramePayload(JSONObject g,int p){geometry=g;polygonCount=p;}}public static final class Bbox {public final double south,west,north,east;public Bbox(double s,double w,double n,double e){south=s;west=w;north=n;east=e;}static Bbox around(double lat,double lon,double r){Projection p=new Projection(lat,lon);return new Bbox(lat-r/p.latScale,lon-r/p.lonScale,lat+r/p.latScale,lon+r/p.lonScale);}Bbox expand(double m){double lat=(south+north)/2;Projection p=new Projection(lat,(west+east)/2);return new Bbox(south-m/p.latScale,west-m/p.lonScale,north+m/p.latScale,east+m/p.lonScale);}JSONObject json(){JSONObject o=new JSONObject();p(o,"south",south);p(o,"west",west);p(o,"north",north);p(o,"east",east);return o;}JSONObject mapRegion(String id,String name,double lat,double lon){JSONObject o=new JSONObject();p(o,"id",id);p(o,"name",name==null||name.trim().isEmpty()?"Выбранный район":name.trim());JSONArray center=new JSONArray();a(center,lon);a(center,lat);p(o,"center",center);JSONArray bounds=new JSONArray();JSONArray sw=new JSONArray();a(sw,west);a(sw,south);JSONArray ne=new JSONArray();a(ne,east);a(ne,north);a(bounds,sw);a(bounds,ne);p(o,"bounds",bounds);return o;}}static final class CancelledException extends RuntimeException {CancelledException(){super("Scene calculation cancelled");}}
 }

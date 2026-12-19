@@ -45,7 +45,7 @@
 .bookmark-manage { background: transparent; color: var(--accent-strong); margin-top: 6px; }
 .bookmark-fit .ui-icon { width: 19px; height: 19px; }
 .bookmark-choices {
-  overflow-y: auto; max-height: min(40dvh, 310px); overscroll-behavior: contain;
+  overflow-y: auto; max-height: min(40dvh, 310px, calc(var(--stop-height, 100dvh) - 32px)); overscroll-behavior: contain;
   font: 14px/1.4 Roboto, "Noto Sans", system-ui, sans-serif;
 }
 .bookmark-choices > strong { display: block; padding: 0 28px 8px 4px; font-size: 16px; }

@@ -32,13 +32,23 @@ assert.equal(h.renders.at(-1).options.pointMinZoom,15);assert.equal(h.renders.at
 assert.equal(h.renders.at(-1).options.pointIcon,'bus');assert.equal(h.renders.at(-1).options.pointIconMinZoom,15);
 assert.equal(h.renders.at(-1).options.pointIconBackground,'rounded');
 assert.equal(h.renders.at(-1).options.color,'#64828c');
+const readIds=()=>Array.from(h.renders.at(-1).data.features,f=>f.id);
+const streetIds=readIds();
 const unchanged=h.renders.length;
-await h.move({});await h.move({zoom:15});await h.move({zoom:16});
-assert.equal(h.renders.length,unchanged,'An unchanged stop set needs no upload; label visibility follows layer zoom');
+await h.move({});await h.move({zoom:15.6});await h.move({zoom:16});
+assert.equal(h.renders.length,unchanged,'An unchanged stop set and label range need no upload');
 await h.move({bounds:[[30.31-1e-9,59.92-1e-9],[30.35+1e-9,59.95+1e-9]]});
 assert.equal(h.renders.length,unchanged,'A small pan with identical stops also avoids a worker upload');
+await h.move({zoom:15.49});
+assert.deepEqual(readIds(),streetIds,'Platforms remain selectable below the label threshold');
+assert(h.renders.at(-1).data.features.every(f=>!Object.hasOwn(f.properties,'label')));
+await h.move({zoom:15});
+assert.equal(h.renders.length,unchanged+1,'Another unlabelled street view needs no upload');
+await h.move({zoom:15.5});
+assert.deepEqual(readIds(),streetIds);
+assert(h.renders.at(-1).data.features.some(f=>f.properties.label),'The cached viewport restores captions at the threshold');
 await h.move({bounds:[[30.3,59.9],[30.4,60]]});assert.equal(h.calls(),1,'Later views use the bundled snapshot cache');
-assert.equal(h.renders.length,unchanged+1,'Changed visible stops are uploaded');
+assert.equal(h.renders.length,unchanged+3,'Changed visible stops are uploaded');
 await h.move({zoom:14});assert.equal(h.renders.at(-1).data.features.length,0);
 const overview=h.renders.length;await h.move({zoom:13});await h.move({zoom:14});
 assert.equal(h.renders.length,overview,'Repeated overview moves do not resubmit the empty source');
@@ -50,6 +60,26 @@ assert.equal(h.api.forView(data.stops,{zoom:14,bounds:[[29,59],[32,61]]}).featur
 assert.equal(h.api.forView(data.stops,{zoom:16,bounds:[[29,59],[32,61]]}).features.length,512);
 const distantStops = h.api.forView(data.stops, { zoom: 9, distanceVisible: true, bounds: [[29, 59], [32, 61]] });
 assert(distantStops.features.length > 0 && distantStops.features.length < 512, 'Distant views use a spaced subset of stops');
+const worldPixels=512*2**11;
+const project=([lon,lat])=>[(lon+180)/360*worldPixels,(.5-Math.asinh(Math.tan(lat*Math.PI/180))/(2*Math.PI))*worldPixels];
+const unproject=([x,y])=>[360*x/worldPixels-180,Math.atan(Math.sinh((.5-y/worldPixels)*2*Math.PI))*180/Math.PI];
+const [x,y]=project([30.32,59.94]);
+for(const [width,height] of [[390,800],[1366,910]]) {
+  const view={zoom:11,distanceVisible:true,bounds:[unproject([x-width/2,y+height/2]),unproject([x+width/2,y-height/2])]};
+  const result=h.api.forView(data.stops,view);
+  const screen=result.features.map(f=>project(f.geometry.coordinates));
+  assert(screen.length>20 && screen.length<=512);
+  for(const [index,[ax,ay]] of screen.entries()) for(const [bx,by] of screen.slice(index+1)) {
+    assert(Math.hypot(ax-bx,ay-by)>=32-1e-6,'Stops across adjacent grid cells maintain minimum marker spacing');
+  }
+  assert(result.features.every(f=>!Object.hasOwn(f.properties,'label')));
+  assert.deepEqual(h.api.forView(data.stops,view),result,'The same overview consistently keeps the same signs');
+}
+const denseStops=Array.from({length:576},(_,i)=>[String(i+1),'Остановка',...unproject([x+i%24*40,y+Math.floor(i/24)*40])]);
+denseStops.push(['577','Крайняя остановка',31.2,60.2]);
+const budgeted=h.api.forView(denseStops,{zoom:11,distanceVisible:true,bounds:[[29,59],[32,61]]}).features;
+assert(budgeted.length<=512);
+assert(budgeted.some(f=>f.id==='osm-577'),'An outlying stop survives thinning even after the first 512 IDs');
 const pair=[['1','Товарищеский проспект',30.4902,59.9086],['2','Товарищеский проспект',30.492,59.9087]];
 const paired=zoom=>h.api.forView(pair,{zoom,bounds:[[30.48,59.90],[30.51,59.91]]},new Set(['1'])).features;
 assert.equal(paired(16).length,1);

@@ -26,12 +26,13 @@ function harness(fetch, canvasLabels=false, onJourneyPositions, overrideView) {
   vm.createContext(sandbox);
   for(const file of ['layer-runtime.js','module-host.js','modules/live-transport.js'])vm.runInContext(source(file),sandbox);
   const layers=new Map([['selected-location',{id:'selected-location'}]]),sources=new Map(),images=new Map(),moves=new Set();
+  const writes={source:0,paint:0};
   const map={bounds:[[30.31,59.92],[30.345,59.94]],zoom:15,
     getCenter:()=>({lng:30.33,lat:59.93}),getZoom(){return this.zoom;},
     getBounds(){const b=this.bounds;return {getWest:()=>b[0][0],getSouth:()=>b[0][1],getEast:()=>b[1][0],getNorth:()=>b[1][1]};},
-    addSource(id,spec){assert(!sources.has(id));sources.set(id,{...spec,setData(data){this.data=data;}});},getSource:id=>sources.get(id),removeSource:id=>sources.delete(id),
+    addSource(id,spec){assert(!sources.has(id));sources.set(id,{...spec,setData(data){writes.source++;this.data=data;}});},getSource:id=>sources.get(id),removeSource:id=>sources.delete(id),
     addLayer(layer,anchor){assert.equal(anchor,'selected-location');assert(!layers.has(layer.id));layers.set(layer.id,layer);},getLayer:id=>layers.get(id),removeLayer:id=>layers.delete(id),
-    setPaintProperty(id,key,value){layers.get(id).paint[key]=value;},on(type,fn){assert.equal(type,'moveend');moves.add(fn);},off(_type,fn){moves.delete(fn);},move(){for(const fn of moves)fn();}};
+    setPaintProperty(id,key,value){writes.paint++;layers.get(id).paint[key]=value;},on(type,fn){assert.equal(type,'moveend');moves.add(fn);},off(_type,fn){moves.delete(fn);},move(){for(const fn of moves)fn();}};
   if(canvasLabels)Object.assign(map,{hasImage:id=>images.has(id),addImage(id,image){assert(!images.has(id));images.set(id,image);},removeImage:id=>images.delete(id)});
   const host=new window.SloiModules.Host({map});
   const registration = overrideView ? { register(manifest, activate) {
@@ -41,7 +42,7 @@ function harness(fetch, canvasLabels=false, onJourneyPositions, overrideView) {
     }));
   } } : host;
   window.SloiLiveTransport.register(registration,{onJourneyPositions});
-  return {api:window.SloiLiveTransport,host,map,sources,layers,images,requests,timers,visibility,document,
+  return {api:window.SloiLiveTransport,host,map,sources,layers,images,requests,timers,visibility,document,writes,
     async advance(ms){const target=now+ms;for(let attempts=0;attempts<100;attempts++){const due=[...timers].filter(([,t])=>t.time<=target).sort((a,b)=>a[1].time-b[1].time)[0];if(!due)break;now=due[1].time;timers.delete(due[0]);due[1].fn();await flush();}now=target;await flush();},
     async online(value){window.navigator.onLine=value;network.get(value?'online':'offline')?.();await flush();},
     async hide(value){document.hidden=value;for(const fn of [...visibility])fn();await flush();},
@@ -110,6 +111,13 @@ const outlier=h.api.normalizeVehicles([vehicle(1,'tram','45','2026-12-12T03:05:5
 assert.equal(outlier.tram.features.length,1);
 assert.equal(outlier.tram.features[0].properties.observationTime,'2026-12-12T00:05:56.000Z');
 assert.equal(h.api.viewport({zoom:11,bounds}),null);assert.equal(h.api.viewport({zoom:15,bounds:[[-1,50],[0,51]]}),null);
+const manualArea=bounds=>plain(h.api.viewport({zoom:9,distanceVisible:true,bounds}));
+assert.deepEqual(manualArea([[390,59],[391,89]]),[[30,59.45],[31,60.45]]);
+assert.deepEqual(manualArea([[-330,59],[-329,89]]),[[30,59.45],[31,60.45]]);
+assert.deepEqual(manualArea([[-200,-89],[30,89]]),[[29.3,59.45],[30,60.45]]);
+for(const invalid of [[[170,-89],[190,89]],[[20,64],[40,75]],[[40,59],[30,61]],[[29,59],[Infinity,61]]]) {
+  assert.equal(manualArea(invalid),null,'Only finite, ordered bounds intersecting coverage can request the feed');
+}
 assert.throws(()=>h.api.normalizeVehicles({}, {bounds,types,receivedAt:AT}),/несовместимый/);h.host.dispose();
 
 // Saved sets select typed route numbers, not destinations or substrings, and
@@ -302,8 +310,12 @@ h = harness(async (_url, _options, n) => n === 2
   : response([vehicle(n)]), false, undefined, view => ({ ...view, distanceVisible }));
 await h.host.enable('spb-live');
 assert.equal(h.requests.length, 0, 'A hidden layer starts without loading live positions');
+assert.equal(h.sources.size,3);
+assert.deepEqual(h.writes,{source:0,paint:0},'Hidden activation creates empty sources only once');
+h.map.move(); await h.advance(120);
+assert.deepEqual(h.writes,{source:0,paint:0},'Settled moves leave hidden sources untouched');
 h.map.zoom = 9;
-h.map.bounds = [[-179, -85], [179, 85]];
+h.map.bounds = [[-220, -89], [220, 89]];
 distanceVisible = true;
 h.map.move(); await h.advance(120);
 assert.equal(h.requests.length, 1);
@@ -311,9 +323,16 @@ assert.equal(new URL(h.requests[0].url).searchParams.get('bbox'), '31.40000,60.4
 assert.equal(h.data().features.length, 1, 'An explicitly visible layer loads beyond its default zoom');
 await h.advance(16000);
 distanceVisible = false;
+const beforeClear={...h.writes};
 h.map.move(); await h.advance(120);
 assert.equal(h.requests[1].options.signal.aborted, true);
+assert.equal(h.writes.source-beforeClear.source,3);
+const afterClear={...h.writes};
 answerHiddenRequest(response([vehicle(999)]));
+for(let i=0;i<3;i++) {
+  h.map.move(); await h.advance(120);
+}
+assert.deepEqual(h.writes,afterClear,'After clearing visible positions, hidden moves write neither paint nor data');
 await h.advance(64000);
 assert.equal(h.requests.length, 2);
 assert.equal(h.data().features.length, 0);

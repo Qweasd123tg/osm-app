@@ -102,6 +102,13 @@ svg { flex-shrink: 0; }
 .mode-switch button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent-strong); }
 #compass { display: grid; place-items: center; width: 48px; height: 48px; padding: 0; border: 0; border-radius: 24px; background: var(--surface); color: var(--muted); box-shadow: var(--shadow); }
 #compass svg { width: 26px; height: 26px; transform-origin: center; transition: none !important; }
+#skate-add {
+  display: grid; place-items: center; width: 46px; height: 46px;
+  padding: 0; border-radius: 16px; color: var(--accent-strong);
+}
+#skate-add svg { width: 26px; height: 26px; }
+body:is(.has-place, .is-guiding, .has-transport-panel, .has-transport-route, .is-point-picking, .wind-exploring) #skate-add,
+body.skate-active :is(.bottom-nav,.map-actions,.topbar,.map-scale,#quick-bookmarks,.routing-chip,#time-card,.connection) { display: none; }
 .connection {
   position: fixed; z-index: 9; top: calc(max(16px, env(safe-area-inset-top)) + 60px);
   left: 16px; right: auto; display: none; align-items: center; max-width: calc(100% - 32px);
@@ -411,7 +418,6 @@ body.has-scene .map-scale { bottom: calc(var(--bottom-inset) + 220px); }
 .module-settings input[type="checkbox"] { width: 20px; height: 20px; min-height: 0; margin: 0 4px 0 0; accent-color: var(--accent); }
 .module-configuration { min-width: 0; }
 .module-configuration .module-status { margin: 8px 0; }
-.wind-value { color: var(--accent-strong); font-size: 13px; font-weight: 650; }
 .sheet-foot { grid-row: 4; display: flex; justify-content: space-between; gap: 12px; min-height: 22px; margin: 8px 2px 0; padding-top: 6px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10px; line-height: 1.4; }
 .sheet-foot > :first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sheet-foot > :last-child { flex: 0 0 auto; }

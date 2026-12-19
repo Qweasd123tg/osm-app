@@ -5,7 +5,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 import threading
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 from test_browser import QuietHandler, wait_for_map
 from test_stop_routes_browser import PORTAL
 from test_navigation_browser import GEO
@@ -128,8 +128,20 @@ def verify_journey(page):
     page.locator(".routing-option").first.tap()
     page.locator(".guide-cue").tap()
     page.locator(".routing-stop-list > summary").tap()
+    page.evaluate("""() => {
+        map.jumpTo({zoom:16});
+        distances.set('journey',50);
+    }""")
+    page.wait_for_function("map.getLayoutProperty('route-plan-stops','visibility') === 'none'")
     page.locator(".routing-stop").nth(1).tap()
-    page.locator(".routing-stop-pin.has-symbol svg").wait_for()
+    pin = page.locator(".routing-stop-pin.has-symbol")
+    expect(pin).to_be_visible()
+    page.wait_for_function("!map.isMoving() && map.getZoom() === 16")
+    assert page.evaluate("map.getLayoutProperty('route-plan-stops','visibility')") == "none"
+    page.evaluate("distances.set('journey',100)")
+    expect(pin).to_be_visible()
+    page.evaluate("distances.set('journey',50)")
+    expect(pin).to_be_visible()
 
 
 def main():

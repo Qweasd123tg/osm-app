@@ -6,6 +6,7 @@
   // Give the second poll time to finish after one lost reply.
   const REQUEST_MS = 8000, HOLD_MS = 2 * POLL_MS + REQUEST_MS;
   const MIN_ZOOM = 12, PREVIEW_MIN_ZOOM = 8, MAX_AGE_MS = 5 * 60 * 1000, MAX_PRESET_ROUTES = 20, MAX_ROUTES_SETTING = 8192;
+  const COVERAGE_WEST = 29.3, COVERAGE_SOUTH = 59.45, COVERAGE_EAST = 31.4, COVERAGE_NORTH = 60.45;
   const TYPES = Object.freeze({
     bus: { name: "Автобус", prefix: "А", color: "#1a73f0", labelColor: "#436abd" },
     tram: { name: "Трамвай", prefix: "Т", color: "#eb5a2b", labelColor: "#eb5a2b" },
@@ -78,12 +79,28 @@
     const bounds = view?.bounds;
     if (!Number.isFinite(view?.zoom) || !(view.distanceVisible ?? (view.zoom >= minZoom))
       || !Array.isArray(bounds) || bounds.length !== 2) return null;
-    const southWest = position(bounds[0]?.[0], bounds[0]?.[1]), northEast = position(bounds[1]?.[0], bounds[1]?.[1]);
-    if (!southWest || !northEast || southWest[0] >= northEast[0] || southWest[1] >= northEast[1]) return null;
-    // The municipal feed covers Petersburg. Never request the whole world or
-    // another city after restoring a camera saved elsewhere.
-    const box = [[Math.max(29.3, southWest[0]), Math.max(59.45, southWest[1])], [Math.min(31.4, northEast[0]), Math.min(60.45, northEast[1])]];
-    if (box[0][0] >= box[1][0] || box[0][1] >= box[1][1]) return null;
+    const west = number(bounds[0]?.[0]), south = number(bounds[0]?.[1]);
+    const east = number(bounds[1]?.[0]), north = number(bounds[1]?.[1]);
+    if ([west, south, east, north].some(value => value === null) || west >= east || south >= north) return null;
+    const bottom = Math.max(COVERAGE_SOUTH, south), top = Math.min(COVERAGE_NORTH, north);
+    if (bottom >= top) return null;
+    let left = COVERAGE_WEST, right = COVERAGE_EAST;
+    if (east - west < 360) {
+      // MapLibre bounds can extend into another copy of the world. Intersect
+      // the visible copies with the municipal feed's canonical coverage.
+      const world = 360 * Math.floor((west + 180) / 360);
+      left = COVERAGE_EAST;
+      right = COVERAGE_WEST;
+      for (const offset of [world, world + 360]) {
+        const start = Math.max(COVERAGE_WEST, west - offset);
+        const end = Math.min(COVERAGE_EAST, east - offset);
+        if (start >= end) continue;
+        left = Math.min(left, start);
+        right = Math.max(right, end);
+      }
+      if (left >= right) return null;
+    }
+    const box = [[left, bottom], [right, top]];
     // Walking guidance can show less than a city block. Cover at least 8 km
     // across in Petersburg, so an approaching bus several stops away stays
     // available when switching from an overview to the walking approach.
@@ -91,7 +108,8 @@
       const x = (box[0][0] + box[1][0]) / 2, y = (box[0][1] + box[1][1]) / 2;
       const dx = Math.max(.074, (box[1][0] - box[0][0]) / 2);
       const dy = Math.max(.037, (box[1][1] - box[0][1]) / 2);
-      return [[Math.max(29.3, x - dx), Math.max(59.45, y - dy)], [Math.min(31.4, x + dx), Math.min(60.45, y + dy)]];
+      return [[Math.max(COVERAGE_WEST, x - dx), Math.max(COVERAGE_SOUTH, y - dy)],
+        [Math.min(COVERAGE_EAST, x + dx), Math.min(COVERAGE_NORTH, y + dy)]];
     }
     return box;
   }
@@ -261,18 +279,19 @@
     // Session-local only: switching presets, previews or layers drops both maps.
     // Keep a bounded timestamp after expiry so replayed packets cannot revive a fix.
     const recent = new Map(), latest = new Map();
-    let expiryTimer = null;
+    let expiryTimer = null, renderedEmpty = false;
     function forget() {
       clearTimeout(expiryTimer); expiryTimer = null;
       recent.clear(); latest.clear();
     }
     function clear() {
       forget();
-      render(Object.fromEntries(Object.keys(TYPES).map(type => [type, EMPTY()])));
-      notify?.([]);
+      publish();
     }
     function publish() {
       clearTimeout(expiryTimer); expiryTimer = null;
+      const empty = recent.size === 0;
+      if (empty && renderedEmpty) return;
       const data = Object.fromEntries(Object.keys(TYPES).map(type => [type, EMPTY()]));
       let deadline = Infinity;
       for (const { feature, expires, held } of recent.values()) {
@@ -281,6 +300,7 @@
         deadline = Math.min(deadline, expires);
       }
       render(data);
+      renderedEmpty = empty;
       if (notify) {
         const positions = [];
         for (const { feature, held } of recent.values()) {

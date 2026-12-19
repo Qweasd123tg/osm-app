@@ -133,6 +133,20 @@ def explicit_endpoints(page, pending):
     expect(cards.first).to_contain_text("15 мин")
     quiet(page, pending)
     expect(page.locator(".routing-parameters")).to_have_js_property("open", True)
+    page.get_by_role("button", name="Выбрать конец на карте", exact=True).tap()
+    assert page.evaluate("SloiApp.closeTransientUi()") is True
+    expect(page.locator(".routing-parameters")).to_have_js_property("open", True)
+    page.keyboard.press("Escape")
+    summary = page.locator(".routing-parameters > summary")
+    expect(page.locator(".routing-parameters")).to_have_js_property("open", False)
+    expect(summary).to_be_focused()
+    expect(cards.first).to_contain_text("15 мин")
+    summary.tap()
+    assert page.evaluate("SloiApp.closeTransientUi()") is True
+    expect(summary).to_be_focused()
+    expect(page.locator(".routing-parameters")).to_have_js_property("open", False)
+    quiet(page, pending)
+    summary.tap()
     cards.first.tap()
     expect(page.locator(".route-guide")).to_be_visible()
     page.locator(".guide-back").tap()
@@ -216,6 +230,9 @@ def cancellation(page, pending):
     }""")
     expect(page.locator(".routing-submit")).to_be_visible()
     expect(page.locator(".routing-cancel")).to_be_hidden()
+    page.get_by_role("button", name="Выбрать начало на карте", exact=True).tap()
+    assert page.evaluate("SloiApp.closeTransientUi()") is True
+    expect(page.locator(".routing-submit")).to_be_visible()
     quiet(page, pending)
 
     page.reload()
@@ -239,6 +256,91 @@ def cancellation(page, pending):
     expect(page.locator(".routing-option")).to_have_count(0)
     expect(page.locator(".routing-chip")).to_be_hidden()
     assert not page.evaluate("map.getSource('route-plan-source')._data.features.length")
+
+
+def picker_during_planning(page, pending):
+    page.reload()
+    wait_for_map(page)
+    page.evaluate("""() => {
+        navigator.geolocation.getCurrentPosition = ok => {
+            gpsStarts++;
+            window.sendFix = () => ok({coords:{latitude:59.85,longitude:30.32}});
+        };
+        const original = window.SloiRouting;
+        window.attempts = [];
+        window.SloiRouting = {...original, async plan(request) {
+            const attempt = {refresh:request.refresh, signal:request.signal, resolved:false};
+            attempts.push(attempt);
+            const routes = await original.plan(request);
+            attempt.resolved = true;
+            return routes;
+        }};
+        map.jumpTo({center:[30.32,59.85],zoom:15});
+    }""")
+    page.locator("#route-open").tap()
+    page.locator('[data-mode="bicycle"]').tap()
+    target = suggestion(page, "to", "Гамма")
+    target.evaluate("""button => {
+        button.click();
+        document.querySelector('.routing-map-point').click();
+    }""")
+    expect(page.locator("#routing-picker")).to_be_visible()
+    quiet(page, pending)
+    assert page.evaluate("SloiApp.closeTransientUi()") is True
+    page.wait_for_function("gpsStarts === 1")
+
+    pick_destination = page.get_by_role("button", name="Выбрать конец на карте", exact=True)
+    pick_destination.tap()
+    page.evaluate("sendFix()")
+    quiet(page, pending, gps=1)
+    cdp = page.context.new_cdp_session(page)
+    before = camera(page)
+    gesture(page, cdp, [(110, 170)], [(190, 205)])
+    moved = camera(page)
+    assert moved != before
+    page.keyboard.press("Escape")
+    reply_road(page, road_request(page, pending, "bike", "Альфа", "Гамма"))
+    assert camera(page) == moved
+    expect(page.locator("#routing-to")).to_have_value("Гамма центр")
+    quiet(page, pending, gps=1)
+
+    refresh = page.get_by_role("button", name="Обновить маршрут", exact=True)
+    refresh.tap()
+    page.wait_for_function("gpsStarts === 2")
+    page.evaluate("sendFix()")
+    request = road_request(page, pending, "bike", "Альфа", "Гамма")
+    pick_destination.tap()
+    payload = deepcopy(ROAD)
+    payload["routes"][0]["duration"] = 2700
+    request.fulfill(json=payload)
+    page.wait_for_function("attempts[1]?.resolved")
+    assert "11 мин" in page.locator(".routing-option").first.text_content()
+    assert page.evaluate("attempts.map(a => [a.refresh,a.signal.aborted])") == [[False, False], [True, False]]
+    gesture(page, cdp, [(110, 170)], [(190, 205)])
+    moved = camera(page)
+    page.locator(".routing-picker-cancel").tap()
+    expect(page.locator(".routing-option").first).to_contain_text("45 мин")
+    page.wait_for_function("!map.isMoving()")
+    assert camera(page) == moved
+    quiet(page, pending, gps=2)
+
+    # Leaving the journey while a provider result waits behind the picker
+    # invalidates it, even though the provider has already returned successfully.
+    refresh.tap()
+    page.wait_for_function("gpsStarts === 3")
+    page.evaluate("sendFix()")
+    request = road_request(page, pending, "bike", "Альфа", "Гамма")
+    pick_destination.tap()
+    request.fulfill(json=ROAD)
+    page.wait_for_function("attempts[2]?.resolved")
+    page.locator("#layers-button").tap()
+    expect(page.locator("#routing-picker")).to_be_hidden()
+    assert page.evaluate("attempts[2].signal.aborted")
+    page.locator("#close-sheet").tap()
+    page.locator(".routing-resume").tap()
+    expect(page.locator(".routing-option").first).to_contain_text("45 мин")
+    quiet(page, pending, gps=3)
+    cdp.detach()
 
 
 def bookmark_filters(page, pending):
@@ -317,6 +419,30 @@ def slow_providers(page, pending):
     page.unroute("https://photon.komoot.io/api/**")
 
 
+def composing_endpoint(page, pending):
+    page.reload()
+    wait_for_map(page)
+    page.locator("#route-open").tap()
+    field = page.locator("#routing-to")
+    old = suggestion(page, "to", "Альфа")
+    field.press("ArrowDown")
+    expect(field).to_have_attribute("aria-activedescendant", old.get_attribute("id"))
+    field.evaluate("""input => {
+        const stale = document.getElementById(input.getAttribute('aria-activedescendant'));
+        input.dispatchEvent(new CompositionEvent('compositionstart', {bubbles:true}));
+        input.value = 'Гамма';
+        input.dispatchEvent(new InputEvent('input', {bubbles:true, isComposing:true}));
+        stale.click();
+    }""")
+    expect(field).to_have_value("Гамма")
+    expect(field).to_have_attribute("aria-expanded", "false")
+    assert field.get_attribute("aria-activedescendant") is None
+    expect(page.locator(".routing-suggestion")).to_have_count(0)
+    quiet(page, pending)
+    field.evaluate("input => input.dispatchEvent(new CompositionEvent('compositionend', {bubbles:true}))")
+    expect(page.get_by_role("option", name="Гамма центр", exact=True)).to_be_visible()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromium")
@@ -347,6 +473,7 @@ def main():
             page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True,
                                     has_touch=True, reduced_motion="reduce")
             page.set_default_timeout(7500)
+            page.set_default_navigation_timeout(30000)
             page.add_init_script(GEO)
             page.route("**/*", intercept)
             page.on("pageerror", lambda error: errors.append(str(error)))
@@ -356,14 +483,16 @@ def main():
             default_origin(page, pending)
             place_directions(page, pending)
             cancellation(page, pending)
+            picker_during_planning(page, pending)
             bookmark_filters(page, pending)
             slow_providers(page, pending)
+            composing_endpoint(page, pending)
             assert not errors, errors
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
-    print("Automatic routes OK: confirmed points, recent places, GPS retry, mode, swap, stable filters, delayed replies and cancellation")
+    print("Automatic routes OK: confirmed points, recent places, GPS retry, mode, swap, stable filters, delayed replies and picker return")
 
 
 if __name__ == "__main__":

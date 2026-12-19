@@ -111,9 +111,8 @@
     });
   }
 
-  // Only when all the received vehicles are outside the usable map. In
-  // particular, a vehicle behind the sheet isn't visible to the passenger.
-  function installVehicleLocator(map, panel, available, beforeFocus) {
+  // Offer a shortcut when no received vehicle is visible in the usable map.
+  function installVehicleLocator(map, panel, distances, available, beforeFocus) {
     const button = node("button", "routing-vehicle-locator");
     button.type = "button"; button.hidden = true;
     const number = node("span"), arrow = icon("straight");
@@ -126,11 +125,12 @@
       const canvas = map.getCanvas(), area = root.SloiMapCamera.panelViewport(canvas, panel);
       if (!area || area.right - area.left < 142 || area.bottom - area.top < 92) return hide();
       const x = (area.left + area.right) / 2, y = (area.top + area.bottom) / 2;
+      const layerVisible = distances?.visible("spb-live") !== false;
       let nearest = Infinity, angle;
       target = null;
       for (const vehicle of positions) {
         const point = map.project(vehicle.coordinates);
-        if (point.x >= area.left && point.x <= area.right && point.y >= area.top && point.y <= area.bottom) return hide();
+        if (layerVisible && point.x >= area.left && point.x <= area.right && point.y >= area.top && point.y <= area.bottom) return hide();
         const distance = Math.hypot(point.x - x, point.y - y);
         if (distance < nearest) {
           nearest = distance;
@@ -169,20 +169,27 @@
       if (!area || !target) return;
       const center = map.unproject([(area.left + area.right) / 2, (area.top + area.bottom) / 2]);
       const [lon, lat] = target.coordinates;
+      const range = distances?.value("spb-live");
+      const latitude = Math.sign(lat) === Math.sign(center.lat) ? Math.min(Math.abs(lat), Math.abs(center.lat)) : 0;
+      // The scale also changes slightly when the sheet offsets the fit center.
+      const rangeZoom = range > 0 ? Math.log2(root.SloiMapCamera.scaleMeters(latitude, 0) / range) + .02 : 0;
+      const minZoom = Math.max(root.SloiLiveTransport.previewMinZoom, rangeZoom);
+      const maxZoom = Math.max(12, map.getZoom(), minZoom);
       beforeFocus();
       const fitted = root.SloiMapCamera.fitBounds(map, [[Math.min(center.lng, lon), Math.min(center.lat, lat)],
         [Math.max(center.lng, lon), Math.max(center.lat, lat)]], {
         padding: { left: area.left + 16, top: area.top + 16, right: canvas.clientWidth - area.right + 16,
           bottom: canvas.clientHeight - area.bottom + 16 },
-        minZoom: root.SloiLiveTransport.previewMinZoom, maxZoom: Math.max(12, map.getZoom()), duration: 370,
+        minZoom, maxZoom, duration: 370,
       });
       // A short screen may not fit both ends without zooming out past
       // the threshold at which the selected vehicle itself disappears.
-      if (!fitted) map.easeTo({ center: [lon, lat], zoom: Math.max(12, map.getZoom()),
+      if (!fitted) map.easeTo({ center: [lon, lat], zoom: maxZoom,
         offset: [(area.left + area.right - canvas.clientWidth) / 2, (area.top + area.bottom - canvas.clientHeight) / 2],
         duration: root.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 370 });
     });
     const observer = new ResizeObserver(schedule);
+    const releaseRange = distances?.subscribe("spb-live", schedule);
     function setPositions(next) {
       if (!!positions.length !== !!next.length) {
         if (next.length) {
@@ -197,7 +204,7 @@
       schedule();
     }
     return { setPositions, schedule, hide, dispose() {
-      setPositions([]); root.cancelAnimationFrame(frame); button.remove();
+      releaseRange?.(); setPositions([]); root.cancelAnimationFrame(frame); button.remove();
     } };
   }
 
@@ -279,7 +286,6 @@
       }
       // While editing, A and B are input handles, even beyond the route's range.
       for (const marker of draftMarkers.values()) marker.getElement().hidden = Boolean(hidden && selectedRoute && !picking);
-      if (stopMarker) stopMarker.getElement().hidden = hidden;
     }
     const releaseRouteRange = options.distances?.subscribe("journey", applyRouteRange);
     function cancelPlaceName(key) { nameRequests.get(key)?.abort(); nameRequests.delete(key); }
@@ -650,8 +656,14 @@
     function beginPicking(key) {
       if (disposed || !opened) return;
       cameraTarget = null;
-      abort(); stopSearch(); setStatus();
-      picking = key; opened = false; panel.hidden = true; chip.hidden = true;
+      let release;
+      const finished = new Promise(resolve => { release = resolve; });
+      picking = { key, finished, release };
+      const append = pendingAlternatives;
+      cancelPreview();
+      if (append) finished.then(append);
+      stopSearch();
+      opened = false; panel.hidden = true; chip.hidden = true;
       document.activeElement?.blur?.();
       pickerTitle.textContent = key === "from" ? "Начало маршрута" : "Конец маршрута";
       document.body.classList.add("is-picking-route");
@@ -660,7 +672,7 @@
     }
     function finishPicking(confirm) {
       if (!picking) return;
-      const key = picking;
+      const { key } = picking;
       if (confirm) {
         // The geographic camera centre can differ from the physical canvas
         // centre after a padded route fit. Choose exactly under the crosshair.
@@ -674,12 +686,22 @@
       }
       hidePicker();
       opened = true; panel.hidden = false; updateDraftMarkers();
+      locator.schedule();
       mapButtons[key].focus({ preventScroll: true });
       if (confirm) autoPlan();
+      else if (pausedForInput) {
+        pausedForInput = false;
+        autoPlan(120, fitOnReady);
+      }
     }
     function hidePicker() {
+      const previous = picking;
       picking = null; picker.hidden = true; target.hidden = true;
       document.body.classList.remove("is-picking-route");
+      previous?.release();
+    }
+    async function waitForPicker() {
+      while (picking) await picking.finished;
     }
     pickConfirm.addEventListener("click", () => finishPicking(true));
     pickCancel.addEventListener("click", () => finishPicking(false));
@@ -759,20 +781,24 @@
     });
 
     let searchField = null, searchQuery = "", searchLoading = false, searchError = false, highlighted = -1;
-    const locator = installVehicleLocator(map, panel,
+    const locator = installVehicleLocator(map, panel, options.distances,
       () => !disposed && opened && !!selectedRoute && !searchField && !picking && !panel.hidden,
       () => { guide.untether(); clearFocusedStop(); cameraTarget = null; });
     let remotePlaces = [], matches = [];
     const suggestionPress = root.SloiSearch.holdResults(suggestions, applySuggestions);
-    function stopSearch() {
-      suggestionPress.reset();
-      searchField = null; searchQuery = ""; remotePlaces = []; matches = []; highlighted = -1;
-      locator.schedule();
-      searchLoading = false; searchError = false; search.cancel();
-      suggestions.replaceChildren(); searchMessage.textContent = "";
+    function clearSuggestions() {
+      remotePlaces = []; matches = []; highlighted = -1;
+      suggestions.replaceChildren();
       for (const input of Object.values(inputs)) {
         input.setAttribute("aria-expanded", "false"); input.removeAttribute("aria-activedescendant");
       }
+    }
+    function stopSearch() {
+      suggestionPress.reset();
+      searchField = null; searchQuery = "";
+      clearSuggestions(); locator.schedule();
+      searchLoading = false; searchError = false; search.cancel();
+      searchMessage.textContent = "";
     }
     function selectSuggestion(place) {
       const key = searchField;
@@ -853,7 +879,9 @@
         if (match.subtitle) copy.append(node("span", "", match.subtitle));
         button.append(icon(match.icon), copy);
         button.addEventListener("mousedown", event => event.preventDefault());
-        button.addEventListener("click", () => selectSuggestion(match.place));
+        button.addEventListener("click", () => {
+          if (button.parentNode === suggestions) selectSuggestion(match.place);
+        });
         suggestions.append(button);
       });
       inputs[searchField].setAttribute("aria-expanded", String(matches.length > 0));
@@ -905,18 +933,20 @@
         if (!suggestions.contains(event.relatedTarget)) stopSearch();
         positionPanel();
         if (pausedForInput) queueMicrotask(() => {
-          if (!pausedForInput || searchField) return;
+          if (!pausedForInput || searchField || picking) return;
           pausedForInput = false; autoPlan();
         });
       });
-      input.addEventListener("input", () => {
+      input.addEventListener("input", event => {
         suggestionPress.reset();
         input.placeholder = hint;
         abort(); cancelPlaceName(key);
         if (key === "from") { resetLocation(); fromPlace = null; useLocation = false; } else toPlace = null;
         clearResults(); setStatus();
-        searchField = key; searchQuery = input.value.trim(); remotePlaces = []; highlighted = -1; searchError = false;
+        clearSuggestions();
+        searchField = key; searchQuery = input.value.trim(); searchError = false;
         search.input(searchQuery);
+        if (event.isComposing) searchMessage.textContent = "";
       });
       input.addEventListener("compositionstart", () => search.compositionStart());
       input.addEventListener("compositionend", () => {
@@ -1205,7 +1235,6 @@
       pin.append(icon(legIcon(leg)));
       pin.style.setProperty("--route-color", color); pin.setAttribute("aria-hidden", "true");
       stopMarker = new root.maplibregl.Marker({ element: pin }).setLngLat(stop.coordinates).addTo(map);
-      pin.hidden = beyondRange();
       centerStop(400);
     }
 
@@ -1294,11 +1323,11 @@
 
     // Only a confirmed point is a destination. Keystrokes, reverse geocoding,
     // sorting and opening a blank editor never initiate a route or a GPS fix.
-    function autoPlan(delay = 120) {
-      if (!selectedRoute && !active && toPlace && (fromPlace || useLocation)) beginPlan(true, delay);
+    function autoPlan(delay = 120, fit = true) {
+      if (!selectedRoute && !active && toPlace && (fromPlace || useLocation)) beginPlan(true, delay, fit);
     }
     form.addEventListener("submit", event => { event.preventDefault(); beginPlan(false, 0); });
-    function beginPlan(automatic, delay) {
+    function beginPlan(automatic, delay, fit = true) {
       if (active || !opened || disposed || picking || guide.isActive()) return;
       abort(); stopSearch();
       const destination = coordinates(toPlace);
@@ -1320,9 +1349,9 @@
       if (!automatic && useLocation) resetLocation();
       if (Object.values(inputs).includes(document.activeElement)) document.activeElement.blur();
       // Take ownership before the delay, so panning even during debounce wins.
-      map.stop();
+      if (fit) map.stop();
       const request = active = new AbortController(), current = generation;
-      fitOnReady = true;
+      fitOnReady = fit;
       fitCamera = cameraPosition();
       const requestMode = mode, preferences = { directOnly: mode === "transit" && directOnly.checked };
       if (mode === "transit") {
@@ -1337,17 +1366,23 @@
       setStatus(origin ? "Строю маршрут…" : "Определяем местоположение…", "pending");
       const run = () => {
         planTimer = null;
-        if (active === request && opened && !disposed) void calculate(request, current, origin, destination, requestMode, preferences, !automatic);
+        if (active === request) void calculate(request, current, origin, destination, requestMode, preferences, !automatic);
       };
       if (delay) planTimer = setTimeout(run, delay);
       else run();
     }
+    const canApplyPlan = (request, current) => opened && !disposed && !request.signal.aborted && current === generation;
     async function calculate(request, current, origin, destination, requestMode, preferences, refresh) {
       let locating = !origin;
       try {
+        // The picker can be cancelled without changing the journey. Keep work
+        // already in flight, and defer new work and map updates during selection.
+        if (picking) await waitForPicker();
+        if (!canApplyPlan(request, current)) return;
         if (locating) {
           origin = await resolveLocation();
-          if (request.signal.aborted || current !== generation) return;
+          if (picking) await waitForPicker();
+          if (!canApplyPlan(request, current)) return;
           updateDraftMarkers();
           setStatus("Строю маршрут…", "pending");
         }
@@ -1360,17 +1395,19 @@
         const routes = await root.SloiRouting.plan({ from: origin, to: destination, mode: requestMode, preferences,
           refresh, dynamicLocation: useLocation || fromPlace?.kind === "gps" || toPlace?.kind === "gps",
           signal: request.signal, offerAlternatives: fetchMore => { expand = fetchMore; } });
-        if (disposed || !opened || request.signal.aborted || current !== generation) return;
+        if (picking) await waitForPicker();
+        if (!canApplyPlan(request, current)) return;
         active = null; renderRoutes(routes, origin, destination);
         if (expand) {
           extraRequest = request;
-          expand().then(more => {
-            if (disposed || !opened || request.signal.aborted || current !== generation || guide.isActive() || !more.length) return;
+          expand().then(async more => {
+            if (picking) await waitForPicker();
+            if (!canApplyPlan(request, current) || guide.isActive() || !more.length) return;
             // Sorting can happen while the card rail is settling. Keep the
             // complete data available even when its visual update is deferred.
             alternatives = [...routes, ...more];
             const append = () => {
-              if (disposed || !opened || request.signal.aborted || current !== generation || guide.isActive()) return;
+              if (!canApplyPlan(request, current) || guide.isActive()) return;
               renderRoutes(alternatives, origin, destination, { additional: true });
             };
             // Replacing the DOM before native scrollend loses the user's
@@ -1381,7 +1418,8 @@
             .finally(() => { if (extraRequest === request) extraRequest = null; });
         }
       } catch (error) {
-        if (current === generation && !request.signal.aborted) {
+        if (picking) await waitForPicker();
+        if (canApplyPlan(request, current)) {
           if (error?.name === "NoJourneyError") clearResults();
           const message = error?.message || "Не удалось построить маршрут";
           if (locating) {
@@ -1494,13 +1532,19 @@
       if (guide.isActive()) { guide.back(); return true; }
       if (picking) { finishPicking(false); return true; }
       if (!opened) return false;
-      if (searchField && document.activeElement === inputs[searchField] && (!returnToPlace || searchQuery)) title.focus({ preventScroll: true });
-      else {
-        const restore = returnToPlace;
-        if (restore) discardJourney();
-        closePanel();
-        restore?.();
+      if (searchField && document.activeElement === inputs[searchField] && (!returnToPlace || searchQuery)) {
+        title.focus({ preventScroll: true });
+        return true;
       }
+      if (!parameters.hidden && parameters.open && parameters.dataset.disclosureMotion !== "closing") {
+        root.SloiDisclosure.setOpen(parameters, false);
+        parameterTitle.focus({ preventScroll: true });
+        return true;
+      }
+      const restore = returnToPlace;
+      if (restore) discardJourney();
+      closePanel();
+      restore?.();
       return true;
     }
     close.addEventListener("click", closePanel);
@@ -1510,15 +1554,18 @@
     const manualMove = () => {
       const append = pendingAlternatives;
       cancelPreview(); cameraTarget = null;
-      if (active) fitOnReady = false;
-      guide.untether();
+      if (active || pausedForInput) fitOnReady = false;
       append?.();
     };
     function cameraMoved(event) {
-      if (event.sloiGuidance || (event.originalEvent?.type && event.originalEvent.type !== "resize")) cameraTarget = null;
+      if (event.originalEvent?.type && event.originalEvent.type !== "resize") {
+        manualMove(); guide.untether();
+        return;
+      }
+      if (event.sloiGuidance) cameraTarget = null;
       // A keyboard or orientation resize emits a move event even when the
       // camera is unchanged. Preserve fitting when only the canvas size moved.
-      if (!active || !fitOnReady) return;
+      if (!(active || pausedForInput) || !fitOnReady) return;
       const current = cameraPosition();
       if (event.sloiRouteFit) fitCamera = current;
       else if (current.some((value, index) => Math.abs(value - fitCamera[index]) > 1e-8)) manualMove();
@@ -1541,9 +1588,6 @@
     for (const event of ["sourcedata", "styledata", "moveend"]) map.on(event, queueStopRings);
     map.on("move", cameraMoved);
     map.on("resize", reflow);
-    const canvas = map.getCanvas();
-    canvas.addEventListener("pointerdown", manualMove, { passive: true });
-    canvas.addEventListener("wheel", manualMove, { passive: true });
     function dispose(mapRemoved = false) {
       if (disposed) return;
       releaseRouteRange?.();
@@ -1559,7 +1603,6 @@
       map.off("render", syncStopRings);
       map.off("move", cameraMoved); map.off("resize", positionTarget);
       map.off("resize", reflow); root.cancelAnimationFrame(layoutFrame);
-      canvas.removeEventListener("pointerdown", manualMove); canvas.removeEventListener("wheel", manualMove);
       viewport?.removeEventListener("resize", positionPanel); viewport?.removeEventListener("scroll", positionPanel);
       panel.remove(); chip.remove(); picker.remove(); target.remove();
       if (selectedRoute) {

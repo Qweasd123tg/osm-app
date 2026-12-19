@@ -275,7 +275,8 @@
         if (previous !== snapshot || !visible() || !current()) return;
         if (zoom <= map.getMaxZoom() && zoom > map.getZoom()) {
           map.easeTo({ center: feature.geometry.coordinates, zoom: Math.min(map.getMaxZoom(), zoom + .3),
-            duration: root.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 350 });
+            duration: root.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 350 },
+            distances.inOverview("bookmarks") ? { sloiOverview: "bookmarks" } : {});
           return;
         }
         const leaves = await src.getClusterLeaves(cluster_id, point_count, 0);

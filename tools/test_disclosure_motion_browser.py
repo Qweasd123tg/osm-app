@@ -75,12 +75,19 @@ def main():
         open_panel(page,'layers')
         assert not disclosure.evaluate('e=>e.open')
 
-        # Dynamic route disclosures use the same behavior. Native Back can close
-        # the route during expansion without leaving clipped state or focus.
+        # Native Back reverses the disclosure first, keeping the route alive.
+        # The header close button can still close it during an expansion.
         page.locator('#close-sheet').click();page.locator('#route-open').click()
         page.locator('[data-mode=transit]').click()
         params=page.locator('.routing-parameters');params.locator('summary').click()
         assert page.evaluate('SloiApp.closeTransientUi()') is True
+        page.wait_for_function("!document.querySelector('.routing-parameters').open")
+        assert params.evaluate("e=>!e.getAnimations().length && e.style.overflow==='' && e.style.height===''")
+        assert page.locator('#routing-panel').is_visible()
+        assert params.locator('summary').evaluate('e=>document.activeElement===e')
+        params.locator('summary').click()
+        page.get_by_role('button',name='Закрыть маршрут',exact=True).click()
+        assert page.locator('#routing-panel').is_hidden()
         assert params.evaluate("e=>e.open && !e.getAnimations().length")
         page.locator('#route-open').click()
         assert params.evaluate('e=>e.open')

@@ -126,6 +126,9 @@
       this.shadowService = Object.prototype.hasOwnProperty.call(services, "shadows") ? services.shadows : undefined;
       this.shadowOwner = null;
       this.entries = new Map();
+      // Optional packages may finish loading after another module persists.
+      this.deferred = new Set(options.deferred || []);
+      this.waiting = new Map();
       this.suspended = false;
       this.disposed = false;
       this.storageWarning = null;
@@ -144,6 +147,25 @@
       const entry = this.entries.get(id);
       if (!entry) throw new Error(`Модуль ${id} не зарегистрирован`);
       return entry;
+    }
+
+    unregister(id, replacing = false) {
+      const entry = this.entries.get(id);
+      if (!this.deferred.has(id)) return;
+      if (entry) {
+        this.stop(entry);
+        this.entries.delete(id);
+        // A package can fail during mount before receiving its saved state.
+        if (!this.waiting.has(id)) this.waiting.set(id, {
+          enabled: entry.enabled, settings: persistentSettings(entry.manifest, entry.settings),
+        });
+      }
+      const previous = this.waiting.get(id);
+      if (!replacing && previous?.enabled) {
+        this.waiting.set(id, { ...previous, enabled: false });
+        this.persist();
+      }
+      if (entry) this.notify();
     }
 
     get(id) {
@@ -165,12 +187,13 @@
         const modules = Object.fromEntries([...this.entries].map(([id, entry]) => [id, {
           enabled: entry.enabled, settings: persistentSettings(entry.manifest, entry.settings),
         }]));
+        for (const [id, snapshot] of this.waiting) modules[id] = snapshot;
         this.storage.setItem(STORAGE_KEY, JSON.stringify({ version: 1, modules }));
         this.storageWarning = null;
       } catch (_) { this.storageWarning = "Настройки модулей не сохраняются"; }
     }
 
-    async restore() {
+    async restore(only) {
       if (this.disposed) return;
       let records = {};
       try {
@@ -182,8 +205,18 @@
           records = parsed.modules;
         }
       } catch (_) { this.storageWarning = "Не удалось прочитать настройки модулей"; }
+      if (!only) {
+        for (const id of this.deferred) {
+          if (!this.entries.has(id) && Object.hasOwn(records, id)) this.waiting.set(id, records[id]);
+        }
+      }
       const work = [];
       for (const [id, entry] of this.entries) {
+        if (only && id !== only) continue;
+        if (this.waiting.has(id)) {
+          records[id] = this.waiting.get(id);
+          this.waiting.delete(id);
+        }
         if (!Object.prototype.hasOwnProperty.call(records, id)) continue;
         const record = records[id];
         try {

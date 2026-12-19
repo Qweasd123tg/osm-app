@@ -78,6 +78,7 @@
     <div id="connection" class="connection" role="status"></div>
 
     <div class="map-actions">
+    <button id="skate-add" class="glass" type="button" aria-label="Отметить покрытие для скейта" hidden></button>
     <button id="recenter" class="recenter glass" type="button" aria-label="Вернуть к выбранному месту" hidden>
       <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
         <circle cx="12" cy="12" r="6" stroke="currentColor" stroke-width="1.8"/>
@@ -233,25 +234,6 @@
           </div>
         </div>
 
-        <div class="layer-card has-control is-disabled" id="wind-card" data-layer="wind">
-          <div class="layer-icon" aria-hidden="true">≋</div>
-          <div class="layer-copy">
-            <strong>Ветер</strong>
-            <span id="wind-source">Будет обновлён вместе с районом</span>
-          </div>
-          <label class="switch" aria-label="Показывать направление ветра">
-            <input id="wind-toggle" type="checkbox" checked disabled>
-            <span></span>
-          </label>
-          <div class="layer-options">
-            <div id="wind-value" class="control-note">нет данных</div>
-            <div class="range-row">
-              <input id="wind-opacity" class="opacity-range" type="range" min="10" max="100" value="85" step="1" aria-label="Прозрачность ветра">
-              <output id="wind-opacity-value" for="wind-opacity">85%</output>
-            </div>
-            <div class="layer-order"></div>
-          </div>
-        </div>
       </div>
 
       <details class="advanced-layer-tools">
@@ -376,6 +358,7 @@
       <div id="panel-module-settings" class="settings-panel" hidden>
         <div class="section-label">Установлены</div>
         <div id="module-settings-list"></div>
+        <p id="extension-package-warning" class="module-status is-error" role="status" hidden></p>
         <div id="installed-data-layers"></div>
         <section id="extension-catalog" aria-label="Доступные расширения">
           <div class="section-label">Доступно</div>
@@ -418,6 +401,7 @@
     <script src="transport-presets.js"></script>
     <script src="transport-ui.js"></script>
     <script src="modules/native-shadows.js"></script>
+    <script src="extension-loader.js"></script>
     <script src="building-info.js"></script>
     <script src="basemap.js"></script>
     <script src="basemap-recovery.js"></script>

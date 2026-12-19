@@ -7,6 +7,7 @@ import org.json.JSONTokener;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** Bounded, durable state for bundled extensions; never an arbitrary preference bridge. */
@@ -18,6 +19,10 @@ public final class ExtensionStateStore {
     public static final String ROUTE_MODE_KEY = "sloi-route-mode";
     public static final String HISTORY_KEY = "sloi-search-history";
     public static final String LAYER_DISTANCES_KEY = "sloi-layer-distances";
+    public static final String SKATE_KEY = "sloi-skate-segments";
+    public static final String WIND_FORECAST_KEY = "sloi-wind-forecast";
+    public static final int SKATE_MAX_BYTES = 512 * 1024;
+    public static final int WIND_FORECAST_MAX_BYTES = 32 * 1024;
     public static final int HISTORY_MAX_BYTES = 64 * 1024;
     public static final int LAYER_DISTANCES_MAX_BYTES = 4096;
     public static final int JOURNEYS_MAX_BYTES = 192 * 1024;
@@ -26,6 +31,11 @@ public final class ExtensionStateStore {
     public static final int PRESETS_MAX_BYTES = 64 * 1024;
     private static final Pattern MAP_COLOR = Pattern.compile("#[0-9a-fA-F]{6}");
     private static final Pattern LAYER_DISTANCE_ID = Pattern.compile("[a-z][a-z0-9-]{0,79}");
+    private static final Pattern WIND_FORECAST_JSON_TOKEN = Pattern.compile(
+            "[ \\t\\r\\n]++|\"(?:[^\"\\\\\\x00-\\x1f]++|\\\\(?:[\"\\\\/bfnrt]|u[0-9a-fA-F]{4}))*+\""
+            + "|-?(?:0|[1-9][0-9]*+)(?:\\.[0-9]++)?(?:[eE][+-]?[0-9]++)?(?![0-9.eE+-])"
+            + "|null|[{}\\[\\]:]|,(?![ \\t\\r\\n]*+[}\\]])");
+    private static final long MAX_SAFE_INTEGER = 9007199254740991L;
 
     public interface Backend {
         String read(String key);
@@ -34,6 +44,8 @@ public final class ExtensionStateStore {
     }
 
     private final Backend backend;
+    // Android can keep several activities (and bridges) in one process.
+    private static final Object WRITE_LOCK = new Object();
 
     public ExtensionStateStore(Backend backend) {
         if (backend == null) throw new IllegalArgumentException("Хранилище не задано");
@@ -53,8 +65,21 @@ public final class ExtensionStateStore {
     public synchronized boolean write(String key, String value) {
         try {
             validate(key, value);
-            return backend.write(key, value);
+            synchronized (WRITE_LOCK) {
+                return backend.write(key, value);
+            }
         } catch (RuntimeException error) { return false; }
+    }
+
+    /** 1 = persisted, 0 = stale snapshot, -1 = invalid or write failure. */
+    public int compareAndSet(String key, String expected, String value) {
+        try {
+            validate(key, value);
+            synchronized (WRITE_LOCK) {
+                if (!java.util.Objects.equals(backend.read(key), expected)) return 0;
+                return backend.write(key, value) ? 1 : -1;
+            }
+        } catch (RuntimeException error) { return -1; }
     }
 
     private static int limit(String key) {
@@ -65,6 +90,8 @@ public final class ExtensionStateStore {
         if (ROUTE_MODE_KEY.equals(key)) return 7;
         if (HISTORY_KEY.equals(key)) return HISTORY_MAX_BYTES;
         if (LAYER_DISTANCES_KEY.equals(key)) return LAYER_DISTANCES_MAX_BYTES;
+        if (SKATE_KEY.equals(key)) return SKATE_MAX_BYTES;
+        if (WIND_FORECAST_KEY.equals(key)) return WIND_FORECAST_MAX_BYTES;
         throw new IllegalArgumentException("Неизвестное хранилище расширений");
     }
 
@@ -84,6 +111,7 @@ public final class ExtensionStateStore {
             return;
         }
         try {
+            int windFields = WIND_FORECAST_KEY.equals(key) ? countWindForecastFields(value) : 0;
             JSONTokener parser = new JSONTokener(value);
             Object parsed = parser.nextValue();
             if (parser.nextClean() != 0) throw new IllegalArgumentException();
@@ -100,6 +128,8 @@ public final class ExtensionStateStore {
             else if (PLACES_KEY.equals(key)) validatePlaces(root);
             else if (JOURNEYS_KEY.equals(key)) validateJourneys(root);
             else if (LAYER_DISTANCES_KEY.equals(key)) validateLayerDistances(root);
+            else if (SKATE_KEY.equals(key)) validateSkate(root);
+            else if (WIND_FORECAST_KEY.equals(key)) validateWindForecast(root, windFields);
             else validatePresets(root);
         } catch (Exception error) {
             throw new IllegalArgumentException("Повреждено состояние расширений", error);
@@ -127,6 +157,31 @@ public final class ExtensionStateStore {
         }
     }
 
+    private static void validateSkate(JSONObject root) {
+        JSONArray segments = boundedArray(root, "segments", 256);
+        HashSet<String> ids = new HashSet<>();
+        for (int i = 0; i < segments.length(); i++) {
+            JSONObject segment = segments.optJSONObject(i);
+            validateId(segment, ids, 64);
+            if (!Arrays.asList("sidewalk", "road").contains(segment.opt("kind"))
+                    || !Arrays.asList("smooth", "rough", "bad").contains(segment.opt("quality"))
+                    || !(segment.opt("updatedAt") instanceof Number)
+                    || !(segment.optDouble("updatedAt") >= 0 && segment.optDouble("updatedAt") <= 9007199254740991L)
+                    || segment.optDouble("updatedAt") != Math.rint(segment.optDouble("updatedAt"))) {
+                throw new IllegalArgumentException();
+            }
+            validateText(segment, "note", 180, true);
+            JSONArray points = boundedArray(segment, "points", 128);
+            if (points.length() < 2) throw new IllegalArgumentException();
+            for (int j = 0; j < points.length(); j++) {
+                JSONArray point = points.optJSONArray(j);
+                if (point == null || point.length() != 2 || !(point.opt(0) instanceof Number)
+                        || !(point.opt(1) instanceof Number) || !(Math.abs(point.optDouble(0)) <= 180)
+                        || !(Math.abs(point.optDouble(1)) <= 85)) throw new IllegalArgumentException();
+            }
+        }
+    }
+
     private static void validateLayerDistances(JSONObject root) {
         JSONObject ranges = root.optJSONObject("ranges");
         if (root.length() != 2 || ranges == null || ranges.length() > 32) throw new IllegalArgumentException();
@@ -137,6 +192,71 @@ public final class ExtensionStateStore {
             double distance = ((Number) value).doubleValue();
             if (distance < -1 || distance > 100000 || distance != Math.rint(distance)) throw new IllegalArgumentException();
         }
+    }
+
+    // Android's JSONTokener accepts non-JSON tokens. Bound nesting before it parses recursively.
+    private static int countWindForecastFields(String value) {
+        Matcher tokens = WIND_FORECAST_JSON_TOKEN.matcher(value);
+        int position = 0;
+        int depth = 0;
+        int fields = 0;
+        while (position < value.length()) {
+            tokens.region(position, value.length());
+            if (!tokens.lookingAt()) throw new IllegalArgumentException();
+            switch (value.charAt(position)) {
+                case '{', '[' -> {
+                    if (++depth > 5) throw new IllegalArgumentException();
+                }
+                case '}', ']' -> depth--;
+                case ':' -> fields++;
+            }
+            position = tokens.end();
+        }
+        return fields;
+    }
+
+    private static void validateWindForecast(JSONObject root, int fields) {
+        if (root.length() != 2) throw new IllegalArgumentException();
+        JSONArray entries = boundedArray(root, "entries", 6);
+        int parsedFields = root.length();
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject entry = entries.optJSONObject(i);
+            if (entry == null) throw new IllegalArgumentException();
+            boolean hasTimezone = entry.has("timezone");
+            if (entry.length() != (hasTimezone ? 7 : 6)) throw new IllegalArgumentException();
+            if (hasTimezone) validateText(entry, "timezone", 64, true);
+            validateWindNumber(entry.opt("lng"), -180, 180);
+            validateWindNumber(entry.opt("lat"), -85.1, 85.1);
+            validateWindInteger(entry.opt("offset"), -43200, 50400);
+            validateWindInteger(entry.opt("saved"), 0, MAX_SAFE_INTEGER);
+            validateWindReading(entry.optJSONObject("current"));
+            JSONArray hourly = boundedArray(entry, "hourly", 25);
+            for (int j = 0; j < hourly.length(); j++) validateWindReading(hourly.optJSONObject(j));
+            parsedFields += entry.length() + 4 * (1 + hourly.length());
+        }
+        // Duplicate keys can be collapsed by JSONTokener.
+        if (parsedFields != fields) throw new IllegalArgumentException();
+    }
+
+    private static void validateWindReading(JSONObject reading) {
+        if (reading == null || reading.length() != 4) throw new IllegalArgumentException();
+        validateWindInteger(reading.opt("time"), 0, MAX_SAFE_INTEGER);
+        validateWindNumber(reading.opt("speed"), 0, 140);
+        validateWindNumber(reading.opt("from"), 0, 360);
+        Object gust = reading.opt("gust");
+        if (gust != JSONObject.NULL) validateWindNumber(gust, 0, 180);
+    }
+
+    private static double validateWindNumber(Object value, double minimum, double maximum) {
+        if (!(value instanceof Number)) throw new IllegalArgumentException();
+        double number = ((Number) value).doubleValue();
+        if (!(number >= minimum && number <= maximum)) throw new IllegalArgumentException();
+        return number;
+    }
+
+    private static void validateWindInteger(Object value, long minimum, long maximum) {
+        double number = validateWindNumber(value, minimum, maximum);
+        if (number != Math.rint(number)) throw new IllegalArgumentException();
     }
 
     private static JSONArray boundedArray(JSONObject root, String key, int limit) {

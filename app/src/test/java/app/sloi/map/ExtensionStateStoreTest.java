@@ -1,6 +1,7 @@
 package app.sloi.map;
 
 import org.junit.Test;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.StringJoiner;
@@ -26,6 +27,122 @@ public final class ExtensionStateStoreTest {
             values.put(key, value);
             return true;
         }
+    }
+
+    @Test public void skateMarksSurviveRestartAndRejectDamagedGeometry() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.SKATE_KEY;
+        String line = "{\"id\":\"walk-2\",\"kind\":\"sidewalk\",\"quality\":\"smooth\","
+                + "\"points\":[[30.2,59.94],[30.21,59.95]],\"note\":\"Плитка\",\"updatedAt\":123}";
+        String saved = "{\"version\":1,\"segments\":[" + line + "]}";
+        assertTrue(store.write(key, saved));
+        for (String bad : new String[] {
+                saved.replace(line, line + "," + line), saved.replace("30.21", "181"),
+                saved.replace("59.94", "\"59.94\""), saved.replace("[30.2,59.94],", ""),
+                saved.replace("smooth", "unknown"), saved.replace("sidewalk", "unknown"),
+                saved.replace("Плитка", new String(new char[181]).replace('\0', 'я')),
+                saved.replace("123", "-1"), saved.replace("[30.21,59.95]", "null"),
+                saved.replace("[30.2,59.94]", "[30.2,59.94,0]")}) {
+            assertFalse(bad, store.write(key, bad));
+        }
+        assertEquals(saved, new ExtensionStateStore(memory).read(key));
+        String empty = "{\"version\":1,\"segments\":[]}";
+        assertEquals(0, new ExtensionStateStore(memory).compareAndSet(key, null, empty));
+        assertEquals(-1, store.compareAndSet(key, saved, saved.replace("123", "2.5")));
+        memory.commit = false;
+        assertEquals(-1, store.compareAndSet(key, saved, empty));
+        assertEquals(saved, store.read(key));
+        memory.commit = true;
+        assertEquals(1, store.compareAndSet(key, saved, empty));
+        assertEquals(0, store.compareAndSet(key, saved, saved));
+        assertEquals(empty, store.read(key));
+    }
+
+    @Test public void windForecastSurvivesStoreRecreationWithSixAreasAndTwentyFiveHourlyReadings() {
+        Memory memory = new Memory();
+        String key = ExtensionStateStore.WIND_FORECAST_KEY;
+        String hourly = "{\"time\":0,\"speed\":0,\"from\":0,\"gust\":180}";
+        String area = """
+                {"lng":180,"lat":85.1,"timezone":"Europe/Moscow","offset":50400,"saved":9007199254740991,
+                 "current":{"time":9007199254740991,"speed":140,"from":360,"gust":null},"hourly":[%s]}
+                """.trim().formatted(repeat(hourly + ",", 24) + hourly);
+        String otherArea = area.replace("\"lng\":180", "\"lng\":-180").replace("85.1", "-85.1")
+                .replace("50400", "-43200").replace("\"timezone\":\"Europe/Moscow\",", "");
+        String saved = "{\"version\":1,\"entries\":[" + repeat(area + ",", 5) + otherArea + "]}";
+        assertTrue(new ExtensionStateStore(memory).write(key, saved));
+        ExtensionStateStore reopened = new ExtensionStateStore(memory);
+        assertEquals(saved, reopened.read(key));
+        memory.commit = false;
+        String empty = "{\"version\":1,\"entries\":[]}";
+        assertFalse(reopened.write(key, empty));
+        assertEquals(saved, new ExtensionStateStore(memory).read(key));
+        memory.commit = true;
+        assertTrue(reopened.write(key, empty));
+        assertEquals(empty, new ExtensionStateStore(memory).read(key));
+    }
+
+    @Test public void windForecastRejectsMalformedEntriesWithoutOverwritingThePreviousSnapshot() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.WIND_FORECAST_KEY;
+        String current = "{\"time\":12346,\"speed\":11.5,\"from\":150,\"gust\":null}";
+        String hourly = "{\"time\":12347,\"speed\":10,\"from\":140,\"gust\":12}";
+        String area = """
+                {"lng":30.2,"lat":59.94,"timezone":"Europe/Moscow","offset":10800,"saved":12345,
+                 "current":%s,"hourly":[%s]}
+                """.trim().formatted(current, hourly);
+        String saved = "{\"version\":1,\"entries\":[" + area + "]}";
+        assertTrue(store.write(key, saved));
+        for (String invalid : new String[] {
+                null, "{", "[]", "{\"version\":1,\"entries\":{}}", saved + "{}",
+                "{version:1,entries:[]}", "{'version':1,'entries':[]}",
+                "{\"version\":1,\"entries\":[],}", "{\"version\":1,\"entries\":[],\"entries\":[]}",
+                repeat("[", 8000) + repeat("]", 8000),
+                saved.replace("\"version\":1", "\"version\":2"),
+                saved.replace("\"entries\"", "\"extra\":1,\"entries\""),
+                saved.replace(area, "null"), saved.replace(area, repeat(area + ",", 6) + area),
+                saved.replace("\"lng\"", "\"longitude\""), saved.replace("30.2", "180.1"),
+                saved.replace("59.94", "-85.1001"), saved.replace("59.94", "\"59.94\""),
+                saved.replace("59.94", "true"), saved.replace("59.94", "1e309"),
+                saved.replace("10800", "-43201"), saved.replace("10800", "50401"),
+                saved.replace("10800", "10800.1"), saved.replace("12345", "9007199254740992"),
+                saved.replace("12345", "-1"), saved.replace("12345", "12345.1"),
+                saved.replace("\"Europe/Moscow\"", "null"), saved.replace("Europe/Moscow", repeat("x", 65)),
+                saved.replace("\"current\"", "\"extra\":0,\"current\""),
+                saved.replace(current, "[]"), saved.replace("[" + hourly + "]", hourly),
+                saved.replace(hourly, repeat(hourly + ",", 25) + hourly), saved.replace(hourly, "null"),
+                saved.replace("12346", "0.5"), saved.replace("12347", "9007199254740992"),
+                saved.replace("12347", "-1"), saved.replace("11.5", "140.1"),
+                saved.replace("11.5", "-1"), saved.replace("150", "360.1"), saved.replace("150", "-1"),
+                saved.replace("\"gust\":null", "\"gust\":\"null\""), saved.replace(",\"gust\":null", ""),
+                saved.replace("\"gust\":12", "\"gust\":180.1"), saved.replace("\"gust\":12", "\"gust\":-1"),
+                saved.replace("\"gust\":12", "\"extra\":0,\"gust\":12")
+        }) {
+            String context = invalid == null ? "null" : invalid.substring(0, Math.min(invalid.length(), 260));
+            assertFalse(context, store.write(key, invalid));
+        }
+        assertEquals(1, memory.writes);
+        assertEquals(saved, new ExtensionStateStore(memory).read(key));
+        memory.values.put(key, saved.replace(current, "null"));
+        assertNull(new ExtensionStateStore(memory).read(key));
+    }
+
+    @Test public void windForecastLimitCountsUtf8Bytes() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.WIND_FORECAST_KEY;
+        String value = """
+                {"version":1,"entries":[{"lng":30.2,"lat":59.94,"offset":10800,"saved":12345,"timezone":"%s",
+                 "current":{"time":12346,"speed":0,"from":150,"gust":null},"hourly":[]}]}
+                """.trim().formatted(repeat("я", 64));
+        int remaining = ExtensionStateStore.WIND_FORECAST_MAX_BYTES - value.getBytes(StandardCharsets.UTF_8).length;
+        String exactSize = value + repeat(" ", remaining);
+        assertTrue(store.write(key, exactSize));
+        assertFalse(store.write(key, exactSize + " "));
+        assertEquals(exactSize, new ExtensionStateStore(memory).read(key));
+        memory.values.put(key, exactSize + " ");
+        assertNull(new ExtensionStateStore(memory).read(key));
     }
 
     @Test public void routeModeStoresOnlyTheSelectedProfile() {

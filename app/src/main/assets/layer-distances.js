@@ -7,11 +7,12 @@
     ["spb-live", "Транспорт сейчас"], ["spb-bus", "Линии транспорта"],
     ["spb-stops", "Остановки"], ["spb-metro", "Метро"], ["journey", "Маршрут А → Б"],
     ["bookmarks", "Закладки"], ["buildings", "3D-здания"], ["shadows", "Тени"],
+    ["wind", "Ветер"], ["skate", "Покрытие для скейта"],
   ]);
   const valid = id => typeof id === "string" && (names.has(id) || /^custom-[a-z0-9-]{1,60}$/.test(id));
-  // These two overlays have a bounded native working set. A preference can
-  // shorten the draw distance, never force unbounded geometry or shadow work.
-  const limits = new Map([["buildings", 250], ["shadows", 500]]);
+  // These overlays have a bounded working set. A preference can
+  // shorten the draw distance, never force unbounded geometry or field work.
+  const limits = new Map([["buildings", 250], ["shadows", 500], ["wind", 2000]]);
   function selectable(id, distance) {
     return choices.includes(distance) && (!limits.has(id) || (distance >= 0 && distance <= limits.get(id)));
   }
@@ -140,7 +141,10 @@
     }
 
     return Object.freeze({ value, visible, set, update, beginMove, subscribe, bindSource, control,
-      render(container) { container.replaceChildren(...Array.from(names, ([id, title]) => control(id, title))); },
+      inOverview: id => overview === id,
+      render(container, available = () => true) {
+        container.replaceChildren(...[...names].filter(([id]) => available(id)).map(([id, title]) => control(id, title)));
+      },
       supports: valid });
   }
   root.SloiLayerDistances = Object.freeze({ create });

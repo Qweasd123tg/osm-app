@@ -96,4 +96,19 @@ assert.throws(()=>fallback.setItem(layerDistanceKey,'я'.repeat(2049)),/объё
 local.setItem(layerDistanceKey,exactDistances+' ');
 assert.throws(()=>fallback.getItem(layerDistanceKey),/объём/);
 assert.equal(writes,writesAtLimit);
+const skateKey = 'sloi-skate-segments', blank = '{"version":1,"segments":[]}';
+native.compareAndSetExtensionState = (k, expected, next) => {
+  if (fail) return -1;
+  if (disk.getItem(k) !== expected) return 0;
+  disk.setItem(k, next); return 1;
+};
+assert.equal(storage.compareAndSetItem(skateKey, null, blank), true);
+assert.equal(reopened.compareAndSetItem(skateKey, null, blank + ' '), false);
+assert.equal(reopened.getItem(skateKey), blank);
+assert.equal(local.getItem(skateKey), blank);
+fail = true;
+assert.throws(() => storage.compareAndSetItem(skateKey, blank, blank + ' '), /сохранить/);
+assert.equal(local.getItem(skateKey), blank);
+assert.equal(fallback.compareAndSetItem(skateKey, blank, blank + ' '), true);
+assert.equal(fallback.compareAndSetItem(skateKey, blank, blank), false);
 console.log('Extension storage OK: v1 places, journey restart, layer distance migration, failed-write isolation and UTF-8 limits');

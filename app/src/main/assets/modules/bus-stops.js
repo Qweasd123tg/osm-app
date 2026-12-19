@@ -1,6 +1,7 @@
 (function (root) {
   "use strict";
-  const MIN_ZOOM = 15, MAX_BYTES = 512 * 1024, OVERVIEW_CELL_PX = 32;
+  const MIN_ZOOM = 15, LABEL_MIN_ZOOM = 15.5, MAX_BYTES = 512 * 1024;
+  const MAX_VISIBLE = 512, OVERVIEW_SPACING_PX = 32;
   const EMPTY = () => ({ type: "FeatureCollection", features: [] });
   let cached = null;
   const overlays = new WeakMap();
@@ -41,47 +42,72 @@
     finally { reader.releaseLock(); }
   }
   function thinOverview(stops, zoom) {
-    // Anchor the Web Mercator grid to the world so a small pan keeps the
-    // same stops in the cells already on screen.
-    const cellsPerWorld = 512 * 2 ** zoom / OVERVIEW_CELL_PX;
-    const cells = new Set();
-    return stops.filter(([, , lon, lat]) => {
-      const x = Math.floor((lon + 180) / 360 * cellsPerWorld);
-      const y = Math.floor((.5 - Math.asinh(Math.tan(lat * Math.PI / 180)) / (2 * Math.PI)) * cellsPerWorld);
-      const cell = `${x}:${y}`;
-      if (cells.has(cell)) return false;
-      cells.add(cell);
-      return true;
+    const worldPixels = 512 * 2 ** zoom;
+    const projected = stops.map(row => {
+      const [, , lon, lat] = row;
+      const x = (lon + 180) / 360 * worldPixels;
+      const y = (.5 - Math.asinh(Math.tan(lat * Math.PI / 180)) / (2 * Math.PI)) * worldPixels;
+      return { row, x, y };
     });
+    let spacing = OVERVIEW_SPACING_PX;
+    while (true) {
+      const cells = new Map(), points = [];
+      const minimumSquared = spacing * spacing;
+      // Use world pixels so spacing is independent of the viewport origin.
+      // Check the adjacent cells for markers just across a cell boundary.
+      for (const { row, x, y } of projected) {
+        const col = Math.floor(x / spacing), line = Math.floor(y / spacing);
+        let tooClose = false;
+        for (let dx = -1; dx <= 1 && !tooClose; dx++) {
+          for (let dy = -1; dy <= 1 && !tooClose; dy++) {
+            const neighbours = cells.get(`${col + dx}:${line + dy}`);
+            tooClose = neighbours?.some(point => (x - point.x) ** 2 + (y - point.y) ** 2 < minimumSquared) ?? false;
+          }
+        }
+        if (tooClose) continue;
+        const cell = `${col}:${line}`;
+        if (!cells.has(cell)) cells.set(cell, []);
+        cells.get(cell).push({ x, y });
+        points.push(row);
+      }
+      if (points.length <= MAX_VISIBLE) return points;
+      // Increase spacing across the whole viewport when over budget.
+      spacing *= Math.max(1.1, Math.sqrt(points.length / MAX_VISIBLE));
+    }
   }
   function forView(stops, view, covered) {
     const bounds = view?.bounds;
     if (!stopsVisible(view) || !Array.isArray(bounds) || bounds.length !== 2 || !bounds.flat().every(Number.isFinite)) return EMPTY();
     const [[west, south], [east, north]] = bounds;
     const visible = stops.filter(row => row[2] >= west && row[2] <= east && row[3] >= south && row[3] <= north);
+    const showLabels = view.zoom >= LABEL_MIN_ZOOM;
     const labels = new Map();
     const captionFor = name => name.replace(/^станция метро\s+[«"]?(.+?)[»"]?$/iu, "м. $1");
-    if (covered?.size && view.zoom < 17) {
+    if (showLabels && covered?.size && view.zoom < 17) {
       for (const [id, name, lon, lat] of visible) if (covered.has(id)) {
         const key = captionFor(name).toLowerCase();
         if (!labels.has(key)) labels.set(key, []);
         labels.get(key).push([lon, lat]);
       }
     }
-    const dark = root.document?.documentElement?.dataset?.theme === "dark";
+    const labelColor = root.document?.documentElement?.dataset?.theme === "dark" ? "#aac3d6" : "#425f76";
     const uncovered = visible.filter(row => !covered?.has(row[0]));
-    const points = view.zoom < MIN_ZOOM ? thinOverview(uncovered, view.zoom) : uncovered;
-    const features = points.slice(0, 512).map(([id, name, lon, lat]) => {
-      // Keep both platforms tappable. At a distance give opposite platforms
-      // one shared caption, retaining each full stop name in its details.
-      const caption = captionFor(name);
-      const key = caption.toLowerCase();
-      const neighbours = labels.get(key) || [];
-      const repeated = view.zoom < 17 && neighbours.some(([x, y]) => Math.hypot((x - lon) * .5, y - lat) < .0012);
-      if (!repeated) { neighbours.push([lon, lat]); labels.set(key, neighbours); }
+    const points = view.zoom < MIN_ZOOM ? thinOverview(uncovered, view.zoom) : uncovered.slice(0, MAX_VISIBLE);
+    const features = points.map(([id, name, lon, lat]) => {
+      const properties = { kind: "bus_stop", name, statusText: "Автобусная остановка" };
+      if (showLabels) {
+        // Nearby platforms share a caption at intermediate detail. Both
+        // retain their full names and can be selected separately.
+        const caption = captionFor(name);
+        const key = caption.toLowerCase();
+        const neighbours = labels.get(key) || [];
+        const repeated = view.zoom < 17 && neighbours.some(([x, y]) => Math.hypot((x - lon) * .5, y - lat) < .0012);
+        if (!repeated) { neighbours.push([lon, lat]); labels.set(key, neighbours); }
+        properties.label = repeated ? "" : caption;
+        properties.labelColor = labelColor;
+      }
       return { type: "Feature", id: `osm-${id}`,
-        properties: { kind: "bus_stop", name, label: repeated ? "" : caption,
-          labelColor: dark ? "#aac3d6" : "#425f76", statusText: "Автобусная остановка" },
+        properties,
         geometry: { type: "Point", coordinates: [lon, lat] } };
     });
     return { type: "FeatureCollection", features };
@@ -107,7 +133,7 @@
       const ids = data.features.map(feature => feature.id + (feature.properties.label ? "+" : "-")).join("|");
       if (ids === renderedIds) return;
       ctx.setGeoJson("stops", data, {
-        color: "#64828c", opacity: 1, pointMinZoom: 15, pointLabelMinZoom: 15.5,
+        color: "#64828c", opacity: 1, pointMinZoom: MIN_ZOOM, pointLabelMinZoom: LABEL_MIN_ZOOM,
         pointRadius: 4, pointLabel: "label", pointLabelStyle: "text", pointLabelColorProperty: "labelColor",
         pointIcon: "bus", pointIconBackground: "rounded", pointIconMinZoom: 15, pointIconSize: .64,
       });
@@ -130,6 +156,7 @@
       const current = ++generation; request?.abort(); request = null;
       if (disposed || ctx.signal.aborted) return;
       if (!stopsVisible(view)) { render(EMPTY()); return; }
+      if (cached) { draw(cached, view); return; }
       const controller = new AbortController(); request = controller;
       try {
         const stops = await load(controller.signal);

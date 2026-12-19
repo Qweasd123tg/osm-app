@@ -549,6 +549,11 @@ def main():
             page.locator(".routing-option").wait_for()
             assert page.locator(".routing-option").count() == 1
             assert page.evaluate("SloiApp.closeTransientUi()") is True
+            assert page.evaluate("routingTestUI.isOpen()")
+            page.wait_for_function("!document.querySelector('.routing-parameters').open")
+            assert page.locator("#routing-direct-only").is_checked()
+            assert page.locator(".routing-option").count() == 1
+            assert page.evaluate("SloiApp.closeTransientUi()") is True
             assert not page.evaluate("routingTestUI.isOpen()")
             assert page.evaluate("SloiApp.closeTransientUi()") is False
             page.locator(".routing-resume").click()

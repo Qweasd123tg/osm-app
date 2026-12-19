@@ -64,6 +64,9 @@ let pendingScene = null;
 let sceneWatchdog = null;
 let layerRuntime = null;
 let moduleHost = null;
+let extensionLoader = null;
+let skateUI = null;
+let windUI = null;
 let activePanel = null;
 let sheetOpener = null;
 let settingsOpener = null;
@@ -126,7 +129,6 @@ const elements = {
   shadowOpacityValue: $("shadow-opacity-value"),
   buildingToggle: $("building-toggle"),
   confidenceToggle: $("confidence-toggle"),
-  windToggle: $("wind-toggle"),
   dataStatus: $("data-status"),
   placeForm: $("place-form"),
   placeQuery: $("place-query"),
@@ -136,9 +138,6 @@ const elements = {
   placeStatus: $("place-status"),
   placeResults: $("place-results"),
   cityPackList: $("city-pack-list"),
-  windCard: $("wind-card"),
-  windSource: $("wind-source"),
-  windValue: $("wind-value"),
   layerList: $("active-layer-list"),
   heightLegend: $("height-legend"),
   presetForm: $("preset-form"),
@@ -166,6 +165,7 @@ $("transport-open").replaceChildren(window.SloiTransportSymbols.create("bus"));
 for (const [id, symbol] of Object.entries({
   "place-submit": "search", "close-search": "back", "clear-query": "close",
   "my-location": "target", locate: "target", recenter: "place", "close-sheet": "close",
+  "skate-add": "skate",
 })) $(id).replaceChildren(window.SloiIcons.create(symbol));
 $("route-open").prepend(window.SloiIcons.create("route"));
 for (const [id, symbol] of [["nav-offline", "download"], ["nav-module-settings", "layers"], ["nav-distances", "ruler"]]) {
@@ -182,6 +182,7 @@ function showFatal(message) {
 }
 
 window.SloiApp = {
+  refreshExtensions: () => extensionLoader?.refresh(),
   showFatal,
   openGeo(uri) {
     const request = savedPlacesApi.geoIntent(uri);
@@ -190,6 +191,7 @@ window.SloiApp = {
     return true;
   },
   closeTransientUi() {
+    if (skateUI?.back() || windUI?.back()) return true;
     if (journeyBookmarks?.back()) return true;
     if (!$("settings-page").hidden) {
       backSettingsPage();
@@ -243,7 +245,6 @@ if (typeof maplibregl === "undefined") {
 }
 
 let frames = [];
-let windAvailable = false;
 let defaultFrame = 0;
 const layerSettings = window.SloiLayerSettings;
 const layerLibrary = new window.SloiLayerLibrary.Library();
@@ -283,7 +284,8 @@ function extensionLink(title, detail, directory = false) {
   button.setAttribute("aria-controls", "panel-extension-detail");
   const id = button.dataset.extensionOpen;
   const glyph = document.createElement("span"); glyph.className = "extension-glyph";
-  const symbols = { "spb-bus": "route", "spb-stops": "stop", buildings: "buildings", shadows: "shadows", bookmarks: "bookmark" };
+  const symbols = { "spb-bus": "route", "spb-stops": "stop", buildings: "buildings", shadows: "shadows",
+    bookmarks: "bookmark", wind: "wind", skate: "skate" };
   glyph.append(id === "spb-live" || id === "spb-metro" ? window.SloiTransportSymbols.create(id === "spb-live" ? "bus" : "metro")
     : window.SloiIcons.create(symbols[id] || (id.endsWith("spb-drinking-water") ? "water" : "layers")));
   const caption = document.createElement("span"); caption.textContent = title;
@@ -296,7 +298,7 @@ function extensionLink(title, detail, directory = false) {
 }
 
 function createLayerControls(layer) {
-  const prefix = { shadows: "shadow", buildings: "building", wind: "wind", sun: "sun" }[layer.id] || layer.id;
+  const prefix = { shadows: "shadow", buildings: "building", sun: "sun" }[layer.id] || layer.id;
   let card = elements.layerList.querySelector(`[data-layer="${layer.id}"]`);
   if (!card) {
     card = document.createElement("div");
@@ -346,7 +348,7 @@ function createLayerControls(layer) {
     if (layer.id === "buildings") scheduleViewportTiles();
   };
   controls.toggle.addEventListener("change", () => setEnabled(controls.toggle.checked));
-  card.hidden = ["shadows", "wind", "sun"].includes(layer.id);
+  card.hidden = ["shadows", "sun"].includes(layer.id);
   if (!card.hidden) {
     const { detail, detailToggle } = createExtensionDetail(layer.id, layer.title, setEnabled);
     controls.detail = detail;
@@ -421,7 +423,6 @@ function loadState() {
 const state = loadState();
 // Optional calculations are enabled by extensions, never by legacy demo state.
 state.shadows = false;
-state.wind = false;
 state.sun = false;
 let savedCamera = null;
 try { savedCamera = window.SloiMapCamera.load(localStorage); } catch (_) { /* Map works without storage. */ }
@@ -553,6 +554,7 @@ function renderModules(snapshots, change) {
       moduleCards.set(module.id, controls);
     }
     controls.toggle.checked = controls.detailToggle.checked = module.enabled;
+    if (module.id === "skate") $("skate-add").hidden = !module.enabled || module.status !== "ready";
     controls.card.dataset.status = module.status;
     const liveShadowStatus = module.id === "shadows" && module.enabled && shadowExtensionActive;
     const shadowMessage = liveShadowStatus ? elements.shadowStatus.textContent : "";
@@ -569,6 +571,7 @@ function renderModules(snapshots, change) {
     controls.locate.hidden = module.status !== "ready" || !module.bounds;
     const settingsSignature = JSON.stringify(module.settings);
     if (controls.settingsSignature !== settingsSignature) {
+      if (module.id === "wind") windUI?.sync(module.settings);
       for (const [key, input] of controls.fields) {
         if (input.type === "checkbox") input.checked = module.settings[key]; else input.value = String(module.settings[key]);
       }
@@ -580,9 +583,79 @@ function renderModules(snapshots, change) {
   else transportUI?.refresh();
 }
 
+function renderDistanceSettings() {
+  distances.render($("distance-settings"), id => !window.SloiExtensionLoader.ids.includes(id) || moduleCards.has(id));
+}
+
+function beginMapTool() {
+  leavePlaceSurface(); cancelPendingLocation(); transportUI?.close();
+  closeSheet(false); routingUI?.close(); cancelSearch();
+}
+
+function nearbyBuildings(grid) {
+  const bounds = { west: grid.lng - grid.width * grid.dx / 2, east: grid.lng + grid.width * grid.dx / 2,
+    south: grid.lat - grid.height * grid.dy / 2, north: grid.lat + grid.height * grid.dy / 2 };
+  const batches = [];
+  for (const entry of viewport.loaded.values()) {
+    if (entry.features && boundsIntersect(entry.bounds, bounds)) batches.push(entry.features);
+  }
+  if (!batches.length && data?.buildings.features.length) {
+    const [[west, south], [east, north]] = data.region.bounds;
+    if (boundsIntersect(bounds, { west, south, east, north })) batches.push(data.buildings.features);
+  }
+  return batches;
+}
+
+async function mountExtension(id, base) {
+  if (id === "skate") {
+    skateUI = window.SloiSkate.install({ map, host: moduleHost, storage: appStorage,
+      begin() {
+        windUI?.back(); beginMapTool();
+        document.body.classList.add("skate-active");
+        setLayerVisibility("selected-location", false);
+      },
+      finish() {
+        document.body.classList.remove("skate-active");
+        setLayerVisibility("selected-location", !routingUI?.isActive());
+        if (pendingGeo) {
+          const request = pendingGeo; pendingGeo = null;
+          openGeoRequest(request);
+        }
+        extensionLoader?.refresh();
+      },
+    });
+    skateUI.mount(moduleCards.get(id).detail);
+  } else if (id === "wind") {
+    windUI = window.SloiWind.install({ map, host: moduleHost, storage: appStorage, base, distances,
+      scale: buildingScale, economy: () => economyMode, localFeatures: nearbyBuildings, scheduleGeometry: scheduleViewportTiles,
+      begin: beginMapTool,
+      settings: () => openSettingsPage("extension-detail", { detail: moduleCards.get(id).detail, opener: $("wind-chip") }),
+    });
+    windUI.mount(moduleCards.get(id).detail);
+  }
+  await moduleHost.restore(id);
+  if (activeSettingsPanel === "distances") renderDistanceSettings();
+}
+
+function unmountExtension(id, replacing) {
+  const controls = moduleCards.get(id);
+  if (!controls) { moduleHost.unregister(id, replacing); return; }
+  if (controls && controls.detail === activeExtensionDetail) backSettingsPage();
+  moduleHost.unregister(id, replacing);
+  if (id === "skate") {
+    $("skate-add").hidden = true;
+    skateUI?.dispose(); skateUI = null;
+  }
+  if (id === "wind") { windUI?.dispose(); windUI = null; }
+  controls?.detail.remove(); controls?.card.remove();
+  $("module-settings-list").querySelector('[data-extension-open="' + id + '"]')?.remove();
+  moduleCards.delete(id);
+  if (activeSettingsPanel === "distances") renderDistanceSettings();
+}
+
 function initializeModules() {
   const storage = appStorage;
-  moduleHost = new window.SloiModules.Host({ map, storage, distances, onChange: renderModules,
+  moduleHost = new window.SloiModules.Host({ map, storage, distances, onChange: renderModules, deferred: window.SloiExtensionLoader.ids,
     anchor: "route-lines-anchor", pointAnchor: "transport-icons-anchor", vehicleAnchor: "route-points-anchor",
     services: { shadows: activateShadowExtension } });
   window.SloiBundledModules.register(moduleHost);
@@ -619,6 +692,16 @@ function initializeModules() {
   try { hasSavedStops = Object.hasOwn(JSON.parse(storage.getItem("sloi-modules-state") || "{}").modules || {}, "spb-stops"); } catch (_) {}
   moduleHost.restore();
   if (!hasSavedStops) moduleHost.enable("spb-stops");
+  $("skate-add").addEventListener("click", () => skateUI?.add());
+  extensionLoader = window.SloiExtensionLoader.create({
+    native: window.AndroidHost, mount: mountExtension, unmount: unmountExtension,
+    busy: id => id === "skate" && skateUI?.active(),
+    report(text) {
+      const warning = $("extension-package-warning");
+      warning.textContent = text; warning.hidden = !text;
+    },
+  });
+  extensionLoader.refresh();
 }
 let shadowWasEnabled = state.shadows;
 let presets = loadPresets();
@@ -1373,63 +1456,6 @@ function destinationPoint(center, bearingDegrees, distanceMeters) {
   return [longitude2 * 180 / Math.PI, latitude2 * 180 / Math.PI];
 }
 
-function setWindGeometry(directionTo) {
-  const source = mapReady && map.getSource("wind-vector");
-  if (!source) return;
-  if (!data || !windAvailable || !Number.isFinite(directionTo)) {
-    source.setData({ type: "FeatureCollection", features: [] });
-    return;
-  }
-  const center = data.region.center;
-  const start = destinationPoint(center, (directionTo + 180) % 360, 260);
-  const end = destinationPoint(center, directionTo, 260);
-  source.setData({
-    type: "FeatureCollection",
-    features: [
-      {
-        type: "Feature",
-        properties: { kind: "line" },
-        geometry: { type: "LineString", coordinates: [start, center, end] },
-      },
-      {
-        type: "Feature",
-        properties: { kind: "head" },
-        geometry: { type: "Point", coordinates: end },
-      },
-    ],
-  });
-}
-
-function updateWind(bundle) {
-  const wind = bundle && bundle.layers && bundle.layers.wind;
-  const speed = Number(wind && (wind.speedMps ?? wind.speed));
-  const directionFrom = Number(wind && (wind.directionFromDeg ?? wind.directionFrom));
-  const directionTo = Number(wind && (wind.directionToDeg ?? wind.directionTo));
-  if (!wind || !Number.isFinite(speed)) {
-    windAvailable = false;
-    elements.windValue.textContent = "нет данных";
-    elements.windSource.textContent = "Для этого района прогноз недоступен";
-    elements.windCard.classList.add("is-disabled");
-    elements.windToggle.disabled = true;
-    setWindGeometry(null);
-    applyControls();
-    return;
-  }
-  const to = Number.isFinite(directionTo) ? directionTo : (directionFrom + 180) % 360;
-  windAvailable = Number.isFinite(to);
-  elements.windValue.textContent = `${speed.toFixed(1)} м/с · ${compassPoint(to)}`;
-  const observed = typeof wind.observedAt === "string"
-    ? wind.observedAt.replace("T", " ")
-    : null;
-  elements.windSource.textContent = Number.isFinite(directionFrom)
-    ? `Open-Meteo: от ${compassPoint(directionFrom)} к ${compassPoint(to)}${observed ? ` · ${observed}` : ""}`
-    : `Снимок Open-Meteo${observed ? ` · ${observed}` : ""}`;
-  elements.windCard.classList.remove("is-disabled");
-  elements.windToggle.disabled = !windAvailable;
-  setWindGeometry(to);
-  applyMapState();
-}
-
 function updateSunDirection(frame) {
   if (!frame || !data) {
     if (mapReady) map.getSource("sun-direction")?.setData({ type: "FeatureCollection", features: [] });
@@ -1511,6 +1537,7 @@ function clearScene() {
   if (window.AndroidHost && typeof window.AndroidHost.cancelShadowFrame === "function") window.AndroidHost.cancelShadowFrame();
   activeSceneId = null;
   data = null;
+  windUI?.invalidate();
   frames = [];
   retainedFrames.clear();
   defaultFrame = 0;
@@ -1524,7 +1551,6 @@ function clearScene() {
   }
   if (popup) { popup.remove(); popup = null; }
   updateSceneClock(true);
-  updateWind(null);
   showFrame(0);
   applyMapState();
 }
@@ -1546,6 +1572,12 @@ function appendPlaceActions(content, place) {
 }
 
 function openGeoRequest(request) {
+  if (skateUI?.active()) {
+    pendingGeo = request;
+    skateUI.back();
+    return;
+  }
+  windUI?.back();
   setPendingSaveRole(null);
   leavePlaceSurface(); closeSheet(false); transportUI?.close();
   routingUI?.close(); routingUI?.clear();
@@ -1763,10 +1795,10 @@ function applyBundle(bundle, requestedName, keepCamera = false, background = fal
   elements.dataStatus.textContent = bundle.source === "night" ? "Сейчас ночь"
     : String(bundle.source).startsWith("basemap:") ? "Сохранённая карта" : `${buildings.features.length} зданий · ${delivery}`;
   map.getSource("buildings")?.setData(buildings);
+  windUI?.invalidate();
   updateSceneClock();
   showFrame(state.frame);
   retainFrame(state.frame);
-  updateWind(bundle);
   applyMapState();
   if (!keepCamera) fitRegion(true);
   sceneDataStatus = elements.dataStatus.textContent;
@@ -2632,7 +2664,8 @@ function buildingAlpha(scale = buildingScale()) {
 
 function needsLocalBuildings() {
   // The local city street source has no footprints. The online map does.
-  return mapReady && ((state.mode === "3d" && buildingScale() < volumeLimit())
+  return mapReady && ((windUI?.needsBuildings() && (offlineBasemap.isUsingStreets() || !navigator.onLine))
+    || (state.mode === "3d" && buildingScale() < volumeLimit())
     || (offlineBasemap.isUsingStreets() && buildingScale() < buildingDetail.flatScaleMeters));
 }
 
@@ -2848,6 +2881,7 @@ function discardViewportTiles(cancel = false) {
   }
   for (const tileId of viewport.loaded.keys()) removeViewportTile(tileId);
   viewport.loaded.clear();
+  windUI?.invalidate();
   viewport.desired.clear();
   viewport.pack = null;
   viewport.packRevision = null;
@@ -3009,7 +3043,8 @@ function addViewportTile(tileId, payload) {
       map.on("mouseleave", layerId, viewportBuildingLeave);
     }
   }
-  viewport.loaded.set(tileId, { featureCount: payload.featureCount, byteSize, bounds, layers: ids, ready: false });
+  viewport.loaded.set(tileId, { featureCount: payload.featureCount, byteSize, bounds, layers: ids, ready: false,
+    features: payload.buildings.features });
   return true;
 }
 
@@ -3018,7 +3053,7 @@ function refreshViewportTiles() {
   const pack = activeInstalledPack();
   const bounds = viewportBounds();
   const zoom = map.getZoom();
-  if (!pack || !bounds || !state.buildings || !boundsIntersect(bounds, pack.bounds)) {
+  if (!pack || !bounds || (!state.buildings && !windUI?.needsBuildings()) || !boundsIntersect(bounds, pack.bounds)) {
     if (viewport.requestId || viewport.loaded.size) {
       discardViewportTiles(true);
       viewport.signature = null;
@@ -3149,8 +3184,6 @@ Object.assign(window.SloiApp, {
         ? "Разбираю здания на телефоне…"
         : stage === "initial-shadow"
           ? "Считаю выбранную тень на телефоне…"
-          : stage === "wind"
-            ? "Обновляю необязательный слой ветра…"
           : "Готовлю район на телефоне…";
     const progress = byteProgress && Number(total) > 0
       ? ` из ${(Number(total) / 1048576).toFixed(1)} МБ`
@@ -3314,6 +3347,9 @@ Object.assign(window.SloiApp, {
       viewport.packRevision = payload.pack.revision;
       if (!addViewportTile(expectedTile.id, payload)) throw new Error("Не удалось добавить viewport-тайл на карту");
       viewport.pending.delete(expectedTile.id);
+      // One native request often returns nine cells. Re-solve the district
+      // once for the completed batch, not once per arriving building tile.
+      if (!viewport.pending.size) windUI?.invalidate();
       updateViewportStatus();
     } catch (error) {
       if (String(requestId) === viewport.requestId && currentEpoch === viewport.epoch) {
@@ -3417,7 +3453,6 @@ function setLayerVisibility(id, visible) {
 }
 
 function layerAvailable(layer) {
-  if (layer.id === "wind") return windAvailable;
   if (layer.id === "shadows" || layer.id === "sun") return frames.length > 0;
   if (layer.id === "buildings") return mapReady;
   return true;
@@ -3557,10 +3592,6 @@ function initializeLayerRuntime() {
       },
       mapLayers: () => {
         if (layer.id === "shadows") return [{ id: "ground-shadows", opacityProperty: "fill-opacity", visible: shadowViewSupported }];
-        if (layer.id === "wind") return [
-          { id: "wind-line", opacityProperty: "line-opacity" },
-          { id: "wind-head", opacityProperty: "circle-opacity", extraOpacityProperties: ["circle-stroke-opacity"] },
-        ];
         if (layer.id === "sun") return [
           { id: "sun-line", opacityProperty: "line-opacity" },
           { id: "sun-head", opacityProperty: "circle-opacity", extraOpacityProperties: ["circle-stroke-opacity"] },
@@ -3583,7 +3614,6 @@ function initializeLayerRuntime() {
 }
 
 function applyMapState() {
-  state.wind = false;
   state.sun = false;
   if (styleFrame !== null) { window.cancelAnimationFrame(styleFrame); styleFrame = null; }
   if (shadowWasEnabled !== state.shadows) {
@@ -3760,7 +3790,7 @@ function showSettingsPanel(panel, { detail = null, focus = null } = {}) {
     refreshSchemeCache();
     refreshJourneyCache();
   }
-  if (panel === "distances") distances.render($("distance-settings"));
+  if (panel === "distances") renderDistanceSettings();
   focusSettingsControl(focus, $("settings-back"));
 }
 
@@ -3894,7 +3924,7 @@ function closeSheet(restoreFocus = true) {
 }
 
 function setMapInert(inert) {
-  for (const node of document.querySelectorAll("#map, .topbar, #quick-bookmarks, #place-card, #point-picker, .map-actions, .bottom-nav, #time-card, .routing-chip")) {
+  for (const node of document.querySelectorAll("#map, .topbar, #quick-bookmarks, #wind-ui, #place-card, #point-picker, .map-actions, .bottom-nav, #time-card, .routing-chip")) {
     node.inert = inert;
   }
 }
@@ -3985,7 +4015,6 @@ elements.regionName.textContent = "";
 elements.dataStatus.textContent = sceneDataStatus;
 elements.economyMode.checked = economyMode;
 updateSceneClock();
-updateWind(null);
 applyControls();
 showFrame(state.frame);
 requestCityPacks();
@@ -4115,6 +4144,7 @@ elements.economyMode.addEventListener("change", () => {
     viewport.blockedSignature = null;
     viewport.error = null;
     map.setPixelRatio(renderPixelRatio());
+    windUI?.refresh();
     applyMapState();
     scheduleViewportTiles();
   }
@@ -4291,6 +4321,7 @@ function openBookmarkGroup(records, coordinates) {
   }
   const opened = popup = new maplibregl.Popup({ offset: 16 })
     .setLngLat(coordinates).setDOMContent(content).addTo(map);
+  window.SloiMapCamera.fitStopPopup(map, opened);
   bindPopupDistance(opened, "bookmarks");
   opened.on("close", () => { if (popup === opened) popup = null; });
 }
@@ -4411,6 +4442,10 @@ window.addEventListener("online", refreshSearchAfterConnectivity);
 window.addEventListener("offline", refreshSearchAfterConnectivity);
 window.addEventListener("pagehide", saveCamera);
 document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !event.isComposing && !event.defaultPrevented && (skateUI?.back() || windUI?.back())) {
+    event.preventDefault();
+    return;
+  }
   const settingsOpen = !$("settings-page").hidden;
   const surface = settingsOpen ? $("settings-page") : activeSheet();
   if (!surface && event.key === "Escape" && !event.isComposing && backFromPlace()) event.preventDefault();
@@ -4563,10 +4598,6 @@ try {
       type: "geojson",
       data: { type: "FeatureCollection", features: [] },
     });
-    map.addSource("wind-vector", {
-      type: "geojson",
-      data: { type: "FeatureCollection", features: [] },
-    });
     map.addSource("sun-direction", {
       type: "geojson", data: { type: "FeatureCollection", features: [] },
     });
@@ -4602,31 +4633,6 @@ try {
       type: "fill-extrusion",
       source: "buildings",
       paint: extrusionPaint(),
-    });
-    map.addLayer({
-      id: "wind-line",
-      type: "line",
-      source: "wind-vector",
-      filter: ["==", ["get", "kind"], "line"],
-      layout: { "line-cap": "round", "line-join": "round" },
-      paint: {
-        "line-color": "#1976d2",
-        "line-width": 5,
-        "line-opacity": .82,
-        "line-dasharray": [1.2, 1.2],
-      },
-    });
-    map.addLayer({
-      id: "wind-head",
-      type: "circle",
-      source: "wind-vector",
-      filter: ["==", ["get", "kind"], "head"],
-      paint: {
-        "circle-radius": 7,
-        "circle-color": "#1976d2",
-        "circle-stroke-color": "#ffffff",
-        "circle-stroke-width": 2,
-      },
     });
     map.addLayer({
       id: "sun-line", type: "line", source: "sun-direction",
@@ -4737,6 +4743,7 @@ try {
   }
   const pointGesture = window.SloiMapSelection.install(map, {
     enabled: () => mapReady && !routingUI?.isPicking?.() && !placesUI.isEditing() && !activePanel
+      && !skateUI?.active() && !windUI?.active()
       && !mapTouchActive && $("settings-page").hidden,
     canPick: () => !routingUI?.isGuiding(),
     onPick: pointFromMap,
@@ -4744,6 +4751,8 @@ try {
   });
   map.on("click", (event) => {
     if (!mapReady || routingUI?.isPicking?.() || pointGesture.consumed() || placesUI.isEditing()) return;
+    if (skateUI?.active()) { skateUI.tap(event, map.queryRenderedFeatures(event.point)); return; }
+    if (windUI?.active()) { windUI.tap(event); return; }
     if (routingUI?.isGuiding()) {
       // A passenger can check a position's age without opening another
       // route, changing an endpoint or leaving the current journey.
@@ -4765,6 +4774,11 @@ try {
         && !activePanel && $("settings-page").hidden && !routingUI?.isGuiding() && !routingUI?.isPicking()
         && !placesUI.isPicking() && !placesUI.isEditing());
       return;
+    }
+    if (skateUI && !$("skate-add").hidden && (!moduleFeature || moduleFeature.layer.id.startsWith("module-skate:"))) {
+      const layers = window.SloiSkate.lineLayers.filter(id => map.getLayer(id));
+      const { x, y } = event.point;
+      if (layers.length && skateUI.tap(event, map.queryRenderedFeatures([[x - 10, y - 10], [x + 10, y + 10]], { layers }))) return;
     }
     if (moduleFeature) showCustomPopup({ features: [routeStopAt(moduleFeature, event.point) || moduleFeature], lngLat: event.lngLat });
     else {

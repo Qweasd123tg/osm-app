@@ -124,6 +124,19 @@ def verify_compact_locator(page, baseline):
         const canvas = map.getCanvas().getBoundingClientRect();
         return p.x > 10 && p.x < canvas.width-10 && p.y > 10 && p.y+canvas.top < panel.top-10;
     }""", arg=number)
+    page.evaluate("""() => {
+        distances.set('spb-live',50);
+        map.jumpTo({zoom:12.5,center:[30.33,59.874]});
+    }""")
+    expect(locator).to_be_visible()
+    assert page.evaluate("distances.visible('spb-live')") is False
+    number = locator.inner_text().strip()
+    locator.tap()
+    page.wait_for_function("""number => !map.isMoving() && distances.visible('spb-live')
+        && map.queryRenderedFeatures({layers:['module-spb-live:bus-vehicle-icon']})
+            .some(f => f.properties.route === number)""", arg=number)
+    expect(locator).to_be_hidden()
+    page.evaluate("distances.set('spb-live',0)")
     resize(390, 844)
     page.locator(".routing-fit").tap()
     check_vehicles(page, GROUP, baseline)

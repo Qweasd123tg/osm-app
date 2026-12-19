@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import expect, sync_playwright
 from test_browser import QuietHandler, open_panel, wait_for_map
+from test_map_gestures_browser import gesture
 from test_routing_browser import ROAD, TRANSIT
 
 
@@ -62,6 +63,16 @@ def verify_navigation(page, requests):
     page.evaluate("position(30.32,59.85)")
     page.wait_for_function("!map.isMoving() && map.getZoom()>16")
     expect(page.locator(".guide-position")).to_be_visible()
+    follow = page.locator(".guide-follow")
+    expect(follow).to_have_attribute("aria-pressed", "true")
+    page.touchscreen.tap(110, 170)
+    expect(follow).to_have_attribute("aria-pressed", "true")
+    cdp = page.context.new_cdp_session(page)
+    gesture(page, cdp, [(110, 170)], [(190, 205)])
+    cdp.detach()
+    expect(follow).to_have_attribute("aria-pressed", "false")
+    follow.tap()
+    expect(follow).to_have_attribute("aria-pressed", "true")
     page.evaluate("position(30.335,59.855)")
     assert page.locator(".guide-progress").evaluate("e=>e.value>0.2 && e.value<1")
     page.wait_for_function("!map.isMoving()")

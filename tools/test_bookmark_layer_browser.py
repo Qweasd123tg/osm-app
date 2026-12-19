@@ -353,6 +353,29 @@ def dense_collection(page):
     expect_icon(page, "place:p199", "bookmark-favorite-3")
 
 
+def overview_continuation(page):
+    places = [{**point(coords, name), "id": name, "role": "favorite"} for name, coords in
+              [("east", [30.32, 59.94]), ("west", [30.314, 59.94]), ("far", [30.47, 59.94])]]
+    page.evaluate("""places => {
+        localStorage.removeItem('sloi-saved-journeys');
+        localStorage.setItem('sloi-saved-places', JSON.stringify({version:1, places}));
+    }""", places)
+    page.reload()
+    wait_for_map(page)
+    jump_to(page, [30.32, 59.94], 15)
+    detail = settings(page)
+    detail.locator('[data-layer-distance="bookmarks"]').select_option("50")
+    detail.locator(".bookmark-fit").click()
+    expect_rendered(page, CLUSTER, "point_count", [2])
+    coordinates = page.evaluate("""() => map.queryRenderedFeatures({layers:['bookmark-groups']})
+        .find(f=>f.properties.point_count === 2).geometry.coordinates""")
+    click_rendered(page, CLUSTER, coordinates, "point_count", 2)
+    expect_rendered(page, PIN, "key", ["place:east", "place:west"])
+    assert page.evaluate("buildingScale() > 50 && distances.inOverview('bookmarks')")
+    page.evaluate("map.panBy([7,0],{duration:0})")
+    expect_hidden_layer(page)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromium")
@@ -375,6 +398,7 @@ def main():
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 exercise(page, origin)
                 dense_collection(page)
+                overview_continuation(page)
                 assert not errors, errors
                 browser.close()
         finally:

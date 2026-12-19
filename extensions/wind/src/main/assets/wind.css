@@ -1,0 +1,84 @@
+body:is(.has-place,.is-point-picking,.is-guiding,.is-picking-route,.has-transport-route,.has-transport-panel,.skate-active) #wind-ui,
+body:has(.routing-panel:not([hidden])) #wind-ui,
+body.wind-exploring :is(.topbar,.map-scale,.map-actions,#quick-bookmarks,.routing-chip,.bottom-nav,#time-card,#wind-chip) {
+  display: none;
+}
+#wind-ui, .wind-settings {
+  --wind-low: #007d78; --wind-mid: #2264ba; --wind-high: #be5715;
+  --wind-color: var(--wind-mid);
+}
+html[data-theme="dark"] :is(#wind-ui,.wind-settings) {
+  --wind-low: #68e0c3; --wind-mid: #80bdff; --wind-high: #ffb36a;
+}
+#wind-ui[data-band="0"] { --wind-color: var(--wind-low); }
+#wind-ui[data-band="2"] { --wind-color: var(--wind-high); }
+#wind-chip {
+  position: fixed; display: flex; align-items: center; gap: 6px; z-index: 10;
+  left: 48px; top: max(16px, env(safe-area-inset-top)); min-height: 44px;
+  padding: 6px 12px; border-radius: 16px; font-size: 14px; font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+#wind-chip .ui-icon { width: 19px; height: 19px; color: var(--accent-strong); }
+#wind-chip.cached::after {
+  content: ""; width: 6px; height: 6px; background: var(--warning); border-radius: 50%;
+}
+#wind-probe {
+  pointer-events: none; position: fixed; z-index: 6; display: grid; place-items: center;
+  width: 32px; height: 32px; transform: translate(-50%,-50%);
+  color: var(--wind-color); border-radius: 50%; background: var(--surface);
+  border: 2.5px solid currentColor; box-shadow: 0 0 0 3px var(--surface), 0 2px 8px #0004;
+}
+#wind-panel {
+  position: fixed; z-index: 14; left: 12px; right: 12px; bottom: var(--bottom-inset);
+  border-radius: 24px; padding: 14px 14px 6px; max-width: 410px;
+  max-height: min(46dvh, 310px); overflow-y: auto; overscroll-behavior: contain;
+  animation: panel-appear .2s var(--spatial);
+}
+#wind-panel header, #wind-panel footer, #wind-actions { display: flex; align-items: center; gap: 9px; }
+#wind-panel header { margin-right: -6px; }
+#wind-compass {
+  width: 42px; height: 42px; flex: none; display: grid; place-items: center;
+  border-radius: 50%; color: var(--wind-color); background: var(--container);
+}
+#wind-compass .wind-arrow { width: 25px; height: 25px; }
+#wind-panel .wind-heading { flex: 1; min-width: 0; }
+#wind-location { display: block; font-size: 16px; font-weight: 600; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#wind-local { line-height: 1.25; font-size: 13px; font-weight: 520; margin-top: 4px; color: var(--wind-color); }
+#wind-reading { margin: 12px 0 6px; font-size: 13px; line-height: 1.35; font-variant-numeric: tabular-nums; }
+#wind-hours {
+  margin: 0 -12px; padding: 4px 12px; display: flex; gap: 6px; overflow-x: auto;
+  overscroll-behavior: contain; scrollbar-width: none;
+}
+#wind-hours button {
+  display: grid; place-items: center; gap: 4px; background: var(--container-low);
+  font-variant-numeric: tabular-nums; min-width: 57px; padding: 7px 8px;
+  border: 0; border-radius: 14px; font-size: 12px; color: var(--muted);
+}
+#wind-hours strong { font-size: 15px; color: var(--ink); font-weight: 580; }
+#wind-hours button[aria-pressed="true"] { background: var(--accent-soft); }
+#wind-hours button[aria-pressed="true"], #wind-hours button[aria-pressed="true"] strong { color: var(--accent-strong); }
+#wind-actions { margin-top: 12px; }
+#wind-panel footer { font-size: 11px; line-height: 1.5; color: var(--muted); justify-content: space-between; }
+#wind-origin a, .wind-settings a { color: inherit; text-underline-offset: 2px; }
+#wind-about {
+  flex: none; background: transparent; color: var(--accent-strong);
+  border: 0; min-height: 40px; padding: 0 4px 0 8px; font-size: 13px; font-weight: 550;
+}
+.wind-settings p { font-size: 13px; line-height: 1.52; color: var(--muted); margin: 12px 2px; }
+#wind-show { width: 100%; margin-bottom: 16px; }
+#wind-manual label { margin-top: 14px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 14px; }
+#wind-speed { width: 100%; min-height: 36px; margin: 0; accent-color: var(--accent); }
+#wind-from {
+  width: 58%; color: var(--ink); min-height: 44px; border: 0; padding: 0 10px;
+  border-radius: 14px; background: var(--container);
+}
+.wind-legend { display: flex; gap: 12px; margin: 20px 2px 10px; flex-wrap: wrap; }
+.wind-legend span { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 500; }
+.wind-legend span::before { content: ""; display: block; height: 4px; width: 18px; border-radius: 2px; background: var(--wind-low); }
+.wind-legend span:nth-child(2)::before { background: var(--wind-mid); }
+.wind-legend span:nth-child(3)::before { background: var(--wind-high); }
+@media (min-width: 800px) { #wind-chip { left: 24px; top: max(24px, env(safe-area-inset-top)); } }
+@media (max-height: 480px) and (min-width: 568px) {
+  #wind-panel { left: auto; width: min(47vw, 382px); max-height: calc(100dvh - var(--bottom-inset) - 14px); }
+}
+@media (prefers-reduced-motion: reduce) { #wind-panel { animation: none; } }

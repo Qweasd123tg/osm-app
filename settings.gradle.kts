@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "SloiMap"
 include(":app")
+include(":extensions:wind", ":extensions:skate")

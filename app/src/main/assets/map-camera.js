@@ -85,7 +85,7 @@
       : { left: 0, top: 0, right: frame.width, bottom: panel ? Math.min(frame.height, panel.offsetTop - frame.top) : frame.height };
     const size = box => (box.right - box.left) * (box.bottom - box.top);
     const usable = box => box.right - box.left >= 32 && box.bottom - box.top >= 32;
-    for (const control of root.document.querySelectorAll(".bottom-nav, .connection.is-visible, .map-toolbar:not([hidden]), .map-actions, .topbar, .map-scale, .maplibregl-ctrl-attrib")) {
+    for (const control of root.document.querySelectorAll(".bottom-nav, .connection.is-visible, .map-toolbar:not([hidden]), .map-actions, .topbar, #quick-bookmarks, #wind-chip, .map-scale, .maplibregl-ctrl-attrib")) {
       const rect = control.getBoundingClientRect();
       if (!rect.width || !rect.height || root.getComputedStyle(control).visibility === "hidden") continue;
       const left = rect.left - frame.left, right = rect.right - frame.left;

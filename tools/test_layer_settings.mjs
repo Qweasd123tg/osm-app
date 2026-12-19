@@ -19,11 +19,11 @@ assert.ok(globalContext.SloiLayerSettings);
 assert.ok(settings);
 assert.deepEqual(
   Array.from(settings.registry, (layer) => layer.id),
-  ["shadows", "buildings", "wind", "sun"],
+  ["shadows", "buildings", "sun"],
 );
 assert.deepEqual(
   Array.from(settings.registry, (layer) => layer.defaultOpacity),
-  [0.38, 0.65, 0.85, 0.9],
+  [0.38, 0.65, 0.9],
 );
 assert.equal(settings.registry.find((layer) => layer.id === "sun").defaultEnabled, false);
 
@@ -35,11 +35,11 @@ assert.equal(legacy.mode, "2d");
 assert.equal(legacy.basemap, "dark");
 assert.equal(legacy.shadows, false);
 assert.equal(legacy.buildingOpacity, 0.65);
-assert.equal(legacy.windOpacity, 0.85);
+assert.equal("windOpacity" in legacy, false);
 assert.equal(legacy.sun, false);
 assert.equal(legacy.sunOpacity, 0.9);
 assert.equal(legacy.frame, 7);
-assert.deepEqual(Array.from(legacy.layerOrder), ["shadows", "buildings", "wind", "sun"]);
+assert.deepEqual(Array.from(legacy.layerOrder), ["shadows", "buildings", "sun"]);
 
 const maliciousCustomLayers = JSON.parse('{"__proto__":{"enabled":true},"constructor":{"enabled":true}}');
 Object.assign(maliciousCustomLayers, {
@@ -73,13 +73,11 @@ assert.deepEqual(JSON.parse(JSON.stringify(corrupt)), {
     "custom-water": { enabled: false, opacity: 0.7 },
     "custom-empty": { enabled: false, opacity: 0.7 },
   },
-  layerOrder: ["custom-parks", "wind", "shadows", "buildings", "sun", "custom-water", "custom-empty"],
+  layerOrder: ["custom-parks", "shadows", "buildings", "sun", "custom-water", "custom-empty"],
   shadows: true,
   shadowOpacity: 0.38,
   buildings: true,
   buildingOpacity: 0.1,
-  wind: true,
-  windOpacity: 1,
   sun: false,
   sunOpacity: 0.9,
 });
@@ -148,7 +146,9 @@ const oldPreset = settings.applyPreset({
 assert.equal(oldPreset.sun, false);
 assert.equal(oldPreset.sunOpacity, 0.9);
 assert.deepEqual(JSON.parse(JSON.stringify(oldPreset.customLayers)), {});
-assert.deepEqual(Array.from(oldPreset.layerOrder), ["wind", "shadows", "buildings", "sun"]);
+// Legacy presets must never opt the user into weather requests.
+assert.equal("wind" in oldPreset, false);
+assert.deepEqual(Array.from(oldPreset.layerOrder), ["shadows", "buildings", "sun"]);
 
 const tooManyCustom = {};
 for (let index = 0; index < 8; index += 1) {

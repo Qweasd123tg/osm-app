@@ -11,6 +11,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.location.LocationManager;
 import android.net.Uri;
@@ -63,6 +64,8 @@ public final class MainActivity extends Activity {
     private String pendingGeoUri;
     private int navigationInsetPx;
     private ExtensionStateStore extensionStateStore;
+    private InstalledExtensions installedExtensions;
+    private boolean appPageFinished;
     private OnDeviceSceneEngine sceneEngine;
     private CityPackStore cityPackStore;
     private TransitPackController transitPacks;
@@ -241,8 +244,10 @@ public final class MainActivity extends Activity {
         offlineBasemapExecutor = Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "sloi-offline-basemap"));
         WebViewAssetLoader.InternalStoragePathHandler basemapFiles =
             new WebViewAssetLoader.InternalStoragePathHandler(this, offlineBasemapStore.directory());
+        installedExtensions = new InstalledExtensions(this);
         WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
             .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
+            .addPathHandler(InstalledExtensions.PATH_PREFIX, installedExtensions::serve)
             .addPathHandler("/transit-pack/", path -> {
                 InputStream file = transitPacks.open(path);
                 return file == null ? new WebResourceResponse("text/plain", "UTF-8", 404, "Not Found",
@@ -350,10 +355,17 @@ public final class MainActivity extends Activity {
         });
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                appPageFinished = false;
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 if (APP_URL.equals(url)) {
+                    appPageFinished = true;
                     publishNavigationInset();
                     deliverGeoIntent();
+                    refreshInstalledExtensions();
                 }
             }
 
@@ -362,7 +374,17 @@ public final class MainActivity extends Activity {
                 WebView view,
                 WebResourceRequest request
             ) {
-                return assetLoader.shouldInterceptRequest(request.getUrl());
+                Uri uri = request.getUrl();
+                String path = uri.getPath();
+                if (APP_HOST.equalsIgnoreCase(uri.getHost()) && InstalledExtensions.ownsPath(path)) {
+                    if (request.isForMainFrame() || !"GET".equals(request.getMethod())
+                        || !"https".equals(uri.getScheme()) || !APP_HOST.equals(uri.getEncodedAuthority())
+                        || uri.getEncodedQuery() != null || uri.getEncodedFragment() != null
+                        || !path.equals(uri.getEncodedPath())) return InstalledExtensions.notFound();
+                    WebResourceResponse response = assetLoader.shouldInterceptRequest(uri);
+                    return response == null ? InstalledExtensions.notFound() : response;
+                }
+                return assetLoader.shouldInterceptRequest(uri);
             }
 
             @Override
@@ -398,6 +420,7 @@ public final class MainActivity extends Activity {
             }
         });
 
+        installedExtensions.watch(this::refreshInstalledExtensions);
         if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) {
             webView.loadUrl(APP_URL);
         }
@@ -597,11 +620,19 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         webView.onResume();
+        refreshInstalledExtensions();
+    }
+
+    private void refreshInstalledExtensions() {
+        if (!destroyed && appPageFinished && APP_URL.equals(webView.getUrl())) {
+            webView.evaluateJavascript("window.SloiApp?.refreshExtensions?.()", null);
+        }
     }
 
     @Override
     protected void onDestroy() {
         destroyed = true;
+        installedExtensions.unwatch();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
             && backInvokedCallback != null) {
             Api33Back.unregister(this, backInvokedCallback);
@@ -977,6 +1008,16 @@ public final class MainActivity extends Activity {
         @JavascriptInterface
         public boolean writeExtensionState(String key, String json) {
             return !destroyed && extensionStateStore.write(key, json);
+        }
+
+        @JavascriptInterface
+        public String getInstalledExtensions() {
+            return destroyed ? "{}" : installedExtensions.installedJson();
+        }
+
+        @JavascriptInterface
+        public int compareAndSetExtensionState(String key, String expected, String json) {
+            return destroyed ? -1 : extensionStateStore.compareAndSet(key, expected, json);
         }
 
         @JavascriptInterface
