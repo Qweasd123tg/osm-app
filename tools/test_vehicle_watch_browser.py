@@ -12,6 +12,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from test_browser import QuietHandler, wait_for_map
 from test_navigation_browser import GEO, set_ends
+from test_offline_streets_browser import drag
 from test_route_stops_browser import LINE
 from test_routing_browser import TRANSIT
 
@@ -25,6 +26,18 @@ window.VehicleWatchHost = {postMessage(json) {
 }};"""
 
 
+def swipe_panel(page, cdp, panel):
+    grip = panel.locator(".transport-grip")
+    expect(grip).to_be_visible()
+    # Start on the final grip position, after the compositor presents the
+    # panel. A fast tap can return before the click handler has expanded it.
+    panel.evaluate("""async el => {
+        await Promise.all(el.getAnimations().map(a => a.finished));
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    }""")
+    drag(page, cdp, "#" + panel.get_attribute("id") + " .transport-grip", 110)
+
+
 def verify(page):
     page.evaluate("map.jumpTo({center:[30.33,59.93],zoom:16,pitch:0,bearing:0})")
     page.evaluate("moduleHost.enable('spb-live')")
@@ -34,8 +47,42 @@ def verify(page):
     page.locator(".watch-action").tap()
     dialog = page.locator(".watch-dialog")
     expect(dialog).to_contain_text("машина 730")
+    expect(dialog).to_contain_text("Направление")
+    inputs = dialog.get_by_role("searchbox", name="Поиск остановки")
+    inputs.fill("неверное название")
+    expect(dialog.get_by_text("Остановки не найдены")).to_be_visible()
+    dialog.get_by_role("button", name="Очистить поиск").tap()
+    expect(inputs).to_have_value("")
+    inputs.fill("КОНЕЧНАЯ")
+    expect(dialog.locator(".watch-stops li")).to_have_count(1)
+    expect(dialog.locator(".watch-stops")).to_contain_text("Конечная")
+    assert page.evaluate("document.activeElement === document.querySelector('.watch-search input')")
+    second_direction = dialog.locator(".watch-direction").nth(1)
+    second_direction.tap()
+    expect(second_direction).to_have_attribute("aria-pressed", "true")
+    expect(dialog.get_by_text("Остановки не найдены")).to_be_visible()
+    dialog.locator(".watch-direction").first.tap()
+    expect(dialog.locator(".watch-stops li")).to_have_count(1)
     dialog.get_by_role("button", name="Конечная", exact=True).tap()
     expect(dialog).to_contain_text("перестанет передавать координаты")
+    assert page.evaluate("document.activeElement === document.querySelector('.watch-dialog .primary-button')")
+    page.set_viewport_size({"width": 320, "height": 590})
+    page.evaluate("document.documentElement.dataset.theme = 'dark'")
+    assert page.evaluate("""(() => {
+      const dialog = document.querySelector('.watch-dialog').getBoundingClientRect();
+      const footer = document.querySelector('.watch-footer').getBoundingClientRect();
+      return dialog.left >= 0 && dialog.right <= innerWidth && dialog.top >= 0
+        && dialog.bottom <= innerHeight && footer.bottom <= dialog.bottom;
+    })()""")
+    page.set_viewport_size({"width": 590, "height": 320})
+    assert page.evaluate("""(() => {
+      const dialog = document.querySelector('.watch-dialog').getBoundingClientRect();
+      const footer = document.querySelector('.watch-footer').getBoundingClientRect();
+      return dialog.top >= 0 && dialog.bottom <= innerHeight && footer.bottom <= dialog.bottom;
+    })()""")
+    expect(dialog.locator(".primary-button")).to_be_in_viewport()
+    page.evaluate("document.documentElement.dataset.theme = 'light'")
+    page.set_viewport_size({"width": 360, "height": 740})
     assert page.evaluate("watchMessages") == [{"action": "state"}]
     dialog.locator(".primary-button").tap()
     expect(dialog).to_contain_text("Наблюдение включено")
@@ -57,11 +104,56 @@ def verify(page):
     page.touchscreen.tap(150, 250)
     expect(dialog).to_contain_text("Точка на карте")
     page.evaluate("SloiApp.closeTransientUi()")
-    expect(dialog).to_contain_text("Или выберите остановку")
+    expect(dialog).to_contain_text("Остановки маршрута")
+    inputs.fill("Конечная")
+    dialog.get_by_role("button", name="Конечная", exact=True).tap()
+    page.keyboard.press("Escape")
+    expect(inputs).to_have_value("Конечная")
+    expect(dialog.locator(".watch-stops li")).to_have_count(1)
+    page.emulate_media(reduced_motion="no-preference")
+    assert page.evaluate("getComputedStyle(document.querySelector('.watch-dialog')).transitionDuration !== '0s'")
     page.keyboard.press("Escape")
     expect(dialog).to_be_hidden()
+    page.emulate_media(reduced_motion="reduce")
     assert len(page.evaluate("watchMessages")) == 3
     assert not page.evaluate("gpsStarts")
+    page.evaluate("""rememberSearch({kind:'transport',title:'Автобус 11',query:'автобус 11',
+        transportType:'bus',number:'11',routeId:'1306'})""")
+    page.locator("#transport-open").tap()
+    transport = page.locator("#transport-panel")
+    transport.locator(".transport-search").tap()
+    query = page.locator("#place-query")
+    expect(query).to_be_focused()
+    expect(query).to_have_attribute("placeholder", "Номер маршрута или остановка")
+    page.evaluate("SloiApp.closeTransientUi()")
+    expect(transport).to_be_visible()
+    transport.locator(".transport-recent").get_by_role("button", name="Автобус 11").tap()
+    route = page.locator("#transport-route-panel")
+    expect(route.locator(".transport-route-stop").first).to_be_visible()
+    page.evaluate("SloiApp.closeTransientUi()")
+    expect(route.locator(".transport-route-stop").first).to_be_hidden()
+    expect(route).to_be_visible()
+    page.emulate_media(reduced_motion="no-preference")
+    cdp = page.context.new_cdp_session(page)
+    route.locator(".transport-route-summary").tap()
+    expect(route.locator(".transport-route-summary")).to_have_attribute("aria-expanded", "true")
+    swipe_panel(page, cdp, route)
+    expect(route.locator(".transport-route-summary")).to_have_attribute("aria-expanded", "false")
+    page.evaluate("SloiApp.closeTransientUi()")
+    expect(transport).to_be_visible()
+    swipe_panel(page, cdp, transport)
+    expect(transport).to_be_hidden()
+    assert transport.evaluate("el => el.inert && !el.style.translate")
+    page.locator("#transport-open").tap()
+    expect(transport).to_be_visible()
+    expect(transport.locator(".transport-search")).to_be_enabled()
+    assert not transport.evaluate("el => el.inert")
+    transport.locator(".transport-close").tap()
+    page.emulate_media(reduced_motion="reduce")
+    page.locator("#search-button").tap()
+    expect(query).to_have_attribute("placeholder", "Поиск")
+    page.evaluate("SloiApp.closeTransientUi()")
+    expect(transport).to_be_hidden()
     page.evaluate("moduleHost.disable('spb-live')")
     page.locator("#route-open").tap()
     page.locator('[data-mode="transit"]').tap()
@@ -101,7 +193,13 @@ def main():
                 "Location": {"Longitude": 30.33, "Latitude": 59.93}, "TransportType": "bus",
                 "RouteDirection": 0, "DateTime": datetime.now(timezone.utc).isoformat()}])
         if url.path == "/api/visary/stop/byRoute":
-            return route.fulfill(json=LINE)
+            watch_line = deepcopy(LINE)
+            reverse = deepcopy(watch_line["Directions"][0])
+            reverse["Direction"] = 2
+            item = reverse["Items"][0]
+            item.update(StartStopName="Зелёная улица", FinishStopName="Товарищеский проспект")
+            watch_line["Directions"].append(reverse)
+            return route.fulfill(json=watch_line)
         if url.path == "/transit-api-otp/routes":
             query = parse_qs(url.query)
             if query["transports"] == ["subway"]:

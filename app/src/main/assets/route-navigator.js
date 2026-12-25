@@ -69,7 +69,9 @@
       if (leg.mode === "transit") {
         if (leg.boardingTime && (state?.atPlatform || !state)) {
           const when = clock.format(leg.boardingTime);
-          const secondary = leg.boardingTime >= Date.now() ? "Посадка по расписанию в " + when
+          const interval = leg.headwaySeconds
+            ? " · интервал ≈ " + Math.max(1, Math.round(leg.headwaySeconds / 60)) + " мин" : "";
+          const secondary = leg.boardingTime >= Date.now() ? "Посадка по расписанию в " + when + interval
             : "По расписанию в " + when + " · Проверьте отправление";
           return { kind: legIcon(leg), primary: leg.label + (leg.stops.length ? " · " + label(leg.stops[0]) : ""), secondary };
         }
@@ -230,7 +232,8 @@
         const times = Number.isFinite(departure) ? clock.format(departure) : duration(alternative.duration);
         button.append(icon(legIcon(rides[0])), node("strong", "", numbers));
         if (!sharedEstimate) button.append(node("span", "", times));
-        button.setAttribute("aria-label", rides.map(leg => leg.label).join(" → ") + ", " + times);
+        button.setAttribute("aria-label", rides.map(leg => leg.label).join(" → ") + ", "
+          + (Number.isFinite(departure) ? "Посадка в " : "") + times);
         button.addEventListener("click", () => {
           if (!session || session.route === alternative) return;
           const next = root.SloiRouteProgress.create(alternative);

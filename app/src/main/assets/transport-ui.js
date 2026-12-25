@@ -17,6 +17,18 @@
   function icon(type) {
     return root.SloiTransportSymbols.create(type) || root.SloiTransportSymbols.create("bus");
   }
+  function grip(panel, dismiss, enabled) {
+    if (!root.SloiSheetMotion) return;
+    const handle = node("div", "transport-grip");
+    handle.setAttribute("aria-hidden", "true");
+    // This strip only drags the sheet. A native fling here can consume
+    // the first tap on the map controls immediately after dismissal.
+    handle.addEventListener("touchstart", event => {
+      if (event.cancelable) event.preventDefault();
+    }, { passive: false });
+    panel.prepend(handle);
+    root.SloiSheetMotion.bind(panel, [handle], dismiss, enabled);
+  }
   function routeChip(route) {
     const chip = node("span", "transport-route-chip");
     chip.style.setProperty("--route-color", route.color);
@@ -105,12 +117,12 @@
     feedback.setAttribute("role", "status");
     body.append(directions, stops, feedback);
     panel.append(header, body);
+    grip(panel, () => setCollapsed(true), () => session && !session.collapsed);
     document.body.append(panel);
 
     function terminal(direction) {
       const name = direction?.stops.at(-1)?.name || "";
-      return root.SloiStopRoutes.displayName(name)
-        .replace(/[\s,–—-]*\(?(?:посадки[\sи/–—-]+высадки|высадки[\sи/–—-]+посадки)\s+нет\)?$/iu, "").trim();
+      return root.SloiStopRoutes.terminalName(name);
     }
 
     function updateHeader(current) {
@@ -133,8 +145,15 @@
       summary.setAttribute("aria-label", `${action}: ${title.textContent}${saved.hidden ? "" : ", " + saved.textContent}`);
     }
 
+    let resizeAnimation;
     function setCollapsed(collapsed) {
       if (!session) return;
+      // Read the visible header before the grip releases its drag offset.
+      // The layout and map camera use the new panel size immediately.
+      const animate = session.collapsed != null && session.collapsed !== collapsed
+        && !root.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const previousTop = animate ? panel.getBoundingClientRect().top : 0;
+      resizeAnimation?.cancel();
       if (!session.collapsed && collapsed) rememberScroll(session);
       session.collapsed = collapsed;
       panel.classList.toggle("is-collapsed", collapsed);
@@ -143,6 +162,14 @@
       summary.setAttribute("aria-expanded", String(!collapsed));
       updateSummaryLabel();
       summary.focus({ preventScroll: true });
+      if (animate) {
+        const shift = previousTop - panel.offsetTop;
+        const inset = Math.max(0, Math.min(shift, panel.offsetHeight - header.offsetHeight));
+        resizeAnimation = panel.animate([
+          { translate: "0 " + shift + "px", clipPath: "inset(0 0 " + inset + "px round 20px)" },
+          { translate: "0 0", clipPath: "inset(0 round 20px)" },
+        ], { duration: 200, easing: "cubic-bezier(.18,.82,.22,1)" });
+      }
       if (session.camera) resizeRoute();
     }
 
@@ -185,6 +212,7 @@
 
     function render(current) {
       rememberScroll(current);
+      const switched = current.rendered && current.rendered !== current.direction;
       const focused = document.activeElement?.dataset.routeDirection;
       updateHeader(current);
       updateSummaryLabel();
@@ -225,6 +253,10 @@
       }
       current.rendered = current.direction;
       restoreScroll(current);
+      if (switched && !root.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        stops.animate([{ opacity: .45, translate: current.direction.id === 1 ? "-12px" : "12px" }, { opacity: 1, translate: "0" }],
+          { duration: 180, easing: "ease-out" });
+      }
       feedback.replaceChildren();
       feedback.hidden = !current.error && (current.direction || !current.loading);
       if (!feedback.hidden) {
@@ -362,6 +394,7 @@
 
     function closeRoute(restoreFocus = true) {
       if (!session) return false;
+      resizeAnimation?.cancel();
       const { controller, opener, stopMarker } = session;
       session = null;
       controller.abort();
@@ -468,6 +501,7 @@
     const tabButtons = new Map();
     for (const [id, label] of [["presets", "Наборы"], ["metro", "Метро"]]) {
       const control = button("", label, () => setTab(id)); control.dataset.transportTab = id;
+      control.prepend(icon(id === "metro" ? "metro-plain" : "bus"));
       control.setAttribute("aria-controls", `transport-${id}`); tabButtons.set(id, control); tabs.append(control);
     }
     const content = node("div", "transport-content");
@@ -475,7 +509,14 @@
     const metroContent = node("div", "transport-metro"); metroContent.id = "transport-metro";
     content.append(presetContent, metroContent);
     const status = node("p", "transport-status"); status.setAttribute("role", "status"); status.hidden = true;
-    panel.append(header, tabs, content, status); document.body.append(panel);
+    panel.append(tabs, header, content, status);
+    grip(panel, () => {
+      panel.dataset.swiped = "";
+      // Start the exit from the final finger position, even on a fast flick.
+      void getComputedStyle(panel).translate;
+      close();
+    }, () => opened);
+    document.body.append(panel);
     const routePanel = createRoutePanel(options, closeWorkspace);
 
     let journeyActive = false;
@@ -544,9 +585,30 @@
         control.setAttribute("aria-pressed", String(live?.enabled && activeId === preset.id)); control.disabled = pending;
         control.append(node("strong", "transport-preset-name", preset.name), routePreview(preset.routes)); list.append(control);
       }
-      presetContent.replaceChildren(actions);
+      presetContent.replaceChildren();
+      if (options.onSearch) {
+        const search = button("transport-search", "Номер маршрута или остановка", options.onSearch);
+        search.prepend(root.SloiIcons.create("search"));
+        presetContent.append(search);
+      }
+      presetContent.append(actions);
       if (options.vehicleWatch) presetContent.prepend(options.vehicleWatch.status);
       if (saved.length) presetContent.append(list);
+      const recent = options.recentRoutes?.();
+      if (recent?.length) {
+        const rail = node("div", "transport-recent");
+        rail.setAttribute("role", "group");
+        rail.setAttribute("aria-label", "Недавние маршруты");
+        rail.append(node("span", "", "Недавние"));
+        for (const entry of recent) {
+          const quick = button("transport-route-chip", entry.number, () => options.onRecentRoute(entry));
+          quick.setAttribute("aria-label", entry.title);
+          quick.style.setProperty("--route-color", root.SloiLiveTransport.types[entry.transportType].color);
+          quick.prepend(icon(entry.transportType));
+          rail.append(quick);
+        }
+        presetContent.append(rail);
+      }
     }
     function lineButton(line, action) {
       const control = button("transport-line-choice", undefined, action); control.dataset.metroLine = line.id;
@@ -576,6 +638,7 @@
     }
     async function chooseLine(id, fit = true) {
       const current = ++metroOperation;
+      content.scrollTop = 0;
       metroPending = true;
       selectedLine = id;
       hideMetroButton.hidden = false;
@@ -624,7 +687,9 @@
       } else if (catalog) {
         for (const current of catalog.lines) {
           const row = button("transport-line-row", undefined, () => chooseLine(current.id)); row.style.setProperty("--line-color", current.color);
-          row.append(node("span", "transport-line-number", current.id), node("span", "", current.name)); list.append(row);
+          row.append(node("span", "transport-line-number", current.id), node("span", "", current.name));
+          if (root.SloiIcons) row.append(root.SloiIcons.create("next"));
+          list.append(row);
         }
       } else if (catalogError) {
         list.append(node("p", "transport-empty is-error", catalogError));
@@ -648,6 +713,7 @@
     function setTab(next) {
       const previous = tab;
       tab = next === "metro" ? "metro" : "presets";
+      panel.dataset.tab = tab;
       if (previous === "metro" && tab !== "metro") resetMetroSelection();
       catalogRequest?.abort(); catalogRequest = null;
       for (const [id, control] of tabButtons) control.setAttribute("aria-pressed", String(id === tab));
@@ -678,6 +744,8 @@
     function open(next = "presets") {
       if (disposed) return;
       routePanel.closeRoute(false);
+      delete panel.dataset.swiped;
+      panel.inert = false;
       opener = document.activeElement; options.onOpen?.(); opened = true; panel.hidden = false;
       document.body.classList.add("has-transport-panel"); setTab(next); closeButton.focus({ preventScroll: true });
     }
@@ -687,6 +755,7 @@
     }
     function closeWorkspace(restoreFocus = true) {
       if (!opened) return;
+      panel.inert = true;
       opened = false; catalogRequest?.abort(); catalogRequest = null; panel.hidden = true;
       if (tab === "metro") resetMetroSelection();
       document.body.classList.remove("has-transport-panel");

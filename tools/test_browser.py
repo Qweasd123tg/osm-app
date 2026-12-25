@@ -25,11 +25,13 @@ def wait_for_map(page):
 
 def open_panel(page, panel="layers"):
     """Use the working sheet or the separate Settings page through real controls."""
-    settings = page.locator("#settings-page")
+    # The outgoing page may still be fading after Back. Only its active
+    # instance accepts input during that transition.
+    settings = page.locator("#settings-page:not([hidden])")
     layers = page.locator("#layers-sheet")
     search = page.locator("#search-sheet")
     if panel in ["settings", "offline", "module-settings"]:
-        target = page.locator(f"#panel-{panel}")
+        target = settings.locator(f"#panel-{panel}")
         if target.is_visible():
             return
         for _ in range(6):

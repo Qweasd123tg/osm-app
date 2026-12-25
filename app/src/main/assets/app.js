@@ -42,6 +42,7 @@ let offlinePlaceRevision = "";
 let searchNeedsRefresh = false;
 let routingUI = null;
 let transportUI = null;
+let searchFromTransport = false;
 let vehicleWatch = null;
 let transportPresets = null;
 let mapReady = false;
@@ -677,6 +678,17 @@ function initializeModules() {
   });
   vehicleWatch = window.SloiVehicleWatch.install(map);
   transportUI = window.SloiTransportUI.install({ map, distances, vehicleWatch, host: moduleHost, presets: transportPresets, editor: $("transport-presets-editor"),
+    onSearch() {
+      openSheet("search", { focusSearch: true });
+      searchFromTransport = true;
+      elements.placeQuery.placeholder = "Номер маршрута или остановка";
+      elements.placeQuery.select();
+    },
+    recentRoutes: () => searchHistory.list().filter(item => item.kind === "transport" && item.routeId).slice(0, 6),
+    onRecentRoute: entry => openTransportRoute({
+      id: entry.routeId, type: entry.transportType, number: entry.number,
+      direction: entry.direction, stopId: entry.stopId,
+    }, "", () => transportUI.open()),
     onOpen: () => { leavePlaceSurface(); cancelPendingLocation(); closeSheet(false); routingUI?.close(); cancelSearch(); $("transport-open").setAttribute("aria-expanded", "true"); },
     onOpenRoute() {
       leavePlaceSurface(); routingUI?.close(); routingUI?.clear();
@@ -900,6 +912,7 @@ function showCustomPopup(event) {
   const feature = event.features?.[0];
   if (!feature) return;
   const properties = feature.properties || {};
+  const vehicle = properties.kind === "vehicle" && feature.source?.startsWith("module-spb-live:");
   const officialStop = properties.kind === "stop" && feature.source === "module-spb-bus:route-source";
   const isStop = feature.geometry?.type === "Point" && (officialStop
     || (properties.kind === "bus_stop" && feature.source === "module-spb-stops:stops-source"));
@@ -909,6 +922,16 @@ function showCustomPopup(event) {
   placesUI?.close();
   const heading = document.createElement("strong");
   heading.textContent = isStop ? window.SloiStopRoutes.displayName(properties.name) || "Остановка" : String(properties.name || "Объект слоя");
+  if (vehicle || isStop || isStation) {
+    const type = vehicle ? properties.vehicleType : isStation ? "metro-plain" : properties.transportType;
+    const badge = document.createElement("i");
+    badge.className = "transport-popup-symbol";
+    badge.append(window.SloiTransportSymbols.create(type) || window.SloiIcons.create("stop"));
+    const color = window.SloiLiveTransport.types[type]?.color;
+    if (color) badge.style.setProperty("--route-color", color);
+    heading.prepend(badge);
+    heading.className = "transport-popup-name";
+  }
   content.append(heading);
   if (isStop) {
     content.classList.add("stop-popup");
@@ -928,9 +951,9 @@ function showCustomPopup(event) {
   }
   popup?.remove();
   const anchor = feature.geometry?.type === "Point" ? feature.geometry.coordinates : event.lngLat;
-  const vehicle = properties.kind === "vehicle" && feature.source?.startsWith("module-spb-live:");
   const opened = popup = new maplibregl.Popup({ offset: 12, closeOnMove: vehicle && routingUI?.isGuiding() })
     .setLngLat(anchor).setDOMContent(content).addTo(map);
+  opened.getElement().querySelector(".maplibregl-popup-close-button")?.setAttribute("aria-label", "Закрыть карточку");
   if (!event.selectedStop) {
     const source = feature.source || "";
     const owner = /^module-([a-z0-9-]+):/.exec(source)?.[1] || source.replace(/-source$/, "");
@@ -2058,6 +2081,7 @@ let placeTrail = null;
 function captureSearch() {
   if (activePanel !== "search" || pendingSaveRole) return null;
   return {
+    fromTransport: searchFromTransport,
     tab: searchTab, text: elements.placeQuery.value, results: resultPress.latest() || lastSearchResults,
     directionKey: document.activeElement?.dataset?.directionKey,
     scroll: $("search-" + searchTab + "-panel").scrollTop,
@@ -2067,6 +2091,8 @@ function captureSearch() {
 
 function restoreSearch(saved) {
   openSheet("search");
+  searchFromTransport = Boolean(saved.fromTransport);
+  if (searchFromTransport) elements.placeQuery.placeholder = "Номер маршрута или остановка";
   elements.placeQuery.value = saved.text;
   const stale = saved.places !== offlinePlaceRevision || saved.transit !== window.SloiTransitCatalog.revision;
   if (stale && saved.text.trim()) searchPlaces(saved.text);
@@ -2129,13 +2155,13 @@ function resetSearchDraft() {
   setPlaceStatus("");
 }
 
-function openTransportRoute(selection, submittedQuery = "") {
+function openTransportRoute(selection, submittedQuery = "", returnToPanel = null) {
   if (!transportUI || !selection.id) return;
   const type = { bus: "Автобус", tram: "Трамвай", trolley: "Троллейбус" }[selection.type];
   if (!type) return;
   const title = type + " " + selection.number;
   const search = captureSearch();
-  const returnTo = search ? () => restoreSearch(search) : selection.stopId ? capturePlace() : null;
+  const returnTo = returnToPanel || (search ? () => restoreSearch(search) : selection.stopId ? capturePlace() : null);
   rememberSearch({ kind: "transport", title, query: title.toLowerCase(), transportType: selection.type,
     routeId: selection.id, number: String(selection.number), stopId: selection.stopId, direction: selection.direction }, submittedQuery);
   resetSearchDraft();
@@ -3780,11 +3806,13 @@ function focusSettingsControl(control, fallback) {
   target.focus({ preventScroll: true });
 }
 
-function showSettingsPanel(panel, { detail = null, focus = null } = {}) {
+function showSettingsPanel(panel, { detail = null, focus = null, direction = "forward" } = {}) {
   const titles = { settings: "Настройки", offline: "Офлайн-карты", distances: "Дальность показа", "module-settings": "Расширения", "transport-presets": "Наборы транспорта" };
   activeSettingsPanel = panel;
   activeExtensionDetail = panel === "extension-detail" ? detail : null;
-  for (const node of $("settings-page").querySelectorAll(".settings-panel")) node.hidden = node.id !== `panel-${panel}`;
+  const page = $("settings-page");
+  page.dataset.navigation = direction;
+  for (const node of page.querySelectorAll(".settings-panel")) node.hidden = node.id !== `panel-${panel}`;
   if (panel === "extension-detail") {
     for (const section of $("panel-extension-detail").children) section.hidden = section !== detail;
     if (detail.dataset.extensionDetail === "bookmarks") bookmarkLayer.showSettings();
@@ -3807,7 +3835,8 @@ function openSettingsPage(panel = "settings", { detail = null, opener = document
   cancelPendingLocation();
   leavePlaceSurface();
   const page = $("settings-page");
-  if (page.hidden) {
+  const opening = page.hidden;
+  if (opening) {
     settingsOpener = opener;
     settingsReturnToLayers = fromLayers;
     settingsTrail.length = 0;
@@ -3824,14 +3853,15 @@ function openSettingsPage(panel = "settings", { detail = null, opener = document
   } else if (activeSettingsPanel !== panel || activeExtensionDetail !== detail) {
     settingsTrail.push({ panel: activeSettingsPanel, detail: activeExtensionDetail, opener });
   }
-  showSettingsPanel(panel, { detail });
+  showSettingsPanel(panel, { detail, direction: opening ? "root" : "forward" });
   $("nav-settings").setAttribute("aria-expanded", "true");
   setMapInert(true);
 }
 
-function closeSettingsPage(restoreFocus = true) {
+function closeSettingsPage(restoreFocus = true, { animate = restoreFocus } = {}) {
   const page = $("settings-page");
   const wasOpen = !page.hidden;
+  page.dataset.navigation = animate ? "back" : "instant";
   page.hidden = true;
   page.inert = true;
   page.setAttribute("aria-hidden", "true");
@@ -3857,10 +3887,10 @@ function backSettingsPage() {
   if (activeSettingsPanel === "transport-presets" && transportUI?.editorBack()) return;
   const previous = settingsTrail.pop();
   if (previous) {
-    showSettingsPanel(previous.panel, { detail: previous.detail, focus: previous.opener });
+    showSettingsPanel(previous.panel, { detail: previous.detail, focus: previous.opener, direction: "back" });
   } else if (settingsReturnToLayers) {
     const opener = settingsOpener;
-    closeSettingsPage(false);
+    closeSettingsPage(false, { animate: true });
     openSheet("layers");
     focusSettingsControl(opener, elements.closeLayers);
   } else closeSettingsPage();
@@ -3906,6 +3936,8 @@ function closeSheet(restoreFocus = true) {
   const sheet = activeSheet();
   if (!sheet) return;
   const search = activePanel === "search";
+  const resumeTransport = search && searchFromTransport && restoreFocus;
+  searchFromTransport = false;
   if (search) {
     searchSelection++;
     cancelPendingLocation();
@@ -3930,6 +3962,7 @@ function closeSheet(restoreFocus = true) {
     opener.focus({ preventScroll: true });
   }
   sheetOpener = null;
+  if (resumeTransport) transportUI?.open();
 }
 
 function setMapInert(inert) {

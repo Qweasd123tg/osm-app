@@ -11,11 +11,12 @@
   position: fixed; z-index: 40; left: 8px; right: 8px;
   bottom: max(8px, var(--navigation-inset), var(--route-keyboard-inset, 0px));
   display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto;
-  max-height: min(65dvh, 476px); max-width: 520px; margin: 0 auto;
+  max-height: min(65dvh, var(--route-height, 476px)); max-width: 520px; margin: 0 auto;
   padding: 4px 12px 10px; border-radius: 24px;
   background: var(--surface-solid); color: var(--ink); box-shadow: var(--shadow);
   overflow: hidden; animation: routing-enter 200ms var(--spatial);
 }
+.routing-panel:has(.routing-boarding) { --route-height: 500px; }
 .routing-header { display: flex; align-items: center; justify-content: space-between; min-height: 44px; }
 .routing-panel:not(.is-guiding,.is-keyboard-inset) { min-height: min(310px, 65dvh); }
 .routing-panel:not(.is-guiding,.is-keyboard-inset,.has-route):has(.routing-actions[hidden]):not(:has(.routing-suggestion)) {
@@ -215,6 +216,7 @@
   gap: 4px; min-width: 0; min-height: 92px; padding: 9px 11px 10px;
   border-radius: 17px; background: var(--container); scroll-snap-align: center; scroll-snap-stop: always;
   font-variant-numeric: tabular-nums;
+  transition: background-color 180ms var(--spatial), box-shadow 180ms var(--spatial);
 }
 .routing-option:first-child { scroll-snap-align: start; }
 .routing-option:last-child { scroll-snap-align: end; }
@@ -225,7 +227,10 @@
 }
 .routing-form:has(.routing-parameters[hidden]) .routing-option-top { grid-column: 1 / -1; }
 .routing-form:has(.routing-parameters[hidden]) .routing-option-legs { justify-content: end; margin: 0; }
-.routing-options .routing-option[aria-pressed="true"] { background: var(--accent-soft); }
+.routing-options .routing-option[aria-pressed="true"] {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
+}
 .routing-option-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .routing-start {
   display: inline-flex; flex: none; align-items: center; gap: 4px; margin-left: auto;
@@ -253,17 +258,40 @@
 .routing-option-meta { color: var(--muted); font-size: 12px; line-height: 1.3; }
 .routing-local-note { color: var(--muted); padding: 2px 4px; font-size: 12px; line-height: 1.4; }
 .routing-boarding {
-  display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 2px 8px;
-  padding: 6px 4px; font-size: 13px; line-height: 1.35;
+  container-type: inline-size;
+  display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 3px 8px;
+  align-items: center; padding: 8px 4px;
+  font-size: 13px; line-height: 1.35;
+  animation: routing-content-enter 180ms var(--spatial) both;
 }
 .routing-boarding + .routing-boarding { border-top: 1px solid var(--line); }
-.routing-boarding > .routing-icon { grid-row: 1 / 3; color: var(--route-color); }
+.routing-boarding > .routing-icon {
+  grid-row: 1; grid-column: 1; width: 30px; height: 30px; padding: 5px;
+  border-radius: 10px; color: var(--route-color);
+  background: color-mix(in srgb, var(--route-color) 10%, var(--surface-solid));
+}
+.routing-boarding > :not(.routing-icon) { grid-column: 2; min-width: 0; }
 .routing-boarding strong { font-weight: 600; overflow-wrap: anywhere; }
-.routing-boarding span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
-.routing-run-choice { position: relative; display: flex; align-items: center; gap: 6px; color: var(--accent-strong); }
-.routing-run-choice .routing-icon { width: 16px; height: 16px; transform: rotate(90deg); }
-.routing-run-select { position: absolute; inset: -5px 0 auto; width: 100%; height: max(44px, 100%); opacity: 0; }
-.routing-run-choice:focus-within { outline: 1px solid var(--accent); border-radius: 6px; }
+.routing-boarding-stop, .routing-boarding-info { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.routing-boarding-stop { overflow-wrap: anywhere; }
+.routing-boarding-info { display: grid; gap: 1px; align-content: start; }
+.routing-time-separator { display: none; }
+.routing-boarding-clock { color: var(--ink); font-size: 14px; font-variant-numeric: tabular-nums; }
+.routing-boarding-interval { min-height: 17px; }
+.routing-boarding-info:has(.routing-boarding-interval) { min-height: 37px; }
+@container (min-width: 310px) {
+  .routing-boarding .routing-boarding-info:has(.routing-boarding-interval) { display: block; min-height: 20px; }
+  .routing-boarding .routing-time-separator { display: inline; }
+}
+.routing-run-select {
+  display: block; appearance: auto; width: 100%; min-width: 0; min-height: 44px;
+  padding: 7px 10px; border: 1px solid var(--line); border-radius: 12px;
+  background: var(--container-low); color: var(--accent-strong); font: inherit;
+  font-weight: 600; text-overflow: ellipsis; cursor: pointer;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+.routing-run-select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+html[data-theme="dark"] .routing-boarding > .routing-icon { color: color-mix(in srgb, var(--route-color) 72%, white); }
 .routing-option-legs {
   display: flex; align-items: center; flex-wrap: nowrap; gap: 4px; margin-top: auto;
   color: var(--muted); font-size: 12px; line-height: 1.4;
@@ -412,7 +440,10 @@ body.is-guiding .map-scale { left: 16px; }
 .guide-cue:disabled > .routing-icon { display: none; }
 .guide-stops { overflow-y: auto; min-height: 105px; flex: 1 1 auto; scrollbar-width: thin; overscroll-behavior: contain; }
 .guide-stops .routing-steps { margin: 0; }
+.guide-stops:not([hidden]) { animation: routing-content-enter 180ms var(--spatial) both; }
+.guide-stops .routing-steps li { transition: background-color 180ms var(--spatial); }
 .guide-stops .is-current strong { color: var(--accent-strong); }
+.guide-stops .is-current { background: color-mix(in srgb, var(--accent-soft) 65%, transparent); border-radius: 8px; }
 .guide-progress { width: 100%; height: 4px; border: 0; border-radius: 2px; appearance: none; background: var(--container-high); }
 .guide-progress::-webkit-progress-bar { background: var(--container-high); border-radius: inherit; }
 .guide-progress::-webkit-progress-value { background: var(--guide-color); border-radius: inherit; transition: width 340ms ease; }
@@ -420,6 +451,7 @@ body.is-guiding .map-scale { left: 16px; }
 .routing-panel .guide-run {
   display: flex; align-items: center; gap: 6px; white-space: nowrap; flex: none;
   background: var(--container); border-radius: 14px; font-size: 14px; padding: 8px 10px;
+  transition: background-color 160ms ease, color 160ms ease;
 }
 .guide-run span { font-size: 12px; color: var(--muted); }
 .routing-panel .guide-run:not(:has(span)) { flex: 1 0 auto; justify-content: center; }
@@ -451,6 +483,7 @@ html[data-theme="dark"] .guide-symbol { color: color-mix(in srgb, var(--guide-co
 body.is-picking-route .topbar, body.is-picking-route .map-actions { visibility: hidden; pointer-events: none; }
 
 @keyframes routing-enter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes routing-content-enter { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
 @keyframes routing-target-enter { from { opacity: 0; transform: translate(-50%, -50%) scale(.85); } to { opacity: 1; transform: translate(-50%, -50%) scale(1); } }
 @media (max-height: 660px) {
   .routing-panel { --route-gap: 5px; padding-block: 2px 7px; }
@@ -505,7 +538,8 @@ body:has(.routing-panel:not([hidden])):not(.is-guiding) :is(.topbar, .map-scale,
 }
 @media (prefers-reduced-motion: reduce) {
   .routing-actions[data-type="pending"] .routing-status::before { animation: none; }
-  .routing-panel, .routing-picker, .routing-picker-target { animation: none; }
+  .routing-panel, .routing-picker, .routing-picker-target, .route-guide, .routing-boarding, .guide-stops:not([hidden]) { animation: none; }
   .routing-start, .routing-filters summary, .routing-order, .guide-cue > .routing-icon,
-  .guide-progress::-webkit-progress-value { transition: none; }
+  .guide-progress::-webkit-progress-value, .routing-options .routing-option,
+  .routing-run-select, .guide-stops .routing-steps li, .routing-panel .guide-run { transition: none; }
 }

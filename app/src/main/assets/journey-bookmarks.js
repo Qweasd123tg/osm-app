@@ -111,7 +111,7 @@
     return el;
   }
   function install({ store, container, categories, mapCategories, createCategory, onOpen, onChange }) {
-    let filter = null, editor = null;
+    let filter = null, editor = null, closingDialog = null;
     const catalog = () => new Map(categories().map(item => [item.id, item.name]));
     function refresh(categoryId = null) {
       const names = catalog(), rows = [];
@@ -147,12 +147,22 @@
       const draft = journey(value);
       if (!draft) return false;
       editor?.close();
+      closingDialog?.remove();
+      closingDialog = null;
       const existing = store.find(draft);
       const dialog = node("dialog", "journey-editor");
       const form = node("form");
       const heading = node("h2", "", existing ? "Изменить маршрут" : "Сохранить маршрут");
       heading.id = "journey-editor-heading";
       dialog.setAttribute("aria-labelledby", heading.id);
+      const header = node("header", "journey-editor-header");
+      const badge = node("span", "journey-editor-badge");
+      badge.append(root.SloiIcons.create("route"));
+      const headerText = node("div", "journey-editor-heading");
+      const context = node("p", "journey-editor-context", modes[draft.mode]);
+      headerText.append(heading, context);
+      header.append(badge, headerText);
+      const fields = node("div", "journey-fields");
       const nameLabel = node("label", "", "Название маршрута");
       const input = node("input");
       input.maxLength = 100;
@@ -166,6 +176,12 @@
       const controls = node("div", "journey-category-controls");
       category.append(categoryLabel, controls);
       const select = node("select");
+      const categoryChoice = node("span", "journey-category-choice");
+      categoryChoice.append(select);
+      function updateCategoryColor() {
+        const color = mapCategories?.().find(item => item.id === select.value)?.color;
+        categoryChoice.style.setProperty("--category-color", color || "var(--muted)");
+      }
       const names = catalog();
       for (const [id, text] of [["", "Без категории"], ...names]) {
         const option = node("option", "", text);
@@ -174,6 +190,8 @@
       }
       const categoryId = existing?.categoryId ?? filter;
       select.value = names.has(categoryId) ? categoryId : "";
+      updateCategoryColor();
+      select.addEventListener("change", updateCategoryColor);
       select.id = "journey-category-select";
       categoryLabel.htmlFor = select.id;
       const categoryName = node("input");
@@ -182,6 +200,7 @@
       categoryName.maxLength = 48;
       categoryName.autocomplete = "off";
       categoryName.enterKeyHint = "done";
+      categoryName.dir = "auto";
       function categoryButton(label, icon, action) {
         const button = node("button", "icon-button");
         button.type = "button";
@@ -193,13 +212,15 @@
       const add = categoryButton("Создать категорию", "add", () => toggleCategory(true));
       const accept = categoryButton("Сохранить категорию", "check", applyCategory);
       const discard = categoryButton("Отменить изменение категории", "close", () => toggleCategory(false));
-      controls.append(select);
+      controls.append(categoryChoice);
       if (createCategory) controls.append(add);
       const pinLabel = node("label", "journey-pin");
       const pin = node("input");
       pin.type = "checkbox";
       pin.checked = existing?.pinned === true;
-      pinLabel.append(pin, "На главный экран");
+      const pinTrack = node("span", "bookmark-pin-track");
+      pinTrack.setAttribute("aria-hidden", "true");
+      pinLabel.append(pin, pinTrack, "На главный экран");
       const feedback = node("div", "journey-error");
       feedback.setAttribute("role", "alert");
       input.addEventListener("input", () => { feedback.textContent = ""; });
@@ -220,7 +241,8 @@
       save.type = "submit";
       if (existing) buttons.append(remove);
       buttons.append(cancel, save);
-      form.append(heading, nameLabel, category, feedback, pinLabel, buttons);
+      fields.append(nameLabel, category, feedback, pinLabel);
+      form.append(header, fields, buttons);
       dialog.append(form);
       let deleting = false, addingCategory = false;
       function toggleCategory(active) {
@@ -230,8 +252,10 @@
         remove.hidden = active;
         categoryLabel.htmlFor = active ? categoryName.id : select.id;
         categoryLabel.textContent = active ? "Название категории" : "Категория маршрута";
+        controls.classList.toggle("is-adding", active);
         if (active) controls.replaceChildren(categoryName, accept, discard);
-        else controls.replaceChildren(select, add);
+        else controls.replaceChildren(categoryChoice, add);
+        updateCategoryColor();
         (active ? categoryName : select).focus();
       }
       function applyCategory() {
@@ -254,7 +278,8 @@
       function confirmDelete(value) {
         deleting = value;
         heading.textContent = value ? "Удалить маршрут «" + existing.name + "»?" : "Изменить маршрут";
-        for (const field of [nameLabel, category, pinLabel, remove]) field.hidden = value;
+        for (const field of [nameLabel, category, pinLabel, remove, context]) field.hidden = value;
+        dialog.classList.toggle("is-deleting", value);
         save.textContent = value ? "Удалить" : "Сохранить";
         save.classList.toggle("is-delete", value);
         feedback.textContent = "";
@@ -266,6 +291,7 @@
         if (!view) return;
         dialog.style.setProperty("--journey-bottom", Math.max(0, root.innerHeight - view.height - view.offsetTop) + "px");
         dialog.style.setProperty("--journey-height", view.height + "px");
+        if (fields.contains(document.activeElement)) document.activeElement.scrollIntoView({ block: "nearest" });
       }
       function escape(event) {
         if (event.key !== "Escape" || event.isComposing) return;
@@ -273,14 +299,28 @@
         event.stopImmediatePropagation();
         back();
       }
-      function close() {
+      function restoreFocus() {
+        if (opener?.isConnected && opener.getClientRects().length) opener.focus({ preventScroll: true });
+        else if (existing) container.querySelector(`[data-journey-id="${existing.id}"] .icon-button`)?.focus({ preventScroll: true });
+      }
+      function close(restore = true) {
         root.removeEventListener("keydown", escape, true);
         root.visualViewport?.removeEventListener("resize", fit);
         root.visualViewport?.removeEventListener("scroll", fit);
         dialog.close();
-        dialog.remove();
         editor = null;
-        if (opener?.isConnected) opener.focus({ preventScroll: true });
+        if (restore) restoreFocus();
+        if (root.matchMedia("(prefers-reduced-motion: reduce)").matches
+          || !root.CSS?.supports("transition-behavior", "allow-discrete")) {
+          dialog.remove();
+        } else {
+          closingDialog = dialog;
+          dialog.inert = true;
+          root.setTimeout(() => {
+            dialog.remove();
+            if (closingDialog === dialog) closingDialog = null;
+          }, 210);
+        }
       }
       editor = { close, cancel() {
         if (addingCategory) toggleCategory(false);
@@ -307,9 +347,10 @@
           feedback.scrollIntoView({ block: "nearest" });
           return;
         }
-        close();
+        close(false);
         refresh(filter);
         onChange?.();
+        restoreFocus();
       });
       document.body.append(dialog);
       root.addEventListener("keydown", escape, true);
@@ -323,7 +364,7 @@
     }
     refresh();
     return Object.freeze({ edit, find: store.find, refresh, back,
-      dispose() { editor?.close(); container.replaceChildren(); container.hidden = true; } });
+      dispose() { editor?.close(); closingDialog?.remove(); closingDialog = null; container.replaceChildren(); container.hidden = true; } });
   }
 
   root.SloiJourneyBookmarks = Object.freeze({ create, install });

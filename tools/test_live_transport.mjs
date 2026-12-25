@@ -347,6 +347,23 @@ assert.equal(h.data().features.length, 0);
 assert.equal(h.requests.length, 3, 'Explicit distance still cannot load positions outside Petersburg');
 h.host.dispose();
 
+// A hidden journey can still offer a shortcut to a recent bus. Never
+// poll outside the user's range or extend a fix beyond its normal expiry.
+const locatorUpdates = [];
+h = harness(async () => response([vehicle(1)]), false,
+  positions => locatorUpdates.push(plain(positions)), view => ({ ...view, distanceVisible }));
+await h.host.setPreview('spb-live', journey);
+assert.equal(locatorUpdates.at(-1).length, 1);
+distanceVisible = false;
+h.map.move(); await h.advance(32000);
+assert.equal(locatorUpdates.at(-1).length, 1);
+assert.equal(h.requests.length, 1);
+await h.advance(8000);
+assert.deepEqual(locatorUpdates.at(-1), []);
+assert.equal(h.timers.size, 0);
+assert.equal(h.requests.length, 1);
+h.host.dispose();
+
 // Saturation is measured before filtering. Even four saturated children
 // must never trigger grandchildren. Keep the freshest observation on seams.
 const crowded=(...matches)=>matches.concat(Array.from({length:1000-matches.length},(_,i)=>

@@ -42,6 +42,12 @@
       .replace(/"([^"]+)(?:"|$)/gu, "«$1»") || original;
   }
 
+  // Keep boarding restrictions on the actual stop rows, not the direction tabs.
+  function terminalName(value) {
+    const name = displayName(value);
+    return name.replace(/[\s,–—-]*\(?(?:посадки[\sи/–—-]+высадки|высадки[\sи/–—-]+посадки)\s+нет\)?$/iu, "").trim() || name;
+  }
+
   function idOf(value) {
     const id = Number.isSafeInteger(value) ? String(value) : value;
     return typeof id === "string" && /^[1-9]\d{0,15}$/u.test(id) ? id : "";
@@ -384,5 +390,5 @@
     return new Set(matchedSigns(rows, stops.filter(f => !f.properties.metro)).map(m => m.stop));
   }
 
-  root.SloiStopRoutes = Object.freeze({ load, headway, types, matchPlatforms, platformOf, displayName, coveredStopIds, signedJourneyStops });
+  root.SloiStopRoutes = Object.freeze({ load, headway, types, matchPlatforms, platformOf, displayName, terminalName, coveredStopIds, signedJourneyStops });
 })(typeof window !== "undefined" ? window : globalThis);

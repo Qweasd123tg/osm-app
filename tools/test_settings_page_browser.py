@@ -29,7 +29,10 @@ def assert_full_page(page, width, height):
     page.wait_for_function("""() => {
       const page=document.getElementById('settings-page');
       const matrix=new DOMMatrixReadOnly(getComputedStyle(page).transform);
-      return !page.hidden && Math.abs(matrix.m41)<.01 && Math.abs(matrix.m42)<.01;
+      const panel=page.querySelector('.settings-panel:not([hidden])');
+      const content=panel && new DOMMatrixReadOnly(getComputedStyle(panel).transform);
+      return !page.hidden && Math.abs(matrix.m41)<.01 && Math.abs(matrix.m42)<.01
+        && content && Math.abs(content.m41)<.01 && Math.abs(content.m42)<.01;
     }""")
     state = page.locator("#settings-page").evaluate("""node=>{
       const r=node.getBoundingClientRect();return {rect:[r.x,r.y,r.width,r.height],
@@ -105,7 +108,8 @@ def check_viewport(browser, origin, width, height):
     page.keyboard.press("Escape")
     assert page.locator("#panel-settings").is_visible()
     assert page.evaluate("SloiApp.closeTransientUi()") is True
-    assert page.locator("#settings-page").is_hidden()
+    assert page.locator("#settings-page").evaluate("node=>node.hidden")
+    page.locator("#settings-page").wait_for(state="hidden")
     assert page.locator("#settings-page").evaluate("node=>node.inert")
     assert not page.locator("#map").evaluate("node=>node.inert")
     assert page.evaluate("document.activeElement.id") == "layers-button"

@@ -69,15 +69,26 @@
     let filter = null;
     const categoryBar = document.createElement("div");
     const categoryField = document.createElement("div");
+    const categoryLabel = document.createElement("label");
+    categoryLabel.className = "bookmark-field-label";
+    categoryLabel.htmlFor = "save-place-category";
+    categoryLabel.textContent = "Категория места";
     const pinLabel = document.createElement("label");
     pinLabel.className = "bookmark-pin";
     const pin = document.createElement("input");
     pin.type = "checkbox"; pin.id = "save-place-pinned";
-    pinLabel.append(pin, "На главный экран");
+    const pinTrack = document.createElement("span");
+    pinTrack.className = "bookmark-pin-track";
+    pinTrack.setAttribute("aria-hidden", "true");
+    pinLabel.append(pin, pinTrack, "На главный экран");
+    const nameLabel = document.createElement("label");
+    nameLabel.className = "bookmark-field-label";
+    nameLabel.htmlFor = input.id;
+    nameLabel.textContent = "Название места";
     const fields = document.createElement("div");
     fields.className = "bookmark-fields";
     editor.prepend(fields);
-    fields.append($("save-place-roles"), input, categoryField, pinLabel, $("save-place-info"));
+    fields.append($("save-place-roles"), nameLabel, input, categoryLabel, categoryField, pinLabel, $("save-place-info"));
     let applyPendingCategory = null;
 
     // WebView resizes the layout. Other browsers shrink just the visual viewport.
@@ -89,6 +100,7 @@
       card.style.setProperty("--editor-height", height + "px");
       card.style.setProperty("--editor-bottom", bottom + "px");
       card.classList.toggle("is-compact", height <= 360);
+      if (fields.contains(document.activeElement)) document.activeElement.scrollIntoView({ block: "nearest" });
     }
     root.visualViewport?.addEventListener("resize", fitEditor);
     root.visualViewport?.addEventListener("scroll", fitEditor);
@@ -113,7 +125,20 @@
       });
       const add = button(() => editCategory(container), "Создать категорию", "add", select.hidden ? "Создать категорию" : "");
       container.className = "bookmark-categories";
-      container.replaceChildren(select);
+      if (inCard) {
+        categoryLabel.textContent = "Категория места";
+        categoryLabel.htmlFor = select.id;
+        const choice = document.createElement("span");
+        choice.className = "journey-category-choice";
+        function updateColor() {
+          const color = storage.mapCategories().find(item => item.id === select.value)?.color;
+          choice.style.setProperty("--category-color", color || "var(--muted)");
+        }
+        select.addEventListener("change", updateColor);
+        updateColor();
+        choice.append(select);
+        container.replaceChildren(choice);
+      } else container.replaceChildren(select);
       if (!inCard && selected) {
         container.append(button(() => editCategory(container, selected), "Изменить категорию", "edit"));
       }
@@ -127,6 +152,12 @@
       const name = document.createElement("input");
       name.type = "text"; name.maxLength = 48; name.autocomplete = "off";
       name.placeholder = "Название категории"; name.setAttribute("aria-label", name.placeholder);
+      name.enterKeyHint = "done"; name.dir = "auto";
+      if (inCard) {
+        name.id = "save-place-category-name";
+        categoryLabel.htmlFor = name.id;
+        categoryLabel.textContent = "Название категории";
+      }
       name.value = group?.name || "";
       const error = document.createElement("div");
       error.setAttribute("role", "alert");
@@ -273,6 +304,7 @@
       if (!isEditing()) actions($("place-actions"), current);
     }
     function toggleEditor(value) {
+      if (!value && editor.contains(document.activeElement)) document.activeElement.blur();
       editor.hidden = !value;
       $("place-actions").hidden = value;
       $("place-coordinates").hidden = value;
@@ -294,6 +326,7 @@
     function chooseRole(value) {
       role = value;
       input.hidden = role !== "favorite";
+      nameLabel.hidden = input.hidden;
       input.disabled = input.hidden;
       const other = role !== "favorite" && storage.list().find(item => item.id !== editing?.id && item.role === role);
       const note = $("save-place-info");
@@ -344,6 +377,7 @@
         }
         Object.assign(current, item);
         toggleEditor(false); refresh(); onSave(current); onHaptic();
+        $("place-actions").querySelector(".place-bookmark")?.focus({ preventScroll: true });
         feedback("Место сохранено");
       } catch (error) { feedback(error.message, true); }
     });
@@ -359,6 +393,7 @@
         delete current.id; delete current.role; delete current.address;
         delete current.categoryId; delete current.pinned;
         toggleEditor(false); refresh(); onSave(current); feedback("Закладка удалена");
+        $("place-actions").querySelector(".place-bookmark")?.focus({ preventScroll: true });
       } catch (error) { feedback(error.message, true); }
     });
 
@@ -389,7 +424,11 @@
     function back({ dismissEditor = false } = {}) {
       if (backCategory()) return true;
       if (isPicking()) { hidePicker(); onReturn(); return true; }
-      if (isEditing() && !dismissEditor) { toggleEditor(false); refresh(); return true; }
+      if (isEditing() && !dismissEditor) {
+        toggleEditor(false); refresh();
+        $("place-actions").querySelector(".place-bookmark")?.focus({ preventScroll: true });
+        return true;
+      }
       if (isOpen()) { const dismissed = current; close(); onDismiss?.(dismissed); return true; }
       return false;
     }

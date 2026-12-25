@@ -25,46 +25,122 @@ body:has(.routing-panel:not([hidden]),.routing-chip:not([hidden])) #quick-bookma
   position: fixed; inset: auto 0 calc(var(--journey-bottom, 0px) + var(--bottom-inset));
   width: min(440px, 100% - 20px); max-width: none;
   max-height: calc(var(--journey-height, 100dvh) - var(--bottom-inset) - 12px);
-  margin: 0 auto; padding: 0; overflow-y: auto; overscroll-behavior: contain;
+  margin: 0 auto; padding: 0; overflow: hidden; overscroll-behavior: contain;
   border: 0; border-radius: 24px; color: var(--ink);
   background: var(--surface-solid); box-shadow: var(--shadow);
 }
+.journey-editor[open] { display: flex; }
 .journey-editor::backdrop { background: var(--scrim); }
-.journey-editor form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding: 16px; }
-.journey-editor h2 { margin: 0 0 2px; font-size: 19px; font-weight: 600; overflow-wrap: anywhere; }
+.journey-editor form {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto;
+  width: 100%; min-height: 0; gap: 8px; padding: 14px;
+}
+.journey-editor-header { display: flex; gap: 11px; align-items: center; min-width: 0; }
+.journey-editor-badge {
+  flex: 0 0 40px; width: 40px; height: 40px; display: grid; place-items: center;
+  color: var(--accent-strong); background: var(--accent-soft); border-radius: 14px;
+}
+.journey-editor-heading { min-width: 0; }
+.journey-editor h2 { margin: 0; font-size: 19px; font-weight: 650; line-height: 1.25; overflow-wrap: anywhere; }
+.journey-editor-context { margin: 3px 0 0; color: var(--muted); font-size: 13px; line-height: 1.25; }
+.journey-fields {
+  display: grid; align-content: start; gap: 10px; min-height: 0; overflow-y: auto;
+  overscroll-behavior: contain; scrollbar-width: thin; scroll-padding-block: 4px; padding: 2px;
+}
 .journey-editor label, .journey-category { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
 .journey-editor input:not([type="checkbox"]), .journey-editor select {
-  min-width: 0; width: 100%; min-height: 44px; padding: 9px 12px;
-  font-size: 16px; border: 0; border-radius: 15px; color: var(--ink); background: var(--container);
+  min-width: 0; width: 100%; min-height: 46px; padding: 9px 12px;
+  font-size: 16px; border: 0; border-radius: 14px; color: var(--ink); background: var(--container);
 }
 .journey-editor select { text-overflow: ellipsis; }
-.journey-category-controls { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.journey-category-controls :is(select, input) { flex: 1; }
-.journey-category-controls .icon-button:first-of-type { color: var(--accent-strong); }
+.journey-category-controls { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.journey-category-controls > input, .journey-category-choice { flex: 1; min-width: 0; }
+.journey-category-choice { position: relative; display: block; }
+.journey-category-choice::before {
+  content: ""; position: absolute; top: 50%; left: 14px; width: 12px; height: 12px;
+  border-radius: 50%; transform: translateY(-50%); background: var(--category-color, var(--muted));
+  pointer-events: none;
+}
+.journey-category-choice select { padding-left: 34px; width: 100%; }
+.journey-category-controls > .icon-button, #save-place-form .bookmark-categories > .icon-button,
+#save-place-form .bookmark-category-editor > .icon-button {
+  border-radius: 14px; background: var(--container); color: var(--muted);
+}
+.journey-category-controls > .icon-button:first-of-type,
+#save-place-form .bookmark-categories > .icon-button:first-of-type,
+#save-place-form .bookmark-category-editor > .icon-button:first-of-type {
+  background: var(--accent-soft); color: var(--accent-strong);
+}
 .journey-editor :is(input:not([type="checkbox"]), select):focus-visible {
-  outline: 1px solid var(--line); outline-offset: -1px;
+  outline: 1px solid var(--accent); outline-offset: -1px;
   background: var(--container-high); caret-color: var(--accent);
 }
-.journey-editor .journey-pin {
-  display: flex; align-items: center; min-height: 44px; gap: 10px; font-size: 15px; color: var(--ink);
+.journey-editor .journey-pin, #save-place-form .bookmark-pin {
+  display: flex; align-items: center; min-height: 44px; gap: 10px; font-size: 14px; color: var(--ink);
+  position: relative; padding-inline: 4px; cursor: pointer;
 }
-.journey-pin input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
+.journey-pin input, #save-place-form .bookmark-pin input {
+  position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; margin: 0; cursor: pointer;
+}
+.bookmark-pin-track {
+  position: relative; flex: 0 0 38px; width: 38px; height: 23px; border-radius: 14px;
+  background: var(--container-high); border: 1px solid var(--muted); pointer-events: none;
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+.bookmark-pin-track::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 15px; height: 15px; border-radius: 50%;
+  background: var(--muted); transition: transform 180ms var(--spatial), background-color 160ms ease;
+}
+input:checked + .bookmark-pin-track { background: var(--accent); border-color: var(--accent); }
+input:checked + .bookmark-pin-track::after { transform: translateX(15px); background: var(--on-accent); }
+input:focus-visible + .bookmark-pin-track { outline: 2px solid var(--accent); outline-offset: 2px; }
 .journey-buttons { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
-.journey-buttons .icon-button { margin-right: auto; color: var(--error); }
-.journey-buttons .journey-submit { color: var(--on-accent); background: var(--accent); }
+.journey-buttons .icon-button { margin-right: auto; color: var(--error); border-radius: 14px; }
+.journey-buttons .journey-submit { color: var(--on-accent); background: var(--accent); flex: 1; }
 .journey-buttons .journey-submit.is-delete { color: var(--surface-solid); background: var(--error); }
-.journey-error { color: var(--error); font-size: 14px; }
+.journey-error { color: var(--error); font-size: 13px; line-height: 1.3; overflow-wrap: anywhere; }
 .journey-error:empty { display: none; }
+.journey-editor.is-deleting .journey-editor-badge { background: var(--container); color: var(--error); }
+@keyframes bookmark-enter {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes bookmark-field-enter {
+  from { opacity: .55; translate: 0 4px; }
+  to { opacity: 1; translate: 0 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .journey-editor[open] { animation: bookmark-enter 210ms var(--panel-enter, var(--spatial)); }
+  .journey-category-controls.is-adding > input, #save-place-form .bookmark-category-editor { animation: bookmark-field-enter 160ms var(--spatial); }
+  @supports (transition-behavior: allow-discrete) {
+    .journey-editor {
+      display: none; opacity: 0; transform: translateY(12px);
+      transition: opacity 160ms ease, transform 200ms var(--panel-exit, var(--spatial)),
+        display 200ms allow-discrete, overlay 200ms allow-discrete;
+    }
+    .journey-editor[open] {
+      display: flex; opacity: 1; transform: translateY(0); animation: none;
+      transition-timing-function: ease-out, var(--panel-enter, var(--spatial)), linear, linear;
+    }
+    .journey-editor:not([open]), .journey-editor:not([open])::backdrop { pointer-events: none; }
+    .journey-editor::backdrop { opacity: 0; transition: opacity 180ms ease, display 200ms allow-discrete, overlay 200ms allow-discrete; }
+    .journey-editor[open]::backdrop { opacity: 1; }
+    @starting-style {
+      .journey-editor[open] { opacity: 0; transform: translateY(12px); }
+      .journey-editor[open]::backdrop { opacity: 0; }
+    }
+  }
+}
 @media (max-width: 360px), (max-height: 400px) {
-  .journey-editor form { gap: 6px; padding: 12px; }
+  .journey-editor form { gap: 5px; padding: 10px; }
+  .journey-fields { gap: 5px; }
   .journey-buttons .text-action { padding-inline: 10px; }
 }
-
 .journey-editor.is-compact form { padding-block: 8px; gap: 3px; }
 .journey-editor.is-compact h2 { font-size: 16px; margin: 0; }
-.journey-editor.is-compact :is(label, .journey-category) { gap: 2px; }
-.journey-editor.is-compact .journey-pin { gap: 10px; }
-.journey-editor .journey-buttons {
-  position: sticky; bottom: 6px; background: var(--surface-solid);
-  box-shadow: 0 6px var(--surface-solid);
+.journey-editor.is-compact :is(.journey-fields, label, .journey-category) { gap: 3px; }
+.journey-editor.is-compact :is(.journey-editor-badge, .journey-editor-context) { display: none; }
+.journey-editor.is-compact :is(input:not([type="checkbox"]), select) { min-height: 44px; padding-block: 8px; }
+@media (prefers-reduced-motion: reduce) {
+  .bookmark-pin-track, .bookmark-pin-track::after { transition: none; }
 }

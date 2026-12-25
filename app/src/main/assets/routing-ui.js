@@ -511,7 +511,7 @@
       if (!departure.value) return;
       departure.value = ""; preferencesChanged();
     });
-    parameters.addEventListener("toggle", () => {
+    function updateParameterView() {
       refreshDeparture();
       if (!opened || parameters.hidden || guide.isActive()) return;
       if (!parameters.open) {
@@ -527,6 +527,22 @@
       const animation = parameters.getAnimations()[0];
       if (animation) animation.finished.then(reveal).catch(() => {});
       else reveal();
+    }
+    let handledParameterOpen = null;
+    parameterTitle.addEventListener("click", event => {
+      if (event.defaultPrevented || event.button > 0 || !root.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+      // A native details toggle is dispatched asynchronously. With reduced
+      // motion, finish the scroll in the same click so a following filter
+      // tap cannot race a delayed reveal.
+      event.preventDefault();
+      root.SloiDisclosure.setOpen(parameters, !parameters.open, { animate: false });
+      handledParameterOpen = parameters.open;
+      updateParameterView();
+    });
+    parameters.addEventListener("toggle", () => {
+      const handled = handledParameterOpen === parameters.open;
+      handledParameterOpen = null;
+      if (!handled) updateParameterView();
     });
     directOnly.addEventListener("change", preferencesChanged);
     const transportChoices = new Map();
@@ -581,6 +597,7 @@
     actions.append(status, submit, cancel); actions.hidden = true;
     const details = node("div", "routing-details");
     let timetableRequest;
+    const intervalUnavailable = new WeakSet();
     const attribution = node("div", "routing-attribution");
     form.append(suggestions, searchMessage, results, actions, controls, details);
     const chip = node("div", "routing-chip"); chip.hidden = true;
@@ -1175,9 +1192,9 @@
           indicateCard(button);
           drawCard(button, route, group); showRoute(route, from, to, group, guiding);
         }
-        previews.set(button, (value = route) => {
+        previews.set(button, (value = route, fit = true) => {
           choose(value);
-          showOverview(280);
+          if (fit) showOverview(280);
         });
         button.addEventListener("click", () => {
           if (disposed || !opened || button.parentNode !== results || guide.isActive()) return;
@@ -1198,7 +1215,14 @@
       if (additional) {
         // The second query is optional. It cannot move the map, jump to the
         // first card, or reset the selected result while the user is reading.
-        selectedGroup = groups.find(group => group.includes(selectedRoute)) || [selectedRoute];
+        const group = groups.find(group => group.includes(selectedRoute)) || [selectedRoute];
+        const changed = group.length !== selectedGroup.length || group.some((route, i) => route !== selectedGroup[i]);
+        selectedGroup = group;
+        if (changed) {
+          const focused = details.contains(document.activeElement);
+          renderSteps(selectedRoute);
+          if (focused) details.querySelector(".routing-run-select")?.focus({ preventScroll: true });
+        }
         syncVehicles();
         const current = results.querySelector('[aria-pressed="true"]');
         if (hadFocus) current?.focus({ preventScroll: true });
@@ -1271,15 +1295,12 @@
       return group;
     }
 
-    function boardingInfo(leg) {
-      const parts = [];
-      if (Number.isFinite(leg.boardingTime)) parts.push(arrival.format(leg.boardingTime));
-      if (Number.isFinite(leg.waitSeconds)) parts.push(waiting(leg.waitSeconds));
-      if (leg.headwaySeconds) parts.push("интервал ≈ " + Math.max(1, Math.round(leg.headwaySeconds / 60)) + " мин");
-      return parts.join(" · ");
-    }
+    const hasBoardingTime = leg => Number.isFinite(leg.boardingTime) || Number.isFinite(leg.waitSeconds);
+    const intervalLabel = seconds => seconds
+      ? "интервал ≈ " + Math.max(1, Math.round(seconds / 60)) + " мин"
+      : "интервал неизвестен";
 
-    function runSelector(route, label) {
+    function runSelector(route) {
       const select = node("select", "routing-run-select");
       select.setAttribute("aria-label", "Выбрать рейс для этого пути");
       for (const other of selectedGroup) {
@@ -1291,36 +1312,72 @@
       }
       select.addEventListener("change", () => {
         const card = results.querySelector('[aria-pressed="true"]');
-        previews.get(card)?.(selectedGroup[select.selectedIndex]);
+        // Switching between runs with equivalent geometry preserves the
+        // map position, including a user's manually chosen view.
+        previews.get(card)?.(selectedGroup[select.selectedIndex], false);
         details.querySelector(".routing-run-select")?.focus({ preventScroll: true });
       });
-      const choice = node("label", "routing-run-choice");
-      choice.append(label, icon("next"), select);
-      return choice;
+      return select;
+    }
+
+    function timetableLine(leg, pending) {
+      const time = node("span", "routing-boarding-info");
+      const summary = node("span", "routing-boarding-summary");
+      if (Number.isFinite(leg.boardingTime)) {
+        summary.append(node("strong", "routing-boarding-clock", arrival.format(leg.boardingTime)));
+      }
+      if (Number.isFinite(leg.waitSeconds)) {
+        summary.append(node("span", "", (summary.childElementCount ? " · " : "") + waiting(leg.waitSeconds)));
+      }
+      if (!summary.childElementCount) summary.textContent = "Время посадки неизвестно";
+      time.append(summary);
+      if (pending || leg.headwaySeconds) {
+        const interval = node("span", "routing-boarding-interval");
+        interval.setAttribute("role", "status");
+        interval.textContent = leg.headwaySeconds || intervalUnavailable.has(leg)
+          ? intervalLabel(leg.headwaySeconds) : "интервал уточняется";
+        time.append(node("span", "routing-time-separator", " · "), interval);
+      }
+      return time;
+    }
+
+    const canLoadInterval = (leg, rideIndex) => rideIndex < 6 && leg.boardingTime
+      && leg.type !== "subway" && leg.stops[0]?.id;
+    function updateHeadway(container, seconds) {
+      const interval = container?.querySelector(".routing-boarding-interval");
+      if (interval) interval.textContent = intervalLabel(seconds);
     }
 
     function showBoardings(route) {
       const request = timetableRequest = new AbortController();
       const rides = route.legs.filter(leg => leg.mode === "transit");
       for (const [index, leg] of rides.entries()) {
-        const info = boardingInfo(leg);
-        if (!info) continue;
+        if (!hasBoardingTime(leg)) continue;
+        const canChoose = index === 0 && selectedGroup.length > 1 && leg.boardingTime;
+        const canRequest = canLoadInterval(leg, index);
         const row = node("div", "routing-boarding");
         const stop = root.SloiStopRoutes.displayName(leg.stops[0]?.name);
-        const label = node("strong", "", [leg.label, stop].filter(Boolean).join(" · "));
-        const time = node("span", "", info);
+        const heading = canChoose ? runSelector(route) : node("strong", "routing-boarding-line", leg.label);
+        const time = timetableLine(leg, canRequest);
         row.style.setProperty("--route-color", legColor(leg));
-        const canChoose = index === 0 && selectedGroup.length > 1 && leg.boardingTime;
-        row.append(icon(legIcon(leg)), canChoose ? runSelector(route, label) : label, time);
+        row.append(icon(legIcon(leg)), heading);
+        if (stop) {
+          const name = node("span", "routing-boarding-stop", stop);
+          name.title = stop;
+          row.append(name);
+        }
+        row.append(time);
         details.append(row);
-        if (index >= 6 || !leg.boardingTime || leg.headwaySeconds || leg.type === "subway" || !leg.stops[0]?.id) continue;
-        root.SloiStopRoutes.headway(leg, request.signal).then(seconds => {
-          if (!seconds || request.signal.aborted || selectedRoute !== route) return;
-          leg.headwaySeconds = seconds;
-          time.textContent = boardingInfo(leg);
+        if (!canRequest || leg.headwaySeconds) continue;
+        function applyInterval(seconds) {
+          if (request.signal.aborted || selectedRoute !== route) return;
+          if (seconds) leg.headwaySeconds = seconds;
+          else intervalUnavailable.add(leg);
+          updateHeadway(time, seconds);
           const guideTime = panel.querySelector(`.guide-stops [data-boarding="${index}"]`);
-          if (guideTime) guideTime.textContent = time.textContent;
-        }).catch(() => { /* The planned trip remains available without a published interval. */ });
+          updateHeadway(guideTime, seconds);
+        }
+        root.SloiStopRoutes.headway(leg, request.signal).then(applyInterval).catch(() => applyInterval(null));
       }
       const surface = rides.some(leg => leg.type !== "subway");
       const availability = Number.isFinite(route.waitSeconds) ? "По расписанию, МСК." : "Нет полных данных об ожидании.";
@@ -1354,9 +1411,12 @@
         const copy = node("div", "routing-step-copy");
         copy.append(node("strong", "", leg.label));
         if (leg.mode === "transit") {
-          const time = node("span", "", boardingInfo(leg));
-          time.dataset.boarding = String(rideIndex++);
-          if (time.textContent) copy.append(time);
+          if (hasBoardingTime(leg)) {
+            const time = timetableLine(leg, canLoadInterval(leg, rideIndex));
+            time.dataset.boarding = String(rideIndex);
+            copy.append(time);
+          }
+          rideIndex++;
         }
         const label = stop => root.SloiStopRoutes.displayName(stop.name);
         if (leg.stops.length > 1) copy.append(node("span", "", label(leg.stops[0]) + " → " + label(leg.stops.at(-1))));

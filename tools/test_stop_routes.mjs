@@ -8,6 +8,8 @@ vm.runInNewContext(code, { window: display });
 const label = display.SloiStopRoutes.displayName;
 assert.equal(label('Конечная станция "Ст. метро "Старая Деревня"'), 'Метро «Старая Деревня»');
 assert.equal(label('Конечная станция "Ул. Есенина" (посадки и высадки нет)'), 'Ул. Есенина (посадки и высадки нет)');
+assert.equal(display.SloiStopRoutes.terminalName('Конечная станция "Ул. Есенина" (посадки и высадки нет)'), 'Ул. Есенина');
+assert.equal(display.SloiStopRoutes.terminalName('А.С. ул. Костюшко, посадки и высадки нет'), 'А.С. ул. Костюшко');
 assert.equal(label('СТ. МЕТРО "НЕВСКИЙ ПР."'), 'Метро «Невский пр.»');
 assert.equal(label('СТ. МЕТРО "ПЛОЩАДЬ ВОССТАНИЯ"'), 'Метро «Площадь Восстания»');
 assert.equal(label('УЛ. ГАЛСТЯНА'), 'Ул. Галстяна');

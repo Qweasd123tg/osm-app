@@ -265,6 +265,10 @@
     const preview = !!routeId || journey;
     const minZoom = preview ? PREVIEW_MIN_ZOOM : MIN_ZOOM;
     const viewArea = view => viewport(view, minZoom, journey);
+    // A range limit hides the layer and suspends polling. A journey's
+    // locator can still zoom to an in-area fix until its original expiry.
+    const retainedArea = view => journey && view.distanceVisible === false
+      ? viewArea({ ...view, distanceVisible: true }) : viewArea(view);
     const notify = journey ? onJourneyPositions : null;
     const types = Object.keys(TYPES).filter(type => routes === null ? ctx.settings[type] === true : routes.some(route => route.type === type));
     const route = routes === null ? text(ctx.settings.route, 12) : "";
@@ -314,7 +318,7 @@
       // Polling may be waiting on a timeout or repeatedly cancelled by panning.
       if (recent.size) expiryTimer = setTimeout(() => {
         if (disposed || ctx.signal.aborted) return;
-        try { prune(viewArea(ctx.getView())); publish(); }
+        try { prune(retainedArea(ctx.getView())); publish(); }
         catch (error) { fail(error); }
       }, Math.max(0, deadline - Date.now()));
     }
@@ -395,6 +399,11 @@
       if (disposed || ctx.signal.aborted) return;
       const current = generation, bounds = viewArea(view);
       requestedArea = bounds;
+      if (journey && view.distanceVisible === false && !hidden() && root.navigator?.onLine !== false) {
+        if (prune(retainedArea(view))) publish();
+        ctx.reportWarning(null);
+        return;
+      }
       if (hidden() || !bounds || !types.length || root.navigator?.onLine === false) {
         clear();
         ctx.reportWarning(!hidden() && bounds && types.length && root.navigator?.onLine === false ? "Нет сети для обновления позиций" : null);
