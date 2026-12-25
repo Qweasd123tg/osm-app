@@ -75,7 +75,7 @@
     for (const route of routes.flat()) {
       const key = JSON.stringify([route.departureTime, route.arrivalTime, route.duration, route.distance,
         route.transfers, route.legs.map(leg => [leg.mode, leg.type, leg.routeId, leg.routeNumber,
-          leg.duration, leg.distance, leg.stops, leg.geometry?.coordinates])]);
+          leg.duration, leg.waitSeconds, leg.boardingTime, leg.distance, leg.stops, leg.geometry?.coordinates])]);
       if (seen.has(key)) continue;
       seen.add(key);
       const match = groups.find(group => group.every(previous => sameJourney(previous, route, cache)));

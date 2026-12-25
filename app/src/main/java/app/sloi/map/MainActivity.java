@@ -41,6 +41,8 @@ import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
 import androidx.webkit.WebViewAssetLoader;
+import androidx.webkit.WebViewCompat;
+import androidx.webkit.WebViewFeature;
 
 import org.json.JSONObject;
 
@@ -58,6 +60,7 @@ public final class MainActivity extends Activity {
     private static final int LOCATION_PERMISSION_REQUEST = 1001;
     private static final int GEOJSON_IMPORT_REQUEST = 1002;
     private static final int CITY_PACK_IMPORT_REQUEST = 1003;
+    private static final int VEHICLE_WATCH_PERMISSION_REQUEST = 1005;
     private static final int MAX_GEOJSON_BYTES = 2 * 1024 * 1024;
 
     private WebView webView;
@@ -117,6 +120,10 @@ public final class MainActivity extends Activity {
     private GeolocationPermissions.Callback pendingLocationCallback;
     private String pendingLocationOrigin;
     private volatile boolean locationPermissionRequestInFlight;
+    private boolean activityResumed;
+    private boolean vehicleWatchPermissionInFlight;
+    private VehicleWatchFeed.Request pendingVehicleWatch;
+    private final java.util.function.Consumer<JSONObject> vehicleWatchListener = this::publishVehicleWatchState;
 
     @Override
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
@@ -302,6 +309,18 @@ public final class MainActivity extends Activity {
         settings.setDisplayZoomControls(false);
 
         webView.addJavascriptInterface(new AndroidBridge(), "AndroidHost");
+        // The origin-scoped bridge identifies the calling frame. A regular
+        // JavascriptInterface cannot distinguish it from an embedded frame.
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            WebViewCompat.addWebMessageListener(webView, "VehicleWatchHost", java.util.Collections.singleton(APP_ORIGIN),
+                (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                    if (destroyed || !isMainFrame || !LocationAccessPolicy.isAppOrigin(sourceOrigin.toString())
+                            || !APP_URL.equals(view.getUrl())) return;
+                    if (message.getType() == androidx.webkit.WebMessageCompat.TYPE_STRING)
+                        handleVehicleWatchMessage(message.getData());
+                });
+            VehicleWatchService.listen(vehicleWatchListener);
+        }
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onConsoleMessage(ConsoleMessage message) {
@@ -366,6 +385,7 @@ public final class MainActivity extends Activity {
                     publishNavigationInset();
                     deliverGeoIntent();
                     refreshInstalledExtensions();
+                    publishVehicleWatchState(VehicleWatchService.state());
                 }
             }
 
@@ -473,6 +493,16 @@ public final class MainActivity extends Activity {
         int[] grantResults
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == VEHICLE_WATCH_PERMISSION_REQUEST) {
+            vehicleWatchPermissionInFlight = false;
+            VehicleWatchFeed.Request watch = pendingVehicleWatch;
+            pendingVehicleWatch = null;
+            if (watch != null && !destroyed) {
+                if (VehicleWatchService.permitted(this)) VehicleWatchService.start(this, watch);
+                else VehicleWatchService.error("Разрешите уведомления транспорта в настройках Android");
+            }
+            return;
+        }
         if (requestCode != LOCATION_PERMISSION_REQUEST) {
             return;
         }
@@ -610,8 +640,57 @@ public final class MainActivity extends Activity {
         );
     }
 
+    private void handleVehicleWatchMessage(String message) {
+        if (message == null || message.length() > 4096) return;
+        try {
+            JSONObject data = new JSONObject(message);
+            switch (data.optString("action")) {
+                case "state" -> publishVehicleWatchState(VehicleWatchService.state());
+                case "stop" -> {
+                    pendingVehicleWatch = null;
+                    VehicleWatchService.stop();
+                    publishVehicleWatchState(VehicleWatchService.state());
+                }
+                case "start" -> {
+                    if (!activityResumed) {
+                        VehicleWatchService.error("Вернитесь на карту и включите наблюдение ещё раз");
+                        return;
+                    }
+                    VehicleWatchFeed.Request watch = VehicleWatchFeed.Request.parse(data.optJSONObject("watch"));
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                        checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                        pendingVehicleWatch = watch;
+                        publishVehicleWatchState(VehicleWatchService.state());
+                        if (!vehicleWatchPermissionInFlight) {
+                            vehicleWatchPermissionInFlight = true;
+                            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, VEHICLE_WATCH_PERMISSION_REQUEST);
+                        }
+                    } else VehicleWatchService.start(this, watch);
+                }
+                default -> { }
+            }
+        } catch (Exception invalid) {
+            pendingVehicleWatch = null;
+            vehicleWatchPermissionInFlight = false;
+            VehicleWatchService.error("Не удалось начать наблюдение. Проверьте транспорт и точку назначения");
+        }
+    }
+
+    private void publishVehicleWatchState(JSONObject state) {
+        if (destroyed || webView == null || !APP_URL.equals(webView.getUrl())) return;
+        if (pendingVehicleWatch != null) {
+            try {
+                state = new JSONObject(state.toString()).put("pending", true).put("watch", pendingVehicleWatch.json());
+            } catch (org.json.JSONException impossible) { throw new IllegalStateException(impossible); }
+        }
+        // Pass data as JSON text rather than source code, including stop names.
+        webView.evaluateJavascript("window.dispatchEvent(new CustomEvent('sloi-vehicle-watch',{detail:JSON.parse("
+            + quoted(state.toString()) + ")}))", null);
+    }
+
     @Override
     protected void onPause() {
+        activityResumed = false;
         webView.onPause();
         super.onPause();
     }
@@ -619,8 +698,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
         webView.onResume();
         refreshInstalledExtensions();
+        publishVehicleWatchState(VehicleWatchService.state());
     }
 
     private void refreshInstalledExtensions() {
@@ -632,6 +713,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        VehicleWatchService.unlisten(vehicleWatchListener);
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER))
+            WebViewCompat.removeWebMessageListener(webView, "VehicleWatchHost");
         installedExtensions.unwatch();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
             && backInvokedCallback != null) {

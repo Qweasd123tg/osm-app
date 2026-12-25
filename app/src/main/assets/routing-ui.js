@@ -16,6 +16,11 @@
   const fold = value => String(value || "").trim().toLocaleLowerCase("ru").replace(/ё/g, "е");
   const arrival = new Intl.DateTimeFormat("ru-RU", { timeZone: "Europe/Moscow", hour: "2-digit", minute: "2-digit" });
   const duration = seconds => { const minutes = Math.max(1, Math.ceil(seconds / 60)); return minutes < 60 ? `${minutes} мин` : `${Math.floor(minutes / 60)} ч${minutes % 60 ? ` ${minutes % 60} мин` : ""}`; };
+  function waiting(seconds) {
+    if (!seconds) return "без ожидания";
+    if (seconds < 60) return "ждать < 1 мин";
+    return "ждать " + duration(Math.round(seconds / 60) * 60);
+  }
   const distance = meters => meters < 1000 ? `${Math.round(meters)} м` : `${(meters / 1000).toFixed(1).replace(".", ",")} км`;
   const node = (tag, className, text) => { const element = document.createElement(tag); if (className) element.className = className; if (text) element.textContent = text; return element; };
   const iconPaths = {
@@ -575,6 +580,7 @@
     const status = node("p", "routing-status"); status.setAttribute("role", "status");
     actions.append(status, submit, cancel); actions.hidden = true;
     const details = node("div", "routing-details");
+    let timetableRequest;
     const attribution = node("div", "routing-attribution");
     form.append(suggestions, searchMessage, results, actions, controls, details);
     const chip = node("div", "routing-chip"); chip.hidden = true;
@@ -1110,6 +1116,7 @@
       const meta = node("span", "routing-option-meta", [
         route.mode === "transit" ? distance(route.walkingDistance) + " пешком" : distance(route.distance),
         route.mode === "transit" ? transferLabel(route.transfers) : route.local ? "Офлайн" : "",
+        Number.isFinite(route.waitSeconds) ? waiting(route.waitSeconds) : "",
       ].filter(Boolean).join(" · "));
       const legs = node("span", "routing-option-legs");
       const summary = [];
@@ -1168,8 +1175,8 @@
           indicateCard(button);
           drawCard(button, route, group); showRoute(route, from, to, group, guiding);
         }
-        previews.set(button, () => {
-          choose(route);
+        previews.set(button, (value = route) => {
+          choose(value);
           showOverview(280);
         });
         button.addEventListener("click", () => {
@@ -1264,9 +1271,69 @@
       return group;
     }
 
+    function boardingInfo(leg) {
+      const parts = [];
+      if (Number.isFinite(leg.boardingTime)) parts.push(arrival.format(leg.boardingTime));
+      if (Number.isFinite(leg.waitSeconds)) parts.push(waiting(leg.waitSeconds));
+      if (leg.headwaySeconds) parts.push("интервал ≈ " + Math.max(1, Math.round(leg.headwaySeconds / 60)) + " мин");
+      return parts.join(" · ");
+    }
+
+    function runSelector(route, label) {
+      const select = node("select", "routing-run-select");
+      select.setAttribute("aria-label", "Выбрать рейс для этого пути");
+      for (const other of selectedGroup) {
+        const vehicles = other.legs.filter(leg => leg.mode === "transit");
+        const boarding = vehicles[0].boardingTime;
+        const line = vehicles.map(leg => leg.label).join(" → ");
+        const text = [line, boarding && arrival.format(boarding), duration(other.duration)].filter(Boolean).join(" · ");
+        select.append(new Option(text, String(select.length), false, route === other));
+      }
+      select.addEventListener("change", () => {
+        const card = results.querySelector('[aria-pressed="true"]');
+        previews.get(card)?.(selectedGroup[select.selectedIndex]);
+        details.querySelector(".routing-run-select")?.focus({ preventScroll: true });
+      });
+      const choice = node("label", "routing-run-choice");
+      choice.append(label, icon("next"), select);
+      return choice;
+    }
+
+    function showBoardings(route) {
+      const request = timetableRequest = new AbortController();
+      const rides = route.legs.filter(leg => leg.mode === "transit");
+      for (const [index, leg] of rides.entries()) {
+        const info = boardingInfo(leg);
+        if (!info) continue;
+        const row = node("div", "routing-boarding");
+        const stop = root.SloiStopRoutes.displayName(leg.stops[0]?.name);
+        const label = node("strong", "", [leg.label, stop].filter(Boolean).join(" · "));
+        const time = node("span", "", info);
+        row.style.setProperty("--route-color", legColor(leg));
+        const canChoose = index === 0 && selectedGroup.length > 1 && leg.boardingTime;
+        row.append(icon(legIcon(leg)), canChoose ? runSelector(route, label) : label, time);
+        details.append(row);
+        if (index >= 6 || !leg.boardingTime || leg.headwaySeconds || leg.type === "subway" || !leg.stops[0]?.id) continue;
+        root.SloiStopRoutes.headway(leg, request.signal).then(seconds => {
+          if (!seconds || request.signal.aborted || selectedRoute !== route) return;
+          leg.headwaySeconds = seconds;
+          time.textContent = boardingInfo(leg);
+          const guideTime = panel.querySelector(`.guide-stops [data-boarding="${index}"]`);
+          if (guideTime) guideTime.textContent = time.textContent;
+        }).catch(() => { /* The planned trip remains available without a published interval. */ });
+      }
+      const surface = rides.some(leg => leg.type !== "subway");
+      const availability = Number.isFinite(route.waitSeconds) ? "По расписанию, МСК." : "Нет полных данных об ожидании.";
+      const note = availability + (surface ? " Возможны задержки. Часть машин не передаёт координаты."
+        : " Фактическое время может отличаться.");
+      details.append(node("div", "routing-local-note", note));
+    }
+
     function renderSteps(route) {
       clearFocusedStop();
+      timetableRequest?.abort();
       details.replaceChildren();
+      if (route.provider === "spb-transit" && !route.local) showBoardings(route);
       if (route.local && route.mode === "transit") {
         details.append(node("div", "routing-local-note", route.cachedPath ? "Сохранённый путь · без расписания" : "Офлайн · без учёта ожидания"));
       }
@@ -1281,22 +1348,29 @@
 
     function buildLegList(route) {
       const list = node("ol", "routing-steps");
+      let rideIndex = 0;
       for (const leg of route.legs) {
         const step = node("li"); step.style.setProperty("--route-color", legColor(leg));
         const copy = node("div", "routing-step-copy");
         copy.append(node("strong", "", leg.label));
+        if (leg.mode === "transit") {
+          const time = node("span", "", boardingInfo(leg));
+          time.dataset.boarding = String(rideIndex++);
+          if (time.textContent) copy.append(time);
+        }
         const label = stop => root.SloiStopRoutes.displayName(stop.name);
         if (leg.stops.length > 1) copy.append(node("span", "", label(leg.stops[0]) + " → " + label(leg.stops.at(-1))));
         else if (leg.stops.length === 1) copy.append(node("span", "", label(leg.stops[0])));
         else if (leg.distance > 0) copy.append(node("span", "", distance(leg.distance)));
         if (leg.mode === "transit" && leg.stops.length > 1) copy.append(stopList(leg));
-        step.append(icon(legIcon(leg)), copy, node("span", "routing-step-time", duration(leg.duration)));
+        step.append(icon(legIcon(leg)), copy, node("span", "routing-step-time", leg.duration ? duration(leg.duration) : ""));
         list.append(step);
       }
       return list;
     }
 
     function clearResults(keepFilterPosition = false) {
+      timetableRequest?.abort();
       // Between two filter taps the previous card and its source/notes must
       // vacate their content without moving the controls under the finger.
       if (keepFilterPosition && selectedRoute) {
@@ -1439,6 +1513,7 @@
 
     function closePanel() {
       if (!opened && !picking) return;
+      timetableRequest?.abort();
       returnToPlace = null;
       resetLocation();
       if (guide.isActive()) { guide.stop(); syncVehicles(); }
@@ -1466,6 +1541,7 @@
       if (mode === "transit") refreshDeparture();
       if (!fromPlace && useLocation) inputs.from.value = "Моё место";
       opened = true; panel.hidden = false; chip.hidden = true; updateDraftMarkers();
+      if (selectedRoute && timetableRequest?.signal.aborted) renderSteps(selectedRoute);
       locator.schedule();
       refreshBookmark();
       focus?.focus({ preventScroll: true });

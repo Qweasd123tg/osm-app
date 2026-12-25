@@ -46,6 +46,7 @@
       if (leg?.geometry?.type !== "LineString" || leg.drawbridge || !Array.isArray(path) || path.length < 2
         || (points += path.length) > 80000 || !path.every(point)
         || !nonnegative(leg.distance) || !nonnegative(leg.duration) || typeof leg.label !== "string"
+        || (leg.waitAfter != null && (!nonnegative(leg.waitAfter) || leg.waitAfter > route.duration))
         || !Array.isArray(leg.stops) || !leg.stops.every(s => typeof s?.name === "string" && point(s.coordinates))) return null;
       if (mode === "transit" && leg.mode === "transit") {
         if (!preferences.transportTypes.includes(leg.type) || typeof leg.routeNumber !== "string") return null;
@@ -75,6 +76,7 @@
     if (!routes.length || routes.some(route => !route)) return null;
     if (!offlinePath) return routes;
     return routes.map(route => ({ ...route, local: true, cachedPath: true, estimatedDuration: true,
+      legs: route.legs.map(({ waitAfter, ...leg }) => leg),
       departureTime: null, arrivalTime: null, duration: route.legs.reduce((total, leg) => total + leg.duration, 0) }));
   }
 

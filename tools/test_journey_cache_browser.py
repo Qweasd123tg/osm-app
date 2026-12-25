@@ -98,7 +98,25 @@ def verify(browser, origin):
     assert page.evaluate(mixed) == expected
     assert len(requests) == 5
     direct = {"mode": "transit", "preferences": {"transportTypes": ["bus"], "directOnly": True}}
-    assert len(page.evaluate("opts => plan(opts)", direct)) == 1
+    # Replaying the same departure twenty seconds later shortens only
+    # the first wait. The route cache must retain the original timetable.
+    assert page.evaluate("""async opts => {
+        const saved = Date;
+        const start = saved.now();
+        let clock = start;
+        window.Date = class extends saved {
+            constructor(...args) { super(...(args.length ? args : [clock])); }
+            static now() { return clock; }
+        };
+        try {
+            const [first] = await plan(opts);
+            clock += 20000;
+            const [again] = await plan(opts);
+            return first.waitSeconds >= 300 && first.waitSeconds - again.waitSeconds === 20
+                && first.duration - again.duration === 20
+                && first.legs[1].boardingTime === again.legs[1].boardingTime;
+        } finally { window.Date = saved; }
+    }""", direct)
     assert len(requests) == 6
     # A provider's explicit no-service reply always wins over cached results.
     empty = True
@@ -118,7 +136,9 @@ def verify(browser, origin):
     assert page.evaluate("""async ()=>(await plan({mode:'transit'})).map(r=>[r.legs.at(-1).type,!!r.arrivalTime])""") == [
         ["bus", False], ["subway", False]]
     assert page.evaluate("""opts=>plan(opts).then(routes=>routes.every(r=>r.cachedPath && r.local
-        && r.arrivalTime===null && r.departureTime===null && r.legs.at(-1).routeNumber==='26'))""", direct)
+        && r.arrivalTime===null && r.departureTime===null && r.legs.at(-1).routeNumber==='26'
+        && r.duration===1200 && r.waitSeconds==null && r.legs.every(l=>l.waitSeconds==null
+            && l.waitAfter==null && l.boardingTime==null && l.headwaySeconds==null)))""", direct)
     assert page.evaluate("opts=>plan(opts).then(()=>false,()=>true)", timed)
     direct["preferences"]["localOnly"] = True
     assert page.evaluate("opts=>plan(opts).then(()=>false,()=>true)", direct)

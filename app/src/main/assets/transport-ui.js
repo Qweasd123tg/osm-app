@@ -545,6 +545,7 @@
         control.append(node("strong", "transport-preset-name", preset.name), routePreview(preset.routes)); list.append(control);
       }
       presetContent.replaceChildren(actions);
+      if (options.vehicleWatch) presetContent.prepend(options.vehicleWatch.status);
       if (saved.length) presetContent.append(list);
     }
     function lineButton(line, action) {

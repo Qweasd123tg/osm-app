@@ -67,6 +67,12 @@
       }
       const label = stop => root.SloiStopRoutes.displayName(stop.name);
       if (leg.mode === "transit") {
+        if (leg.boardingTime && (state?.atPlatform || !state)) {
+          const when = clock.format(leg.boardingTime);
+          const secondary = leg.boardingTime >= Date.now() ? "Посадка по расписанию в " + when
+            : "По расписанию в " + when + " · Проверьте отправление";
+          return { kind: legIcon(leg), primary: leg.label + (leg.stops.length ? " · " + label(leg.stops[0]) : ""), secondary };
+        }
         const stop = leg.stops[state?.nextStopIndex ?? 1];
         const last = leg.stops.at(-1);
         const gap = Number.isFinite(state?.nextStopMeters) ? distance(state.nextStopMeters) : "";
@@ -79,7 +85,8 @@
         const remainingWalk = route.legs.slice(index + 1, next ? route.legs.indexOf(next) : undefined)
           .reduce((sum, item) => sum + item.distance, meters);
         return { kind: "walk", primary: "Пешком → " + toward,
-          secondary: distance(remainingWalk) + (next ? " · " + next.label : " до цели") };
+          secondary: distance(remainingWalk) + (next ? " · " + next.label : " до цели")
+            + (next?.boardingTime ? " в " + clock.format(next.boardingTime) : "") };
       }
       const instruction = root.SloiRoadCues.next(route.cues, (state?.progress || 0) * tracker.total);
       if (instruction && instruction.icon !== "arrive") {
@@ -219,7 +226,8 @@
         const rides = alternative.legs.filter(leg => leg.mode === "transit");
         const button = node("button", "guide-run"); button.type = "button";
         const numbers = rides.map(leg => leg.routeNumber || leg.label).join(" → ");
-        const times = Number.isFinite(alternative.departureTime) ? clock.format(alternative.departureTime) : duration(alternative.duration);
+        const departure = rides[0].boardingTime ?? alternative.departureTime;
+        const times = Number.isFinite(departure) ? clock.format(departure) : duration(alternative.duration);
         button.append(icon(legIcon(rides[0])), node("strong", "", numbers));
         if (!sharedEstimate) button.append(node("span", "", times));
         button.setAttribute("aria-label", rides.map(leg => leg.label).join(" → ") + ", " + times);

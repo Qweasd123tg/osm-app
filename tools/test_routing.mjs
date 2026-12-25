@@ -52,6 +52,31 @@ assert.equal(travelled[0].geometry.type, "MultiLineString");
 assert.deepEqual(plain(travelled[0].geometry.coordinates[1][0]), [30.321, 59.851], "Longitude and latitude must not be reversed");
 assert.equal(travelled[0].legs[1].stops[0].name, "Начальная");
 assert.equal(travelled[0].transfers, 0);
+
+// Leaving at the requested time instead of the itinerary's suggested start
+// puts the initial gap at the first stop. A transfer wait is already in sumTime.
+const twoBuses = plain(transit.result[0]);
+const [walk, ride] = twoBuses.stages;
+twoBuses.stages.push({ ...walk, type: "transfer", time: 75, waitTime: 1230 }, { ...ride, routeNumber: "10", time: 300 });
+twoBuses.sumTime = 120 + 1080 + 75 + 1230 + 300;
+const timedTrip = (url, delay) => {
+  const requestedAt = Date.parse(new URL(url).searchParams.get("startTime"));
+  const start = requestedAt + delay * 1000;
+  return { ...twoBuses, startTime: new Date(start).toISOString(), endTime: new Date(start + twoBuses.sumTime * 1000).toISOString() };
+};
+replies.push(url => json({ success: true, result: [timedTrip(url, 17 * 60), timedTrip(url, 0)] }));
+const [lateBus, immediateBus] = await routing.plan({ from, to, mode: "transit", preferences: { departureTime: "23:58" } });
+assert.equal(lateBus.duration, twoBuses.sumTime + 1020);
+assert.equal(lateBus.waitSeconds, 1020 + 1230);
+assert.equal(lateBus.legs[1].waitSeconds, 1020);
+assert.equal(lateBus.legs[1].boardingTime, lateBus.departureTime + 120000);
+assert.equal(lateBus.legs[2].duration, 75);
+assert.equal(lateBus.legs[3].waitSeconds, 1230);
+assert.equal(lateBus.legs[3].boardingTime, lateBus.arrivalTime - 300000);
+assert.equal(immediateBus.legs[1].waitSeconds, 0);
+assert.equal(immediateBus.duration, twoBuses.sumTime);
+assert.equal(routing.ordered([lateBus, immediateBus], "duration")[0], immediateBus);
+assert.equal(travelled[0].legs[1].waitSeconds, undefined, "Missing departure is not a promise of zero waiting");
 assert.equal(routing.petersburgTime(new Date("2026-11-16T23:30:00Z")), "2026-11-17T02:30:00+03:00");
 const late = new Date("2026-12-31T20:41:23Z");
 assert.deepEqual(plain(routing.departureInfo("03:15", late)), { tomorrow: true, startTime: "2027-01-01T03:15:00+03:00" });

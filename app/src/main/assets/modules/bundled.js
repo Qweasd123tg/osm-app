@@ -471,7 +471,7 @@
     return { payload, name: routeNumber(payload.Number) };
   }
 
-  async function loadRoute(selection, { signal } = {}) {
+  async function loadRoute(selection, { signal, preview = true } = {}) {
     signal ??= new AbortController().signal;
     const type = selection?.type, id = routeId(selection?.id), number = normalizeRouteNumber(selection?.number);
     if (!Object.hasOwn(TYPES, type) || !id || !number) throw new Error("Маршрут не указан");
@@ -485,7 +485,7 @@
       if (catalogAvailable()) {
         const packaged = await catalogRoute(type, number, id, signal);
         if (packaged) {
-          previewRoute = packaged;
+          if (preview) previewRoute = packaged;
           return packaged.view;
         }
       }
@@ -508,7 +508,7 @@
       const view = result.view || routeView(route.payload, type, id);
       if (route.savedAt) view.savedAt = route.savedAt;
       else if (root.navigator?.onLine === false) view.savedAt = received.get(route.payload)?.time;
-      previewRoute = { payload: route.payload, name: view.number, revision };
+      if (preview) previewRoute = { payload: route.payload, name: view.number, revision };
       return view;
     } finally {
       clearTimeout(timer);

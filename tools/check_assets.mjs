@@ -99,6 +99,7 @@ for (const relative of [
   "modules/bus-stops-spb.json",
   "transport-presets.js",
   "transport-ui.js",
+  "vehicle-watch.js",
   "transport.css",
   "modules/native-shadows.js",
   "local-routing.js",

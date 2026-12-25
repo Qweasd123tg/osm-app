@@ -252,6 +252,18 @@
 .routing-option strong { font-size: 19px; font-weight: 650; letter-spacing: -.02em; }
 .routing-option-meta { color: var(--muted); font-size: 12px; line-height: 1.3; }
 .routing-local-note { color: var(--muted); padding: 2px 4px; font-size: 12px; line-height: 1.4; }
+.routing-boarding {
+  display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 2px 8px;
+  padding: 6px 4px; font-size: 13px; line-height: 1.35;
+}
+.routing-boarding + .routing-boarding { border-top: 1px solid var(--line); }
+.routing-boarding > .routing-icon { grid-row: 1 / 3; color: var(--route-color); }
+.routing-boarding strong { font-weight: 600; overflow-wrap: anywhere; }
+.routing-boarding span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.routing-run-choice { position: relative; display: flex; align-items: center; gap: 6px; color: var(--accent-strong); }
+.routing-run-choice .routing-icon { width: 16px; height: 16px; transform: rotate(90deg); }
+.routing-run-select { position: absolute; inset: -5px 0 auto; width: 100%; height: max(44px, 100%); opacity: 0; }
+.routing-run-choice:focus-within { outline: 1px solid var(--accent); border-radius: 6px; }
 .routing-option-legs {
   display: flex; align-items: center; flex-wrap: nowrap; gap: 4px; margin-top: auto;
   color: var(--muted); font-size: 12px; line-height: 1.4;

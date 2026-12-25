@@ -148,6 +148,8 @@
       const routeNumber = stage.routeNumber == null ? "" : String(stage.routeNumber).slice(0, 40);
       const routeId = ["string", "number"].includes(typeof stage.routeID) ? String(stage.routeID).slice(0, 64) : "";
       return { mode, type, routeNumber, routeId, distance: stage.distance, duration: stage.time,
+        ...(number(stage.waitTime) && stage.waitTime > 0 && stage.waitTime <= route.sumTime
+          ? { waitAfter: stage.waitTime } : {}),
         geometry, stops, label: `${transitNames[canonicalTransport(stage.type)] || "Транспорт"}${routeNumber ? ` ${routeNumber}` : ""}` };
     });
     const vehicleLegs = legs.filter(leg => leg.mode === "transit").length;
@@ -164,6 +166,36 @@
       transfers, departureTime, arrivalTime,
       attribution: [{ title: "Транспорт Санкт-Петербурга", url: "https://transport.orgp.spb.ru/" }],
     };
+  }
+
+  // The portal includes waits AFTER stages in sumTime, but starts its clock
+  // when the passenger should leave home. Leaving at requestedAt instead
+  // puts that extra time at the first boarding, after walking to the stop.
+  function boardingSchedule(route, requestedAt) {
+    const start = route.departureTime;
+    const delay = (start - requestedAt) / 1000;
+    const initial = number(start) && number(delay) && delay < 86400 ? delay : null;
+    if (initial === null && !route.legs.some(leg => leg.waitAfter)) return route;
+    const accounted = route.legs.reduce((sum, leg) => sum + leg.duration + (leg.waitAfter || 0), 0);
+    const complete = Math.abs(accounted - route.duration) <= 1;
+    let elapsed = 0, wait = initial, total = 0;
+    const legs = route.legs.map(leg => {
+      let result = leg;
+      if (leg.mode === "transit") {
+        result = { ...leg };
+        if (number(wait)) {
+          result.waitSeconds = wait;
+          total += wait;
+        }
+        if (initial !== null && complete) result.boardingTime = start + Math.round(elapsed * 1000);
+        wait = complete && initial !== null ? 0 : null;
+      }
+      elapsed += leg.duration + (leg.waitAfter || 0);
+      if (leg.waitAfter) wait = (wait || 0) + leg.waitAfter;
+      return result;
+    });
+    return { ...route, legs, duration: route.duration + (initial || 0),
+      waitSeconds: complete && initial !== null ? total : null };
   }
 
   function ordered(routes, sort) {
@@ -325,9 +357,11 @@
     const mixed = surface.length > 0 && allowed.includes("subway");
     // Cache the two mode queries independently so loading a saved primary
     // route never loses the secondary surface/metro alternatives.
-    function request(types) {
-      return reuse("schedule", { ...input, preferences: { ...preferences, transportTypes: types },
+    async function request(types) {
+      const trips = await reuse("schedule", { ...input, preferences: { ...preferences, transportTypes: types },
         departureSlot: preferences.departureTime ? startTime.slice(0, 16) : "" }, () => fetchTrips(types));
+      // Relative waits change even on a cache hit. Never write them back to the cached timetable.
+      return trips.map(trip => boardingSchedule(trip, Date.parse(startTime)));
     }
     async function fetchTrips(types) {
       if (root.navigator?.onLine === false) throw new Error("Нет соединения с городским порталом");

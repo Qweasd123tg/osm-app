@@ -42,6 +42,7 @@ let offlinePlaceRevision = "";
 let searchNeedsRefresh = false;
 let routingUI = null;
 let transportUI = null;
+let vehicleWatch = null;
 let transportPresets = null;
 let mapReady = false;
 let mapTouchActive = false;
@@ -191,6 +192,7 @@ window.SloiApp = {
     return true;
   },
   closeTransientUi() {
+    if (vehicleWatch?.back()) return true;
     if (skateUI?.back() || windUI?.back()) return true;
     if (journeyBookmarks?.back()) return true;
     if (!$("settings-page").hidden) {
@@ -673,7 +675,8 @@ function initializeModules() {
       if (isCurrent() && result.status === "error") throw new Error(result.error || "Не удалось открыть транспорт");
     },
   });
-  transportUI = window.SloiTransportUI.install({ map, distances, host: moduleHost, presets: transportPresets, editor: $("transport-presets-editor"),
+  vehicleWatch = window.SloiVehicleWatch.install(map);
+  transportUI = window.SloiTransportUI.install({ map, distances, vehicleWatch, host: moduleHost, presets: transportPresets, editor: $("transport-presets-editor"),
     onOpen: () => { leavePlaceSurface(); cancelPendingLocation(); closeSheet(false); routingUI?.close(); cancelSearch(); $("transport-open").setAttribute("aria-expanded", "true"); },
     onOpenRoute() {
       leavePlaceSurface(); routingUI?.close(); routingUI?.clear();
@@ -934,7 +937,13 @@ function showCustomPopup(event) {
     bindPopupDistance(opened, owner);
     if (officialStop) bindPopupDistance(opened, "spb-stops");
   }
-  if (vehicle) opened.addClassName("vehicle-popup");
+  if (vehicle) {
+    opened.addClassName("vehicle-popup");
+    if (vehicleWatch && properties.vehicleId && properties.route) {
+      vehicleWatch.addAction(content, properties, opened);
+      window.SloiMapCamera.fitStopPopup(map, opened);
+    }
+  }
   if (vehicle && !routingUI?.isGuiding() && properties.routeId && properties.route) {
     const link = document.createElement("button");
     link.className = "primary-button popup-route"; link.type = "button"; link.dataset.openRoute = properties.routeId;
@@ -4745,12 +4754,19 @@ try {
     enabled: () => mapReady && !routingUI?.isPicking?.() && !placesUI.isEditing() && !activePanel
       && !skateUI?.active() && !windUI?.active()
       && !mapTouchActive && $("settings-page").hidden,
-    canPick: () => !routingUI?.isGuiding(),
+    canPick: () => !vehicleWatch?.picking() && !routingUI?.isGuiding(),
     onPick: pointFromMap,
     movingTarget: vehicleAt,
   });
   map.on("click", (event) => {
     if (!mapReady || routingUI?.isPicking?.() || pointGesture.consumed() || placesUI.isEditing()) return;
+    if (vehicleWatch?.picking()) {
+      const stop = map.queryRenderedFeatures(event.point).find(feature => feature.geometry.type === "Point" &&
+        ["module-spb-bus:route-source", "module-spb-stops:stops-source", "route-plan-source"].includes(feature.source)
+        && ["stop", "bus_stop"].includes(feature.properties.kind));
+      vehicleWatch.pick(stop?.geometry.coordinates || event.lngLat.wrap().toArray(), stop?.properties.name);
+      return;
+    }
     if (skateUI?.active()) { skateUI.tap(event, map.queryRenderedFeatures(event.point)); return; }
     if (windUI?.active()) { windUI.tap(event); return; }
     if (routingUI?.isGuiding()) {

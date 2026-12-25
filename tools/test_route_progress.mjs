@@ -72,6 +72,15 @@ assert.equal(s.remainingSeconds, 0);
 assert.equal(s.progress, 1);
 assert.deepEqual(trip, original);
 
+const scheduled = structuredClone(trip);
+scheduled.legs[2].waitSeconds = 1020;
+scheduled.duration = 1420;
+const withWait = create(scheduled);
+near(withWait.update(fix(50)).remainingSeconds, 1380);
+near(withWait.update(fix(100)).remainingSeconds, 1340);
+near(withWait.update(fix(400)).remainingSeconds, 260);
+near(withWait.update(fix(1100, 100)).remainingSeconds, 0);
+
 // Approaching the first crossing with a noisy fix nearer the later branch
 // must not skip the loop. On the second pass continue on the later branch.
 const cross = create({ legs: [leg([xy(-100), xy(100), xy(0, 100), xy(0, -100)], 540, 300)] });

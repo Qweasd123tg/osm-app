@@ -10,8 +10,8 @@ android {
         applicationId = "app.sloi.map"
         minSdk = 26
         targetSdk = 36
-        versionCode = 32
-        versionName = "0.7.8"
+        versionCode = 33
+        versionName = "0.7.9"
     }
 
     buildTypes {

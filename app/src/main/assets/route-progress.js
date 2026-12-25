@@ -26,10 +26,16 @@
         blocks.push({ start, end, left, right, bottom, top });
       }
       const span = along.at(-1);
-      if (!span) return; // Some station transfers consist of two identical points.
+      if (!span) {
+        // Some station transfers consist of two identical points.
+        seconds += leg.duration || 0;
+        return;
+      }
       const distance = leg.distance > 0 ? leg.distance : span;
       const duration = leg.duration || 0;
-      legs.push({ points, along, blocks, index, span, distance, duration, start: length,
+      const wait = leg.waitSeconds || 0;
+      seconds += wait;
+      legs.push({ points, along, blocks, index, span, distance, duration, start: length, wait,
         before: total, elapsed: seconds, stops: leg.stops || [] });
       total += distance; length += span; seconds += duration;
     });
@@ -95,12 +101,19 @@
       const fraction = clamp(offset / leg.span);
       const progress = clamp((leg.before + fraction * leg.distance) / total);
       const legRemaining = (1 - fraction) * leg.distance;
-      const remainingSeconds = duration * (1 - (seconds ? (leg.elapsed + fraction * leg.duration) / seconds : progress));
+      // A wait belongs to the platform. Moving along the ride must not
+      // gradually consume time already spent waiting for that vehicle.
+      const atPlatform = offset <= 10 && route.legs[leg.index].mode === "transit";
+      let waiting = atPlatform ? leg.wait : 0;
+      const boarding = route.legs[leg.index].boardingTime;
+      if (atPlatform && boarding) waiting = Math.max(0, (boarding - Date.now()) / 1000);
+      const elapsed = leg.elapsed - waiting + fraction * leg.duration;
+      const remainingSeconds = state === "arrived" ? 0 : duration * (1 - (seconds ? elapsed / seconds : progress));
       const offsets = stopOffsets(leg);
       const nextStopIndex = offsets.findIndex(value => value > offset + 6);
       const nextStopMeters = nextStopIndex < 0 ? null : (offsets[nextStopIndex] - offset) * leg.distance / leg.span;
       return { state, position, legIndex: leg.index, legRemaining, progress, remaining: (1 - progress) * total,
-        remainingSeconds, nextStopIndex, nextStopMeters };
+        remainingSeconds, atPlatform, nextStopIndex, nextStopMeters };
     }
 
     function update({ longitude: x, latitude: y, accuracy } = {}) {

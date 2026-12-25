@@ -11,6 +11,7 @@
   });
   const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
   const cache = new Map();
+  const scheduleCache = new Map();
   const dataError = () => new Error("Портал вернул повреждённые данные остановки");
   const cancelled = () => Object.assign(new Error("Загрузка отменена"), { name: "AbortError" });
   const check = signal => { if (signal?.aborted) throw cancelled(); };
@@ -123,6 +124,137 @@
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", cancel);
+    }
+  }
+
+  // Timetable clock values use Moscow time. The portal returns 24:00:00
+  // as the right boundary of the last frequency period.
+  function clockSeconds(value) {
+    if (typeof value !== "string" || !/^\d{2}:[0-5]\d:[0-5]\d$/u.test(value)) return null;
+    const [hour, minute, second] = value.split(":").map(Number);
+    const seconds = hour * 3600 + minute * 60 + second;
+    return seconds <= 86400 ? seconds : null;
+  }
+
+  function moscowDate(time) {
+    return new Date(time + 3 * 3600000);
+  }
+
+  const numberKey = number => clean(String(number ?? ""), 48).normalize("NFKC").toUpperCase().replace(/\s+/gu, "");
+
+  async function scheduleData(path, signal) {
+    check(signal);
+    const saved = scheduleCache.get(path);
+    if (saved && Date.now() >= saved.time && Date.now() - saved.time < cacheTtl) {
+      scheduleCache.delete(path);
+      scheduleCache.set(path, saved);
+      return saved.data;
+    }
+    scheduleCache.delete(path);
+    const data = await request(path, null, signal);
+    check(signal);
+    if (data !== null) {
+      scheduleCache.set(path, { time: Date.now(), data });
+      while (scheduleCache.size > 16) scheduleCache.delete(scheduleCache.keys().next().value);
+    }
+    return data;
+  }
+
+  function plansAt(rows, matchesRoute, seconds) {
+    const plans = new Map();
+    for (const row of rows) {
+      if (!matchesRoute(row) || typeof row.Direction !== "boolean") continue;
+      const service = idOf(row.ServiceId), departure = clockSeconds(row.Departure);
+      if (!service || departure === null || departure >= 86400) continue;
+      const key = service + ":" + row.Direction;
+      if (!plans.has(key)) plans.set(key, { service, direction: row.Direction, times: new Set(), names: new Set() });
+      const plan = plans.get(key);
+      plan.times.add(departure);
+      plan.names.add(clean(row.ServiceName, 80).toLowerCase());
+    }
+    // Allow a second of rounding when an itinerary has fractional walking
+    // durations. Never select a service just because the next trip is close.
+    return [...plans.values()].flatMap(plan => {
+      const departures = [...plan.times].filter(departure => Math.abs(departure - seconds) <= 1);
+      return departures.length === 1 ? [{ ...plan, departure: departures[0] }] : [];
+    });
+  }
+
+  async function selectPlan(plans, stop, boarding, matchesRoute, signal) {
+    if (plans.length <= 1) return plans[0];
+    const today = moscowDate(Date.now());
+    if (today.toISOString().slice(0, 10) === boarding.toISOString().slice(0, 10)) {
+      // Actual service IDs can differ from the ordinary weekday timetable
+      // on holidays. Prefer the portal's active service where it is known.
+      try {
+        const data = await scheduleData("/" + idOf(stop.id), signal);
+        const platform = platformOf(data);
+        if (platform?.id === idOf(stop.id) && Array.isArray(data.Routes)
+          && validPosition(stop.coordinates) && distance(stop.coordinates, platform.coordinates) <= directMeters) {
+          const activeRoutes = data.Routes.filter(row => matchesRoute(row, "Id", "ShortName")
+            && idOf(row.ServiceId) && typeof row.Direction === "boolean");
+          if (activeRoutes.length) {
+            const active = plans.filter(plan => activeRoutes.some(row =>
+              idOf(row.ServiceId) === plan.service && row.Direction === plan.direction));
+            return active.length === 1 ? active[0] : null;
+          }
+        }
+      } catch (_) { check(signal); }
+    }
+    // No calendar is exposed by the stop endpoint. When an exact departure
+    // belongs to several ordinary schedules, select the matching day class.
+    const weekdays = "будние дни", weekends = "выходные дни";
+    if (!plans.every(plan => plan.names.size === 1 && (plan.names.has(weekdays) || plan.names.has(weekends)))) return null;
+    const day = boarding.getUTCDay();
+    const expected = day === 0 || day === 6 ? weekends : weekdays;
+    const matching = plans.filter(plan => plan.names.has(expected));
+    return matching.length === 1 ? matching[0] : null;
+  }
+
+  async function headway(leg, signal) {
+    check(signal);
+    const stop = leg?.stops?.[0], stopId = idOf(stop?.id), routeId = idOf(leg?.routeId);
+    const number = numberKey(leg?.routeNumber);
+    if (!knownType(leg?.type) || !stopId || !routeId || !number || !Number.isFinite(leg.boardingTime)
+      || root.navigator?.onLine === false) return null;
+    const boarding = moscowDate(leg.boardingTime);
+    if (!Number.isFinite(boarding.getTime())) return null;
+    const seconds = boarding.getUTCHours() * 3600 + boarding.getUTCMinutes() * 60
+      + boarding.getUTCSeconds() + boarding.getUTCMilliseconds() / 1000;
+    const matchesRoute = (row, idField = "RouteId", numberField = "RouteNumber") => idOf(row?.[idField]) === routeId
+      && row.TransportType === leg.type && numberKey(row[numberField]) === number;
+    const query = new URLSearchParams({ stopId, routeId });
+    try {
+      const rows = await scheduleData("/plan?" + query, signal);
+      check(signal);
+      if (!Array.isArray(rows)) return null;
+      const plan = await selectPlan(plansAt(rows, matchesRoute, seconds), stop, boarding, matchesRoute, signal);
+      check(signal);
+      if (!plan) return null;
+      query.set("direction", String(plan.direction));
+      query.set("skip", "0");
+      query.set("take", "9999");
+      try {
+        const frequency = await scheduleData("/frequency?" + query, signal);
+        check(signal);
+        const intervals = new Set();
+        for (const row of Array.isArray(frequency) ? frequency : []) {
+          if (!matchesRoute(row) || idOf(row.StopId) !== stopId || idOf(row.ServiceId) !== plan.service
+            || (row.Direction != null && row.Direction !== plan.direction)) continue;
+          const start = clockSeconds(row.StartTime), end = clockSeconds(row.EndTime);
+          if (start !== null && end !== null && plan.departure >= start && plan.departure < end
+            && Number.isFinite(row.HeadwaySecs) && row.HeadwaySecs > 0 && row.HeadwaySecs <= 86400) intervals.add(row.HeadwaySecs);
+        }
+        if (intervals.size) return intervals.size === 1 ? [...intervals][0] : null;
+      } catch (_) { check(signal); }
+      // A departure gap is useful where the portal has no frequency period.
+      // Use the next departure of the very same service and direction only.
+      const next = Math.min(...[...plan.times].filter(departure => departure > plan.departure));
+      const gap = next - plan.departure;
+      return gap > 0 && gap <= 3 * 3600 ? gap : null;
+    } catch (_) {
+      check(signal);
+      return null;
     }
   }
 
@@ -252,5 +384,5 @@
     return new Set(matchedSigns(rows, stops.filter(f => !f.properties.metro)).map(m => m.stop));
   }
 
-  root.SloiStopRoutes = Object.freeze({ load, types, matchPlatforms, platformOf, displayName, coveredStopIds, signedJourneyStops });
+  root.SloiStopRoutes = Object.freeze({ load, headway, types, matchPlatforms, platformOf, displayName, coveredStopIds, signedJourneyStops });
 })(typeof window !== "undefined" ? window : globalThis);

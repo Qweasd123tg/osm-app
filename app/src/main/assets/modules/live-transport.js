@@ -21,6 +21,7 @@
   }
   const text = (value, limit = 120) => typeof value === "string" || typeof value === "number" ? String(value).replace(/\s+/g, " ").trim().slice(0, limit) : "";
   const inside = (point, box) => point[0] >= box[0][0] && point[0] <= box[1][0] && point[1] >= box[0][1] && point[1] <= box[1][1];
+  const inCoverage = ([lon, lat]) => lon >= COVERAGE_WEST && lon <= COVERAGE_EAST && lat >= COVERAGE_SOUTH && lat <= COVERAGE_NORTH;
   const hidden = () => root.document?.hidden === true;
   const routeKey = (type, route) => `${type}:${route.toLocaleLowerCase("ru")}`;
   const portalRouteId = value => /^[1-9]\d{0,15}$/u.test(String(value ?? "")) ? String(value) : "";
@@ -491,6 +492,6 @@
       { key: "route", label: "Номер маршрута", type: "text", maxLength: 12 },
     ]),
   });
-  root.SloiLiveTransport = Object.freeze({ register, controls, normalizeVehicles, normalizeRoutes, parseRoutes, journeyPreview,
+  root.SloiLiveTransport = Object.freeze({ register, controls, normalizeVehicles, normalizeRoutes, parseRoutes, journeyPreview, inCoverage,
     types: TYPES, maxPresetRoutes: MAX_PRESET_ROUTES, previewMinZoom: PREVIEW_MIN_ZOOM, viewport, pollInterval: POLL_MS });
 })(typeof window !== "undefined" ? window : globalThis);

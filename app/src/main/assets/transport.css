@@ -1,5 +1,44 @@
 .transport-launch { display: grid; place-items: center; width: 48px; min-width: 48px; padding: 10px; }
 .transport-launch svg { width: 24px; height: 24px; }
+.vehicle-popup:has(.watch-action) .building-popup {
+  max-height: calc(var(--stop-height, 62dvh) - 28px); overflow: auto; overscroll-behavior: contain;
+}
+.vehicle-popup.shifted .maplibregl-popup-tip { visibility: hidden; }
+.vehicle-popup:has(.watch-action) .maplibregl-popup-content { min-width: 0; width: min(250px, var(--stop-width, 90vw)); }
+.watch-action { margin-top: 10px; width: 100%; }
+.watch-action + .popup-route { width: 100%; margin-top: 5px; background: var(--container); color: var(--ink); }
+.watch-dialog {
+  width: min(420px, 100vw - 24px); max-height: calc(100dvh - var(--bottom-inset) - 32px);
+  padding: 10px 16px 16px; border: none; border-radius: 22px; background: var(--surface-solid);
+  color: var(--ink); box-shadow: var(--shadow); overscroll-behavior: contain;
+}
+.watch-dialog::backdrop { background: var(--scrim); }
+.watch-dialog header { display: flex; align-items: center; gap: 8px; margin: 0 -8px 6px 0; }
+.watch-dialog h2 { margin: 0 auto 0 0; font-size: 16px; font-weight: 650; overflow-wrap: anywhere; }
+.watch-close {
+  display: grid; place-items: center; flex: 0 0 44px; height: 44px; border: 0;
+  border-radius: 14px; background: transparent; color: var(--muted);
+}
+.watch-close svg { width: 22px; height: 22px; }
+.watch-body, .watch-choices { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.watch-body { font-size: 14px; line-height: 1.45; overflow-wrap: anywhere; }
+.watch-body p, .watch-feedback { margin: 0 0 4px; font-size: 13px; color: var(--muted); }
+.watch-body .watch-replace { color: var(--warning); }
+.watch-feedback:not(:empty) { display: grid; gap: 8px; margin-top: 10px; line-height: 1.4; }
+.watch-choices { margin-top: 6px; }
+.watch-choices .transport-route-direction { font-size: 12px; font-weight: 550; opacity: 1; }
+.watch-choices .transport-route-stops { max-height: min(42dvh, 350px); margin: 0; }
+.transport-panel .watch-status {
+  display: block; width: 100%; margin-bottom: 6px; background: var(--accent-soft);
+  color: var(--accent-strong); font-size: 13px; overflow-wrap: anywhere;
+}
+body.watch-picking > :not(#map, .watch-picker) { visibility: hidden; }
+.watch-picker {
+  position: fixed; z-index: 60; display: flex; align-items: center; gap: 12px;
+  inset: auto 12px var(--bottom-inset); max-width: 410px; margin: auto;
+  padding: 8px 8px 8px 16px; border-radius: 18px; font-size: 14px; line-height: 1.35;
+  background: var(--surface-solid); box-shadow: var(--shadow);
+}
 /* Use the same footprint for both tabs, including the map controls above them. */
 body { --transport-panel-height: min(var(--transport-limit, 50dvh), var(--transport-size, 236px)); }
 body:has(.transport-preset-list) { --transport-size: 288px; }
