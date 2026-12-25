@@ -186,11 +186,64 @@ const firstOnly = await routing.plan({ from, to, mode: "transit", offerAlternati
 assert.equal(firstOnly.length, 1);
 const original = new URL(calls.at(-1).url);
 assert.equal(original.searchParams.get("transports"), "bus,subway");
-replies.push(() => json({ success: true, result: [{}, direct] }));
-assert.equal((await extra())[0].legs[1].type, "bus");
-const supplementary = new URL(calls.at(-1).url);
+replies.push(() => json({ success: true, result: [{}, direct] }), () => json({ success: true, result: [metro] }));
+const augmented = await extra();
+assert.deepEqual(plain(augmented.map(r=>r.legs[1].type)).sort(), ["bus", "subway"]);
+const supplementary = new URL(calls.at(-2).url);
 assert.equal(supplementary.searchParams.get("transports"), "bus");
 assert.equal(supplementary.searchParams.get("startTime"), original.searchParams.get("startTime"));
+
+// A primary result already lists a tram. A separate tram query still
+// finds another departure, and a pair query adds a connection via trolley.
+const tram29 = plain(direct), tram45 = plain(direct);
+Object.assign(tram29.stages[1], {type:"tram", routeNumber:"29"});
+Object.assign(tram45.stages[1], {type:"tram", routeNumber:"45"});
+const connecting = plain(tram45);
+connecting.stages.push(plain(trolley.stages[1]));
+let simultaneous = 0, peak = 0;
+const queryStart = calls.length;
+const answerModes = async url => {
+  const modes = new URL(url).searchParams.get("transports");
+  peak = Math.max(peak, ++simultaneous);
+  await new Promise(r => setTimeout(r, 3));
+  simultaneous--;
+  if (modes === "trolley") return new Response("", {status:503});
+  return json({success:true,result:({
+    "bus,tram,trolley,subway":[direct, tram29, metro], tram:[tram45, tram29], "tram,trolley":[connecting],
+  })[modes] || []});
+};
+replies.push(...Array(15).fill(answerModes));
+const firstBatch = await routing.plan({ from, to, mode:"transit", offerAlternatives:selectMore });
+assert.equal(firstBatch.length, 3);
+assert.equal(calls.length, queryStart + 1);
+let partial = false;
+const singleModes = await extra(undefined, {onError:()=> { partial=true; }});
+assert.equal(partial,true);
+assert.equal(calls.length, queryStart + 5);
+assert.ok(singleModes.some(r=>r.legs[1].routeNumber==="45"));
+const paired = await extra(undefined, {all:true});
+assert.ok(paired.some(r=>r.legs[1].routeNumber==="45" && r.transfers === 1));
+await extra(undefined, {all:true});
+const subsets = calls.slice(queryStart).map(({url})=>new URL(url).searchParams);
+assert.equal(subsets.length,15);
+assert.equal(new Set(subsets.map(p=>p.get("transports"))).size,15);
+assert.equal(new Set(subsets.map(p=>p.get("startTime"))).size,1);
+assert.equal(peak,2);
+// An empty mixed result after filtering transfers is not conclusive.
+const missed = { success:true, result:[transfer] };
+replies.push(() => json(missed), () => json({success:true,result:[tram45]}), () => json(missed));
+const recovered = await routing.plan({from,to,mode:"transit",offerAlternatives:selectMore,
+  preferences:{transportTypes:["bus","tram"],directOnly:true}});
+assert.deepEqual(plain(recovered.map(r=>r.legs[1].routeNumber)),["45"]);
+const afterRecovery = calls.length;
+await extra();
+assert.equal(calls.length, afterRecovery, "Already checked modes should not run twice");
+replies.push(() => json(transit), () => new Response("",{status:429}), () => json({success:true,result:[]}));
+await routing.plan({from,to,mode:"transit",offerAlternatives:selectMore});
+const beforeLimit = calls.length;
+await extra();
+await extra(null, {all:true});
+assert.equal(calls.length-beforeLimit,2,"Respect throttling before issuing another batch");
 const discard = new AbortController();
 replies.push(() => json(transit));
 await routing.plan({ from, to, mode: "transit", signal: discard.signal, offerAlternatives: selectMore });
@@ -219,7 +272,8 @@ assert.equal(calls.length, count);
 const controller = new AbortController(); controller.abort();
 await assert.rejects(routing.plan({ from, to, mode: "transit", signal: controller.signal }), { name: "AbortError" });
 assert.equal(calls.length, count);
-assert.throws(() => routing.normalizeTransit({ success: false, result: [] }), /не найдена/);
+assert.throws(() => routing.normalizeTransit({ success: false, result: [] }), /не вернул расписание/);
+assert.throws(() => routing.normalizeTransit({ success: true, result: {} }), /не вернул расписание/);
 assert.throws(() => routing.normalizeTransit({ success: true, result: [{ ...transit.result[0], stages: [{ ...transit.result[0].stages[0], path: [{ longitude: 200, latitude: 10 }, { longitude: 30, latitude: 10 }] }] }] }), /геометрию/);
 replies.push(() => new Response("", { status: 429 }));
 await assert.rejects(routing.plan({ from, to, mode: "transit" }), /занят/);

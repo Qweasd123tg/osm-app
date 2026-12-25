@@ -10,8 +10,8 @@ android {
         applicationId = "app.sloi.skate"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
     }
 
     // The package is a signed asset container. Omit generated R classes as

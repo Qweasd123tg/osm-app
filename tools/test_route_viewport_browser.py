@@ -60,8 +60,11 @@ def metro_overview(page):
     page.set_viewport_size({"width": 400, "height": 820})
     page.wait_for_function("map.getCanvas().clientHeight===820")
     open_route(page, [30.3259, 59.93587], [30.3751, 59.8297], "transit")
-    page.wait_for_function("""() => !map.isMoving() && map.isSourceLoaded('route-plan-source')
-      && map.queryRenderedFeatures({layers:['route-plan-metro-labels']}).length > 0""")
+    # The first label can render while placement is still settling in
+    # adjacent tiles. Check the complete set once it has reached the screen.
+    page.wait_for_function("""count => !map.isMoving() && map.isSourceLoaded('route-plan-source')
+      && new Set(map.queryRenderedFeatures({layers:['route-plan-metro-labels']})
+        .map(f=>f.properties.name)).size >= count""", arg=len(STATIONS))
     result = page.evaluate("""() => {
       const stops = map.getSource('route-plan-source')._data.features.filter(f=>f.properties.metro);
       const lowest = Math.max(...stops.map(f => map.project(f.geometry.coordinates).y));

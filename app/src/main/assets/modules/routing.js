@@ -37,16 +37,16 @@
     providers.set(provider.id, Object.freeze({ ...provider, modes: Object.freeze([...provider.modes]), preferences: Object.freeze([...(provider.preferences || [])]) }));
   }
 
-  async function readJson(url, signal) {
+  async function readJson(url, signal, timeout = 20000) {
     check(signal);
     const controller = new AbortController();
     const abort = () => controller.abort();
     signal?.addEventListener("abort", abort, { once: true });
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 20000);
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeout);
     try {
       const response = await root.fetch(url, { signal: controller.signal, credentials: "omit", redirect: "error", headers: { Accept: "application/json" } });
-      if (!response.ok) throw new Error(response.status === 429 ? "Сервис маршрутов занят. Повторите чуть позже." : `Маршруты недоступны: HTTP ${response.status}`);
+      if (!response.ok) throw Object.assign(new Error(response.status === 429 ? "Сервис маршрутов занят. Повторите чуть позже." : `Маршруты недоступны: HTTP ${response.status}`), { status: response.status });
       if (Number(response.headers.get("content-length")) > MAX_BYTES) {
         await response.body?.cancel().catch(() => {});
         throw new Error("Маршрут слишком большой");
@@ -210,7 +210,10 @@
     const allTypes = allowedTypes.length === TRANSPORT_TYPES.length;
     const routes = [];
     let invalid = null, accepted = 0;
-    if (payload?.success === true && Array.isArray(payload.result)) for (const item of payload.result) {
+    if (payload?.success !== true || !Array.isArray(payload.result)) {
+      throw new Error("Городской портал не вернул расписание. Повторите попытку.");
+    }
+    for (const item of payload.result) {
       let route;
       try { route = normalizeTrip(item); }
       catch (error) { invalid ??= error; continue; }
@@ -355,40 +358,97 @@
     const allowed = transportTypes(preferences?.transportTypes);
     const surface = allowed.filter(type => type !== "subway");
     const mixed = surface.length > 0 && allowed.includes("subway");
-    // Cache the two mode queries independently so loading a saved primary
-    // route never loses the secondary surface/metro alternatives.
-    async function request(types) {
-      const trips = await reuse("schedule", { ...input, preferences: { ...preferences, transportTypes: types },
-        departureSlot: preferences.departureTime ? startTime.slice(0, 16) : "" }, () => fetchTrips(types));
-      // Relative waits change even on a cache hit. Never write them back to the cached timetable.
-      return trips.map(trip => boardingSchedule(trip, Date.parse(startTime)));
+    // The city ranks each combination independently. Even a represented
+    // mode can have additional trips when requested separately.
+    const asked = new Set();
+    async function request(types, taskSignal = signal) {
+      check(taskSignal);
+      const key = types.join(",");
+      const timeout = asked.size ? 9000 : 20000;
+      asked.add(key);
+      try {
+        const trips = await reuse("schedule", { ...input, signal: taskSignal,
+          preferences: { ...preferences, transportTypes: types },
+          departureSlot: preferences.departureTime ? startTime.slice(0, 16) : "" },
+          () => fetchTrips(types, taskSignal, timeout));
+        // Never write the relative wait back to the cached timetable.
+        return trips.map(trip => boardingSchedule(trip, Date.parse(startTime)));
+      } catch (error) {
+        if (taskSignal?.aborted) asked.delete(key);
+        throw error;
+      }
     }
-    async function fetchTrips(types) {
+    async function fetchTrips(types, signal, timeout) {
       if (root.navigator?.onLine === false) throw new Error("Нет соединения с городским порталом");
       const url = new URL("https://transport.orgp.spb.ru/transit-api-otp/routes");
       url.search = new URLSearchParams({ fromLat: from[1], fromLon: from[0], toLat: to[1], toLon: to[0],
         transports: types.join(","), startTime }).toString();
-      const payload = await readJson(url.href, signal);
+      const payload = await readJson(url.href, signal, timeout);
       const routes = normalizeTransit(payload, { ...preferences, transportTypes: types });
       return Promise.all(routes.map(route => detailMetroGeometry(route, signal)));
     }
 
+    const basic = ["tram", "trolley", "bus", "subway"].filter(type => allowed.includes(type)).map(type => [type]);
+    let stopped = false, failures = 0, partial = false;
+    async function collect(subsets, { signal: taskSignal = signal, onBatch, onError } = {}) {
+      check(taskSignal);
+      const queue = subsets.filter(types => !asked.has(types.join(",")));
+      const results = [];
+      async function worker() {
+        while (queue.length && !stopped) {
+          check(taskSignal);
+          const types = queue.shift();
+          let trips;
+          try { trips = await request(types, taskSignal); }
+          catch (error) {
+            check(taskSignal);
+            if (error.name === "AbortError") throw error;
+            if (error.name === "NoJourneyError") { failures = 0; continue; }
+            partial = true;
+            onError?.();
+            if (++failures >= 2 || error.status === 429 || root.navigator?.onLine === false) stopped = true;
+            continue;
+          }
+          check(taskSignal);
+          failures = 0;
+          results.push(...trips);
+          await onBatch?.(trips);
+        }
+      }
+      await Promise.all([worker(), worker()]);
+      check(taskSignal);
+      return results;
+    }
     let routes;
     try { routes = await request(allowed); }
     catch (error) {
-      // The fastest mixed journeys can all require a transfer to the metro.
-      // Check for a direct surface service before declaring that none exists.
-      if (error.name !== "NoJourneyError" || !preferences.directOnly || !mixed) throw error;
-      try { return await request(surface); }
-      catch (extra) { throw extra.name === "NoJourneyError" ? error : extra; }
+      if (error.name !== "NoJourneyError" || allowed.length === 1) throw error;
+      if (preferences.directOnly && mixed) {
+        try { routes = await request(surface); }
+        catch (extra) { if (extra.name !== "NoJourneyError") throw extra; }
+      }
+      // A mixed response may have contained only transfers or walking.
+      if (!routes && offerAlternatives) routes = await collect(basic);
+      if (!routes?.length) {
+        if (partial) throw new Error("Не удалось проверить все виды транспорта. Повторите попытку.");
+        throw error;
+      }
     }
-    if (mixed && offerAlternatives) {
-      // A combined query can return only the dominant mode. Add at most one
-      // complementary request, using the very same departure instant and signal.
-      // Never delay the initial route, or replace it after the user has set off.
+    if (offerAlternatives && allowed.length > 1) {
       const usesMetro = route => route.legs.some(leg => leg.type === "subway");
-      const other = routes.every(usesMetro) ? surface : !routes.some(usesMetro) ? ["subway"] : null;
-      if (other) offerAlternatives(() => request(other));
+      if (mixed && surface.length > 1 && routes.every(usesMetro)) basic.unshift(surface);
+      // Only an explicit request for the complete list asks for the remaining
+      // pairs/triples. Four supported modes give at most 15 non-empty subsets.
+      const combinations = [];
+      for (let mask = 1; mask < (1 << allowed.length) - 1; mask++) {
+        const types = allowed.filter((_, i) => mask & (1 << i));
+        if (types.length > 1) combinations.push(types);
+      }
+      combinations.sort((a, b) => a.length - b.length);
+      offerAlternatives((onBatch, { all = false, onError, signal: taskSignal = signal } = {}) => {
+        if (partial) onError?.();
+        return collect(all ? combinations : basic, { signal: taskSignal, onBatch, onError });
+      });
     }
     return routes;
   }

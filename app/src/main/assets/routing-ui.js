@@ -237,6 +237,11 @@
     const pageNumber = node("span", "routing-page"); pageNumber.hidden = true;
     pageNumber.setAttribute("aria-live", "polite");
     const heading = node("div", "routing-heading"); heading.append(title, pageNumber);
+    const allTrips = node("button", "routing-all", "Все варианты");
+    allTrips.type = "button"; allTrips.hidden = true;
+    allTrips.setAttribute("aria-haspopup", "dialog");
+    const tripCount = node("span", "routing-all-count");
+    allTrips.append(tripCount); heading.append(allTrips);
     const close = iconButton("routing-close", "close", "Закрыть маршрут");
     const fit = iconButton("routing-fit", "fit", "Показать весь маршрут"); fit.hidden = true;
     function showOverview(duration) {
@@ -369,6 +374,47 @@
     // Let the WebView own inertia and snapping. A swipe only previews a route.
     // Starting navigation (and a location watch) always requires a tap.
     const previews = new WeakMap();
+    const tripCards = new WeakMap();
+    let expandTrips = null, partialTrips = false, fullRequested = false, railDirty = false;
+    const tripList = root.SloiTripList?.install({
+      onClose: closeTrips,
+      onChoose(route) {
+        closeTrips();
+        const card = tripCards.get(route);
+        if (!card || card.parentNode !== results) return;
+        cancelPreview();
+        previews.get(card)?.(route);
+        card.focus({ preventScroll: true });
+        card.scrollIntoView({ block: "nearest", inline: "center" });
+      },
+    });
+    function closeTrips() {
+      tripList?.close();
+      flushTrips();
+    }
+    function flushTrips() {
+      if (railDirty && routePoints && !guide.isActive() && opened) {
+        renderRoutes(alternatives, ...routePoints, { additional: true });
+      }
+    }
+    function updateTrips() {
+      tripCount.textContent = alternatives.length;
+      if (!tripList?.isOpen()) return;
+      tripList.update(root.SloiRouting.ordered(alternatives, sort.value), {
+        busy: !!extraRequest, partial: partialTrips,
+      });
+    }
+    allTrips.addEventListener("click", () => {
+      if (!tripList || !alternatives.length || guide.isActive()) return;
+      if (browsing) finishSwipe();
+      flushTrips();
+      tripList.open(allTrips);
+      if (expandTrips && !fullRequested) {
+        fullRequested = true;
+        if (!extraRequest) void collectTrips();
+      }
+      updateTrips();
+    });
     let previewTimer = 0, previewPending = false, browsing = false, touchingRail = false, pendingAlternatives = null;
     function cancelPreview() {
       clearTimeout(previewTimer); previewPending = false; browsing = false; touchingRail = false;
@@ -735,6 +781,9 @@
       clearTimeout(planTimer); planTimer = null; pausedForInput = false;
       generation++; active?.abort(); active = null;
       extraRequest?.abort(); extraRequest = null;
+      fullRequested = false;
+      results.removeAttribute("aria-busy");
+      if (tripList?.isOpen()) tripList.close();
       submit.disabled = false; cancel.hidden = true;
       form.removeAttribute("aria-busy");
     }
@@ -1174,7 +1223,10 @@
 
     function renderRoutes(routes, from, to, { fit = fitOnReady, additional = false } = {}) {
       cancelPreview();
+      railDirty = false;
       alternatives = routes;
+      allTrips.hidden = !tripList || routes[0]?.mode !== "transit";
+      updateTrips();
       const groups = routes[0]?.mode === "transit"
         ? root.SloiTransitGroups.group(root.SloiRouting.ordered(routes, sort.value)) : routes.map(route => [route]);
       const oldCard = results.querySelector('[aria-pressed="true"]');
@@ -1184,6 +1236,7 @@
       const buttons = groups.map(group => {
         let route = additional && group.includes(selectedRoute) ? selectedRoute : group[0];
         const button = node("button", "routing-option"); button.type = "button";
+        for (const run of group) tripCards.set(run, button);
         button.setAttribute("aria-pressed", String(additional ? selectedRoute === route : group === groups[0]));
         drawCard(button, route, group);
         function choose(value, guiding = guide.isActive()) {
@@ -1213,17 +1266,22 @@
       results.replaceChildren(...buttons);
       indicateCard(results.querySelector('[aria-pressed="true"]'));
       if (additional) {
-        // The second query is optional. It cannot move the map, jump to the
+        // Extra results must not move the map, jump to the
         // first card, or reset the selected result while the user is reading.
         const group = groups.find(group => group.includes(selectedRoute)) || [selectedRoute];
         const changed = group.length !== selectedGroup.length || group.some((route, i) => route !== selectedGroup[i]);
         selectedGroup = group;
         if (changed) {
           const focused = details.contains(document.activeElement);
-          renderSteps(selectedRoute);
+          // Keep the selected departure's existing timetable request alive.
+          const first = details.querySelector(".routing-boarding");
+          const choice = first?.querySelector(".routing-run-select, .routing-boarding-line");
+          if (choice && selectedGroup.length > 1 && selectedRoute.legs.find(leg => leg.mode === "transit")?.boardingTime) {
+            choice.replaceWith(runSelector(selectedRoute));
+          }
           if (focused) details.querySelector(".routing-run-select")?.focus({ preventScroll: true });
+          syncVehicles();
         }
-        syncVehicles();
         const current = results.querySelector('[aria-pressed="true"]');
         if (hadFocus) current?.focus({ preventScroll: true });
         results.scrollLeft = before >= 0 && current ? current.offsetLeft - before : previousOffset;
@@ -1443,8 +1501,10 @@
       } else if (!keepFilterPosition) {
         for (const name of ["card", "footer", "notes"]) panel.style.removeProperty("--pending-" + name);
       }
-      cancelPreview(); pageNumber.hidden = true; cameraTarget = null;
+      cancelPreview(); pageNumber.hidden = true; allTrips.hidden = true; cameraTarget = null;
       guide.stop(); alternatives = []; selectedGroup = null;
+      railDirty = false; expandTrips = null;
+      tripList?.update([]);
       clearFocusedStop();
       const hadRoute = Boolean(selectedRoute);
       if (selectedRoute?.mode === "transit" && map.getSource(SOURCE) === source) map.removeFeatureState({ source: SOURCE });
@@ -1505,6 +1565,40 @@
       if (delay) planTimer = setTimeout(run, delay);
       else run();
     }
+    // Keep the expansion function with the selected journey. A user can
+    // stop browsing and resume via the chip without redoing completed queries.
+    async function collectTrips() {
+      if (active || extraRequest || !expandTrips || !opened || guide.isActive()) return;
+      const request = extraRequest = new AbortController(), epoch = generation;
+      const valid = () => canApplyPlan(request, epoch) && !guide.isActive();
+      results.setAttribute("aria-busy", "true");
+      const onError = () => { if (valid()) partialTrips = true; };
+      const merge = async more => {
+        if (picking) await waitForPicker();
+        if (!valid()) return;
+        const combined = root.SloiTransitGroups.distinct([...alternatives, ...more]);
+        if (combined.length === alternatives.length) return;
+        alternatives = combined;
+        railDirty = true;
+        // Keep the carousel intact under a finger or modal and render once
+        // on return, preserving the chosen departure and camera.
+        if (tripList?.isOpen()) updateTrips();
+        else if (browsing) pendingAlternatives = flushTrips;
+        else flushTrips();
+      };
+      try {
+        const opts = { signal: request.signal, onError };
+        await expandTrips(merge, opts);
+        if (valid() && fullRequested) await expandTrips(merge, { ...opts, all: true });
+      } catch (_) { onError(); }
+      finally {
+        if (extraRequest === request) {
+          extraRequest = null;
+          results.removeAttribute("aria-busy");
+          updateTrips();
+        }
+      }
+    }
     const canApplyPlan = (request, current) => opened && !disposed && !request.signal.aborted && current === generation;
     async function calculate(request, current, origin, destination, requestMode, preferences, refresh) {
       let locating = !origin;
@@ -1531,26 +1625,13 @@
           signal: request.signal, offerAlternatives: fetchMore => { expand = fetchMore; } });
         if (picking) await waitForPicker();
         if (!canApplyPlan(request, current)) return;
-        active = null; renderRoutes(routes, origin, destination);
-        if (expand) {
-          extraRequest = request;
-          expand().then(async more => {
-            if (picking) await waitForPicker();
-            if (!canApplyPlan(request, current) || guide.isActive() || !more.length) return;
-            // Sorting can happen while the card rail is settling. Keep the
-            // complete data available even when its visual update is deferred.
-            alternatives = [...routes, ...more];
-            const append = () => {
-              if (!canApplyPlan(request, current) || guide.isActive()) return;
-              renderRoutes(alternatives, origin, destination, { additional: true });
-            };
-            // Replacing the DOM before native scrollend loses the user's
-            // selection. First preview the settled card, then merge by identity.
-            if (browsing) pendingAlternatives = append;
-            else append();
-          }).catch(() => { /* A secondary outage never invalidates a usable journey. */ })
-            .finally(() => { if (extraRequest === request) extraRequest = null; });
-        }
+        active = null;
+        partialTrips = false;
+        const initial = requestMode === "transit" ? root.SloiTransitGroups.distinct(routes) : routes;
+        renderRoutes(initial, origin, destination);
+        expandTrips = expand;
+        fullRequested = false;
+        if (expandTrips) void collectTrips();
       } catch (error) {
         if (picking) await waitForPicker();
         if (canApplyPlan(request, current)) {
@@ -1664,6 +1745,7 @@
       if (event.key === "Escape" && !event.isComposing) { event.preventDefault(); event.stopImmediatePropagation(); back(); }
     }
     function back() {
+      if (tripList?.isOpen()) { closeTrips(); return true; }
       if (options.bookmarks?.back()) return true;
       if (guide.isActive()) { guide.back(); return true; }
       if (picking) { finishPicking(false); return true; }
@@ -1727,7 +1809,7 @@
     function dispose(mapRemoved = false) {
       if (disposed) return;
       releaseRouteRange?.();
-      closePanel(); disposed = true; abort(); search.dispose(); suggestionPress.dispose(); guide.dispose(); locator.dispose();
+      closePanel(); disposed = true; abort(); tripList?.dispose(); search.dispose(); suggestionPress.dispose(); guide.dispose(); locator.dispose();
       cancelPlaceName("from"); cancelPlaceName("to");
       for (const marker of draftMarkers.values()) marker.remove(); draftMarkers.clear();
       if (!mapRemoved) {

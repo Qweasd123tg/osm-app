@@ -7,11 +7,12 @@ from pathlib import Path
 import threading
 from urllib.parse import parse_qs, urlsplit
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 from test_browser import QuietHandler, wait_for_map
 from test_map_gestures_browser import camera, gesture
-from test_navigation_browser import GEO, TRIPS
-from test_routing_browser import ROAD, TRANSFER, wait_for_pending_route
+from test_navigation_browser import GEO, TRIPS, trip
+from test_routing_browser import (ROAD, TRANSFER, TRANSPORT_MODES, transit_query,
+                                  wait_for_pending_route, wait_for_route_alternatives)
 
 
 PLACES = {"Альфа": [30.32, 59.85], "Бета": [30.33, 59.86], "Гамма": [30.34, 59.87]}
@@ -84,7 +85,7 @@ def release_result(page):
     page.evaluate("window.releaseResult(); delete window.releaseResult")
 
 
-def explicit_endpoints(page, pending):
+def explicit_endpoints(page, pending, expansion):
     page.locator("#route-open").tap()
     expect(page.locator("#routing-to")).to_have_value("")
     quiet(page, pending)
@@ -104,12 +105,20 @@ def explicit_endpoints(page, pending):
     reply_road(page, road_request(page, pending, "bike", "Альфа", "Бета"))
     expect(page.locator(".routing-option").first).to_contain_text("На велосипеде")
 
+    expansion["hold"] = True
     page.locator('[data-mode="transit"]').tap()
     request = next_request(page, pending)
     assert "/transit-api-otp/routes" in request.request.url
+    first_query = transit_query(request.request.url)
+    assert first_query["transports"] == [",".join(TRANSPORT_MODES)]
     request.fulfill(json=TRIPS)
     cards = page.locator(".routing-option")
     expect(cards).to_have_count(3)
+    # The primary cards are already visible while the first extra requests
+    # are outstanding. Changing filters must not wait for their replies.
+    wait_for_pending_route(page, expansion["held"])
+    assert 1 <= len(expansion["held"]) <= 2
+    expect(page.locator(".routing-options")).to_have_attribute("aria-busy", "true")
     page.locator(".routing-parameters > summary").tap()
     direct = page.locator("#routing-direct-only")
     position = direct.bounding_box()["y"]
@@ -120,18 +129,41 @@ def explicit_endpoints(page, pending):
     }""")
     request = next_request(page, pending)
     assert abs(direct.bounding_box()["y"] - position) < 1, "Filter jumped while recalculating"
-    query = parse_qs(urlsplit(request.request.url).query)
+    query = transit_query(request.request.url)
     assert set(query["transports"][0].split(",")) == {"bus", "subway"}, query
+    # Release obsolete responses after the new query has reached the provider.
+    # A distinctive route number would reveal stale results in the new plan.
+    expansion["hold"] = False
+    held = expansion["held"][:]
+    assert 1 <= len(held) <= 2
+    expansion["held"].clear()
+    for old in held:
+        old_query = transit_query(old.request.url)
+        assert old_query["startTime"] == first_query["startTime"]
+        kind = old_query["transports"][0]
+        stale_reply = {"success": True, "result": [trip(888, 0, 900, kind=kind)]}
+        try:
+            old.fulfill(json=stale_reply)
+        except PlaywrightError:
+            # A cancelled fetch can already have been discarded by Chromium.
+            pass
     # Include a transfer in the provider response to exercise direct-only filtering.
     choices = [trip for trip in TRIPS["result"] if trip["stages"][1]["type"] in ("bus", "subway")]
     request.fulfill(json={"success": True, "result": [*choices, TRANSFER]})
     expect(cards).to_have_count(2)
+    wait_for_route_alternatives(page)
+    assert sorted(transit_query(url)["transports"][0] for url in expansion["answered"]) == ["bus", "subway"]
+    assert all(transit_query(url)["startTime"] == query["startTime"] for url in expansion["answered"])
+    expect(cards).to_have_count(2)
+    assert "888" not in page.locator(".routing-options").inner_text()
     assert abs(direct.bounding_box()["y"] - position) < 1, "Filter jumped after recalculating"
     expect(page.locator(".routing-parameters")).to_have_js_property("open", True)
     expect(cards.first).to_contain_text("24, 27, 191")
+    answered_count = len(expansion["answered"])
     page.locator("#routing-sort").select_option("duration")
     expect(cards.first).to_contain_text("15 мин")
     quiet(page, pending)
+    assert len(expansion["answered"]) == answered_count
     expect(page.locator(".routing-parameters")).to_have_js_property("open", True)
     page.get_by_role("button", name="Выбрать конец на карте", exact=True).tap()
     assert page.evaluate("SloiApp.closeTransientUi()") is True
@@ -149,6 +181,7 @@ def explicit_endpoints(page, pending):
     summary.tap()
     cards.first.tap()
     expect(page.locator(".route-guide")).to_be_visible()
+    assert len(expansion["answered"]) == answered_count
     page.locator(".guide-back").tap()
     expect(page.locator(".routing-parameters")).to_have_js_property("open", False)
 
@@ -357,15 +390,28 @@ def bookmark_filters(page, pending):
     page.locator("#routing-sort").select_option("duration")
     # This journey is bus-only. A later ordinary search should use the
     # original settings, including the user's deliberate tram exclusion.
+    # Reverse the endpoints so this plan needs its own bus-only request
+    # instead of reusing the singleton query cached earlier in the test.
     assert page.evaluate("""routingUI.openSaved({
-        from:{name:"Альфа",latitude:59.85,longitude:30.32},to:{name:"Бета",latitude:59.86,longitude:30.33},
+        from:{name:"Бета",latitude:59.86,longitude:30.33},to:{name:"Альфа",latitude:59.85,longitude:30.32},
         mode:"transit",preferences:{transportTypes:["bus"],directOnly:true,sort:"walk"}
     })""")
     request = next_request(page, pending)
-    assert parse_qs(urlsplit(request.request.url).query)["transports"] == ["bus"]
-    bus = [trip for trip in TRIPS["result"] if trip["stages"][1]["type"] == "bus"]
+    query = transit_query(request.request.url)
+    assert query["transports"] == ["bus"]
+    assert [float(query["fromLon"][0]), float(query["fromLat"][0])] == PLACES["Бета"]
+    assert [float(query["toLon"][0]), float(query["toLat"][0])] == PLACES["Альфа"]
+    bus = deepcopy([trip for trip in TRIPS["result"] if trip["stages"][1]["type"] == "bus"])
+    for journey in bus:
+        journey["stages"].reverse()
+        for stage in journey["stages"]:
+            stage["path"].reverse()
+            if "stops" in stage:
+                stage["stops"].reverse()
     request.fulfill(json={"success": True, "result": bus})
     expect(page.locator(".routing-option")).to_have_count(1)
+    expect(page.locator(".routing-options")).not_to_have_attribute("aria-busy", "true")
+    quiet(page, pending)
     assert page.locator("#routing-direct-only").is_checked()
     page.locator(".routing-close").tap()
     page.locator(".routing-clear").tap()
@@ -452,6 +498,7 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     pending, errors = [], []
+    expansion = {"hold": False, "held": [], "answered": [], "single_primary": False}
 
     def intercept(route):
         url = route.request.url
@@ -461,7 +508,18 @@ def main():
             name = parse_qs(urlsplit(url).query)["q"][0]
             route.fulfill(json={"features": [{"type": "Feature", "properties": {"name": name + " центр"},
                 "geometry": {"type": "Point", "coordinates": PLACES[name]}}] if name in PLACES else []})
-        elif "routing.openstreetmap.de/" in url or "/transit-api-otp/routes" in url:
+        elif "/transit-api-otp/routes" in url:
+            types = transit_query(url)["transports"][0].split(",")
+            if len(types) == 1 and not expansion["single_primary"]:
+                if expansion["hold"]:
+                    expansion["held"].append(route)
+                else:
+                    expansion["answered"].append(url)
+                    choices = [trip for trip in TRIPS["result"] if trip["stages"][1]["type"] in types]
+                    route.fulfill(json={"success": True, "result": choices})
+            else:
+                pending.append(route)
+        elif "routing.openstreetmap.de/" in url:
             pending.append(route)
         else:
             route.abort()
@@ -479,12 +537,14 @@ def main():
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(origin)
             wait_for_map(page)
-            explicit_endpoints(page, pending)
+            explicit_endpoints(page, pending, expansion)
             default_origin(page, pending)
             place_directions(page, pending)
             cancellation(page, pending)
             picker_during_planning(page, pending)
+            expansion["single_primary"] = True
             bookmark_filters(page, pending)
+            expansion["single_primary"] = False
             slow_providers(page, pending)
             composing_endpoint(page, pending)
             assert not errors, errors

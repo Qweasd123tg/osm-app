@@ -97,6 +97,31 @@ def wait_for_pending_route(page, pending):
     raise AssertionError("No routing request reached the delayed provider")
 
 
+TRANSPORT_MODES = ("bus", "tram", "trolley", "subway")
+
+
+def transit_query(url):
+    return parse_qs(urlparse(url).query)
+
+
+def wait_for_route_alternatives(page):
+    """All intercepted route fixtures answer immediately unless a test holds them."""
+    page.wait_for_function("document.querySelector('.routing-options')?.getAttribute('aria-busy') !== 'true'")
+
+
+def assert_transit_requests(urls, types=TRANSPORT_MODES):
+    """One combined plan and the independent single-type queries share one trip."""
+    queries = [transit_query(url) for url in urls]
+    assert queries and queries[0]["transports"] == [",".join(types)], queries
+    expected = sorted(types) if len(types) > 1 else []
+    assert sorted(query["transports"][0] for query in queries[1:]) == expected, queries
+    common = ("fromLat", "fromLon", "toLat", "toLon", "startTime")
+    assert all(
+        all(query.get(field) == queries[0].get(field) for field in common)
+        for query in queries
+    ), queries
+
+
 def assert_place_inputs(page, requested, pending, block, editor_screenshot):
     page.evaluate("""() => {
       const saved = [
@@ -364,8 +389,11 @@ def main():
             assert "routed-bike" in requested[-1]
             page.wait_for_function("map.queryRenderedFeatures({layers:['route-plan-line']}).some(f=>f.properties.kind==='bicycle'&&f.properties.routeColor==='#168a85')")
             assert page.evaluate("map.getPaintProperty('route-plan-line','line-color')") == ['get', 'routeColor']
+            transit_start = len(requested)
             page.locator('[data-mode="transit"]').click()
             page.locator(".routing-option").first.wait_for()
+            wait_for_route_alternatives(page)
+            assert_transit_requests(requested[transit_start:])
             assert_route_in_view(page)
             assert page.get_by_text("Поездка по шагам", exact=True).count() == 0
             assert_cards_visible(page)
@@ -437,7 +465,8 @@ def main():
             assert page.locator('.routing-transport-type:has(#routing-transport-subway) svg path').get_attribute('d') == page.evaluate("SloiTransportSymbols.get('metro-plain').paths[0].d")
             page.locator("#routing-direct-only").check()
             page.locator(".routing-option").wait_for()
-            assert "T07:40:" in parse_qs(urlparse(requested[-1]).query)["startTime"][0]
+            wait_for_route_alternatives(page)
+            assert "T07:40:" in transit_query(requested[-1])["startTime"][0]
             assert page.locator(".routing-option").count() == 1
             assert_cards_visible(page)
             assert page.locator(".routing-option").get_attribute("aria-pressed") == "true"
@@ -463,12 +492,17 @@ def main():
 
             # Vehicle choices are sent using the official transports argument;
             # even a server fixture returning a mixed journey cannot bypass them.
-            for kind in ['tram', 'trolley', 'subway']:
-                page.locator(f'#routing-transport-{kind}').uncheck()
+            request_start = len(requested)
+            page.evaluate("""() => {
+              for (const kind of ['tram', 'trolley', 'subway']) document.getElementById('routing-transport-' + kind).click();
+            }""")
             assert page.locator('#routing-from').input_value() == 'Моё место'
             page.locator('.routing-option').wait_for()
+            wait_for_route_alternatives(page)
             assert page.locator('.routing-option').count() == 1
-            assert parse_qs(urlparse(requested[-1]).query)['transports'] == ['bus']
+            # The previous combined search may already have populated the bus-only cache.
+            if requested[request_start:]:
+                assert_transit_requests(requested[request_start:], ("bus",))
             assert page.evaluate("map.getSource('route-plan-source')._data.features.filter(f=>f.geometry.type==='LineString').every(f=>f.properties.kind==='walk'||f.properties.transportType==='bus')")
             page.locator('.routing-close').click(); page.locator('.routing-resume').click()
             assert page.locator('#routing-transport-bus').is_checked()
@@ -476,6 +510,7 @@ def main():
             page.locator('[data-mode="walk"]').click(); page.locator('[data-mode="transit"]').click()
             assert not page.locator('#routing-transport-subway').is_checked()
             page.locator('.routing-option').wait_for()
+            wait_for_route_alternatives(page)
             page.locator(".routing-parameters > summary").click()
             prior_requests, prior_gps = len(requested), page.evaluate('locationCalls')
             page.locator('#routing-transport-bus').uncheck()
@@ -483,8 +518,12 @@ def main():
             page.wait_for_timeout(400)
             assert len(requested) == prior_requests and page.evaluate('locationCalls') == prior_gps
             block["value"] = True
-            for kind in ['bus', 'tram', 'trolley', 'subway']:
-                page.locator(f'#routing-transport-{kind}').check()
+            page.evaluate("""() => {
+              for (const kind of ['bus', 'tram', 'trolley', 'subway']) {
+                const checkbox = document.getElementById('routing-transport-' + kind);
+                if (!checkbox.checked) checkbox.click();
+              }
+            }""")
 
             # The exposed map remains interactive during planning. A late route
             # may draw its line but must not reclaim a manually moved camera.
@@ -494,6 +533,8 @@ def main():
             page.locator(".routing-parameters > summary").click()
             page.wait_for_function("!document.querySelector('.routing-parameters').open")
             wait_for_pending_route(page, pending)
+            assert len(pending) == 1, [route.request.url for route in pending]
+            assert transit_query(pending[0].request.url)["transports"] == [",".join(TRANSPORT_MODES)]
             cdp = context.new_cdp_session(page)
             before_pan = camera(page)
             gesture(page, cdp, [(120, 180)], [(220, 205)])
@@ -503,6 +544,7 @@ def main():
                 route.fulfill(json=TRANSIT)
             pending.clear(); block["value"] = False
             page.locator(".routing-option").first.wait_for()
+            wait_for_route_alternatives(page)
             assert camera(page) == manually_moved
 
             page.locator(".routing-option").nth(1).click()
@@ -547,7 +589,9 @@ def main():
             pending.clear()
             assert page.locator(".routing-option").count() == 0, "Preference changes invalidate in-flight itineraries"
             page.locator(".routing-option").wait_for()
+            wait_for_route_alternatives(page)
             assert page.locator(".routing-option").count() == 1
+            prior_requests = len(requested)
             assert page.evaluate("SloiApp.closeTransientUi()") is True
             assert page.evaluate("routingTestUI.isOpen()")
             page.wait_for_function("!document.querySelector('.routing-parameters').open")
@@ -559,6 +603,7 @@ def main():
             page.locator(".routing-resume").click()
             assert page.locator("#routing-to").input_value() == "Новая выбран", "Reopening keeps the route endpoint instead of restoring the old map pin"
             assert page.locator("#routing-direct-only").is_checked()
+            assert len(requested) == prior_requests, "Back and reopening must reuse the completed search"
 
             # A genuinely new map selection replaces the endpoint and clears
             # the previous route, rather than relabelling its old cards/line.

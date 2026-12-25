@@ -219,7 +219,7 @@ def scenario(page, origin):
     assert page.evaluate("!map.getSource('sloi-skate-editor')")
 
 
-# Keep all three paths inside the single supplied tile. MapLibre clips its
+# Keep all paths inside the single supplied tile. MapLibre clips its
 # buffer at the tile boundary even though querySourceFeatures can see it.
 CENTER = [30.32, 59.905]
 
@@ -243,7 +243,9 @@ def skate_tile():
     curved = line(1, [0, 0], [(-64, 10), (-34, -18), (-12, -12), (20, 10), (65, 5)])
     cross = line(2, [0, 1], [(-12, -65), (-12, -12)])
     sidewalk = line(3, [0, 2, 1, 3], [(-56, 49), (-20, 27), (0, 43), (50, 46)])
-    layer = field(1, b"transportation") + curved + cross + sidewalk
+    long_road = b"".join(line(10 + i, [0, 1], [(-2100 + 80 * i, 400), (-2020 + 80 * i, 400)])
+                         for i in range(25))
+    layer = field(1, b"transportation") + curved + cross + sidewalk + long_road
     layer += field(3, b"class") + field(3, b"subclass")
     layer += b"".join(field(4, field(1, name)) for name in (b"primary", b"minor", b"path", b"footway"))
     return f"/skate-tiles/{zoom}/{tx}/{ty}.pbf", field(3, layer + integer(5, 4096) + integer(15, 2))
@@ -269,7 +271,7 @@ def mapped_scenario(page, origin):
     page.wait_for_function("skateUI && moduleHost.entries.has('skate')")
     page.evaluate("center => map.jumpTo({center,zoom:18,pitch:0,bearing:0})", CENTER)
     page.wait_for_function("""new Set(map.querySourceFeatures('openmaptiles', {sourceLayer:'transportation'})
-        .map(feature => feature.id)).size === 3""")
+        .map(feature => feature.id)).size === 28""")
     road, cross, sidewalk = page.evaluate("""() => [1,2,3].map(id =>
         map.querySourceFeatures('openmaptiles', {sourceLayer:'transportation'})
           .find(feature => feature.id === id).geometry.coordinates)""")
@@ -350,6 +352,53 @@ def mapped_scenario(page, origin):
     replaced, = read_segments(page)
     assert replaced["id"] == stored["id"] and replaced["kind"] == "sidewalk"
     assert replaced["points"] == path and replaced["quality"] == "smooth"
+    action(stage(page, "view"), "close").click()
+
+    # Select a whole long street from two map taps after panning, despite
+    # its segmentation into separate features with distinct way IDs.
+    pieces = page.evaluate("""() => Array.from({length:25}, (_, i) =>
+        map.querySourceFeatures('openmaptiles', {sourceLayer:'transportation'})
+          .find(feature => feature.id === 10+i).geometry.coordinates)""")
+    first = interpolate(*pieces[0], .5)
+    last = interpolate(*pieces[-1], .5)
+    details = open_extension(page, "skate")
+    details.locator("[data-skate-add]").click()
+    panel = stage(page, "points")
+    page.evaluate("center => map.jumpTo({center,zoom:18,pitch:0,bearing:0})", first)
+    page.wait_for_function("!map.isMoving() && map.isSourceLoaded('openmaptiles')")
+    tap_geo(page, first)
+    assert action(panel, "details").is_enabled()
+    # An animated unrelated overlay can repeatedly trigger idle without
+    # changing the transportation tiles. Only a dirty road snapshot may
+    # query the source again.
+    repeat_reads = page.evaluate("""() => {
+        map.fire('idle');
+        const query = map.querySourceFeatures;
+        let reads = 0;
+        map.querySourceFeatures = function(source, options) {
+            if (source === 'openmaptiles' && options?.sourceLayer === 'transportation') reads++;
+            return query.call(this, source, options);
+        };
+        try {
+            for (let i = 0; i < 5; i++) map.fire('idle');
+            return reads;
+        } finally { map.querySourceFeatures = query; }
+    }""")
+    assert repeat_reads == 0, repeat_reads
+    page.evaluate("center => map.jumpTo({center,zoom:18,pitch:0,bearing:0})", last)
+    page.wait_for_function("!map.isMoving() && map.isSourceLoaded('openmaptiles')")
+    tap_geo(page, last)
+    selected = selected_line(page)
+    assert len(selected) == 26, (selected, panel.inner_text())
+    assert math.dist(selected[0], first) < 0.000004 and math.dist(selected[-1], last) < 0.000004, selected
+    assert panel.get_by_role("alert").is_hidden()
+    assert "м" in panel.locator(".skate-progress").inner_text()
+    action(panel, "details").click()
+    panel = stage(page, "details")
+    panel.get_by_role("radio", name="Ровное", exact=True).check()
+    action(panel, "save").click()
+    stage(page, "view")
+    assert any(segment["points"] == selected for segment in read_segments(page))
 
 
 def main():
@@ -371,6 +420,7 @@ def main():
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.set_default_timeout(8000)
+            page.set_default_navigation_timeout(30000)
             scenario(page, origin)
             assert not errors, errors
             context.close()
@@ -396,6 +446,7 @@ def main():
             install_packages(page, "skate")
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.set_default_timeout(10000)
+            page.set_default_navigation_timeout(30000)
             mapped_scenario(page, origin)
             assert not errors, errors
             browser.close()

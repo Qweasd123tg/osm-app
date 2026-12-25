@@ -97,7 +97,27 @@ assert.equal(change.legs.length, 2);
 assert.equal(change.legs[0].stops.at(-1).id, change.legs[1].stops[0].id);
 await assert.rejects(plan({ ...request, preferences: { directOnly: true } }), /без пересадок/);
 await assert.rejects(plan({ ...request, preferences: { transportTypes: ["bus"] } }), /пакете/);
-city.routes[1] = line("2", "tram", "43", [0, 270]);
+
+// A direct bus must not hide a competitive tram-only journey. GTFS ride
+// times exclude the wait, so the supposedly slower mode may arrive first.
+const directBus = line("100", "bus", "13", [0, 480]);
+const firstTram = line("9", "tram", "12", [0, 310]);
+const secondTram = line("45", "tram", "23", [0, 290]);
+city.routes = [directBus, firstTram, secondTram];
+const numbers = journeys => journeys.map(t => t.legs.filter(l => l.mode === "transit").map(l => l.routeNumber).join(","));
+assert.deepEqual(numbers(await plan(request)), ["100", "9,45"]);
+assert.deepEqual(numbers(await plan({ ...request, preferences: { transportTypes: ["tram"] } })), ["9,45"]);
+assert.deepEqual(numbers(await plan({ ...request, preferences: { directOnly: true } })), ["100"]);
+// A faster direct tram does dominate the transfer within the same mode.
+city.routes.push(line("25", "tram", "13", [0, 500]));
+assert.deepEqual(numbers(await plan(request)), ["100", "25"]);
+city.routes = [directBus, firstTram, line("45", "trolley", "23", [0, 290])];
+assert.deepEqual(numbers(await plan(request)), ["100", "9,45"]);
+// Cross-city detours still obey the existing time bounds.
+city.routes = [directBus, firstTram, line("45", "tram", "23", [0, 1700])];
+assert.deepEqual(numbers(await plan(request)), ["100"]);
+
+city.routes = [line("1", "bus", "12", [0, 310]), line("2", "tram", "43", [0, 270])];
 await assert.rejects(plan(request), /пеший путь/);
 local.walk = walk;
 const [crossing] = await plan(request);

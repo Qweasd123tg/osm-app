@@ -242,7 +242,7 @@
       return rides.get(key);
     }
 
-    const results = [], found = new Set();
+    const results = [], found = new Set(), directByType = new Map();
     let fastest = Infinity;
     for (const batch of [direct, changes]) {
       let accepted = 0;
@@ -253,8 +253,12 @@
         // A loop across town may save a few metres of walking, but it should
         // not compete with a much faster direct service on the same corridor.
         if (b && cost > fastest * 2 + 600) break;
+        // With no departure timetable, a faster direct bus says little
+        // about the arrival time of a tram journey. Compare direct rides
+        // only against transfers using the same transport mode.
+        const comparable = b && a.route.type === b.route.type ? directByType.get(a.route.type) || [] : [];
         if (b && (found.has(a.route.id) && found.has(b.route.id)
-            || results.some(trip => !trip.transfers && trip.duration <= cost && trip.walkingDistance <= a.start.access + b.end.egress))) continue;
+            || comparable.some(trip => trip.duration <= cost && trip.walkingDistance <= a.start.access + b.end.egress))) continue;
         // The closest stop as the crow flies can be across a canal or
         // behind a fence. Only try the next one if the graph rejects it.
         let access = await walk(from, a.start.coordinates, false, !!a.railKey);
@@ -279,11 +283,15 @@
         const legs = [access, first, change, second, egress].filter(Boolean);
         if (legs.reduce((n, leg) => n + leg.geometry.coordinates.length, 0) > 80000) continue;
         const result = journey(legs, b ? 1 : 0);
-        if (b && results.some(trip => !trip.transfers && trip.duration <= result.duration && trip.walkingDistance <= result.walkingDistance)) continue;
+        if (b && comparable.some(trip => trip.duration <= result.duration && trip.walkingDistance <= result.walkingDistance)) continue;
         if (b && result.duration > fastest * 1.5 + 300) continue;
         fastest = Math.min(fastest, result.duration);
         results.push(result);
         found.add(key);
+        if (!b) {
+          if (!directByType.has(a.route.type)) directByType.set(a.route.type, []);
+          directByType.get(a.route.type).push(result);
+        }
         // Bound shape decoding and graph work, not the count of raw stop pairs.
         if (++accepted >= (b ? 10 : 40)) break;
       }

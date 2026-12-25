@@ -12,7 +12,8 @@ from urllib.parse import urlparse, parse_qs
 from playwright.sync_api import sync_playwright
 from test_browser import QuietHandler, wait_for_map
 from test_map_gestures_browser import camera, gesture
-from test_routing_browser import TRANSIT
+from test_routing_browser import (TRANSIT, TRANSPORT_MODES, assert_transit_requests,
+                                  wait_for_route_alternatives)
 
 
 def pin_coordinate(page):
@@ -96,13 +97,17 @@ def main():
         if args.screenshot:page.screenshot(path=args.screenshot)
         assert not search_requests and not requests
         assert page.evaluate('locationCalls')==0
-        # The direct bus result triggers the planner's one complementary metro query.
+        # The confirmed endpoints feed the combined query first. Each
+        # allowed mode is then checked independently with the same parameters.
         with page.expect_request(lambda r: '/transit-api-otp/routes' in r.url
-                                 and parse_qs(urlparse(r.url).query)['transports']==['subway']):
+                                 and parse_qs(urlparse(r.url).query)['transports']==[','.join(TRANSPORT_MODES)]):
           page.locator('.routing-picker-confirm').click()
         assert page.locator('#routing-to').input_value()=='Точка на карте'
         page.locator('.routing-option').wait_for()
-        assert not search_requests and len(requests)==2, requests
+        wait_for_route_alternatives(page)
+        assert not search_requests
+        assert_transit_requests(requests)
+        request_count=len(requests)
         query=parse_qs(urlparse(requests[0]).query)
         for key,coordinate in [('fromLon',start[0]),('fromLat',start[1]),('toLon',end[0]),('toLat',end[1])]:
           assert abs(float(query[key][0])-coordinate)<1e-8,(query,start,end)
@@ -151,7 +156,7 @@ def main():
           assert_picker(page)
           page.locator('.routing-picker-cancel').click()
           page.locator('.routing-close').click()
-        assert len(requests)==2 and not search_requests, 'Cancelling a pick restarted route planning'
+        assert len(requests)==request_count and not search_requests, 'Cancelling a pick restarted route planning'
         page.evaluate('routingUI.dispose()')
         assert page.locator('#routing-picker').count()==0
         assert page.locator('.routing-picker-target').count()==0

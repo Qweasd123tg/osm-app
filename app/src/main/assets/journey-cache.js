@@ -21,7 +21,8 @@
   function keyFor(kind, input) {
     const { mode, from, to, preferences: p } = input;
     const local = kind === "local";
-    return JSON.stringify([1, kind, mode, from, to, p.directOnly, p.transportTypes, p.localOnly,
+    const version = local && mode === "transit" ? 2 : 1;
+    return JSON.stringify([version, kind, mode, from, to, p.directOnly, p.transportTypes, p.localOnly,
       input.departureSlot || "", local && root.SloiLocalRouting?.revision,
       local && mode === "transit" && root.SloiTransitCatalog?.version]);
   }
@@ -76,8 +77,9 @@
     if (!routes.length || routes.some(route => !route)) return null;
     if (!offlinePath) return routes;
     return routes.map(route => ({ ...route, local: true, cachedPath: true, estimatedDuration: true,
-      legs: route.legs.map(({ waitAfter, ...leg }) => leg),
-      departureTime: null, arrivalTime: null, duration: route.legs.reduce((total, leg) => total + leg.duration, 0) }));
+      legs: route.legs.map(({ waitAfter, waitSeconds, boardingTime, headwaySeconds, ...leg }) => leg),
+      departureTime: null, arrivalTime: null, waitSeconds: null,
+      duration: route.legs.reduce((total, leg) => total + leg.duration, 0) }));
   }
 
   async function run(kind, input, load) {
@@ -111,7 +113,9 @@
       if (routes.reduce((n, r) => n + r.legs.reduce((m, l) => m + l.geometry.coordinates.length, 0), 0) > 24000) return routes;
       memory.delete(key);
       memory.set(key, row);
-      if (memory.size > 4) memory.delete(memory.keys().next().value);
+      // Keep one primary request, the optional surface query and four
+      // single-mode alternatives for a journey from the current location.
+      if (memory.size > 6) memory.delete(memory.keys().next().value);
       expireLocations();
     } else {
       // The worker serializes and commits in the background. Rendering the
@@ -123,17 +127,37 @@
 
   async function offlinePath(input) {
     if (input.preferences.localOnly || input.preferences.departureTime) return null;
-    const routes = await lookup("schedule", input, true);
     const types = input.preferences.transportTypes;
-    if (!types.includes("subway") || types.length === 1) return routes;
-    // The portal may have supplied a mixed query and the complementary
-    // mode separately, or only a direct surface fallback.
-    const byMode = subset => lookup("schedule", { ...input, preferences: { ...input.preferences, transportTypes: subset } }, true);
-    const metro = r => r.legs.some(leg => leg.type === "subway");
-    if (routes?.some(metro) && !routes.every(metro)) return routes;
-    const extra = await byMode(routes && !routes.some(metro) ? ["subway"] : types.filter(type => type !== "subway"));
-    if (routes) return extra ? routes.concat(extra) : routes;
-    return extra || byMode(["subway"]);
+    // Independent timetable queries may have been saved for the combined
+    // search, a direct surface fallback or smaller transport combinations.
+    // The four supported modes give at most 15 distinct subsets.
+    const queries = new Map();
+    const add = subset => {
+      if (subset.length) queries.set(subset.join(","), subset);
+    };
+    add(types);
+    add(types.filter(type => type !== "subway"));
+    for (const type of types) add([type]);
+    for (let mask = 1; mask < (1 << types.length); mask++) {
+      add(types.filter((_, index) => mask & (1 << index)));
+    }
+    const epoch = generation;
+    check(input.signal);
+    const answers = await Promise.all([...queries.values()].map(transportTypes =>
+      lookup("schedule", { ...input, preferences: { ...input.preferences, transportTypes } }, true)));
+    check(input.signal);
+    if (epoch !== generation) return null;
+    const routes = [], seen = new Set();
+    for (const answer of answers) for (const route of answer || []) {
+      // Different requests and departure times can describe the same
+      // physical journey. With the timetable removed, retain one path
+      // while preserving distinct numbers, stops and geometries.
+      const key = JSON.stringify(route.legs.map(leg =>
+        [leg.mode, leg.type, leg.routeId, leg.routeNumber, leg.stops, leg.geometry.coordinates]));
+      if (seen.has(key)) continue;
+      seen.add(key); routes.push(route);
+    }
+    return routes.length ? routes : null;
   }
 
   function clear() {

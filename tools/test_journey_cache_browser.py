@@ -1,7 +1,7 @@
 """A→B route reuse in the real app. Only the timetable, GPS and OSRM are fixtures."""
 import argparse
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from functools import partial
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -40,13 +40,21 @@ def verify(browser, origin):
                 return route.abort()
             if url.netloc == "routing.openstreetmap.de":
                 return route.fulfill(json=ROAD, headers={"Access-Control-Allow-Origin": "*"})
-            tp = parse_qs(url.query)["transports"][0]
+            params = parse_qs(url.query)
+            tp = params["transports"][0]
             answer = deepcopy(TRANSIT)
             stages = answer["result"][0]
-            start = datetime.now(timezone.utc) + timedelta(minutes=5)
+            start = datetime.fromisoformat(params["startTime"][0]) + timedelta(minutes=5)
             stages.update(startTime=start.isoformat(), endTime=(start + timedelta(minutes=20)).isoformat())
-            if tp == "subway":
-                stages["stages"][-1].update(type="subway", routeNumber="2")
+            numbers = {"bus": "26", "tram": "45", "trolley": "17", "subway": "2"}
+            if tp in numbers:
+                stages["stages"][-1].update(type=tp, routeNumber=numbers[tp])
+            elif tp == "tram,trolley":
+                leg = stages["stages"][-1]
+                leg.update(type="tram", routeNumber=numbers["tram"])
+                stages["stages"].append({**deepcopy(leg), "type": "trolley", "routeNumber": numbers["trolley"]})
+                stages.update(sumTime=2280, sumDistance=8300, numTransfers=1,
+                              endTime=(start + timedelta(minutes=38)).isoformat())
             answer["result"] = [] if empty or (surface_only and "subway" in tp) else [stages]
             return route.fulfill(json=answer, headers={"Access-Control-Allow-Origin": "*"})
         return route.abort()
@@ -84,19 +92,42 @@ def verify(browser, origin):
     assert len(requests) == 3
     page.evaluate("routingUI.close();routingUI.clear();connected=true")
     network = True
-    # The optional metro branch must be reusable independently of the bus.
-    mixed = """async () => {
+    # Background requests provide all four modes. The same bus is returned
+    # by the full and single-mode queries, while tram 45 is only on its own.
+    mixed = """async opts => {
       let more;
-      const routes=await plan({mode:'transit',offerAlternatives:f=>more=f});
-      return [...routes,...(await more())].map(r=>[r.legs.at(-1).type,!!r.arrivalTime]);
+      const routes=await plan({mode:'transit',...opts,offerAlternatives:f=>more=f});
+      const merged=SloiTransitGroups.group([...routes,...(await more())]).flat();
+      return merged.map(r=>[r.legs.at(-1).type,r.legs.at(-1).routeNumber,!!r.arrivalTime])
+        .sort((a,b)=>a[0].localeCompare(b[0]));
     }"""
-    expected = [["bus", True], ["subway", True]]
+    expected = [["bus", "26", True], ["subway", "2", True], ["tram", "45", True], ["trolley", "17", True]]
+    # A primary GPS journey and all four alternatives fit in memory
+    # together. They must never occupy the persistent store.
+    before_dynamic = len(requests)
+    dynamic = {"dynamicLocation": True}
+    assert page.evaluate(mixed, dynamic) == expected
+    assert len(requests) == before_dynamic + 5 and count() == 1
+    assert page.evaluate(mixed, dynamic) == expected
+    assert len(requests) == before_dynamic + 5 and count() == 1
+    before_mixed = len(requests)
     assert page.evaluate(mixed) == expected
-    assert len(requests) == 5 and count() == 3
+    expanded = requests[before_mixed:]
+    assert len(expanded) == 5 and count() == 6
+    assert sorted(parse_qs(urlsplit(url).query)["transports"][0] for url in expanded) == [
+        "bus", "bus,tram,trolley,subway", "subway", "tram", "trolley"]
+    assert len({parse_qs(urlsplit(url).query)["startTime"][0] for url in expanded}) == 1
     page.reload()
     wait_for_map(page)
     assert page.evaluate(mixed) == expected
-    assert len(requests) == 5
+    assert len(requests) == before_mixed + 5
+    # A specific combination may have been fetched from the full list of
+    # variants. It must also be recoverable without using foreign modes.
+    pair = {"mode": "transit", "preferences": {"transportTypes": ["tram", "trolley"]}}
+    assert page.evaluate("""opts=>plan(opts).then(routes=>routes.map(r=>r.legs
+        .filter(l=>l.mode==='transit').map(l=>l.routeNumber)))""", pair) == [["45", "17"]]
+    before_direct = len(requests)
+    assert before_direct == before_mixed + 6
     direct = {"mode": "transit", "preferences": {"transportTypes": ["bus"], "directOnly": True}}
     # Replaying the same departure twenty seconds later shortens only
     # the first wait. The route cache must retain the original timetable.
@@ -117,24 +148,34 @@ def verify(browser, origin):
                 && first.legs[1].boardingTime === again.legs[1].boardingTime;
         } finally { window.Date = saved; }
     }""", direct)
-    assert len(requests) == 6
+    assert len(requests) == before_direct + 1
     # A provider's explicit no-service reply always wins over cached results.
     empty = True
     assert page.evaluate("opts=>plan({...opts,refresh:true}).catch(e=>e.name)", direct) == "NoJourneyError"
-    assert len(requests) == 7
+    assert len(requests) == before_direct + 2
     empty = False
     assert len(page.evaluate("opts=>plan(opts)", direct)) == 1
-    assert len(requests) == 8, "NoJourneyError did not invalidate the prior schedule"
+    assert len(requests) == before_direct + 3, "NoJourneyError did not invalidate the prior schedule"
     # Fixed departure times are separate from 'now'. No live vehicle positions
     # or yesterday's departure/arrival estimates are part of an offline path.
     timed = deepcopy(direct)
     timed["preferences"]["departureTime"] = "12:30"
     assert len(page.evaluate("opts=>plan(opts)", timed)) == 1
-    assert len(requests) == 9
+    assert len(requests) == before_direct + 4
     page.evaluate("connected=false")
     before = len(requests)
-    assert page.evaluate("""async ()=>(await plan({mode:'transit'})).map(r=>[r.legs.at(-1).type,!!r.arrivalTime])""") == [
-        ["bus", False], ["subway", False]]
+    offline_variants = """async opts=>(await plan(opts)).map(r=>[
+        r.legs.filter(l=>l.mode==='transit').map(l=>l.type+' '+l.routeNumber).join(' → '),
+        r.cachedPath && r.local && r.arrivalTime===null && r.departureTime===null
+          && r.waitSeconds==null && r.legs.every(l=>l.waitSeconds==null && l.waitAfter==null
+            && l.boardingTime==null && l.headwaySeconds==null)
+        ]).sort((a,b)=>a[0].localeCompare(b[0]))"""
+    assert page.evaluate(offline_variants, {"mode": "transit"}) == [
+        ["bus 26", True], ["subway 2", True], ["tram 45", True], ["tram 45 → trolley 17", True], ["trolley 17", True]]
+    assert page.evaluate(offline_variants, pair) == [
+        ["tram 45", True], ["tram 45 → trolley 17", True], ["trolley 17", True]]
+    assert page.evaluate(offline_variants, {"mode": "transit", "preferences": {"transportTypes": ["tram"]}}) == [
+        ["tram 45", True]]
     assert page.evaluate("""opts=>plan(opts).then(routes=>routes.every(r=>r.cachedPath && r.local
         && r.arrivalTime===null && r.departureTime===null && r.legs.at(-1).routeNumber==='26'
         && r.duration===1200 && r.waitSeconds==null && r.legs.every(l=>l.waitSeconds==null
@@ -201,13 +242,19 @@ def verify(browser, origin):
         if(++attempts===1) throw new Error('Feed busy');
         return [route('bus')];
       }};
+      // Version 1 predates the more diverse GTFS planner. A persisted
+      // result under its key must no longer mask the updated algorithm.
+      const oldKey=JSON.stringify([1,'local','transit',[30.32,59.85],[30.33,59.86],
+        false,['bus','tram','trolley','subway'],true,'',SloiLocalRouting.revision,version]);
+      const now=Date.now();
+      const oldEntrySaved=await SloiJourneyStore.put(oldKey,{savedAt:now,expiresAt:now+60000,routes:[route('bus')]});
       const get = async () => (await plan({mode:'transit',preferences:{localOnly:true}})).length;
       const sizes = [await get(), await get(), await get()];
       version = 'feed-2'; sizes.push(await get());
       Object.assign(window, sources);
-      return {sizes,attempts};
+      return {sizes,attempts,oldEntrySaved};
     }""")
-    assert complete == {"sizes": [1, 2, 2, 2], "attempts": 3}, complete
+    assert complete == {"sizes": [1, 2, 2, 2], "attempts": 3, "oldEntrySaved": True}, complete
     # The explicit clear action doesn't delete bookmarks or saved map packages.
     open_panel(page, "offline")
     clear = page.locator("#clear-journeys")

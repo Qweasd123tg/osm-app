@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlparse
 from playwright.sync_api import expect, sync_playwright
 from test_browser import QuietHandler, open_panel, wait_for_map
 from test_map_gestures_browser import gesture
-from test_routing_browser import ROAD, TRANSIT
+from test_routing_browser import ROAD, TRANSIT, assert_transit_requests, wait_for_route_alternatives
 
 
 def trip(number, minute, seconds, walking=150, kind="bus"):
@@ -116,12 +116,16 @@ def verify_navigation(page, requests):
 
 
 def verify_alternatives(page, requests):
+    start = len(requests)
+    assert start == 1, requests
     page.locator('[data-mode="transit"]').click()
     cards = page.locator(".routing-option")
     expect(cards).to_have_count(3)
     assert "24, 27, 191" in cards.first.inner_text()
+    wait_for_route_alternatives(page)
+    assert_transit_requests(requests[start:])
+    expect(cards).to_have_count(3)
     count = len(requests)
-    assert count == 2 and "/transit-api-otp/routes" in requests[-1], requests
     page.locator(".routing-parameters > summary").click()
     for value, expected in [("walk", "64 м пешком"), ("duration", "15 мин"), ("transfers", "15 мин"),
                             ("recommended", "24, 27, 191")]:
@@ -163,9 +167,12 @@ def verify_bookmarks(page, requests):
       placesUI.renderSaved(); renderSavedJourneys(); renderQuickBookmarks();
     }""")
     page.locator(".routing-parameters > summary").click()
+    start = len(requests)
     with page.expect_request(lambda r: "/transit-api-otp/routes" in r.url):
         page.locator("#routing-direct-only").check()
     page.locator(".routing-option").first.wait_for()
+    wait_for_route_alternatives(page)
+    assert_transit_requests(requests[start:])
     expect(page.locator(".routing-parameters")).to_have_js_property("open", True)
     page.locator("#routing-sort").select_option("walk")
     page.locator(".routing-parameters > summary").click()
@@ -247,6 +254,7 @@ def main():
             page = browser.new_page(viewport={"width": 360, "height": 780}, is_mobile=True, has_touch=True,
                                     reduced_motion="reduce")
             page.set_default_timeout(7500)
+            page.set_default_navigation_timeout(30000)
             page.add_init_script(GEO)
             page.route("**/*", reply)
             page.on("pageerror", lambda e: errors.append(str(e)))

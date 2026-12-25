@@ -19,7 +19,7 @@
   const guides = overlaySource + "-guides";
   const invalidIdCharacter = /[^A-Za-z0-9_-]/;
   const manifest = {
-    id: "skate", title: "Покрытие для скейта", version: "1.1.0", apiVersion: 1,
+    id: "skate", title: "Покрытие для скейта", version: "1.2.0", apiVersion: 1,
     description: "Личные отметки о покрытии тротуаров и проезжей части.",
     capabilities: ["geojson"],
   };
@@ -216,7 +216,9 @@
     const walks = new Set(["path", "footway", "pedestrian", "steps", "sidewalk", "cycleway", "bridleway", "corridor", "crossing"]);
     const radians = Math.PI / 180;
     const previewReach = 140;
-    const refineReach = 280;
+    const refineReach = 10000;
+    const queryMargin = 280;
+    const maxJoins = 512;
     const jointTolerance = 0.4;
     const history = new WeakMap();
     const wrap = lng => lng >= -180 && lng <= 180 ? lng : ((lng + 180) % 360 + 360) % 360 - 180;
@@ -266,35 +268,102 @@
       return { kind, type, subtype, grade: `${structure}:${level}`, id: feature.id, name: p.name || p.ref || "" };
     }
 
-    function localParts(features, frame, radius) {
+    // During refinement scan the corridor between the two touches, instead
+    // of discarding the first half of a long road as the camera moves.
+    function searchBounds(anchor = [0, 0], margin = queryMargin) {
+      return {
+        left: Math.min(0, anchor[0]) - margin, right: Math.max(0, anchor[0]) + margin,
+        bottom: Math.min(0, anchor[1]) - margin, top: Math.max(0, anchor[1]) + margin,
+      };
+    }
+
+    function contains(bounds, node, margin = 0) {
+      return node[0] >= bounds.left - margin && node[0] <= bounds.right + margin &&
+        node[1] >= bounds.bottom - margin && node[1] <= bounds.top + margin;
+    }
+
+    function partBounds(nodes) {
+      const bounds = { left: Infinity, right: -Infinity, bottom: Infinity, top: -Infinity };
+      for (const [x, y] of nodes) {
+        bounds.left = Math.min(bounds.left, x);
+        bounds.right = Math.max(bounds.right, x);
+        bounds.bottom = Math.min(bounds.bottom, y);
+        bounds.top = Math.max(bounds.top, y);
+      }
+      return bounds;
+    }
+
+    function localParts(features, frame, bounds, matchingTags) {
       const parts = [];
       for (const feature of features) {
         const geometry = feature?.geometry;
         const lines = geometry?.type === "LineString" ? [geometry.coordinates] : geometry?.type === "MultiLineString" ? geometry.coordinates : null;
         if (!Array.isArray(lines)) continue;
         const tags = describe(feature);
-        if (!tags) continue;
+        if (!tags || (matchingTags && continuation(matchingTags, tags) < 0)) continue;
         for (const line of lines) {
           if (!Array.isArray(line)) continue;
           let nodes = [], previous;
+          const append = () => {
+            if (nodes.length > 1) parts.push({ nodes, tags, bounds: partBounds(nodes) });
+            nodes = [];
+          };
           for (const coord of line) {
             const next = valid(coord) ? frame.toLocal(coord) : null;
             // Drop distant fragments and the false chord on the opposite world copy.
             if (previous && next && Math.abs(next[0] - previous[0]) < 1000000 &&
-                Math.min(previous[0], next[0]) <= radius && Math.max(previous[0], next[0]) >= -radius &&
-                Math.min(previous[1], next[1]) <= radius && Math.max(previous[1], next[1]) >= -radius) {
+                Math.min(previous[0], next[0]) <= bounds.right && Math.max(previous[0], next[0]) >= bounds.left &&
+                Math.min(previous[1], next[1]) <= bounds.top && Math.max(previous[1], next[1]) >= bounds.bottom) {
               if (!nodes.length) nodes.push(previous);
               if (distance(nodes.at(-1), next) > 0.005) nodes.push(next);
             } else {
-              if (nodes.length > 1) parts.push({ nodes, tags });
-              nodes = [];
+              append();
             }
             previous = next;
           }
-          if (nodes.length > 1) parts.push({ nodes, tags });
+          append();
         }
       }
       return parts;
+    }
+
+    // Index the part envelopes once per tile snapshot. Searching the next
+    // join on a long street must not scan thousands of unrelated roads.
+    function partIndex(parts) {
+      function build(entries) {
+        const bounds = { left: Infinity, right: -Infinity, bottom: Infinity, top: -Infinity };
+        for (const entry of entries) {
+          const box = entry.part.bounds;
+          bounds.left = Math.min(bounds.left, box.left);
+          bounds.right = Math.max(bounds.right, box.right);
+          bounds.bottom = Math.min(bounds.bottom, box.bottom);
+          bounds.top = Math.max(bounds.top, box.top);
+        }
+        if (entries.length <= 12) return { bounds, entries };
+        const horizontal = bounds.right - bounds.left >= bounds.top - bounds.bottom;
+        const center = ({ part: { bounds: box } }) => horizontal ? box.left + box.right : box.bottom + box.top;
+        entries.sort((a, b) => center(a) - center(b));
+        const middle = entries.length >> 1;
+        return { bounds, left: build(entries.slice(0, middle)), right: build(entries.slice(middle)) };
+      }
+      const tree = build(parts.map((part, order) => ({ part, order })));
+      return (point, margin) => {
+        const found = [];
+        function visit(node) {
+          if (!contains(node.bounds, point, margin)) return;
+          if (node.entries) {
+            for (const entry of node.entries) {
+              if (contains(entry.part.bounds, point, margin)) found.push(entry);
+            }
+          } else {
+            visit(node.left);
+            visit(node.right);
+          }
+        }
+        visit(tree);
+        // Preserve the source order when two equally close paths tie.
+        return found.sort((a, b) => a.order - b.order).map(entry => entry.part);
+      };
     }
 
     function nearest(nodes, point, map, frame, pixels, metres) {
@@ -326,22 +395,26 @@
     }
 
     function continuation(tags, next) {
-      if (tags.kind !== next.kind || tags.grade !== next.grade || tags.type !== next.type ||
+      const sameId = Boolean(tags.id && tags.id === next.id);
+      const sameName = tags.name && tags.name === next.name;
+      if (tags.kind !== next.kind || tags.grade !== next.grade ||
+          (tags.type !== next.type && !sameId && !sameName) ||
           (tags.subtype && next.subtype && tags.subtype !== next.subtype) ||
           (tags.name && next.name && tags.name !== next.name)) return -1;
-      return tags.id && tags.id === next.id ? 2 : tags.name && tags.name === next.name ? 1 : 0;
+      return sameId ? 2 : sameName ? 1 : 0;
     }
 
-    function joinAt(nodes, parts, used, tags, radius) {
+    function joinAt(nodes, search, used, tags, bounds) {
       const tail = nodes.at(-1), prior = nodes.at(-2);
-      if (Math.abs(tail[0]) > radius || Math.abs(tail[1]) > radius) return null;
+      if (!contains(bounds, tail)) return null;
       const tangent = subtract(tail, prior), tangentLength = Math.hypot(...tangent);
       let best, competing;
-      for (const part of parts) {
+      for (const part of search(tail, 0.6)) {
         if (used.has(part)) continue;
         const identity = continuation(tags, part.tags);
         if (identity < 0) continue;
         const tolerance = identity === 2 ? 0.6 : jointTolerance;
+        if (!contains(part.bounds, tail, tolerance)) continue;
         let candidate;
         for (let i = 1; i < part.nodes.length; i++) {
           const a = part.nodes[i - 1], b = part.nodes[i];
@@ -386,22 +459,26 @@
       return best;
     }
 
-    function extend(seed, parts, radius) {
+    function extend(seed, search, bounds) {
       const nodes = [...seed.nodes];
       const used = new Set([seed]);
+      const tags = { ...seed.tags };
       for (let side = 0; side < 2; side++) {
-        for (let count = 0; count < 16; count++) {
-          const match = joinAt(nodes, parts, used, seed.tags, radius);
+        for (let count = 0; count < maxJoins; count++) {
+          const match = joinAt(nodes, search, used, tags, bounds);
           if (!match) break;
           const next = match.part.nodes;
           for (let i = match.index; i >= 0 && i < next.length; i += match.step) {
             if (distance(nodes.at(-1), next[i]) > 0.005) nodes.push(next[i]);
           }
+          // Once an unnamed seed joins a named street, keep that name in
+          // both directions and during later map movement.
+          tags.name ||= match.part.tags.name;
           used.add(match.part);
         }
         nodes.reverse();
       }
-      return { nodes, used, tags: seed.tags };
+      return { nodes, used, tags };
     }
 
     function lengths(nodes) {
@@ -534,8 +611,13 @@
         const next = mix(nodes[i - 1], nodes[i], (high - from) / (to - from));
         if (distance(clipped.at(-1), next) > 0.005) clipped.push(next);
       }
-      if (clipped.length > 128) clipped = simplify(clipped, 0.12);
-      if (clipped.length > 128) clipped = simplify(clipped, 0.25);
+      if (clipped.length > 128) {
+        const original = clipped;
+        for (const tolerance of [0.12, 0.25, 0.5]) {
+          clipped = simplify(original, tolerance);
+          if (clipped.length <= 128) break;
+        }
+      }
       if (clipped.length > 128 || clipped.length < 2) return null;
       if (start > end) clipped.reverse();
       return clipped.map(node => frame.toGeo(node));
@@ -549,10 +631,13 @@
       const prior = previous && history.get(previous);
       if (previous && (!prior || (mode !== "auto" && mode !== prior.tags.kind))) return null;
       const frame = plane(center);
-      const radius = refineReach + maxMeters;
-      const parts = localParts(features || [], frame, radius);
+      const anchorPoint = prior ? frame.toLocal(previous.anchor) : undefined;
+      if (anchorPoint && Math.hypot(anchorPoint[0], anchorPoint[1]) > refineReach + maxMeters) return null;
+      const bounds = searchBounds(anchorPoint, queryMargin + maxMeters);
+      const parts = localParts(features || [], frame, bounds);
+      const search = partIndex(parts);
       let best, bestPart;
-      for (const part of parts) {
+      for (const part of search([0, 0], maxMeters)) {
         if (part.tags.kind !== (prior?.tags.kind ?? mode) && (prior || mode !== "auto")) continue;
         const hit = nearest(part.nodes, touch, map, frame, maxPixels, maxMeters);
         if (!hit || (best && (hit.pixels > best.pixels || (hit.pixels === best.pixels && hit.ground >= best.ground)))) continue;
@@ -561,14 +646,14 @@
       }
       const seed = prior ? { nodes: prior.coordinates.map(coord => frame.toLocal(coord)), tags: prior.tags } : bestPart;
       if (!seed) return null;
-      let chain = extend(seed, parts, radius);
+      let chain = extend(seed, search, bounds);
       let selected = nearest(chain.nodes, touch, map, frame, maxPixels, maxMeters);
       let anchor = previous?.anchor;
       if (prior?.firstTouch && bestPart?.tags.grade === prior.tags.grade &&
           (!selected || (best.pixels < selected.pixels && best.ground + 0.5 < selected.ground))) {
         const junction = sharedJunction(seed.nodes, bestPart.nodes, frame.toLocal(prior.firstTouch), frame.toLocal(anchor));
         if (junction) {
-          chain = extend(bestPart, parts, radius);
+          chain = extend(bestPart, search, bounds);
           selected = nearest(chain.nodes, touch, map, frame, maxPixels, maxMeters);
           anchor = frame.toGeo(junction);
         }
@@ -592,13 +677,35 @@
       return result;
     }
 
+    // A tile may leave the viewport before the second tap. Retain the
+    // connected road already seen so that moving the map along it does not
+    // lose the first endpoint. Only the current draft owns this geometry.
+    function remember(previous, features) {
+      const prior = history.get(previous);
+      if (!prior || !features.length) return;
+      const [lng, lat] = previous.anchor;
+      const frame = plane({ lng, lat });
+      const bounds = searchBounds(undefined, refineReach + queryMargin);
+      const parts = localParts(features, frame, bounds, prior.tags);
+      const seed = { nodes: prior.coordinates.map(coord => frame.toLocal(coord)), tags: prior.tags };
+      const chain = extend(seed, partIndex(parts), bounds);
+      if (chain.used.size <= 1) return;
+      // Preserve detail for the 128 stored vertices, while bounding the
+      // transient chain accumulated from many tiles during panning.
+      const nodes = chain.nodes.length > 2048 ? simplify(chain.nodes, 0.12) : chain.nodes;
+      if (nodes.length <= 8192) {
+        prior.coordinates = nodes.map(node => frame.toGeo(node));
+        prior.tags = chain.tags;
+      }
+    }
+
     // The editor previews the same transportation classes the picker accepts.
     // Keep rail, ferry and area geometries out even when they share the tile.
     const type = ["coalesce", ["get", "class"], ["get", "highway"], ""];
     const classes = [...walks, ...roads, ...Array.from(roads, value => value + "_link")];
     const filter = ["all", ["==", ["geometry-type"], "LineString"],
       ["in", type, ["literal", classes]]];
-    return { pick, filter };
+    return { pick, remember, filter };
   })();
 
   function install({ map, host, storage, begin, finish }) {
@@ -606,6 +713,7 @@
     const store = createStore(storage);
     let published = null, context = null, surface = null, detail = null, list = null, addButton = null;
     let restoreTapZoom = false;
+    let roadDirty = false, roadTimer;
 
     function node(tag, className, content = "") {
       const element = document.createElement(tag);
@@ -821,8 +929,8 @@
         ? "Коснитесь дороги или тротуара, чтобы заменить участок"
         : "Коснитесь дороги или тротуара на карте";
       return surface.refined
-        ? "Коснитесь линии, чтобы сдвинуть конец"
-        : "Можно уточнить конец вторым касанием";
+        ? "Коснитесь выбранной линии, чтобы сдвинуть конец"
+        : "Коснитесь второго конца. Для длинного участка можно сдвинуть карту";
     }
 
     function pointProgress() {
@@ -840,6 +948,7 @@
       panel.querySelector('[data-skate-action="details"]').disabled = surface.segment.points.length < 2;
       showError();
       updateOverlay();
+      queueRoadRefresh();
     }
 
     function rememberPoints() {
@@ -854,13 +963,48 @@
       surface.refined = false;
     }
 
+    function roadFeatures() {
+      return map.getSource("openmaptiles")
+        ? map.querySourceFeatures("openmaptiles", { sourceLayer: "transportation" }) : [];
+    }
+
+    function choosingRoad() {
+      return surface?.mode === "edit" && surface.stage === "points" && surface.snapped && !surface.confirm;
+    }
+
+    function clearRoadRefresh() {
+      clearTimeout(roadTimer);
+      roadTimer = undefined;
+      roadDirty = false;
+    }
+
+    function rememberRoad() {
+      const refresh = roadDirty && choosingRoad();
+      clearRoadRefresh();
+      if (refresh) skateGeometry.remember(surface.snapped, roadFeatures());
+    }
+
+    function queueRoadRefresh() {
+      if (!choosingRoad()) return;
+      roadDirty = true;
+      // Retain newly loaded tiles even during continuous dragging. Idle
+      // can be emitted for unrelated animated layers, so only scan once
+      // per actual road-source or camera change.
+      if (roadTimer === undefined) roadTimer = setTimeout(rememberRoad, 120);
+    }
+
+    function roadSourceChanged(event) {
+      if (event.sourceId === "openmaptiles" && event.sourceDataType !== "idle" && event.sourceDataType !== "visibility") {
+        queueRoadRefresh();
+      }
+    }
+
     function mapSelection(event) {
       const { snapped, segment } = surface;
-      const features = map.getSource("openmaptiles")
-        ? map.querySourceFeatures("openmaptiles", { sourceLayer: "transportation" }) : [];
+      const features = roadFeatures();
       const selection = skateGeometry.pick(map, event.point, features, { previous: snapped });
       if (!selection) {
-        showError(snapped ? "Коснитесь той же линии или очистите участок"
+        showError(snapped ? "Не удалось соединить точки по той же линии. Продвиньтесь вдоль неё или сократите участок до 10 км"
           : "Линия не найдена. Приблизьте карту и коснитесь дороги или тротуара");
         return;
       }
@@ -979,6 +1123,7 @@
       if (!surface) return;
       const wasEditing = surface.mode === "edit";
       surface = null;
+      clearRoadRefresh();
       updateTapZoom();
       panel.hidden = true;
       panel.inert = false;
@@ -1081,6 +1226,7 @@
           surface.error = "";
           render();
           updateOverlay();
+          queueRoadRefresh();
           panel.focus({ preventScroll: true });
           break;
         case "undo": {
@@ -1163,14 +1309,24 @@
     }
     root.addEventListener("storage", incoming);
     map.on("style.load", updateOverlay);
+    map.on("style.load", queueRoadRefresh);
+    map.on("moveend", queueRoadRefresh);
+    map.on("sourcedata", roadSourceChanged);
+    map.on("idle", rememberRoad);
     function dispose() {
       root.removeEventListener("storage", incoming);
       map.off("style.load", updateOverlay);
+      map.off("style.load", queueRoadRefresh);
+      map.off("moveend", queueRoadRefresh);
+      map.off("sourcedata", roadSourceChanged);
+      map.off("idle", rememberRoad);
       close();
       panel.remove();
     }
     return Object.freeze({ mount, add, active: () => Boolean(surface), back, close, tap, dispose });
   }
 
-  root.SloiSkate = Object.freeze({ install, lineLayers, createStore, pickGeometry: skateGeometry.pick });
+  root.SloiSkate = Object.freeze({
+    install, lineLayers, createStore, pickGeometry: skateGeometry.pick, rememberGeometry: skateGeometry.remember,
+  });
 })(typeof window !== "undefined" ? window : globalThis);

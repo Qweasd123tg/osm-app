@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import '../extensions/skate/src/main/assets/skate.js';
 
-const { pickGeometry: pick } = globalThis.SloiSkate;
+const { pickGeometry: pick, rememberGeometry } = globalThis.SloiSkate;
 const degree = 180 / Math.PI / 6371008.8;
 const coordinate = ([x, y]) => [x * degree, y * degree];
 const road = (points, properties = {}, id) => ({
@@ -124,6 +124,57 @@ const dense = road(Array.from({ length: 360 }, (_, i) => [i * 0.23 - 41, Math.si
 const capped = at(0, 0, [dense]);
 assert.ok(capped.coordinates.length >= 2 && capped.coordinates.length <= 128);
 assert.deepEqual([capped.coordinates[0], capped.coordinates.at(-1)], [dense.geometry.coordinates[0], dense.geometry.coordinates.at(-1)]);
+
+// Refine beyond the initial block, through far more than the old 16 joins.
+// Panning may unload early and intermediate tiles before the final tap.
+const boulevard = Array.from({ length: 42 }, (_, i) =>
+  road([[i * 40, 0], [(i + 1) * 40, 0]], { name: 'Длинная улица' }, 100 + i));
+const boulevardStart = at(5, 0, boulevard);
+const boulevardEnd = at(1655, 0, boulevard, { previous: boulevardStart });
+assert.deepEqual(metres([boulevardEnd.coordinates[0], boulevardEnd.coordinates.at(-1)]), [[5, 0], [1655, 0]]);
+assert.ok(boulevardEnd.coordinates.length > 16);
+const moving = at(5, 0, boulevard.slice(0, 6));
+assert.equal(at(1655, 0, boulevard.slice(36), { previous: moving }), null);
+for (let i = 4; i < 40; i += 4) rememberGeometry(moving, boulevard.slice(i, i + 6));
+assert.deepEqual(metres(at(1655, 0, boulevard.slice(36), { previous: moving }).coordinates),
+  metres(boulevardEnd.coordinates));
+assert.equal(at(1655, 5, [road([[1600, 5], [1680, 5]], { name: 'Длинная улица' })], { previous: moving }), null);
+// A clearly identified street may change road class at a segment boundary.
+const sameStreet = [road([[0, 0], [400, 0]], { name: 'Проспект' }),
+  road([[400, 0], [800, 0]], { name: 'Проспект', class: 'secondary' })];
+assert.deepEqual(metres(at(750, 0, sameStreet, { previous: at(10, 0, sameStreet) }).coordinates),
+  [[10, 0], [400, 0], [750, 0]]);
+
+// Attaching a named street to an unnamed first fragment must lock in its
+// name, including when subsequent tiles arrive after the first click.
+const anonymousStart = road([[0, 0], [10, 0]]);
+const streetA = road([[10, 0], [100, 0]], { name: 'Улица А' });
+const anonymousMiddle = road([[100, 0], [150, 0]]);
+const streetB = road([[150, 0], [500, 0]], { name: 'Улица Б' });
+const namedChain = [anonymousStart, streetA, anonymousMiddle, streetB];
+const namedStart = at(5, 0, namedChain);
+assert.ok(at(140, 0, namedChain, { previous: namedStart }));
+assert.equal(at(490, 0, namedChain, { previous: namedStart }), null);
+const unnamedStart = at(5, 0, [anonymousStart]);
+rememberGeometry(unnamedStart, [streetA]);
+rememberGeometry(unnamedStart, [anonymousMiddle]);
+rememberGeometry(unnamedStart, [streetB]);
+assert.equal(at(490, 0, [streetB], { previous: unnamedStart }), null);
+assert.ok(at(140, 0, [anonymousMiddle], { previous: unnamedStart }));
+
+// Dense urban tiles surrounding a long street can have many unrelated
+// lines. Both the indexed nearest search and the indexed joins must work.
+const longStreet = Array.from({ length: 500 }, (_, i) =>
+  road([[i * 10, 0], [(i + 1) * 10, 0]], { name: 'Магистраль' }, 1000 + i));
+const surroundings = Array.from({ length: 15000 }, (_, i) => {
+  const x = i % 1000 * 5, y = 12 + Math.floor(i / 1000) * 7;
+  return road([[x, y], [x + 3, y]], {}, 2000 + i);
+});
+const busyTiles = [...longStreet, ...surroundings];
+const longStart = at(5, 0, busyTiles);
+const longEnd = at(4995, 0, busyTiles, { previous: longStart });
+assert.deepEqual(metres([longEnd.coordinates[0], longEnd.coordinates.at(-1)]), [[5, 0], [4995, 0]]);
+assert.ok(longEnd.coordinates.length <= 128);
 
 const wrapped = {
   project([lng, lat]) { return { x: (lng - 180) / degree, y: lat / degree }; },

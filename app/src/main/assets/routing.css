@@ -40,6 +40,21 @@
   display: grid; place-items: center; width: 44px; padding: 0; color: var(--muted);
 }
 .routing-panel .routing-fit { color: var(--muted); }
+.routing-heading:has(.routing-all:not([hidden])) :is(h2, .routing-page) {
+  position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+}
+.routing-panel .routing-all {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-width: 0; padding: 3px 6px; font-size: 14px; font-weight: 600; color: var(--accent-strong);
+}
+.routing-all-count {
+  border-radius: 10px; background: var(--accent-soft); padding: 3px 6px;
+  font-size: 12px; font-variant-numeric: tabular-nums;
+}
+@media (max-width: 360px), (orientation: landscape) and (max-height: 520px) {
+  .routing-panel .routing-all { padding-inline: 2px; font-size: 13px; gap: 4px; }
+  .routing-panel .routing-header-actions button { max-width: 39px; }
+}
 .routing-header-actions .routing-submit { display: grid; place-items: center; width: 44px; padding: 0; color: var(--muted); }
 @media (hover: hover) {
   .routing-panel :is(.routing-header-actions button, .routing-map-point, .routing-origin, .routing-swap):hover:not(:disabled) {
