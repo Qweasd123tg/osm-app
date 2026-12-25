@@ -69,6 +69,8 @@
   }
 
   function chevron() {
+    const symbol = root.SloiRouteSymbols?.create("expand", "transport-route-chevron");
+    if (symbol) return symbol;
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
     svg.setAttribute("viewBox", "0 0 24 24");
     svg.setAttribute("aria-hidden", "true");
@@ -103,6 +105,8 @@
     text.append(title, detail, saved);
     summary.append(badge, text, chevron());
     const exit = button("transport-route-exit", "×", () => closeRoute());
+    const closeSymbol = root.SloiRouteSymbols?.create("close", "transport-route-action-icon");
+    if (closeSymbol) exit.replaceChildren(closeSymbol);
     exit.dataset.routeClose = "";
     exit.setAttribute("aria-label", "Убрать маршрут");
     header.append(summary, exit);
@@ -128,7 +132,7 @@
     function updateHeader(current) {
       const route = current.route || current.selection;
       if (badge.dataset.type !== route.type) {
-        badge.replaceChildren(icon(route.type));
+        badge.replaceChildren(root.SloiRouteSymbols?.create(route.type, "transport-route-type-icon") || icon(route.type));
         badge.dataset.type = route.type;
       }
       title.textContent = `${TYPES[route.type]} ${route.number}`;
@@ -165,9 +169,10 @@
       if (animate) {
         const shift = previousTop - panel.offsetTop;
         const inset = Math.max(0, Math.min(shift, panel.offsetHeight - header.offsetHeight));
+        const shape = getComputedStyle(panel).borderRadius;
         resizeAnimation = panel.animate([
-          { translate: "0 " + shift + "px", clipPath: "inset(0 0 " + inset + "px round 20px)" },
-          { translate: "0 0", clipPath: "inset(0 round 20px)" },
+          { translate: "0 " + shift + "px", clipPath: "inset(0 0 " + inset + "px round " + shape + ")" },
+          { translate: "0 0", clipPath: "inset(0 round " + shape + ")" },
         ], { duration: 200, easing: "cubic-bezier(.18,.82,.22,1)" });
       }
       if (session.camera) resizeRoute();
@@ -231,7 +236,10 @@
           });
           control.dataset.routeDirection = direction.id;
           control.setAttribute("aria-pressed", String(current.direction === direction));
-          control.append(node("strong", "", buttonText), node("span", "", terminal(direction)));
+          const check = root.SloiRouteSymbols?.create("check", "transport-route-direction-icon");
+          control.append(node("strong", "", buttonText));
+          if (check) control.append(check);
+          control.append(node("span", "", terminal(direction)));
           directions.append(control);
         }
       }

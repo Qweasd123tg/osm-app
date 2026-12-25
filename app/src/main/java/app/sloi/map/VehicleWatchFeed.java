@@ -25,12 +25,13 @@ final class VehicleWatchFeed {
     private static final int PAGE_LIMIT = 1000;
     private static final long MAX_AGE_MS = 5 * 60_000L;
     private static final long ALERT_AGE_MS = 60_000L;
+    private static final long POSITION_HOLD_MS = 40_000L;
     private static final long MOSCOW_OFFSET_MS = 3 * 3_600_000L;
     private static final double WEST = 29.3, EAST = 31.4, SOUTH = 59.45, NORTH = 60.45;
     private static final String ENDPOINT = "https://transport.orgp.spb.ru/api/visary/geometry/vehicle";
 
     record Request(String vehicleId, String routeId, String type, String number, String name,
-                   double longitude, double latitude) {
+                   double longitude, double latitude, String fleetNumber, String plateNumber) {
         static Request parse(JSONObject data) throws JSONException {
             if (data == null || data.toString().length() > 2048) throw new JSONException("Неверные данные наблюдения");
             String id = requiredText(data.opt("vehicleId"), 64);
@@ -44,15 +45,30 @@ final class VehicleWatchFeed {
             double lon = coordinates.getDouble(0), lat = coordinates.getDouble(1);
             if (coordinates.length() != 2 || !(lon >= WEST && lon <= EAST && lat >= SOUTH && lat <= NORTH))
                 throw new JSONException("Точка за пределами зоны транспорта Петербурга");
-            return new Request(id, route, type, number, name, lon, lat);
+            String fleet = optionalText(data.opt("fleetNumber"));
+            String plate = optionalText(data.opt("plateNumber"));
+            if (fleet.isEmpty() && !type.equals("bus") && plate.matches("\\d+")) fleet = plate;
+            if (plate.equalsIgnoreCase(fleet)) plate = "";
+            return new Request(id, route, type, number, name, lon, lat, fleet, plate);
         }
 
         JSONObject json() {
             try {
-                return new JSONObject().put("vehicleId", vehicleId).put("routeId", routeId)
+                JSONObject json = new JSONObject().put("vehicleId", vehicleId).put("routeId", routeId)
                     .put("type", type).put("number", number).put("name", name)
                     .put("coordinates", new JSONArray().put(longitude).put(latitude));
+                if (!fleetNumber.isEmpty()) json.put("fleetNumber", fleetNumber);
+                if (!plateNumber.isEmpty()) json.put("plateNumber", plateNumber);
+                return json;
             } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
+        }
+
+        Request withNumbers(Position position) {
+            String fleet = position.fleetNumber.isEmpty() ? fleetNumber : position.fleetNumber;
+            String plate = position.plateNumber.isEmpty() ? plateNumber : position.plateNumber;
+            if (plate.equalsIgnoreCase(fleet)) plate = "";
+            if (fleet.equals(fleetNumber) && plate.equals(plateNumber)) return this;
+            return new Request(vehicleId, routeId, type, number, name, longitude, latitude, fleet, plate);
         }
 
         String title() {
@@ -61,13 +77,36 @@ final class VehicleWatchFeed {
                 case "trolley" -> "Троллейбус";
                 default -> "Автобус";
             };
-            return label + " " + number;
+            return label + " " + number + " · " + identityDescription();
+        }
+
+        String identityDescription() {
+            if (!fleetNumber.isEmpty() && !plateNumber.isEmpty()) return "борт № " + fleetNumber + " · госномер " + plateNumber;
+            if (!fleetNumber.isEmpty()) return "борт № " + fleetNumber;
+            if (!plateNumber.isEmpty()) return "госномер " + plateNumber;
+            return "ID машины " + vehicleId;
         }
     }
 
-    record Position(long observedAt, long age, double distance, boolean matching) {
+    record Position(long observedAt, long age, double distance, boolean matching,
+                    double longitude, double latitude, String fleetNumber, String plateNumber) {
         boolean near(long previousObservation) {
             return matching && observedAt > previousObservation && age <= ALERT_AGE_MS && distance <= RADIUS_METRES;
+        }
+
+        JSONObject mapPosition(Request watch, long receivedAt) {
+            if (!matching || !Double.isFinite(longitude) || !Double.isFinite(latitude) || age >= ALERT_AGE_MS) return null;
+            try {
+                // The marker expires by the stricter alert freshness bound.
+                JSONObject json = new JSONObject().put("vehicleId", watch.vehicleId)
+                    .put("routeId", watch.routeId).put("type", watch.type).put("number", watch.number)
+                    .put("coordinates", new JSONArray().put(longitude).put(latitude))
+                    .put("observedAt", observedAt)
+                    .put("expiresAt", receivedAt + Math.min(POSITION_HOLD_MS, ALERT_AGE_MS - age));
+                if (!watch.fleetNumber.isEmpty()) json.put("fleetNumber", watch.fleetNumber);
+                if (!watch.plateNumber.isEmpty()) json.put("plateNumber", watch.plateNumber);
+                return json;
+            } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
         }
     }
 
@@ -172,7 +211,12 @@ final class VehicleWatchFeed {
             if (!(Math.abs(lon) <= 180 && Math.abs(lat) <= 85)) continue;
             boolean matches = (watch.routeId.isEmpty() || watch.routeId.equals(text(row.opt("RouteId"))))
                 && watch.number.equalsIgnoreCase(text(row.opt("RouteShortName")));
-            Position position = new Position(observed, age, metres(watch.longitude, watch.latitude, lon, lat), matches);
+            String fleet = optionalText(row.opt("VehicleLabel")), plate = optionalText(row.opt("LicencePlate"));
+            // Currently LicencePlate repeats the fleet number for electric
+            // transport. Preserve a separately reported registration too.
+            if (fleet.isEmpty() && !watch.type.equals("bus") && plate.matches("\\d+")) fleet = plate;
+            if (plate.equalsIgnoreCase(fleet)) plate = "";
+            Position position = new Position(observed, age, metres(watch.longitude, watch.latitude, lon, lat), matches, lon, lat, fleet, plate);
             newest = merge(newest, position);
         }
         return newest;
@@ -183,7 +227,11 @@ final class VehicleWatchFeed {
         if (b == null || a.observedAt > b.observedAt) return a;
         if (b.observedAt > a.observedAt) return b;
         // Conflicting equal timestamps cannot establish that a machine is near.
-        return new Position(a.observedAt, Math.max(a.age, b.age), Math.max(a.distance, b.distance), a.matching && b.matching);
+        boolean sameFix = a.longitude == b.longitude && a.latitude == b.latitude;
+        String fleet = a.fleetNumber.equals(b.fleetNumber) ? a.fleetNumber : "";
+        String plate = a.plateNumber.equals(b.plateNumber) ? a.plateNumber : "";
+        return new Position(a.observedAt, Math.max(a.age, b.age), Math.max(a.distance, b.distance), a.matching && b.matching,
+            sameFix ? a.longitude : Double.NaN, sameFix ? a.latitude : Double.NaN, fleet, plate);
     }
 
     private static boolean fresh(long age) { return age >= -60_000L && age <= MAX_AGE_MS; }
@@ -199,6 +247,11 @@ final class VehicleWatchFeed {
 
     private static String text(Object value) {
         return value instanceof String || value instanceof Number ? value.toString().trim().replaceAll("[\\s\\p{Z}]+", " ") : "";
+    }
+
+    private static String optionalText(Object value) {
+        String string = text(value);
+        return string.length() <= 32 && !string.matches("(?s).*[\\x00-\\x1f\\x7f].*") ? string : "";
     }
 
     private static String requiredText(Object value, int max) throws JSONException {

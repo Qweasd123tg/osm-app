@@ -6,6 +6,7 @@
   // Give the second poll time to finish after one lost reply.
   const REQUEST_MS = 8000, HOLD_MS = 2 * POLL_MS + REQUEST_MS;
   const MIN_ZOOM = 12, PREVIEW_MIN_ZOOM = 8, MAX_AGE_MS = 5 * 60 * 1000, MAX_PRESET_ROUTES = 20, MAX_ROUTES_SETTING = 8192;
+  const WATCH_MAX_AGE_MS = 60000;
   const COVERAGE_WEST = 29.3, COVERAGE_SOUTH = 59.45, COVERAGE_EAST = 31.4, COVERAGE_NORTH = 60.45;
   const TYPES = Object.freeze({
     bus: { name: "Автобус", prefix: "А", color: "#1a73f0", labelColor: "#436abd" },
@@ -20,6 +21,23 @@
     return lon !== null && lat !== null && Math.abs(lon) <= 180 && Math.abs(lat) <= 85 ? [lon, lat] : null;
   }
   const text = (value, limit = 120) => typeof value === "string" || typeof value === "number" ? String(value).replace(/\s+/g, " ").trim().slice(0, limit) : "";
+  function vehicleNumbers(row, type) {
+    const normalized = value => {
+      const result = text(value, 33);
+      return result.length <= 32 && !/[\u0000-\u001f\u007f]/u.test(result) ? result : "";
+    };
+    const label = normalized(row.VehicleLabel);
+    const licence = normalized(row.LicencePlate);
+    // The current city feed repeats the fleet number in LicencePlate for
+    // electric transport. Preserve a separate value if the source has one.
+    const fleetNumber = label || (type !== "bus" && /^\d+$/u.test(licence) ? licence : "");
+    const plateNumber = licence.toUpperCase() !== fleetNumber.toUpperCase() ? licence : "";
+    return { ...(fleetNumber ? { fleetNumber } : {}), ...(plateNumber ? { plateNumber } : {}) };
+  }
+  function vehicleDescription({ fleetNumber, plateNumber }, id) {
+    return [fleetNumber && "Бортовой № " + fleetNumber, plateNumber && "Госномер " + plateNumber]
+      .filter(Boolean).join(" · ") || "ID машины " + id;
+  }
   const inside = (point, box) => point[0] >= box[0][0] && point[0] <= box[1][0] && point[1] >= box[0][1] && point[1] <= box[1][1];
   const inCoverage = ([lon, lat]) => lon >= COVERAGE_WEST && lon <= COVERAGE_EAST && lat >= COVERAGE_SOUTH && lat <= COVERAGE_NORTH;
   const hidden = () => root.document?.hidden === true;
@@ -199,7 +217,8 @@
     const date = new Date(ms);
     return Number.isFinite(date.getTime()) ? clockFormatter.format(date) : "Invalid Date";
   }
-  function normalizeVehicles(payload, { bounds, types, route = "", routes = null, routeId = "", receivedAt, referenceTime = receivedAt, onStale, onExcluded }) {
+  function normalizeVehicles(payload, { bounds, types, displayTypes = types, route = "", routes = null, routeId = "",
+    receivedAt, referenceTime = receivedAt, onStale, onExcluded, watchedVehicle, onWatchedObservation }) {
     if (!Array.isArray(payload) || payload.length > MAX_ROWS) throw new Error("Источник транспорта вернул несовместимый список");
     const selection = normalizeRoutes(routes), selected = selection === null ? null : new Map(selection.map(item => [serviceKey(item.type, item.number), item]));
     const previewColor = routeId && selection?.length === 1 ? selection[0].color : "";
@@ -217,7 +236,7 @@
     const inferredOffset = local > utc ? moscowOffset : 0;
     const result = Object.fromEntries(Object.keys(TYPES).map(type => [type, EMPTY()]));
     const seen = new Map(), wanted = text(route, 12).toLocaleLowerCase("ru");
-    let receivedTime;
+    let receivedTime, watchedObservation;
     for (const item of payload) {
       const type = item?.TransportType;
       if (!Object.hasOwn(TYPES, type) || !types.includes(type)) continue;
@@ -226,12 +245,27 @@
       const reportedRoute = portalRouteId(item.RouteId);
       if (!point || !id || !routeName) continue;
       const chosen = selected?.get(serviceKey(type, routeName));
-      const excluded = !inside(point, bounds) || (routeId ? reportedRoute !== routeId
+      const inBounds = inside(point, bounds);
+      const excluded = !displayTypes.includes(type) || !inBounds || (routeId ? reportedRoute !== routeId
         : selected !== null ? !chosen : wanted && routeName.toLocaleLowerCase("ru") !== wanted);
       const rawTimestamp = typeof item.DateTime === "string" ? item.DateTime.slice(0, 40) : "";
       const observed = Date.parse(rawTimestamp), adjusted = observed - inferredOffset, age = referenceTime - adjusted;
       if (!Number.isFinite(observed) || !fresh(age)) { if (!excluded) onStale?.(); continue; }
       const identity = `${type}:${id}`;
+      if (watchedVehicle?.vehicleId === id && watchedVehicle.type === type) {
+        const matching = inBounds && age < WATCH_MAX_AGE_MS
+          && (!watchedVehicle.routeId || watchedVehicle.routeId === reportedRoute)
+          && String(watchedVehicle.number).toLocaleLowerCase("ru") === routeName.toLocaleLowerCase("ru");
+        const position = matching ? {
+          vehicleId: id, routeId: reportedRoute, type, number: routeName,
+          ...vehicleNumbers(item, type), coordinates: point, observedAt: adjusted,
+          expiresAt: receivedAt + Math.min(HOLD_MS, WATCH_MAX_AGE_MS - age),
+          color: !excluded && (previewColor || chosen?.color) || TYPES[type].color,
+        } : null;
+        if (!watchedObservation || adjusted > watchedObservation.observedAt) watchedObservation = { observedAt: adjusted, position };
+        else if (adjusted === watchedObservation.observedAt && (!position || !watchedObservation.position
+          || !point.every((value, index) => value === watchedObservation.position.coordinates[index]))) watchedObservation.position = null;
+      }
       if (excluded) { onExcluded?.(identity, adjusted); continue; }
       const previous = seen.get(identity);
       if (previous && previous.time >= adjusted) continue;
@@ -246,18 +280,24 @@
       const ageStatus = age > 60000 ? " · Позиция могла устареть" : "";
       const statusText = `${timeStatus} · Получено ${receivedTime}${ageStatus}${heading === null ? "" : ` · Курс ${Math.round(heading)}°`}`;
       const features = result[type].features, index = previous?.index ?? features.length;
+      const numbers = vehicleNumbers(item, type);
       features[index] = { type: "Feature", id: identity, properties: {
         kind: "vehicle", name: `${routeName} · ${TYPES[type].name}`, label: routeName, statusText,
+        ...numbers, detail: vehicleDescription(numbers, id),
         color: previewColor || chosen?.color || TYPES[type].color, labelColor: previewColor || chosen?.color || TYPES[type].labelColor, vehicleType: type,
-        heading, rawTimestamp, observationTime: new Date(adjusted).toISOString(), receivedAt, timeConfirmed: confirmed, route: routeName, vehicleId: id, routeId: reportedRoute,
+        // Layer properties only carry numeric values up to 1e12. Keep the
+        // millisecond timestamp intact when reading a tapped map feature.
+        heading, rawTimestamp, observationTime: new Date(adjusted).toISOString(), receivedAt: String(receivedAt),
+        timeConfirmed: confirmed, route: routeName, vehicleId: id, routeId: reportedRoute,
         ...(routeDirection === 0 || routeDirection === 1 ? { routeDirection: routeDirection + 1 } : {}),
       }, geometry: { type: "Point", coordinates: point } };
       seen.set(identity, { time: adjusted, index });
     }
+    if (watchedObservation) onWatchedObservation?.(watchedObservation);
     return result;
   }
 
-  async function activateVehicles(ctx, onJourneyPositions) {
+  async function activateVehicles(ctx, { onJourneyPositions, getWatchedVehicle, onWatchedPosition }) {
     const routes = parseRoutes(ctx.settings.routes);
     const routeId = portalRouteId(ctx.settings.previewRouteId);
     if (ctx.settings.previewRouteId && !routeId) throw new Error("Маршрут не указан");
@@ -274,6 +314,33 @@
     const route = routes === null ? text(ctx.settings.route, 12) : "";
     if (routes === null && (typeof ctx.settings.route !== "string" || ctx.settings.route.trim().length > 12)) throw new Error("Номер маршрута не должен быть длиннее 12 символов");
     let generation = 0, request = null, timer = null, disposed = false, requestedArea = null;
+    let watchKey = "", watchPosition = null, watchObservationTime = -Infinity;
+    const watchedKey = watch => watch ? JSON.stringify([watch.type, watch.vehicleId, watch.routeId, watch.number]) : "";
+    function syncWatch(watch) {
+      const next = watchedKey(watch);
+      if (next === watchKey) return;
+      watchKey = next;
+      watchObservationTime = -Infinity;
+      watchPosition = null;
+    }
+    function clearWatchPosition() {
+      if (!watchPosition) return;
+      watchPosition = null;
+      onWatchedPosition?.(null);
+    }
+    function updateWatchObservation(observation) {
+      if (observation.observedAt < watchObservationTime) return;
+      // A repeated GPS fix cannot extend its original deadline. Conflicting
+      // observations at the same time can still invalidate the marker.
+      if (observation.observedAt === watchObservationTime) {
+        if (!observation.position) clearWatchPosition();
+        return;
+      }
+      watchObservationTime = observation.observedAt;
+      if (!observation.position || observation.position.expiresAt <= Date.now()) return clearWatchPosition();
+      watchPosition = observation.position;
+      onWatchedPosition?.(watchPosition);
+    }
     const render = data => {
       for (const type of Object.keys(TYPES)) ctx.setGeoJson(type, data[type], {
         color: TYPES[type].color, colorProperty: "color", opacity: 1, pointMinZoom: minZoom, pointLabelMinZoom: preview ? 10 : minZoom + 1,
@@ -292,6 +359,7 @@
     function clear() {
       forget();
       publish();
+      clearWatchPosition();
     }
     function publish() {
       clearTimeout(expiryTimer); expiryTimer = null;
@@ -368,7 +436,7 @@
           if (bytes > limit) continue;
           latest.delete(id); latest.set(id, observed);
           const remaining = MAX_AGE_MS - (response.referenceTime - observed);
-          const expires = properties.receivedAt + Math.min(HOLD_MS, remaining);
+          const expires = Number(properties.receivedAt) + Math.min(HOLD_MS, remaining);
           if (expires <= now) continue;
           used.set(type, bytes);
           recent.set(id, { feature, expires, held: false });
@@ -399,14 +467,24 @@
       if (disposed || ctx.signal.aborted) return;
       const current = generation, bounds = viewArea(view);
       requestedArea = bounds;
+      const watch = getWatchedVehicle?.();
+      syncWatch(watch);
+      // If a watch is active, its type can be obtained from the same poll
+      // even when the currently displayed preset only contains other types.
+      const requestTypes = [...types];
+      if (watch && Object.hasOwn(TYPES, watch.type) && !requestTypes.includes(watch.type)) requestTypes.push(watch.type);
+      if (watchPosition && (!bounds || !inside(watchPosition.coordinates, bounds))) {
+        clearWatchPosition();
+        watchObservationTime = -Infinity;
+      } else if (watchPosition && watchPosition.expiresAt <= Date.now()) clearWatchPosition();
       if (journey && view.distanceVisible === false && !hidden() && root.navigator?.onLine !== false) {
         if (prune(retainedArea(view))) publish();
         ctx.reportWarning(null);
         return;
       }
-      if (hidden() || !bounds || !types.length || root.navigator?.onLine === false) {
+      if (hidden() || !bounds || !requestTypes.length || root.navigator?.onLine === false) {
         clear();
-        ctx.reportWarning(!hidden() && bounds && types.length && root.navigator?.onLine === false ? "Нет сети для обновления позиций" : null);
+        ctx.reportWarning(!hidden() && bounds && requestTypes.length && root.navigator?.onLine === false ? "Нет сети для обновления позиций" : null);
         return;
       }
       if (prune(bounds)) publish();
@@ -417,7 +495,11 @@
       let stale = false;
       function accept(response, partial = false) {
         const currentBounds = viewArea(ctx.getView());
-        const data = normalizeVehicles(response.data, { bounds: currentBounds, types, route, routes, routeId,
+        const activeWatch = getWatchedVehicle?.();
+        syncWatch(activeWatch);
+        let observedWatch;
+        const data = normalizeVehicles(response.data, { bounds: currentBounds, types: requestTypes, displayTypes: types, route, routes, routeId,
+          watchedVehicle: activeWatch, onWatchedObservation(observation) { observedWatch = observation; },
           receivedAt: response.receivedAt, referenceTime: response.referenceTime, onStale: () => { stale = true; },
           onExcluded(id, observed) {
             if (recent.has(id) && observed > latest.get(id)) {
@@ -426,12 +508,15 @@
             }
           } });
         merge(currentBounds, data, response, partial);
+        // Publish the map frame before its watch marker so both can follow
+        // the same interpolated position when the vehicle is visible.
+        if (observedWatch) updateWatchObservation(observedWatch);
         ctx.reportWarning(stale && !recent.size ? "Нет свежих позиций в этой области" : null);
       }
       try {
         let response;
         try {
-          response = await requestJson(bounds, types, controller.signal, REQUEST_MS, MAX_BYTES);
+          response = await requestJson(bounds, requestTypes, controller.signal, REQUEST_MS, MAX_BYTES);
         } catch (error) {
           if (!inView() || controller.signal.aborted) return;
           if (!(error instanceof RetryableFeedError)) throw error;
@@ -451,7 +536,7 @@
           const remaining = REQUEST_MS - (Date.now() - started);
           if (!inView() || remaining <= 0 || bytes <= 0) break;
           let page;
-          try { page = await requestJson(area, types, controller.signal, remaining, bytes); }
+          try { page = await requestJson(area, requestTypes, controller.signal, remaining, bytes); }
           catch (error) {
             if (!inView() || error instanceof RetryableFeedError) break;
             throw error;
@@ -476,7 +561,7 @@
     root.addEventListener?.("offline", visibility);
     function cleanup() {
       if (disposed) return;
-      disposed = true; invalidate(); forget(); unsubscribe?.(); notify?.([]);
+      disposed = true; invalidate(); forget(); unsubscribe?.(); notify?.([]); clearWatchPosition();
       root.document?.removeEventListener("visibilitychange", visibility);
       root.removeEventListener?.("online", visibility);
       root.removeEventListener?.("offline", visibility);
@@ -488,12 +573,12 @@
     return cleanup;
   }
 
-  function register(host, { onJourneyPositions } = {}) {
+  function register(host, { onJourneyPositions, getWatchedVehicle, onWatchedPosition } = {}) {
     host.register({ id: "spb-live", apiVersion: 1, version: "1.4.0", title: "Транспорт сейчас",
       description: "Позиции автобусов, трамваев и троллейбусов Петербурга. На выбранном маршруте машины видны и при отдалении.",
       capabilities: ["geojson"], defaults: { bus: true, tram: true, trolley: true, route: "", routes: "", previewRouteId: "" },
       transientSettings: ["previewRouteId"],
-    }, ctx => activateVehicles(ctx, onJourneyPositions));
+    }, ctx => activateVehicles(ctx, { onJourneyPositions, getWatchedVehicle, onWatchedPosition }));
   }
   const controls = Object.freeze({
     "spb-live": Object.freeze([

@@ -19,12 +19,11 @@
   display: grid; place-items: center; flex: 0 0 auto; width: 30px; height: 30px;
   background: var(--bookmark-color); color: white; border-radius: 50%;
 }
-.bookmark-chip { transition: background-color .15s ease, box-shadow .15s ease; }
+.bookmark-chip { transition: background-color .15s ease; }
 .bookmark-chip svg { width: 18px; height: 18px; }
-.bookmark-chip path { fill: currentColor; stroke-width: 1.1; }
-.bookmark-color[aria-expanded="true"] .bookmark-chip {
-  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--bookmark-color);
-}
+.bookmark-color[aria-expanded="true"] { background: var(--container); }
+#quick-bookmarks .bookmark-glyph { --bookmark-glyph-size: 28px; }
+#quick-bookmarks .bookmark-glyph svg { color: inherit; width: 18px; height: 18px; }
 .bookmark-palette {
   grid-column: 1 / -1; display: grid; grid-template-columns: repeat(8, 1fr);
   padding: 5px 3px; margin: 2px 0 8px; background: var(--container);
@@ -36,7 +35,6 @@
 }
 .bookmark-swatch::before { content: ""; }
 .bookmark-swatch .ui-icon { position: absolute; width: 20px; height: 20px; }
-.bookmark-swatch .ui-icon path { stroke-width: 2.6; }
 .bookmark-color:focus-visible, .bookmark-swatch:focus-visible { outline-width: 2px; outline-offset: -1px; }
 .bookmark-fit, .bookmark-manage {
   display: flex; align-items: center; justify-content: center; margin: 18px auto 0;
@@ -50,7 +48,7 @@
 }
 .bookmark-choices > strong { display: block; padding: 0 28px 8px 4px; font-size: 16px; }
 .bookmark-choices .place-row { width: 100%; }
-.bookmark-choices .place-row-icon, #saved-places-list .place-row-icon, #saved-journeys-list .place-row-icon {
+:is(.bookmark-choices, #saved-places-list, #saved-journeys-list) .place-row-icon:not(.bookmark-glyph) {
   background: var(--bookmark-color, var(--accent)); color: #fff;
 }
 @media (max-width: 399px) {

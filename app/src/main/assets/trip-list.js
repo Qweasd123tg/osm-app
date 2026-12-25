@@ -16,11 +16,17 @@
     return element;
   }
 
+  function symbol(kind, className) {
+    const svg = root.SloiRouteSymbols?.create(kind, className) || root.SloiIcons.create(kind);
+    svg.setAttribute("class", className);
+    return svg;
+  }
+
   function iconButton(className, icon, label, action) {
     const button = node("button", className);
     button.type = "button";
     button.setAttribute("aria-label", label);
-    button.append(root.SloiIcons.create(icon));
+    button.append(symbol(icon, "trip-list-icon"));
     button.addEventListener("click", action);
     return button;
   }
@@ -80,18 +86,17 @@
       distance.title = "Общая длина пути";
       overview.append(distance);
     }
-    const arrow = root.SloiIcons.create("next");
-    arrow.classList.add("trip-list-arrow");
-    head.append(overview, arrow);
+    head.append(overview, symbol("next", "trip-list-arrow"));
     button.append(head);
 
     const lines = node("span", "trip-list-lines");
     for (const leg of rides(route)) {
-      if (lines.childElementCount) lines.append(node("span", "trip-list-transfer", "›"));
+      if (lines.childElementCount) lines.append(symbol("next", "trip-list-transfer"));
       const type = vehicleType(leg), chip = node("span", "trip-list-line");
       chip.dataset.type = type;
-      const icon = root.SloiTransportSymbols.create(type === "subway" ? "metro-plain" : type)
-        || root.SloiIcons.create("route");
+      const icon = root.SloiRouteSymbols?.create(type, "trip-list-icon")
+        || root.SloiTransportSymbols.create(type === "subway" ? "metro-plain" : type)
+        || symbol("route", "trip-list-icon");
       chip.append(icon, node("span", "trip-list-number", leg.routeNumber || vehicleName(leg)));
       let label = `${vehicleName(leg)}${leg.routeNumber ? ` ${leg.routeNumber}` : ""}`;
       if (Number.isFinite(leg.boardingTime)) {
@@ -136,7 +141,7 @@
     const search = node("div", "trip-list-search");
     const query = node("input", "trip-list-query");
     query.type = "search";
-    query.placeholder = "Номер маршрута, например 45";
+    query.placeholder = "Номер или вид транспорта";
     query.setAttribute("aria-label", "Найти номер маршрута");
     query.autocomplete = "off";
     const clear = iconButton("trip-list-clear", "close", "Очистить поиск", () => {
@@ -145,7 +150,7 @@
       searchChanged();
     });
     clear.hidden = true;
-    search.append(root.SloiIcons.create("search"), query, clear);
+    search.append(symbol("search", "trip-list-icon"), query, clear);
     const summary = node("div", "trip-list-summary");
     summary.setAttribute("role", "status");
     summary.setAttribute("aria-live", "polite");

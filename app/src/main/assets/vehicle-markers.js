@@ -42,26 +42,12 @@
     context.translate(inset, inset);
     context.scale(BODY_SCALE, BODY_SCALE);
 
-    // The shared arrow template has two overlaid chevrons and two circles.
-    // Its center stays at the GPS fix when the body rotates.
-    context.fillStyle = "#ffffff";
-    if (directional) chevron(context, 0, 9.5);
-    context.strokeStyle = "#ffffff";
-    context.lineWidth = 2;
-    context.beginPath();
-    context.arc(22, 22, 16, 0, Math.PI * 2);
-    // Back the colored circle with white so independently anti-aliased
-    // edges of the fill and outline cannot expose a ring of the basemap.
-    context.fill();
-    context.stroke();
-
+    // Use just the solid silhouette. The tip still rotates around the GPS fix.
     context.fillStyle = color;
     if (directional) chevron(context, 2, 12.18);
-    context.strokeStyle = color;
     context.beginPath();
-    context.arc(22, 22, 14, 0, Math.PI * 2);
+    context.arc(22, 22, 15, 0, Math.PI * 2);
     context.fill();
-    context.stroke();
     return image(context);
   }
   function roundedBox(context, x, y, width, height, radius) {

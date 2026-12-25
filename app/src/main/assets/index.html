@@ -16,6 +16,7 @@
     <link rel="stylesheet" href="places.css">
     <link rel="stylesheet" href="journey-bookmarks.css">
     <link rel="stylesheet" href="bookmark-layer.css">
+    <link rel="stylesheet" href="bookmark-style.css">
 
   </head>
   <body>
@@ -40,7 +41,6 @@
     <nav id="quick-bookmarks" aria-label="Закреплённые места и маршруты" hidden></nav>
     <header class="topbar">
       <button id="search-button" class="search-launch" type="button" aria-label="Поиск" aria-haspopup="dialog" aria-controls="search-sheet" aria-expanded="false">
-        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" stroke="currentColor" stroke-width="2"/><path d="m16 16 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
         <span class="search-copy"><strong>Поиск</strong><span id="region-name"></span></span>
       </button>
       <button id="route-open" class="route-launch" type="button" aria-haspopup="dialog">Маршрут</button>
@@ -81,18 +81,9 @@
     <div class="map-actions">
     <button id="skate-add" class="glass" type="button" aria-label="Отметить покрытие для скейта" hidden></button>
     <button id="recenter" class="recenter glass" type="button" aria-label="Вернуть к выбранному месту" hidden>
-      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <circle cx="12" cy="12" r="6" stroke="currentColor" stroke-width="1.8"/>
-        <path d="M12 2v3M12 19v3M2 12h3M19 12h3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
-        <circle cx="12" cy="12" r="2" fill="currentColor"/>
-      </svg>
     </button>
 
     <button id="locate" class="locate" type="button" aria-label="Моё местоположение">
-      <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-        <path d="M12 21s6-5.2 6-11a6 6 0 1 0-12 0c0 5.8 6 11 6 11Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
-        <circle cx="12" cy="10" r="2.2" stroke="currentColor" stroke-width="1.8"/>
-      </svg>
     </button>
 
     <button id="compass" type="button" aria-label="Север вверху" title="Север вверху">
@@ -122,8 +113,8 @@
     </section>
 
     <nav class="bottom-nav" aria-label="Слои карты">
-      <button id="nav-map" type="button" hidden aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 5 6-2 6 2 6-2v16l-6 2-6-2-6 2V5Zm6-2v16m6-14v16" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span>Карта</span></button>
-      <button id="layers-button" class="layers-button" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="layers-sheet" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m3 7 9-4 9 4-9 4-9-4Zm1 5 8 4 8-4M4 17l8 4 8-4" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg><span>Слои</span><span id="active-count" class="active-count" aria-label="Активных слоёв">0</span></button>
+      <button id="nav-map" type="button" hidden aria-pressed="true"><span>Карта</span></button>
+      <button id="layers-button" class="layers-button" type="button" aria-pressed="false" aria-haspopup="dialog" aria-controls="layers-sheet" aria-expanded="false"><span>Слои</span><span id="active-count" class="active-count" aria-label="Активных слоёв">0</span></button>
     </nav>
 
     <button id="scrim" class="scrim" type="button" tabindex="-1" aria-label="Закрыть панель"></button>
@@ -171,7 +162,7 @@
       <div class="sheet-title">
         <h2 id="layers-title">Слои карты</h2>
         <div class="sheet-title-actions">
-      <button id="nav-settings" type="button" class="sheet-action" aria-label="Настройки" title="Настройки" aria-controls="settings-page" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 7h16M4 17h16" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="7" r="3" fill="var(--surface-solid)" stroke="currentColor" stroke-width="1.8"/><circle cx="15" cy="17" r="3" fill="var(--surface-solid)" stroke="currentColor" stroke-width="1.8"/></svg></button>
+      <button id="nav-settings" type="button" class="sheet-action" aria-label="Настройки" title="Настройки" aria-controls="settings-page" aria-expanded="false"></button>
         <button id="close-sheet" class="close-button" type="button" aria-label="Закрыть">×</button>
         </div>
       </div>
@@ -266,7 +257,7 @@
     <main id="settings-page" class="settings-page" aria-labelledby="settings-title" aria-hidden="true" hidden inert>
       <header class="settings-header">
         <div class="settings-header-inner">
-          <button id="settings-back" class="settings-back" type="button" aria-label="Вернуться к карте"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m14 5-7 7 7 7M7 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          <button id="settings-back" class="settings-back" type="button" aria-label="Вернуться к карте"></button>
           <h1 id="settings-title">Настройки</h1>
         </div>
       </header>
@@ -389,6 +380,7 @@
     <script src="layer-library.js"></script>
     <script src="extension-storage.js"></script>
     <script src="transport-symbols.js"></script>
+    <script src="route-symbols.js"></script>
     <script src="vehicle-markers.js"></script>
     <script src="geojson-motion.js"></script>
     <script src="module-host.js"></script>
@@ -412,6 +404,7 @@
     <script src="world-overview.js"></script>
     <script src="ui-icons.js"></script>
     <script src="saved-places.js"></script>
+    <script src="bookmark-style.js"></script>
     <script src="places-ui.js"></script>
     <script src="journey-bookmarks.js"></script>
     <script src="bookmark-layer.js"></script>

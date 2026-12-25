@@ -10,16 +10,35 @@
   function button(className, text, action, icon) {
     const item = element("button", className, text);
     item.type = "button";
-    if (icon) item.prepend(root.SloiIcons.create(icon));
+    if (icon) item.prepend(symbol(icon));
     item.addEventListener("click", action);
     return item;
   }
+  const symbol = kind => root.SloiRouteSymbols?.create(kind, "watch-icon") || root.SloiIcons.create(kind);
+  const transportSymbol = kind => root.SloiRouteSymbols?.create(kind, "watch-icon")
+    || root.SloiTransportSymbols.create(kind) || symbol("stop");
   const title = vehicle => root.SloiStopRoutes.types[vehicle.type] + " " + vehicle.number;
+  function identifiers(vehicle, compact = false) {
+    const values = [vehicle.fleetNumber && (compact ? "Борт № " : "Бортовой № ") + vehicle.fleetNumber,
+      vehicle.plateNumber && "Госномер " + vehicle.plateNumber].filter(Boolean);
+    return values.length ? values : ["ID машины " + vehicle.vehicleId];
+  }
+  const identifier = vehicle => identifiers(vehicle).join(" · ");
   const stopName = stop => root.SloiStopRoutes.displayName(stop.name) || "Остановка";
   const searchKey = value => value.toLocaleLowerCase("ru").replace(/ё/g, "е")
     .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const sameVehicle = (a, b) => a && b && a.type === b.type && a.vehicleId === b.vehicleId
-    && a.routeId === b.routeId && a.number === b.number;
+    && (!a.routeId || a.routeId === b.routeId) && String(a.number).toLowerCase() === String(b.number).toLowerCase();
+  // The map feed retains a position for at most 40 seconds between replies;
+  // neither motion interpolation nor camera movement can renew that deadline.
+  function featurePosition(properties, coordinates) {
+    if (properties.statusText?.startsWith("Последняя позиция ·") || properties.statusText?.includes("Позиция могла устареть")) return null;
+    const observedAt = Date.parse(properties.observationTime), receivedAt = Number(properties.receivedAt);
+    return { vehicleId: String(properties.vehicleId), type: properties.vehicleType,
+      routeId: String(properties.routeId || ""), number: String(properties.route),
+      fleetNumber: properties.fleetNumber, plateNumber: properties.plateNumber, color: properties.color,
+      observedAt, expiresAt: Math.min(receivedAt + 40000, observedAt + 60000), coordinates };
+  }
 
   function install(map) {
     const host = root.VehicleWatchHost;
@@ -48,11 +67,15 @@
     const pickerRoute = element("span", "");
     pickerCopy.append(element("strong", "", "Нажмите на остановку или точку на карте"), pickerRoute);
     const cancelPick = button("secondary-button", "Отмена", back);
-    picker.append(root.SloiIcons.create("place"), pickerCopy, cancelPick);
+    picker.append(symbol("place"), pickerCopy, cancelPick);
     document.body.append(dialog, picker);
 
     let state = {}, draft = null, loading, submitting = false, stage = "";
     let trigger, visibleWatch;
+    let pickedPosition = null, livePosition = null, nativePosition = null, renderedPosition = null;
+    let liveAuthoritative = false, lastPosition = null;
+    let currentPosition = null, positionTimer = null, positionDeadline = 0, marker = null, markerKey = "", markerPoint = null;
+    let locate = null, locateLabel = null;
     const status = button("watch-status", "", () => showActive(true));
     status.hidden = true;
     const statusBadge = element("span", "watch-status-badge");
@@ -60,7 +83,164 @@
     const statusTitle = element("strong", "");
     const statusDestination = element("span", "");
     statusCopy.append(statusTitle, statusDestination);
-    status.append(statusBadge, statusCopy, root.SloiIcons.create("next"));
+    status.append(statusBadge, statusCopy, symbol("next"));
+
+    // A single DOM marker sits over the same coordinates as the animated map
+    // vehicle. It remains recognizable from a fresh fix when that route is
+    // filtered out or when the foreground map has no vehicle layer.
+    const markerElement = element("div", "watch-map-marker");
+    const markerRing = element("span", "watch-marker-ring");
+    const markerSymbol = element("span", "watch-marker-symbol");
+    markerRing.append(markerSymbol);
+    markerRing.setAttribute("aria-hidden", "true");
+    const markerBadge = button("watch-marker-badge", "", () => showActive(true));
+    const markerText = element("span", "watch-marker-copy");
+    const markerTitle = element("strong", "watch-marker-title");
+    const markerId = element("span", "watch-marker-id");
+    markerText.append(markerTitle, markerId);
+    markerBadge.append(symbol("target"), markerText);
+    for (const type of ["touchstart", "touchend", "mousedown", "click"]) {
+      markerBadge.addEventListener(type, event => event.stopPropagation());
+    }
+    markerElement.append(markerRing, markerBadge);
+
+    const watchedVehicle = () => state.active && state.watch ? state.watch : null;
+    const validPosition = position => sameVehicle(watchedVehicle(), position) && Number.isFinite(position.observedAt)
+      && Number.isFinite(position.expiresAt) && position.expiresAt > Date.now()
+      && Array.isArray(position.coordinates) && position.coordinates.length === 2
+      && position.coordinates.every(Number.isFinite) && root.SloiLiveTransport.inCoverage(position.coordinates);
+    function identityDetails(watch) {
+      const fix = sameVehicle(watch, currentPosition) ? currentPosition : null;
+      return { ...watch, fleetNumber: fix?.fleetNumber || watch.fleetNumber, plateNumber: fix?.plateNumber || watch.plateNumber };
+    }
+    function removeMarker() {
+      marker?.remove(); marker = null; markerPoint = null;
+    }
+    function rememberPoint(fix) {
+      if (!validPosition(fix)) return;
+      if (!lastPosition || fix.observedAt > lastPosition.observedAt) {
+        lastPosition = { observedAt: fix.observedAt, coordinates: fix.coordinates.slice(), expiresAt: Date.now() + 300000 };
+      } else if (fix.observedAt === lastPosition.observedAt) {
+        // Prefer the raw GPS point as it arrives, without renewing retention
+        // for repeated or interpolated observations of the same timestamp.
+        lastPosition.coordinates = fix.coordinates.slice();
+      }
+    }
+    function updateLocate() {
+      if (!locate) return;
+      const disabled = !currentPosition && !lastPosition;
+      const label = currentPosition || !lastPosition ? "Показать на карте" : "К последней позиции";
+      const title = currentPosition ? "Показать выбранную машину" : "Нет свежей позиции на карте";
+      if (locate.disabled !== disabled) locate.disabled = disabled;
+      if (locateLabel.textContent !== label) locateLabel.textContent = label;
+      if (locate.title !== title) locate.title = title;
+    }
+    function updateActiveFeedback() {
+      if (stage !== "active" || !dialog.open) return;
+      const unavailable = state.status === "unavailable";
+      let message = unavailable ? "Нет свежих данных. Повторим запрос автоматически."
+        : state.status === "searching" ? "Получаем позицию машины…" : "Ожидаем приближения";
+      if (!currentPosition && !unavailable) message += lastPosition
+        ? ". Сейчас координат нет. Можно вернуться к последней позиции."
+        : ". Позиция машины на карте пока недоступна.";
+      if (feedback.textContent !== message) feedback.textContent = message;
+      feedback.dataset.tone = unavailable ? "warning" : "active";
+    }
+    function updateMarker() {
+      const watch = watchedVehicle();
+      // An accepted interpolated frame is preferable while the vehicle is
+      // rendered. The unfiltered live and native proximity feeds supply the
+      // fallback when no matching vehicle is being drawn by the map.
+      // An explicit removal by the live feed overrides the normal marker
+      // layer's retained GPS fix. It may still draw a held position for other
+      // vehicles, including after a contradictory or stale watch observation.
+      let frame = renderedPosition;
+      if (liveAuthoritative) {
+        if (!frame || !livePosition || frame.observedAt !== livePosition.observedAt) frame = null;
+        else frame.expiresAt = livePosition.expiresAt;
+      }
+      const candidates = [frame, livePosition, nativePosition, pickedPosition].filter(validPosition);
+      const newest = candidates.reduce((best, fix) => !best || fix.observedAt > best.observedAt ? fix : best, null);
+      currentPosition = validPosition(frame) && frame.observedAt >= (newest?.observedAt ?? 0) ? frame : newest;
+      if (lastPosition && lastPosition.expiresAt <= Date.now()) lastPosition = null;
+      if (newest) {
+        // Use the actual GPS location for reacquisition, even when the
+        // displayed ring follows the vehicle's interpolated movement.
+        const raw = [livePosition, nativePosition, pickedPosition].find(fix => validPosition(fix) && fix.observedAt === newest.observedAt);
+        rememberPoint(raw || newest);
+      }
+      updateLocate();
+      updateActiveFeedback();
+      if (watch && currentPosition) {
+        if (!marker) marker = new root.maplibregl.Marker({ element: markerElement, anchor: "center", subpixelPositioning: true })
+          .setLngLat(currentPosition.coordinates).addTo(map);
+        if (!markerPoint || markerPoint[0] !== currentPosition.coordinates[0] || markerPoint[1] !== currentPosition.coordinates[1]) {
+          markerPoint = currentPosition.coordinates;
+          marker.setLngLat(markerPoint);
+        }
+        const identified = identityDetails(watch), key = title(watch) + " · " + identifier(identified);
+        if (key !== markerKey) {
+          markerKey = key;
+          markerTitle.textContent = title(watch);
+          markerId.replaceChildren(...identifiers(identified, true).map(value => element("span", "", value)));
+          markerBadge.setAttribute("aria-label", "Наблюдение · " + key);
+          markerSymbol.replaceChildren(transportSymbol(watch.type));
+        }
+      } else removeMarker();
+      const deadlines = candidates.map(fix => fix.expiresAt);
+      if (lastPosition) deadlines.push(lastPosition.expiresAt);
+      const deadline = deadlines.length ? Math.min(...deadlines) : 0;
+      if (deadline !== positionDeadline) {
+        positionDeadline = deadline;
+        clearTimeout(positionTimer);
+        positionTimer = deadline ? setTimeout(() => {
+          positionDeadline = 0;
+          updateMarker();
+        }, Math.max(0, deadline - Date.now())) : null;
+      }
+      if (watch) {
+        const identified = identityDetails(watch);
+        const subtitle = identifier(identified) + " · " + watch.name;
+        if (statusDestination.textContent !== subtitle) statusDestination.textContent = subtitle;
+        if (stage === "active" && dialog.open) {
+          const label = title(watch) + " · " + identifier(identified);
+          if (description.textContent !== label) description.textContent = label;
+        }
+      }
+    }
+    function updatePosition(position) {
+      if (position && !sameVehicle(watchedVehicle(), position)) return;
+      liveAuthoritative = true;
+      livePosition = position;
+      pickedPosition = null;
+      updateMarker();
+    }
+    function updateVehicleFrame(source, feature) {
+      const watch = watchedVehicle();
+      if (!watch || source !== `module-spb-live:${watch.type}-source`) return;
+      renderedPosition = feature ? featurePosition(feature.properties, feature.geometry.coordinates) : null;
+      if (renderedPosition && renderedPosition.observedAt === livePosition?.observedAt) {
+        renderedPosition.expiresAt = livePosition.expiresAt;
+      }
+      if (feature) pickedPosition = null;
+      updateMarker();
+    }
+    function currentMapFix(watch) {
+      const source = `module-spb-live:${watch.type}-source`;
+      if (!map.getSource(source)) return null;
+      let newest = null;
+      // Recover the current displayed fix immediately if the user spent
+      // longer than a GPS tick selecting the notification destination.
+      let features;
+      try { features = map.querySourceFeatures(source, { filter: ["==", ["get", "vehicleId"], watch.vehicleId] }); }
+      catch (_) { return null; } // The basemap may be replacing its sources.
+      for (const feature of features) {
+        if (feature.geometry?.type !== "Point") continue;
+        const fix = featurePosition(feature.properties, feature.geometry.coordinates);
+        if (validPosition(fix) && (!newest || fix.observedAt > newest.observedAt)) newest = fix;
+      }
+      return newest;
+    }
 
     function restoreFocus() {
       // A vehicle popup is removed as soon as the dialog is opened.
@@ -75,6 +255,8 @@
       visibleWatch = null;
       submitting = false;
       stage = "";
+      locate = null;
+      locateLabel = null;
       dialog.close();
       setPicking(false);
       restoreFocus();
@@ -84,7 +266,7 @@
       picker.hidden = !value;
       document.body.classList.toggle("watch-picking", value);
       if (value) {
-        pickerRoute.textContent = title(draft.vehicle);
+        pickerRoute.textContent = title(draft.vehicle) + " · " + identifier(draft.vehicle);
         dialog.close();
         cancelPick.focus({ preventScroll: true });
       }
@@ -99,8 +281,8 @@
       stage = nextStage;
       dialog.dataset.stage = nextStage;
       heading.textContent = label;
-      description.textContent = title(vehicle) + " · машина " + vehicle.vehicleId;
-      badge.replaceChildren(root.SloiTransportSymbols.create(vehicle.type) || root.SloiIcons.create("stop"));
+      description.textContent = title(vehicle) + " · " + identifier(identityDetails(vehicle));
+      badge.replaceChildren(transportSymbol(vehicle.type));
       feedback.replaceChildren();
       if (!dialog.open) {
         dialog.showModal();
@@ -120,7 +302,7 @@
     function destinationSummary(destination) {
       const row = element("div", "watch-target");
       const mark = element("span", "watch-target-icon");
-      mark.append(root.SloiIcons.create("place"));
+      mark.append(symbol("place"));
       const copy = element("div", "watch-target-copy");
       copy.append(element("span", "", "Точка уведомления"), element("strong", "watch-destination", destination.name));
       row.append(mark, copy);
@@ -131,7 +313,7 @@
       const item = element("div", "watch-metric");
       const copy = element("span", "watch-metric-copy");
       copy.append(element("strong", "", value), element("span", "", label));
-      item.append(root.SloiIcons.create(icon), copy);
+      item.append(symbol(icon), copy);
       return item;
     }
 
@@ -158,13 +340,22 @@
           stop.disabled = true;
           send("stop");
         });
-        footer.replaceChildren(stop);
+        locate = button("primary-button watch-locate", "", () => {
+          const position = validPosition(currentPosition) ? currentPosition : lastPosition;
+          if (!position || position.expiresAt <= Date.now()) return;
+          const point = position.coordinates.slice();
+          dismiss();
+          root.SloiApp?.closeTransientUi?.();
+          map.easeTo({ center: point, zoom: Math.max(map.getZoom(), 15),
+            duration: root.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 350 });
+        }, "locate");
+        locateLabel = element("span", "");
+        locate.append(locateLabel);
+        updateLocate();
+        footer.replaceChildren(locate, stop);
         open(watch, "active", "Наблюдение включено");
       }
-      const unavailable = state.status === "unavailable";
-      feedback.textContent = unavailable ? "Нет свежих данных. Повторим запрос автоматически."
-        : state.status === "searching" ? "Получаем позицию машины…" : "Ожидаем приближения";
-      feedback.dataset.tone = unavailable ? "warning" : "active";
+      updateActiveFeedback();
     }
 
     function showResult() {
@@ -175,7 +366,7 @@
       const reason = state.error || (arrived ? "Машина рядом" : "Время наблюдения истекло");
       const message = element("div", "watch-result");
       const mark = element("span", "watch-result-icon");
-      mark.append(root.SloiIcons.create(arrived ? "check" : "history"));
+      mark.append(symbol(arrived ? "check" : "history"));
       message.append(mark, element("strong", "", reason), element("p", "", "Наблюдение завершено."));
       body.replaceChildren(message, destinationSummary(watch));
       footer.replaceChildren(button("primary-button", "Готово", dismiss));
@@ -183,14 +374,33 @@
     }
 
     function update(event) {
-      state = event.detail;
+      const previous = watchedVehicle();
+      const previousExpiry = state.expiresAt;
+      state = event.detail || {};
       const active = state.active && state.watch;
+      const changed = !sameVehicle(previous, active) || previousExpiry !== state.expiresAt
+        || previous?.name !== active?.name || previous?.coordinates?.some((value, index) => value !== active?.coordinates?.[index]);
+      if (!active || changed) {
+        nativePosition = livePosition = renderedPosition = null;
+        liveAuthoritative = false;
+        lastPosition = null;
+        pickedPosition = null;
+      }
+      if (active && submitting && sameVehicle(active, draft?.vehicle)) pickedPosition = draft.position;
+      if (active && changed) {
+        const fix = currentMapFix(active);
+        if (fix && (!validPosition(pickedPosition) || fix.observedAt >= pickedPosition.observedAt)) pickedPosition = fix;
+      }
+      nativePosition = state.position || null;
       status.hidden = !active;
       if (active) {
-        statusBadge.replaceChildren(root.SloiTransportSymbols.create(active.type) || root.SloiIcons.create("stop"));
+        if (statusBadge.dataset.type !== active.type) {
+          statusBadge.dataset.type = active.type;
+          statusBadge.replaceChildren(transportSymbol(active.type));
+        }
         statusTitle.textContent = title(active) + " · Наблюдение";
-        statusDestination.textContent = active.name;
       }
+      updateMarker();
       if (!dialog.open) return;
       if (submitting) {
         if (state.pending) return;
@@ -264,7 +474,7 @@
       input.placeholder = "Поиск остановки";
       input.autocomplete = "off";
       input.value = draft.query || "";
-      search.append(root.SloiIcons.create("search"), input);
+      search.append(symbol("search"), input);
       const clear = button("watch-search-clear", "", () => {
         input.value = "";
         input.dispatchEvent(new Event("input"));
@@ -366,13 +576,16 @@
     function addAction(content, properties, popup) {
       const vehicle = { vehicleId: String(properties.vehicleId), routeId: String(properties.routeId || ""),
         type: properties.vehicleType, number: String(properties.route) };
+      if (properties.fleetNumber) vehicle.fleetNumber = String(properties.fleetNumber);
+      if (properties.plateNumber) vehicle.plateNumber = String(properties.plateNumber);
       const tracking = () => state.active && sameVehicle(state.watch, vehicle);
       const action = button("primary-button watch-action", "", () => {
         trigger = action;
+        const position = featurePosition(properties, popup.getLngLat().wrap().toArray());
         popup.remove();
         if (tracking()) showActive();
         else {
-          draft = { vehicle, direction: Number(properties.routeDirection) };
+          draft = { vehicle, position, direction: Number(properties.routeDirection) };
           chooseDestination();
         }
       });
@@ -407,13 +620,18 @@
     root.addEventListener("sloi-vehicle-watch", update);
     map.once("remove", () => {
       dismiss();
+      state = {};
+      lastPosition = pickedPosition = livePosition = nativePosition = renderedPosition = currentPosition = null;
+      clearTimeout(positionTimer);
+      removeMarker();
       picker.remove();
       dialog.remove();
       root.removeEventListener("keydown", keydown, true);
       root.removeEventListener("sloi-vehicle-watch", update);
     });
     send("state");
-    return { status, addAction, back, picking: () => !picker.hidden, pick };
+    return { status, addAction, back, picking: () => !picker.hidden, pick,
+      watchedVehicle, updatePosition, updateVehicleFrame };
   }
 
   root.SloiVehicleWatch = Object.freeze({ install });

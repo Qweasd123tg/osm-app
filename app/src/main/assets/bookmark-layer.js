@@ -18,11 +18,15 @@
       group.count++;
       if (!enabled || !group.visible) return;
       const key = (symbol === "route" ? "trip:" : "place:") + item.id;
-      const tone = palette.indexOf(group.color);
+      const color = item.marker?.color || group.color;
+      const tone = palette.indexOf(color);
       const coordinates = [point.longitude, point.latitude];
       const letters = Array.from(item.name);
       const name = letters.length > 30 ? letters.slice(0, 29).join("") + "…" : item.name;
-      const icon = "bookmark-" + symbol + "-" + tone;
+      // Only controlled names and hex digits enter the map's sprite keys.
+      const custom = item.marker?.text;
+      const mark = custom ? "text-" + Array.from(custom, ch => ch.codePointAt(0).toString(16)).join("_") : item.marker?.icon ? "icon-" + item.marker.icon : symbol;
+      const icon = "bookmark-" + mark + "-" + tone;
       features.push({ type: "Feature", geometry: { type: "Point", coordinates },
         properties: { key, name, tone, icon } });
       items.set(key, { item, symbol, group, coordinates });
@@ -32,28 +36,40 @@
     return { enabled, groups, items, data: { type: "FeatureCollection", features } };
   }
 
-  function ensureIcon(map, id, symbol, color) {
+  // Render once per distinct appearance, not once per bookmark or map frame.
+  // Android's own font fallback draws compound emoji without network glyphs.
+  function ensureIcon(map, id, symbol, color, marker) {
     if (map.hasImage(id)) return;
-    const scale = 3, size = 28;
+    const style = root.SloiBookmarkStyle;
+    const scale = 3, size = 32, label = marker?.text;
     const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = size * scale;
     const ctx = canvas.getContext("2d");
+    const font = '600 15px Roboto, "Noto Sans", system-ui, sans-serif';
+    ctx.font = font;
+    const width = label ? Math.max(size, Math.min(64, Math.ceil(ctx.measureText(label).width) + 16)) : size;
+    canvas.width = width * scale;
+    canvas.height = size * scale;
     ctx.scale(scale, scale);
     ctx.beginPath();
-    ctx.arc(14, 14, 12, 0, Math.PI * 2);
+    ctx.arc(16, 16, 14, Math.PI / 2, Math.PI * 1.5);
+    ctx.arc(width - 16, 16, 14, Math.PI * 1.5, Math.PI / 2);
+    ctx.closePath();
     ctx.fillStyle = color;
     ctx.fill();
-    ctx.strokeStyle = "#fff";
-    ctx.lineWidth = 1.8;
-    ctx.stroke();
-    ctx.translate(5, 5);
-    ctx.scale(.75, .75);
-    const glyph = new Path2D(root.SloiIcons.pathFor(symbol));
-    ctx.lineJoin = ctx.lineCap = "round";
-    ctx.lineWidth = 2.1;
-    if (symbol === "favorite") {
-      ctx.fillStyle = "#fff"; ctx.fill(glyph);
-    } else ctx.stroke(glyph);
+    ctx.fillStyle = style.ink(color);
+    if (label) {
+      ctx.font = font;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, width / 2, size / 2 + .5, width - 10);
+    } else {
+      const svg = style.glyph(marker, symbol);
+      const box = svg.viewBox.baseVal;
+      ctx.translate(7, 7);
+      ctx.scale(18 / box.width, 18 / box.height);
+      ctx.translate(-box.x, -box.y);
+      for (const path of svg.querySelectorAll("path")) ctx.fill(new Path2D(path.getAttribute("d")));
+    }
     map.addImage(id, ctx.getImageData(0, 0, canvas.width, canvas.height), { pixelRatio: scale });
   }
 
@@ -77,13 +93,13 @@
       paint: { "circle-radius": ["step", ["get", "point_count"], 13, 100, 16],
         "circle-pitch-alignment": "viewport", "circle-pitch-scale": "viewport",
         "circle-color": ["case", ["==", ["get", "low"], ["get", "high"]], ["to-color", tone], "#455672"],
-        "circle-stroke-width": 1.8, "circle-stroke-color": "#fff" } }, before);
+        "circle-stroke-width": 0 } }, before);
     map.addLayer({ id: numbers, source, type: "symbol", filter: cluster,
       layout: { ...text, "text-field": ["to-string", ["get", "point_count"]], "text-size": 12,
         "text-allow-overlap": true, "text-padding": 8 }, paint: { "text-color": "#fff" } }, before);
     map.addLayer({ id: labels, source, type: "symbol", filter: single, minzoom: 13,
       layout: { ...text, "text-field": ["get", "name"], "text-size": 12, "text-max-width": 10,
-        "text-variable-anchor": ["top", "bottom", "left", "right"], "text-radial-offset": 1.35,
+        "text-variable-anchor": ["top", "bottom", "left", "right"], "text-radial-offset": 1.75,
         "text-padding": 3, "text-line-height": 1.1 }, paint: namePaint(theme) }, before);
     map.addLayer({ id: points, source, type: "symbol", filter: single,
       layout: { "icon-image": ["get", "icon"], "icon-padding": 1, "icon-allow-overlap": true,
@@ -100,16 +116,38 @@
     }
   }
 
+  const customSprites = new WeakMap();
   function renderMap(map, snapshot, theme, before, allowed) {
     const { data, items } = snapshot;
     const current = map.getSource(source);
     if (!current && !items.size) return;
+    const sprites = customSprites.get(map) || { allocated: new Set(), pending: false };
+    const active = new Set();
     for (const { properties } of data.features) {
-      const { symbol, group } = items.get(properties.key);
-      ensureIcon(map, properties.icon, symbol, group.color);
+      const { symbol, item: { marker } } = items.get(properties.key);
+      ensureIcon(map, properties.icon, symbol, palette[properties.tone], marker);
+      if (marker?.icon || marker?.text) {
+        active.add(properties.icon);
+        sprites.allocated.add(properties.icon);
+      }
     }
     if (!current) addLayers(map, data, theme, before);
     else current.setData(data);
+    // Defer eviction while the worker may still draw the previous snapshot.
+    // Keep the small set of built-in role sprites shared between categories.
+    sprites.active = active;
+    customSprites.set(map, sprites);
+    if (!sprites.pending && sprites.allocated.size > active.size) {
+      sprites.pending = true;
+      map.once("idle", () => {
+        sprites.pending = false;
+        for (const id of sprites.allocated) {
+          if (sprites.active.has(id)) continue;
+          if (map.hasImage(id)) map.removeImage(id);
+          sprites.allocated.delete(id);
+        }
+      });
+    }
     setVisibility(map, allowed);
   }
 

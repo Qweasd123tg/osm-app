@@ -25,6 +25,12 @@ def check_preview(page, index):
     card = page.locator(".routing-option").nth(index)
     expect(card).to_be_in_viewport(ratio=.99)
     expect(card).to_have_attribute("aria-pressed", "true")
+    assert card.evaluate("""el => {
+        const box = el.getBoundingClientRect(), rail = el.parentElement.getBoundingClientRect();
+        const sheet = el.closest('.routing-panel').getBoundingClientRect();
+        return Math.abs(box.left - rail.left) <= 1 && Math.abs(box.right - rail.right) <= 1
+            && Math.abs((box.left - sheet.left) - (sheet.right - box.right)) <= 1;
+    }"""), "The first and last cards must align with both edges of the rail"
     expect(page.locator('.routing-option[aria-pressed="true"]')).to_have_count(1)
     duration, distance = [("11 мин", "1,5 км"), ("13 мин", "1,8 км")][index]
     for selector, label in [("strong", duration), (".routing-option-meta", distance)]:

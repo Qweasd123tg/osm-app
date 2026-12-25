@@ -11,7 +11,7 @@
     node.className = text ? "text-action" : "icon-button";
     node.setAttribute("aria-label", label);
     node.title = label;
-    node.append(icon(symbol));
+    node.append(typeof symbol === "string" ? icon(symbol) : symbol);
     if (text) node.append(document.createTextNode(text));
     node.addEventListener("click", action);
     return node;
@@ -28,9 +28,10 @@
     node.className = "place-result place-row";
     if (key) node.dataset.searchResult = key;
     node.setAttribute("aria-label", accessible || name);
-    const glyph = document.createElement("span");
-    glyph.className = "place-row-icon";
-    glyph.append(typeof symbol === "string" ? icon(symbol) : symbol || icon("place"));
+    const badge = typeof symbol !== "string" && symbol?.classList?.contains("bookmark-glyph");
+    const glyph = badge ? symbol : document.createElement("span");
+    glyph.classList.add("place-row-icon");
+    if (!badge) glyph.append(typeof symbol === "string" ? icon(symbol) : symbol || icon("place"));
     const label = document.createElement("span");
     label.className = "place-row-label";
     const [title, detail] = splitLabel(name, subtitle);
@@ -69,6 +70,8 @@
     let filter = null;
     const categoryBar = document.createElement("div");
     const categoryField = document.createElement("div");
+    const markerField = document.createElement("div");
+    let markerEditor = null;
     const categoryLabel = document.createElement("label");
     categoryLabel.className = "bookmark-field-label";
     categoryLabel.htmlFor = "save-place-category";
@@ -88,7 +91,7 @@
     const fields = document.createElement("div");
     fields.className = "bookmark-fields";
     editor.prepend(fields);
-    fields.append($("save-place-roles"), nameLabel, input, categoryLabel, categoryField, pinLabel, $("save-place-info"));
+    fields.append($("save-place-roles"), nameLabel, input, categoryLabel, categoryField, pinLabel, markerField, $("save-place-info"));
     let applyPendingCategory = null;
 
     // WebView resizes the layout. Other browsers shrink just the visual viewport.
@@ -133,6 +136,7 @@
         function updateColor() {
           const color = storage.mapCategories().find(item => item.id === select.value)?.color;
           choice.style.setProperty("--category-color", color || "var(--muted)");
+          markerEditor?.setCategoryColor(color);
         }
         select.addEventListener("change", updateColor);
         updateColor();
@@ -204,6 +208,7 @@
       controls.dataset.previous = container.querySelector("select").value;
       container.replaceChildren(controls);
       name.focus(); name.select();
+      if (inCard) pinLabel.scrollIntoView({ block: "nearest" });
     }
 
     function backCategory() {
@@ -262,7 +267,7 @@
       const save = button(() => {
         if (compact) onSelect(place, { edit: true, move: false });
         else startEdit();
-      }, saved ? "Изменить место" : "Сохранить место", "bookmark");
+      }, saved ? "Изменить место" : "Сохранить место", saved ? "bookmark" : "bookmark_add");
       save.setAttribute("aria-pressed", String(Boolean(saved)));
       save.classList.add("place-bookmark");
       container.replaceChildren(to, from, save);
@@ -317,6 +322,8 @@
         fields.scrollTop = 0;
       } else {
         editing = null;
+        markerEditor = null;
+        markerField.replaceChildren();
         applyPendingCategory = null;
         input.blur();
         card.classList.remove("is-compact");
@@ -325,6 +332,7 @@
     }
     function chooseRole(value) {
       role = value;
+      markerEditor?.setFallbackIcon(role);
       input.hidden = role !== "favorite";
       nameLabel.hidden = input.hidden;
       input.disabled = input.hidden;
@@ -351,7 +359,12 @@
       input.value = (editing?.role === "favorite" ? editing.name : label.length > 42 ? splitLabel(label)[0] : label).slice(0, 80);
       $("remove-place").hidden = !editing;
       pin.checked = editing?.pinned === true;
-      categoryControls(categoryField, editing?.categoryId ?? filter ?? "");
+      const categoryId = editing?.categoryId ?? filter ?? "";
+      markerEditor = root.SloiBookmarkStyle.editor({ marker: editing?.marker,
+        fallbackIcon: preferred || editing?.role || "favorite",
+        categoryColor: storage.mapCategories().find(group => group.id === categoryId)?.color });
+      markerField.replaceChildren(markerEditor.element);
+      categoryControls(categoryField, categoryId);
       chooseRole(preferred || editing?.role || "favorite");
       if (!input.hidden) { input.focus({ preventScroll: true }); input.select(); }
       else $("submit-place").focus({ preventScroll: true });
@@ -369,13 +382,14 @@
         const item = storage.save({
           id: editing?.id, role, name: input.value, address: editing?.address || current.address || current.name,
           latitude: current.latitude, longitude: current.longitude,
-          categoryId: $("save-place-category").value, pinned: pin.checked,
+          categoryId: $("save-place-category").value, pinned: pin.checked, marker: markerEditor.value(),
         }, { replaceRole: !$("save-place-info").hidden });
         if (filter !== null && filter !== item.categoryId) {
           filter = item.categoryId || null;
           onCategoryChange?.();
         }
         Object.assign(current, item);
+        if (!item.marker) delete current.marker;
         toggleEditor(false); refresh(); onSave(current); onHaptic();
         $("place-actions").querySelector(".place-bookmark")?.focus({ preventScroll: true });
         feedback("Место сохранено");
@@ -391,7 +405,7 @@
         storage.remove(editing.id);
         current.name = editing.address || editing.name;
         delete current.id; delete current.role; delete current.address;
-        delete current.categoryId; delete current.pinned;
+        delete current.categoryId; delete current.pinned; delete current.marker;
         toggleEditor(false); refresh(); onSave(current); feedback("Закладка удалена");
         $("place-actions").querySelector(".place-bookmark")?.focus({ preventScroll: true });
       } catch (error) { feedback(error.message, true); }
@@ -438,10 +452,12 @@
     function shortcuts(node, showPick = true) {
       node.replaceChildren();
       const list = storage.list();
+      const colors = new Map(storage.mapCategories().map(group => [group.id, group.color]));
       for (const key of ["home", "work"]) {
         const item = list.find(point => point.role === key);
         const action = item ? () => onSelect(item) : () => onAssign(key);
-        const control = button(action, item ? roles[key] : "Указать " + roles[key].toLowerCase(), key, roles[key]);
+        const symbol = item ? root.SloiBookmarkStyle.badge(item, key, colors.get(item.categoryId)) : key;
+        const control = button(action, item ? roles[key] : "Указать " + roles[key].toLowerCase(), symbol, roles[key]);
         control.dataset.shortcut = key;
         if (!item) { control.classList.add("is-unset"); control.append(icon("add")); }
         node.append(control);
@@ -459,11 +475,12 @@
         const group = groups.get(entry.categoryId);
         const category = filter === null && entry.categoryId && group?.name;
         const subtitle = [category, entry.address || coordinates(entry)].filter(Boolean).join(" · ");
-        const saved = row({ name: entry.name, subtitle, symbol: entry.role,
+        const symbol = root.SloiBookmarkStyle.badge(entry, entry.role, group?.color);
+        const saved = row({ name: entry.name, subtitle, symbol,
           accessible: [entry.name, category, entry.address].filter(Boolean).join(", "),
           directionKey: "saved:" + entry.id, directions: onDirections && (() => onDirections(entry)),
           action: () => onSelect(entry), edit: () => onSelect(entry, { edit: true }) });
-        if (group) saved.style.setProperty("--bookmark-color", group.color);
+        saved.style.setProperty("--bookmark-color", entry.marker?.color || group?.color || "var(--accent)");
         children.push(saved);
       }
       if (storage.loadError) {

@@ -44,9 +44,12 @@ def verify(page):
     page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-live:bus-vehicle-icon']}).length > 0""")
     point = page.evaluate("map.project([30.33,59.93])")
     page.touchscreen.tap(point["x"], point["y"])
+    expect(page.locator(".vehicle-popup")).to_contain_text("7052")
+    expect(page.locator(".vehicle-popup")).to_contain_text("Р677ТО198")
     page.locator(".watch-action").tap()
     dialog = page.locator(".watch-dialog")
-    expect(dialog).to_contain_text("машина 730")
+    expect(dialog).to_contain_text("Бортовой № 7052")
+    expect(dialog).to_contain_text("Госномер Р677ТО198")
     expect(dialog).to_contain_text("Направление")
     inputs = dialog.get_by_role("searchbox", name="Поиск остановки")
     inputs.fill("неверное название")
@@ -88,13 +91,58 @@ def verify(page):
     expect(dialog).to_contain_text("Наблюдение включено")
     assert page.evaluate("watchMessages.at(-1)") == {"action": "start", "watch": {
         "vehicleId": "730", "number": "11", "routeId": "1306", "type": "bus",
+        "fleetNumber": "7052", "plateNumber": "Р677ТО198",
         "coordinates": [30.4904, 59.912], "name": "Конечная"}}
     dialog.locator(".watch-close").tap()
+    marker = page.locator(".watch-map-marker")
+    expect(marker).to_have_count(1)
+    expect(marker).to_contain_text("Автобус 11")
+    expect(marker.locator(".watch-marker-badge")).to_have_attribute("aria-label", "Наблюдение · Автобус 11 · Бортовой № 7052 · Госномер Р677ТО198")
+    expect(marker).to_contain_text("7052")
+    expect(marker).to_contain_text("Р677ТО198")
+    assert marker.evaluate("""el => {
+      const {x,y,width,height} = el.getBoundingClientRect();
+      const point = map.project([30.33,59.93]);
+      return Math.hypot(x+width/2-point.x,y+height/2-point.y) < 2;
+    }""")
+    marker.locator(".watch-marker-badge").tap()
+    expect(dialog).to_contain_text("Наблюдение включено")
+    expect(dialog.locator(".watch-locate")).to_be_enabled()
+    dialog.locator(".watch-locate").tap()
+    expect(dialog).to_be_hidden()
+    # The watched bus survives a route filter that hides its normal sprite.
+    page.evaluate("moduleHost.configure('spb-live', {route:'99'})")
+    expect(marker).to_have_count(1)
+    page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-live:bus-vehicle-icon']}).length === 0""")
+    expect(marker).to_contain_text("7052")
+    page.evaluate("moduleHost.configure('spb-live', {route:''})")
+    page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-live:bus-vehicle-icon']}).length > 0""")
+    # A stale frame cannot recreate the live mark after the tracked GPS fix
+    # has been explicitly invalidated. The last point can only locate the map.
+    page.evaluate("""() => {
+        vehicleWatch.updatePosition(null);
+        const feature = {properties: {vehicleId: '730', vehicleType: 'bus', routeId: '1306', route:'11',
+            observationTime: new Date(Date.now()-90000).toISOString(), receivedAt:Date.now()},
+            geometry: {coordinates: [30.33,59.93]}};
+        vehicleWatch.updateVehicleFrame('module-spb-live:bus-source', feature);
+    }""")
+    expect(marker).to_have_count(0)
     page.locator("#transport-open").tap()
+    page.locator(".watch-status").tap()
+    expect(dialog.locator(".watch-locate")).to_have_text("К последней позиции")
+    expect(dialog.locator(".watch-feedback")).to_contain_text("Сейчас координат нет")
+    dialog.locator(".watch-locate").tap()
+    expect(dialog).to_be_hidden()
+    expect(page.locator("#transport-panel")).to_be_hidden()
+    page.evaluate("moduleHost.refresh('spb-live')")
+    expect(marker).to_have_count(1)
+    page.locator("#transport-open").tap()
+    expect(page.locator(".watch-status")).to_contain_text("7052")
     page.locator(".watch-status").tap()
     dialog.get_by_text("Остановить наблюдение").tap()
     expect(dialog).to_be_hidden()
     expect(page.locator(".watch-status")).to_be_hidden()
+    expect(marker).to_have_count(0)
     assert page.evaluate("watchMessages.at(-1)") == {"action": "stop"}
     page.locator(".transport-close").tap()
     page.touchscreen.tap(point["x"], point["y"])
@@ -190,8 +238,13 @@ def main():
             return route.continue_()
         if url.path == "/api/visary/geometry/vehicle":
             return route.fulfill(json=[{"VehicleId": 730, "RouteId": 1306, "RouteShortName": "11",
+                "VehicleLabel": "7052", "LicencePlate": "Р677ТО198",
                 "Location": {"Longitude": 30.33, "Latitude": 59.93}, "TransportType": "bus",
-                "RouteDirection": 0, "DateTime": datetime.now(timezone.utc).isoformat()}])
+                "RouteDirection": 0, "DateTime": datetime.now(timezone.utc).isoformat()},
+                {"VehicleId": 731, "RouteId": 1306, "RouteShortName": "11",
+                 "VehicleLabel": "7053", "LicencePlate": "Р678ТО198", "TransportType": "bus",
+                 "Location": {"Longitude": 30.332, "Latitude": 59.93}, "RouteDirection": 0,
+                 "DateTime": datetime.now(timezone.utc).isoformat()}])
         if url.path == "/api/visary/stop/byRoute":
             watch_line = deepcopy(LINE)
             reverse = deepcopy(watch_line["Directions"][0])

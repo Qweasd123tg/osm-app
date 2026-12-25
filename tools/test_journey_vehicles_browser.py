@@ -74,7 +74,13 @@ def check_vehicles(page, expected, baseline, min_zoom=12):
 
 def verify_overview(page, baseline):
     locator = page.locator(".routing-vehicle-locator")
-    page.evaluate("map.jumpTo({zoom:9.4})")
+    # Zoom around the visible map area. The center of the whole canvas can
+    # fall under the sheet when the active trip has additional details.
+    page.evaluate("""() => {
+        map.jumpTo({zoom:9.4});
+        const area = SloiMapCamera.panelViewport(map.getCanvas(), document.querySelector('#routing-panel'));
+        map.panBy([0, map.project([30.325,59.852]).y - (area.top + area.bottom) / 2], {duration:0});
+    }""")
     check_vehicles(page, GROUP, baseline, min_zoom=9)
     assert abs(page.evaluate("map.getZoom()") - 9.4) < .01
     expect(locator).to_be_hidden()

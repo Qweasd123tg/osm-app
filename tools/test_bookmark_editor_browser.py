@@ -62,6 +62,14 @@ def exercise(browser, origin, width, screenshots):
     expect(page.locator("#place-feedback")).to_have_text("Введите название")
     expect(name).to_be_focused()
     name.fill("Сквер")
+    page.set_viewport_size({"width": width, "height": 700})
+    editor.locator(".bookmark-style-summary").click()
+    editor.locator(".bookmark-style-input").fill("🌳БЦ")
+    editor.locator(".bookmark-style-color[aria-label='Зелёный']").click()
+    expect(editor.locator(".bookmark-style-preview")).to_have_text("🌳БЦ")
+    capture("place-style")
+    editor.locator(".bookmark-style-summary").click()
+    page.set_viewport_size({"width": width, "height": 300})
     editor.get_by_role("button", name="Создать категорию").click()
     category = editor.get_by_role("textbox", name="Название категории")
     alert = editor.get_by_role("alert")
@@ -91,6 +99,8 @@ def exercise(browser, origin, width, screenshots):
     assert len(groups) == len(places) == 1
     assert groups[0]["name"] == "Друзья" and places[0]["name"] == "Сквер"
     assert places[0]["categoryId"] == groups[0]["id"]
+    assert places[0]["marker"] == {"text": "🌳БЦ", "color": "#25824d"}
+    page.wait_for_function("map.hasImage('bookmark-text-1f333_411_426-6')")
     open_panel(page, "search")
     page.locator("#search-saved-tab").click()
     page.get_by_role("button", name="Изменить «Сквер»").click()
@@ -118,6 +128,9 @@ def exercise(browser, origin, width, screenshots):
     expect(modal.get_by_role("alert")).to_have_text("Введите название маршрута")
     expect(journey).to_be_focused()
     journey.fill("Прогулка")
+    modal.locator(".bookmark-style-summary").click()
+    modal.locator(".bookmark-style-icon[aria-label='Парк']").click()
+    modal.locator(".bookmark-style-summary").click()
     modal.get_by_label("Категория маршрута").select_option(label="Друзья")
     check_actions(page, [".journey-buttons .text-action", ".journey-submit"])
     capture("edit-journey")
@@ -178,6 +191,7 @@ def exercise(browser, origin, width, screenshots):
     categories, trips = page.evaluate("[savedPlaces.categories(), savedJourneys.list()]")
     assert len(categories) == 2 and len(trips) == 1
     assert categories[1]["name"] == "Выходные" and trips[0]["categoryId"] == categories[1]["id"]
+    assert trips[0]["marker"] == {"icon": "park"}
     assert not errors, errors
     context.close()
 

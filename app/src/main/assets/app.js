@@ -21,6 +21,7 @@ let bookmarkLayer = null;
 function bookmarksChanged() {
   if (!bookmarkLayer) return;
   bookmarkLayer.refresh();
+  renderQuickBookmarks();
   updateActiveCount();
 }
 const savedPlaces = savedPlacesApi.create({ storage: appStorage, onChange: bookmarksChanged });
@@ -163,13 +164,16 @@ const elements = {
   timeCard: $("time-card"),
 };
 
-$("transport-open").replaceChildren(window.SloiTransportSymbols.create("bus"));
+$("transport-open").replaceChildren(window.SloiRouteSymbols.create("bus", "ui-icon"));
 for (const [id, symbol] of Object.entries({
+  "nav-settings": "filters", "settings-back": "back",
   "place-submit": "search", "close-search": "back", "clear-query": "close",
   "my-location": "target", locate: "target", recenter: "place", "close-sheet": "close",
   "skate-add": "skate",
 })) $(id).replaceChildren(window.SloiIcons.create(symbol));
-$("route-open").prepend(window.SloiIcons.create("route"));
+for (const [id, symbol] of Object.entries({
+  "route-open": "route", "search-button": "search", "layers-button": "layers", "nav-map": "map",
+})) $(id).prepend(window.SloiIcons.create(symbol));
 for (const [id, symbol] of [["nav-offline", "download"], ["nav-module-settings", "layers"], ["nav-distances", "ruler"]]) {
   $(id).prepend(window.SloiIcons.create(symbol));
   $(id).lastElementChild.replaceWith(window.SloiIcons.create("next"));
@@ -658,11 +662,14 @@ function unmountExtension(id, replacing) {
 
 function initializeModules() {
   const storage = appStorage;
+  const getWatchedVehicle = () => vehicleWatch?.watchedVehicle();
   moduleHost = new window.SloiModules.Host({ map, storage, distances, onChange: renderModules, deferred: window.SloiExtensionLoader.ids,
     anchor: "route-lines-anchor", pointAnchor: "transport-icons-anchor", vehicleAnchor: "route-points-anchor",
+    getWatchedVehicle, onVehicleFrame: (source, frame) => vehicleWatch?.updateVehicleFrame(source, frame),
     services: { shadows: activateShadowExtension } });
   window.SloiBundledModules.register(moduleHost);
   window.SloiLiveTransport?.register(moduleHost, {
+    getWatchedVehicle, onWatchedPosition: position => vehicleWatch?.updatePosition(position),
     onJourneyPositions: positions => routingUI?.setJourneyPositions(positions),
   });
   window.SloiMetro?.register(moduleHost);
@@ -926,7 +933,7 @@ function showCustomPopup(event) {
     const type = vehicle ? properties.vehicleType : isStation ? "metro-plain" : properties.transportType;
     const badge = document.createElement("i");
     badge.className = "transport-popup-symbol";
-    badge.append(window.SloiTransportSymbols.create(type) || window.SloiIcons.create("stop"));
+    badge.append(window.SloiRouteSymbols.create(type, "ui-icon") || window.SloiIcons.create("stop"));
     const color = window.SloiLiveTransport.types[type]?.color;
     if (color) badge.style.setProperty("--route-color", color);
     heading.prepend(badge);
@@ -939,6 +946,7 @@ function showCustomPopup(event) {
     for (const key of ["detail", "statusText"]) {
       if (!properties[key]) continue;
       const row = document.createElement("span");
+      if (vehicle && key === "detail") row.className = "vehicle-identity";
       row.textContent = String(properties[key]);
       content.append(row);
     }
@@ -2300,7 +2308,11 @@ function renderSearchResults(result) {
     && (!transitFirst || !stations.some(entry => savedPlacesApi.samePoint(place, entry))));
   function renderAddresses() {
     if (saved.length) heading("Закладки");
-    for (const entry of saved) placeRow(entry, entry.role, entry.address);
+    const colors = saved.length ? new Map(savedPlaces.mapCategories().map(group => [group.id, group.color])) : null;
+    for (const entry of saved) {
+      const symbol = entry.marker ? window.SloiBookmarkStyle.badge(entry, entry.role, colors.get(entry.categoryId)) : entry.role;
+      placeRow(entry, symbol, entry.address);
+    }
     if (rest.length && (transitFirst && (stations.length || routes.length) || saved.length)) heading("Места");
     for (const place of rest) placeRow(place, "place", place.name === "Точка на карте" ? savedPlacesApi.coordinates(place) : "");
   }
@@ -4355,10 +4367,11 @@ function openBookmarkGroup(records, coordinates) {
   content.append(title);
   for (const record of records) {
     const { item, symbol, group } = record;
-    const row = window.SloiPlacesUI.row({ name: item.name, symbol,
+    const row = window.SloiPlacesUI.row({ name: item.name,
+      symbol: item.marker ? window.SloiBookmarkStyle.badge(item, symbol, group.color) : symbol,
       subtitle: (symbol === "route" ? "Маршрут · " : "") + group.name,
       action: () => openMapBookmark(record) });
-    row.style.setProperty("--bookmark-color", group.color);
+    row.style.setProperty("--bookmark-color", item.marker?.color || group.color);
     content.append(row);
   }
   const opened = popup = new maplibregl.Popup({ offset: 16 })
@@ -4389,12 +4402,14 @@ function createBookmarkLayer() {
 function renderQuickBookmarks() {
   const rail = $("quick-bookmarks");
   const content = document.createDocumentFragment();
+  const colors = new Map(savedPlaces.mapCategories().map(group => [group.id, group.color]));
   function pin(item, symbol, launch) {
     const button = document.createElement("button"); button.type = "button";
     button.dataset.bookmark = item.id;
     button.setAttribute("aria-label", (symbol === "route" ? "Построить маршрут " : "Маршрут до места ") + item.name);
     const label = document.createElement("span"); label.dir = "auto"; label.textContent = item.name;
-    button.append(window.SloiIcons.create(symbol), label);
+    const glyph = item.marker ? window.SloiBookmarkStyle.badge(item, symbol, colors.get(item.categoryId)) : window.SloiIcons.create(symbol);
+    button.append(glyph, label);
     button.addEventListener("click", () => { haptic(); launch(); }); content.append(button);
   }
   for (const item of savedPlaces.list()) if (item.pinned) {
@@ -4406,7 +4421,7 @@ function renderQuickBookmarks() {
 
 placesUI = window.SloiPlacesUI.install({
   storage: savedPlaces, onHaptic: haptic, onSelect: choosePlace,
-  onCategoryChange() { renderSavedJourneys(); renderQuickBookmarks(); },
+  onCategoryChange() { renderSavedJourneys(); },
   onRoute(place, key) { routingUI?.openForPlace(place, key, capturePlace()); },
   onDirections: openSearchDirections,
   onEditorBack: backFromPlace,
@@ -4419,7 +4434,7 @@ placesUI = window.SloiPlacesUI.install({
   onSave(place) {
     selectedPlaceNameRequest?.abort();
     elements.regionName.textContent = place.name;
-    placesUI.renderSaved(); renderSavedJourneys(); renderQuickBookmarks();
+    placesUI.renderSaved(); renderSavedJourneys();
   },
   onAssign(role) {
     resetSearchDraft(); setPendingSaveRole(role); setSearchTab("results");
@@ -4435,7 +4450,7 @@ journeyBookmarks = window.SloiJourneyBookmarks.install({
   mapCategories: () => savedPlaces.mapCategories(),
   createCategory: name => savedPlaces.createCategory(name),
   onOpen: trip => routingUI?.openSaved(trip),
-  onChange() { placesUI.renderSaved(); routingUI?.refreshBookmark(); renderQuickBookmarks(); },
+  onChange() { placesUI.renderSaved(); routingUI?.refreshBookmark(); },
 });
 bookmarkLayer = createBookmarkLayer();
 renderQuickBookmarks();

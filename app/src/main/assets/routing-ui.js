@@ -23,40 +23,8 @@
   }
   const distance = meters => meters < 1000 ? `${Math.round(meters)} м` : `${(meters / 1000).toFixed(1).replace(".", ",")} км`;
   const node = (tag, className, text) => { const element = document.createElement(tag); if (className) element.className = className; if (text) element.textContent = text; return element; };
-  const iconPaths = {
-    wait: '<circle cx="12" cy="12" r="9.3"/><path d="M12 6.5V12l4 2.5"/>',
-    walk: '<circle cx="13" cy="4" r="2"/><path d="m10 9 3-2 3 5 4 1M13 7l-2 7-5 6m5-6 5 6M10 9l-4 3"/>',
-    bicycle: '<circle cx="5.5" cy="16.5" r="4"/><circle cx="18.5" cy="16.5" r="4"/><path d="m5.5 16.5 5-9 8 9M5.5 16.5h9L9 6H6m8-2h3l2 4"/>',
-    train: '<rect x="5" y="3" width="14" height="17" rx="4"/><path d="M5 11h14M12 3v8M9 20l-2 2m8-2 2 2M8 16h1m6 0h1"/>',
-    ferry: '<path d="M3 15 12 11l9 4-4 5H7ZM7 13V6h10v7M10 6V3h4v3M2 22l4-1 6 1 6-1 4 1"/>',
-    pin: '<path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2.5"/>',
-    swap: '<path d="M8 20V4m-4 4 4-4 4 4m4-4v16m-4-4 4 4 4-4"/>',
-    fit: '<path d="M9 4H4v5m11-5h5v5m0 6v5h-5m-6 0H4v-5"/><circle cx="12" cy="12" r="3"/>',
-    left: '<path d="M18 21v-9a5 5 0 0 0-5-5H4m5-5L4 7l5 5"/>',
-    right: '<path d="M6 21v-9a5 5 0 0 1 5-5h9m-5-5 5 5-5 5"/>',
-    straight: '<path d="M12 21V3m-7 7 7-7 7 7"/>',
-    uturn: '<path d="M19 21V9a6 6 0 0 0-12 0v9m-5-5 5 5 5-5"/>',
-    roundabout: '<path d="M11 22v-4a7 7 0 1 1 7-7m-3-3 3 3 3-3"/>',
-    start: '<path d="m4 20 6.5-16L19 20l-8.5-4Z" fill="currentColor" stroke="none"/>',
-    sort: '<path d="M3 6h10M3 11h7M3 16h4M17 5v14m-4-4 4 4 4-4"/>',
-    filters: '<path d="M3 7h3m6 0h9M3 17h9m6 0h3"/><circle cx="9" cy="7" r="3"/><circle cx="15" cy="17" r="3"/>',
-  };
-  const uiIcons = { pin: "place", locate: "target", close: "close", home: "home", work: "work", favorite: "bookmark",
-    route: "route", refresh: "refresh", next: "next", back: "back", check: "check", arrive: "place", history: "history" };
-  function icon(kind) {
-    const transport = ["bus", "tram", "trolley", "subway", "walk", "bicycle", "train"].includes(kind)
-      ? root.SloiTransportSymbols?.create(kind === "subway" ? "metro-plain" : kind, "routing-icon") : null;
-    if (transport) return transport;
-    if (uiIcons[kind] && root.SloiIcons) {
-      const svg = root.SloiIcons.create(uiIcons[kind]); svg.setAttribute("class", "routing-icon"); return svg;
-    }
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "routing-icon"); svg.setAttribute("viewBox", "0 0 24 24");
-    svg.setAttribute("fill", "none"); svg.setAttribute("stroke", "currentColor"); svg.setAttribute("stroke-width", "1.8");
-    svg.setAttribute("stroke-linecap", "round"); svg.setAttribute("stroke-linejoin", "round");
-    svg.setAttribute("aria-hidden", "true"); svg.setAttribute("focusable", "false");
-    svg.innerHTML = iconPaths[kind] || iconPaths.pin;
-    return svg;
+  function icon(kind, filled = true) {
+    return root.SloiRouteSymbols.create(kind, "routing-icon", filled) || root.SloiRouteSymbols.create("pin");
   }
   function iconButton(className, kind, label) {
     const button = node("button", className); button.type = "button";
@@ -234,6 +202,8 @@
     const panel = node("section", "routing-panel"); panel.id = "routing-panel"; panel.hidden = true;
     panel.setAttribute("role", "region"); panel.setAttribute("aria-labelledby", "routing-title");
     const header = node("header", "routing-header");
+    const grip = node("div", "routing-grip");
+    grip.setAttribute("aria-hidden", "true");
     const title = node("h2", "", "Маршрут"); title.id = "routing-title"; title.tabIndex = -1;
     const pageNumber = node("span", "routing-page"); pageNumber.hidden = true;
     pageNumber.setAttribute("aria-live", "polite");
@@ -242,7 +212,7 @@
     allTrips.type = "button"; allTrips.hidden = true;
     allTrips.setAttribute("aria-haspopup", "dialog");
     const tripCount = node("span", "routing-all-count");
-    allTrips.append(tripCount); heading.append(allTrips);
+    allTrips.prepend(icon("list")); allTrips.append(tripCount); heading.append(allTrips);
     const close = iconButton("routing-close", "close", "Закрыть маршрут");
     const fit = iconButton("routing-fit", "fit", "Показать весь маршрут"); fit.hidden = true;
     function showOverview(duration) {
@@ -254,9 +224,9 @@
       clearFocusedStop();
       showOverview();
     });
-    const save = iconButton("routing-save", "favorite", "Сохранить маршрут"); save.hidden = true;
+    const save = iconButton("routing-save", "bookmark_add", "Сохранить маршрут"); save.hidden = true;
     const headerActions = node("div", "routing-header-actions"); headerActions.append(save, fit, close);
-    header.append(heading, headerActions);
+    header.append(grip, heading, headerActions);
     root.SloiSheetMotion?.bind(panel, [header], closePanel, () => opened && !picking);
     const form = node("form", "routing-form"); form.id = "routing-form";
     const inputs = {}, mapButtons = {};
@@ -441,13 +411,10 @@
       const changed = previewPending, addMore = pendingAlternatives;
       cancelPreview();
       if (changed && results.childElementCount > 1 && results.clientWidth) {
-        const rect = results.getBoundingClientRect(), center = (rect.left + rect.right) / 2;
-        let nearest = null, best = Infinity;
-        for (const card of results.children) {
-          const box = card.getBoundingClientRect(), offset = Math.abs((box.left + box.right) / 2 - center);
-          if (offset < best) { nearest = card; best = offset; }
-        }
-        previewCard(nearest);
+        // Full-width cards share a single stride, including the first and last.
+        const stride = results.firstElementChild.getBoundingClientRect().width + parseFloat(getComputedStyle(results).columnGap);
+        const index = Math.max(0, Math.min(results.childElementCount - 1, Math.round(results.scrollLeft / stride)));
+        previewCard(results.children[index]);
       }
       addMore?.();
     }
@@ -647,7 +614,7 @@
     let timetableRequest;
     const intervalUnavailable = new WeakSet();
     const attribution = node("div", "routing-attribution");
-    form.append(suggestions, searchMessage, results, actions, controls, details);
+    form.append(suggestions, searchMessage, controls, results, actions, details);
     const chip = node("div", "routing-chip"); chip.hidden = true;
     const resume = node("button", "routing-resume"); resume.type = "button";
     const clearButton = iconButton("routing-clear", "close", "Убрать маршрут");
@@ -695,7 +662,10 @@
       const trip = draft();
       save.hidden = !trip || !options.bookmarks || (mode === "transit" && !trip.preferences.transportTypes.length);
       const saved = !save.hidden && !!options.bookmarks.find(trip);
-      save.classList.toggle("is-saved", saved);
+      if (save.classList.contains("is-saved") !== saved) {
+        save.classList.toggle("is-saved", saved);
+        save.replaceChildren(icon(saved ? "bookmark" : "bookmark_add"));
+      }
       save.title = saved ? "Изменить закладку маршрута" : "Сохранить маршрут";
       save.setAttribute("aria-label", save.title);
     }
@@ -1243,10 +1213,7 @@
       updateTrips();
       const groups = routes[0]?.mode === "transit"
         ? root.SloiTransitGroups.group(root.SloiRouting.ordered(routes, sort.value)) : routes.map(route => [route]);
-      const oldCard = results.querySelector('[aria-pressed="true"]');
       const hadFocus = results.contains(document.activeElement);
-      const before = oldCard?.offsetLeft - results.scrollLeft;
-      const previousOffset = results.scrollLeft;
       const buttons = groups.map(group => {
         // A supplemental response often only appends a card. Preserve the
         // buttons (and touch targets) of every unchanged group.
@@ -1298,6 +1265,10 @@
           cursor = button.nextElementSibling;
         }
       } else results.replaceChildren(...buttons);
+      buttons.forEach((card, index) => {
+        const position = groups.length > 1 && !allTrips.hidden ? (index + 1) + " / " + groups.length : "";
+        if (card.dataset.position !== position) card.dataset.position = position;
+      });
       indicateCard(results.querySelector('[aria-pressed="true"]'));
       if (additional) {
         // Extra results must not move the map, jump to the
@@ -1318,7 +1289,7 @@
         }
         const current = results.querySelector('[aria-pressed="true"]');
         if (hadFocus) current?.focus({ preventScroll: true });
-        results.scrollLeft = before >= 0 && current ? current.offsetLeft - before : previousOffset;
+        if (current) results.scrollLeft = current.offsetLeft - results.firstElementChild.offsetLeft;
         return;
       }
       // A result may arrive between two taps on the transport filters.
@@ -1363,7 +1334,9 @@
 
     function stopList(leg) {
       const group = node("details", "routing-stop-list");
-      group.append(node("summary", "", (leg.type === "subway" ? "Станции" : "Остановки") + " · " + leg.stops.length));
+      const toggler = node("summary", "", (leg.type === "subway" ? "Станции" : "Остановки") + " · " + leg.stops.length);
+      toggler.append(icon("expand"));
+      group.append(toggler);
       const rows = node("div", "routing-stop-rows");
       group.append(rows);
       // Populate only the legs the user expands. Opening the itinerary alone
@@ -1456,7 +1429,10 @@
         const heading = canChoose ? runSelector(route) : node("strong", "routing-boarding-line", leg.label);
         const time = timetableLine(leg, canRequest);
         row.style.setProperty("--route-color", legColor(leg));
-        row.append(icon(legIcon(leg)), heading);
+        const line = node("div", "routing-boarding-heading");
+        line.append(heading);
+        if (leg.duration > 0) line.append(node("span", "routing-step-time", duration(leg.duration)));
+        row.append(icon(legIcon(leg)), line);
         if (stop) {
           const name = node("span", "routing-boarding-stop", stop);
           name.title = stop;
@@ -1510,7 +1486,10 @@
       for (const leg of route.legs) {
         const step = node("li"); step.style.setProperty("--route-color", legColor(leg));
         const copy = node("div", "routing-step-copy");
-        copy.append(node("strong", "", leg.label));
+        const line = node("div", "routing-boarding-heading");
+        line.append(node("strong", "", leg.label));
+        if (leg.duration > 0) line.append(node("span", "routing-step-time", duration(leg.duration)));
+        copy.append(line);
         if (leg.mode === "transit") {
           if (hasBoardingTime(leg)) {
             const time = timetableLine(leg, canLoadInterval(leg, rideIndex));
@@ -1520,11 +1499,11 @@
           rideIndex++;
         }
         const label = stop => root.SloiStopRoutes.displayName(stop.name);
-        if (leg.stops.length > 1) copy.append(node("span", "", label(leg.stops[0]) + " → " + label(leg.stops.at(-1))));
-        else if (leg.stops.length === 1) copy.append(node("span", "", label(leg.stops[0])));
-        else if (leg.distance > 0) copy.append(node("span", "", distance(leg.distance)));
+        if (leg.stops.length > 1) copy.append(node("span", "routing-step-path", label(leg.stops[0]) + " → " + label(leg.stops.at(-1))));
+        else if (leg.stops.length === 1) copy.append(node("span", "routing-step-path", label(leg.stops[0])));
+        else if (leg.distance > 0) copy.append(node("span", "routing-step-path", distance(leg.distance)));
         if (leg.mode === "transit" && leg.stops.length > 1) copy.append(stopList(leg));
-        step.append(icon(legIcon(leg)), copy, node("span", "routing-step-time", leg.duration ? duration(leg.duration) : ""));
+        step.append(icon(legIcon(leg)), copy);
         list.append(step);
       }
       return list;

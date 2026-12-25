@@ -15,7 +15,7 @@
     const detail = node("span", "guide-detail"), boarding = node("span", "guide-boarding");
     boarding.hidden = true;
     copy.append(title, detail, boarding);
-    turn.append(symbol, copy, icon("next"));
+    turn.append(symbol, copy, icon("expand"));
     const list = node("div", "guide-stops"); list.id = "guide-stops"; list.hidden = true;
     const runs = node("div", "guide-runs"); runs.setAttribute("role", "group");
     runs.setAttribute("aria-label", "Рейсы на этом пути");

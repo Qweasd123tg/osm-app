@@ -188,7 +188,7 @@ def assert_place_inputs(page, requested, pending, block, editor_screenshot):
     expect(page.locator(".routing-suggestion strong").first).to_have_text("Работа")
     local_metro = page.get_by_role("option", name="Московская линия 2", exact=True)
     local_metro.wait_for()
-    assert local_metro.locator("svg path").first.get_attribute("d") == page.evaluate("SloiTransportSymbols.get('metro-plain').paths[0].d")
+    assert local_metro.locator("svg path").first.get_attribute("d") == page.evaluate("SloiRouteSymbols.create('subway').querySelector('path').getAttribute('d')")
     local_metro.tap()
     assert start.input_value() == "Дом" and end.input_value() == "Московская"
     expect(cards).to_have_count(2)
@@ -326,7 +326,7 @@ def main():
             assert page.evaluate("routingTestUI.isOpen()")
             assert not page.locator("#map").evaluate("node=>node.inert"), "Routing is a nonmodal map workspace"
             assert page.locator(".routing-modes button svg[aria-hidden=true]").count() == 3
-            assert page.locator('[data-mode="transit"] svg path').get_attribute('d') == page.evaluate("SloiTransportSymbols.get('bus').paths[0].d")
+            assert page.locator('[data-mode="transit"] svg path').get_attribute('d') == page.evaluate("SloiRouteSymbols.create('bus').querySelector('path').getAttribute('d')")
             assert page.locator(".routing-parameters").is_hidden()
             rect = page.locator("#routing-panel").bounding_box()
             page.locator(".routing-option").first.wait_for()
@@ -357,7 +357,8 @@ def main():
             cards = page.locator(".routing-option")
             first, second = cards.nth(0).bounding_box(), cards.nth(1).bounding_box()
             assert first["y"] == second["y"]
-            assert second["x"] < rail.bounding_box()["x"] + rail.bounding_box()["width"], "Next alternative should preview at the rail edge"
+            assert first["width"] == second["width"] == rail.bounding_box()["width"]
+            assert second["x"] >= first["x"] + first["width"], "Adjacent alternatives must not peek through"
             card_camera = camera(page)
             request_count = len(requested)
             cards.nth(1).click()
@@ -462,7 +463,7 @@ def main():
             assert page.locator(".routing-now").get_attribute("aria-pressed") == "false"
             assert page.locator('.routing-transport-options input:checked').count() == 4
             assert page.locator('.routing-transport-type svg').count() == 4
-            assert page.locator('.routing-transport-type:has(#routing-transport-subway) svg path').get_attribute('d') == page.evaluate("SloiTransportSymbols.get('metro-plain').paths[0].d")
+            assert page.locator('.routing-transport-type:has(#routing-transport-subway) svg path').get_attribute('d') == page.evaluate("SloiRouteSymbols.create('subway').querySelector('path').getAttribute('d')")
             page.locator("#routing-direct-only").check()
             page.locator(".routing-option").wait_for()
             wait_for_route_alternatives(page)

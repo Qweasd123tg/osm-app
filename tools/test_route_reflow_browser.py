@@ -28,7 +28,9 @@ def swipe_during_update(page, cdp, delayed):
     send_touch(cdp, "touchStart", start)
     try:
         move_touches(page, cdp, start, end)
-        expect(cards.nth(1)).to_be_in_viewport(ratio=.99)
+        # The finger has dragged ~85% of a full-width page. It should only
+        # snap to the full width (asserted below) after the finger lifts.
+        expect(cards.nth(1)).to_be_in_viewport(ratio=.75)
         # Deliver the supplement before lifting the finger. Allow the UI to
         # defer rebuilding the rail until the native scroll has finished.
         assert len(delayed) == 1

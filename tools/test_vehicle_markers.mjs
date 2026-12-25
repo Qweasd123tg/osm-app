@@ -53,20 +53,22 @@ for (const type of ['bus','tram','trolley']) {
 const directed=renderer.body('#123456',true),round=renderer.body('#123456',false);
 const arrowSvg = asset('vendor/twogis-transport/map-vehicle-arrow.svg');
 const groups = [...arrowSvg.matchAll(/<g\b[^>]*transform="translate\((\d+), (\d+)\)"[^>]*>([\s\S]*?)<\/g>/g)];
-const polygons = groups.flatMap(([, tx, ty, group]) => group.match(/points="([^"]+)"/)[1]
+// The colored part of the source template omits the separate white keyline.
+const polygons = groups.slice(1).flatMap(([, tx, ty, group]) => group.match(/points="([^"]+)"/)[1]
   .split(' ').reduce((commands, _, index, values) => {
     if (index % 2 === 0) commands.push([index ? 'lineTo' : 'moveTo', Number(values[index])+Number(tx), Number(values[index+1])+Number(ty)]);
     return commands;
   }, []));
-const circles = groups.map(([, tx, ty, group]) => {
+const circles = groups.slice(1).map(([, tx, ty, group]) => {
   const [, x, y, radius] = group.match(/cx="(\d+)" cy="(\d+)" r="(\d+)"/);
-  return ['arc', Number(x)+Number(tx), Number(y)+Number(ty), Number(radius), 0, Math.PI*2];
+  return ['arc', Number(x)+Number(tx), Number(y)+Number(ty), Number(radius) + 1, 0, Math.PI*2];
 });
 assert.deepEqual(directed.calls.filter(([method])=>['moveTo','lineTo'].includes(method)),polygons);
 assert.deepEqual(directed.calls.filter(([method])=>method==='arc'),circles);
 assert.deepEqual(round.calls.filter(([method])=>method==='arc'),circles, 'Unknown direction keeps the same circle');
 assert(!round.calls.some(([method])=>method==='moveTo'));
-assert.deepEqual(directed.calls.filter(([method])=>method==='strokeStyle'), [['strokeStyle','#ffffff'],['strokeStyle','#123456']]);
+assert(!directed.calls.some(([method])=>method==='stroke'));
+assert.deepEqual(directed.calls.filter(([method])=>method==='fillStyle'), [['fillStyle','#123456']]);
 assert.equal(new Set(['bus','tram','trolley'].map(type=>JSON.stringify(renderer.icon(type).calls))).size,3);
 const metroGlyph = renderer.icon('metro', '#1f2937').calls;
 assert.deepEqual(metroGlyph.find(([method])=>method==='arc'), ['arc',20,20,9.5,0,Math.PI*2]);

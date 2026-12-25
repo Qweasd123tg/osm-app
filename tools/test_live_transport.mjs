@@ -9,7 +9,7 @@ const vehicle=(id,type='bus',route='49',time='2026-11-17T13:22:29Z',longitude=30
 const response=(data,status=200,headers={})=>new Response(JSON.stringify(data),{status,headers:{'content-type':'application/json','date':new Date(AT).toUTCString(),...headers}});
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const flush=async()=>{for(let i=0;i<20;i++)await tick();};
-function harness(fetch, canvasLabels=false, onJourneyPositions, overrideView) {
+function harness(fetch, canvasLabels=false, onJourneyPositions, overrideView, watchCallbacks = {}) {
   let now=AT,nextId=0;
   const timers=new Map(),visibility=new Set(),requests=[];
   class Clock extends Date { static now(){return now;} }
@@ -41,7 +41,7 @@ function harness(fetch, canvasLabels=false, onJourneyPositions, overrideView) {
       onMove: callback => ctx.onMove(view => callback(overrideView(view))),
     }));
   } } : host;
-  window.SloiLiveTransport.register(registration,{onJourneyPositions});
+  window.SloiLiveTransport.register(registration,{onJourneyPositions, ...watchCallbacks});
   return {api:window.SloiLiveTransport,host,map,sources,layers,images,requests,timers,visibility,document,writes,
     async advance(ms){const target=now+ms;for(let attempts=0;attempts<100;attempts++){const due=[...timers].filter(([,t])=>t.time<=target).sort((a,b)=>a[1].time-b[1].time)[0];if(!due)break;now=due[1].time;timers.delete(due[0]);due[1].fn();await flush();}now=target;await flush();},
     async online(value){window.navigator.onLine=value;network.get(value?'online':'offline')?.();await flush();},
@@ -76,6 +76,42 @@ await h.host.configure('spb-live',{route:'4а',tram:false,trolley:false});
 request=new URL(h.requests.at(-1).url);assert.equal(request.searchParams.get('transport'),'bus');assert.equal(h.data().features.length,0,'A route filter cannot leak another route');
 await h.host.configure('spb-live',{bus:false});assert.equal(h.data().features.length,0);const count=h.requests.length;
 await h.advance(64000);assert.equal(h.requests.length,count,'All types off must not poll');h.host.dispose();assert.equal(h.layers.size,1);assert.equal(h.visibility.size,0);
+
+// The portal's fleet number and registration are separate from the public
+// route number. Electric transport uses its fleet number in both fields.
+const watchFixes = [];
+const busWithNumbers = { ...vehicle(730), VehicleLabel: '7052', LicencePlate: 'Р677ТО198' };
+const tramWithNumbers = { ...vehicle(731, 'tram', '45'), VehicleLabel: '5555', LicencePlate: '5555' };
+const trolleyWithNumbers = { ...vehicle(732, 'trolley', '17'), VehicleLabel: '4321', LicencePlate: 'А123ВС178' };
+const activeWatch = { vehicleId: '730', type: 'bus', number: '49', routeId: '1278' };
+h = harness(async () => response([busWithNumbers, tramWithNumbers, trolleyWithNumbers]), false, undefined, undefined, {
+  getWatchedVehicle: () => activeWatch,
+  onWatchedPosition: position => watchFixes.push(plain(position)),
+});
+await h.host.enable('spb-live');
+let numbered = h.data().features[0].properties;
+assert.equal(numbered.label, '49');
+assert.equal(numbered.fleetNumber, '7052');
+assert.equal(numbered.plateNumber, 'Р677ТО198');
+assert.equal(numbered.detail, 'Бортовой № 7052 · Госномер Р677ТО198');
+numbered = h.data('tram').features[0].properties;
+assert.equal(numbered.fleetNumber, '5555');
+assert.equal(numbered.plateNumber, undefined);
+assert.equal(numbered.detail, 'Бортовой № 5555');
+assert.equal(h.data('trolley').features[0].properties.detail, 'Бортовой № 4321 · Госномер А123ВС178');
+assert.deepEqual(watchFixes[0], {
+  vehicleId: '730', routeId: '1278', type: 'bus', number: '49', fleetNumber: '7052', plateNumber: 'Р677ТО198',
+  coordinates: [30.33, 59.93], observedAt: Date.parse(busWithNumbers.DateTime), expiresAt: AT + 40000, color: '#1a73f0',
+});
+await h.advance(16000);
+assert.equal(watchFixes.length, 1, 'Repeated GPS data never extends marker lifetime');
+await h.host.configure('spb-live', { route: '45', bus: false });
+assert.equal(h.data().features.length, 0, 'The tracked bus is excluded from the preset layer');
+assert.equal(h.data('tram').features.length, 1);
+assert.equal(watchFixes.at(-1).vehicleId, '730', 'The same poll locates the selected bus even while its type is filtered');
+assert.match(new URL(h.requests.at(-1).url).searchParams.get('transport'), /bus/);
+h.host.dispose();
+assert.equal(watchFixes.at(-1), null);
 
 // Clock-anomalous data remains unconfirmed, and a stale record is not revived
 // merely because it arrived in the same successful HTTP response as fresh ones.

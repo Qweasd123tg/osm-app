@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import "../app/src/main/assets/saved-places.js";
+import "../app/src/main/assets/bookmark-style.js";
 import "../app/src/main/assets/journey-bookmarks.js";
 
 const { create } = globalThis.SloiJourneyBookmarks;
@@ -93,4 +95,22 @@ assert.throws(() => {
   }
 }, /Нет места/);
 assert.equal(create({ storage }).list().length, count);
+
+raw = null;
+store = create({ storage });
+const marker = { text: "🚲БЦ", color: globalThis.SloiSavedPlaces.palette[2] };
+const styled = store.save({ ...draft, name: "Прогулка", marker, categoryId: "week" });
+assert.deepEqual(create({ storage }).find(draft).marker, marker);
+styled.marker.text = "changed";
+store.list()[0].marker.color = "changed";
+assert.deepEqual(store.find(draft).marker, marker);
+store.save({ ...draft, name: "Велопрогулка" });
+store.setPinned(styled.id, true);
+store.reconcileCategories(new Set());
+assert.deepEqual(store.find(draft).marker, marker);
+assert.equal(store.list().length, 1, "Style must not change route identity");
+store.save({ ...draft, name: "Снова прогулка", marker: { icon: "bicycle", color: "invalid", extra: true } });
+assert.deepEqual(create({ storage }).find(draft).marker, { icon: "bicycle" });
+store.save({ ...draft, name: "По умолчанию", marker: undefined });
+assert.equal(create({ storage }).find(draft).marker, undefined);
 console.log("Journey bookmark storage tests passed");

@@ -202,8 +202,31 @@ public final class VehicleWatchService extends Service {
         pollTask = null;
         if (SystemClock.elapsedRealtime() >= deadline) { expiry.run(); return; }
         if (!permitted(this)) { finish(null, "Уведомления транспорта отключены"); return; }
+        JSONObject positionJson = null;
+        boolean numbersChanged = false;
         if (position != null) {
             boolean arrived = position.near(latestObservation);
+            boolean newest = position.observedAt() >= latestObservation;
+            if (newest && position.matching()) {
+                VehicleWatchFeed.Request updated = current.withNumbers(position);
+                if (updated != current) {
+                    if (requested == current) requested = updated;
+                    current = updated;
+                    numbersChanged = true;
+                }
+                JSONObject candidate = position.mapPosition(current, System.currentTimeMillis());
+                if (position.observedAt() == latestObservation) {
+                    // The same GPS observation retains its original expiry.
+                    JSONObject previous = state.optJSONObject("position");
+                    if (candidate != null && previous != null && previous.optLong("expiresAt") > System.currentTimeMillis()
+                        && previous.optJSONArray("coordinates").toString().equals(candidate.optJSONArray("coordinates").toString())) {
+                        try {
+                            candidate.put("expiresAt", Math.min(previous.optLong("expiresAt"), candidate.optLong("expiresAt")));
+                            positionJson = candidate;
+                        } catch (JSONException impossible) { throw new IllegalStateException(impossible); }
+                    }
+                } else positionJson = candidate;
+            }
             latestObservation = Math.max(latestObservation, position.observedAt());
             if (arrived) {
                 notifications.notify(ARRIVAL_ID, arrivalNotification(current, position));
@@ -212,10 +235,17 @@ public final class VehicleWatchService extends Service {
             }
         }
         String status = unavailable ? "unavailable" : "waiting";
-        if (!status.equals(state.optString("status"))) {
+        if (numbersChanged || !status.equals(state.optString("status"))) {
             notifications.notify(STATUS_ID, statusNotification(current, unavailable ? "Нет актуальных данных. Повторим автоматически" : "Ожидаем приближения"));
-            publish(state(current, true, false, status, null, expiresAt));
         }
+        // An Activity recreated while the watch runs can display the latest
+        // fresh position even when the corresponding transport layer is off.
+        JSONObject next = state(current, true, false, status, null, expiresAt);
+        if (positionJson != null) {
+            try { next.put("position", positionJson); }
+            catch (JSONException impossible) { throw new IllegalStateException(impossible); }
+        }
+        if (!next.toString().equals(state.toString())) publish(next);
         handler.postDelayed(poll, POLL_MS);
     }
 
@@ -271,10 +301,16 @@ public final class VehicleWatchService extends Service {
     }
 
     private Notification statusNotification(VehicleWatchFeed.Request watch, String description) {
+        String compact = watch == null ? description : watch.name() + " · " + description;
+        if (watch != null && !watch.fleetNumber().isEmpty() && !watch.plateNumber().isEmpty()) {
+            compact = "Госномер " + watch.plateNumber() + " · " + compact;
+        }
+        String expanded = watch == null ? description : watch.identityDescription() + "\n" + watch.name() + "\n" + description;
         Notification.Builder builder = new Notification.Builder(this, STATUS_CHANNEL)
             .setSmallIcon(R.drawable.ic_vehicle_watch)
-            .setContentTitle(watch == null ? "Наблюдение за транспортом" : watch.title() + " · " + watch.name())
-            .setContentText(description)
+            .setContentTitle(watch == null ? "Наблюдение за транспортом" : watch.title())
+            .setContentText(compact)
+            .setStyle(new Notification.BigTextStyle().bigText(expanded))
             .setContentIntent(openApp())
             .setOnlyAlertOnce(true)
             .setOngoing(true)
@@ -290,11 +326,13 @@ public final class VehicleWatchService extends Service {
 
     private Notification arrivalNotification(VehicleWatchFeed.Request watch, VehicleWatchFeed.Position position) {
         String description = watch.name() + " · около " + Math.round(position.distance()) + " м по данным портала";
+        String compact = !watch.fleetNumber().isEmpty() && !watch.plateNumber().isEmpty()
+            ? "Госномер " + watch.plateNumber() + " · " + description : description;
         return new Notification.Builder(this, ARRIVAL_CHANNEL)
             .setSmallIcon(R.drawable.ic_vehicle_watch)
             .setContentTitle(watch.title() + " рядом")
-            .setContentText(description)
-            .setStyle(new Notification.BigTextStyle().bigText(description))
+            .setContentText(compact)
+            .setStyle(new Notification.BigTextStyle().bigText(watch.identityDescription() + "\n" + description))
             .setContentIntent(openApp())
             .setAutoCancel(true)
             .build();

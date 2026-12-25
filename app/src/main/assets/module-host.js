@@ -118,6 +118,8 @@
       this.anchor = options.anchor || "selected-location";
       this.pointAnchor = options.pointAnchor || this.anchor;
       this.vehicleAnchor = options.vehicleAnchor || this.anchor;
+      this.getWatchedVehicle = typeof options.getWatchedVehicle === "function" ? options.getWatchedVehicle : null;
+      this.onVehicleFrame = typeof options.onVehicleFrame === "function" ? options.onVehicleFrame : null;
       const services = options.services || {};
       if (!services || typeof services !== "object" || Array.isArray(services)
         || Object.keys(services).some((key) => key !== "shadows" || typeof services[key] !== "function")) {
@@ -708,6 +710,33 @@
               }
             } catch (error) { this.fail(entry, session, error); throw error; }
           }
+          // Only the bundled live transport is eligible for a watched-vehicle
+          // marker. Keep its feature index between animation frames: the
+          // feature ordering changes only with the next published snapshot.
+          const trackVehicle = entry.manifest.id === "spb-live" && pointMarker === "vehicle" && this.onVehicleFrame;
+          if (trackVehicle) {
+            record.watchedFrameKey = null;
+            if (!record.publishWatchedFrame) {
+              const owned = record;
+              owned.publishWatchedFrame = frame => {
+                const watch = this.getWatchedVehicle?.();
+                if (!watch || watch.type !== localId) { owned.watchedFrameKey = null; return; }
+                // The watch is an immutable native state snapshot. Use its
+                // identity instead of serializing a key on every animation frame.
+                if (watch !== owned.watchedFrameKey) {
+                  owned.watchedFrameKey = watch;
+                  owned.watchedFrameIndex = frame.features.findIndex(({ properties }) => properties?.vehicleType === watch.type
+                    && String(properties.vehicleId) === watch.vehicleId
+                    && (!watch.routeId || String(properties.routeId) === watch.routeId)
+                    && String(properties.route).toLowerCase() === watch.number.toLowerCase());
+                } else if (owned.watchedFrameIndex < 0) {
+                  return;
+                }
+                this.onVehicleFrame(owned.source, frame.features[owned.watchedFrameIndex] || null);
+              };
+              session.cleanups.push(() => this.onVehicleFrame(owned.source, null));
+            }
+          }
           if (!record.motion && pointTransitionMs > 0 && typeof root.SloiGeoJsonMotion?.create === "function") {
             const owned = record;
             let queued = null, submittedEmpty = checked.data.features.length === 0;
@@ -718,12 +747,14 @@
                 return;
               }
               const empty = frame.features.length === 0;
-              if (empty && submittedEmpty) { queued = null; return; }
+              if (empty && submittedEmpty) {
+                queued = null; owned.publishWatchedFrame?.(frame); return;
+              }
               // A slow worker needs only the most recent animation frame.
               // Send clears once immediately so stale vehicles cannot linger.
               if (!empty && owned.ownedSource.loaded?.() === false) { queued = frame; return; }
               queued = null; submittedEmpty = empty;
-              try { owned.ownedSource.setData(frame); }
+              try { owned.ownedSource.setData(frame); owned.publishWatchedFrame?.(frame); }
               catch (error) { this.fail(entry, session, error); }
             };
             const flush = event => {
@@ -742,7 +773,10 @@
             });
           }
           if (record.motion) record.motion.update(checked.data, pointTransitionMs);
-          else if (existingSource) this.map.getSource(record.source).setData(checked.data);
+          else {
+            if (existingSource) this.map.getSource(record.source).setData(checked.data);
+            record.publishWatchedFrame?.(checked.data);
+          }
           // Keep only the newest snapshot per source when uploads outrun idle.
           const labelsFull = labels.takeOverflow(), vehiclesFull = vehicles.takeOverflow();
           if (labelsFull || vehiclesFull) retry.set(localId, [localId, json(data, "GeoJSON", limits.maxGeoJsonBytes), { ...options }]);

@@ -37,8 +37,9 @@
     const draft = journey(value);
     const name = clean(value?.name, 100);
     if (!draft || !name || !validId(value.id)) return null;
+    const marker = root.SloiBookmarkStyle?.normalize(value.marker);
     return { id: value.id, name, categoryId: validId(value.categoryId) ? value.categoryId : "",
-      pinned: value.pinned === true, ...draft };
+      pinned: value.pinned === true, ...draft, ...(marker ? { marker } : {}) };
   }
 
   const samePoint = (a, b) => a === b || !!(a && b && Math.abs(a.latitude - b.latitude) < .000005
@@ -125,11 +126,13 @@
         if (filter !== null && filter !== (category ? item.categoryId : "")) continue;
         const subtitle = [modes[item.mode], item.preferences.localOnly && "Без сети", item.preferences.directOnly && "Без пересадок",
           sorts[item.preferences.sort], category, item.pinned && "На главном экране"].filter(Boolean).join(" · ");
-        const row = root.SloiPlacesUI.row({ name: item.name, subtitle, symbol: "route",
+        const color = colors.get(item.categoryId);
+        const symbol = root.SloiBookmarkStyle.badge(item, "route", color);
+        const row = root.SloiPlacesUI.row({ name: item.name, subtitle, symbol,
           accessible: item.name + ", " + subtitle, action: () => onOpen(item),
           edit: () => edit(item, row.querySelector(".icon-button")), editLabel: "Изменить маршрут «" + item.name + "»" });
         row.dataset.journeyId = item.id;
-        if (colors.has(item.categoryId)) row.style.setProperty("--bookmark-color", colors.get(item.categoryId));
+        row.style.setProperty("--bookmark-color", item.marker?.color || color || "var(--accent)");
         rows.push(row);
       }
       if (problem) rows.push(node("p", "is-error", problem));
@@ -178,10 +181,7 @@
       const select = node("select");
       const categoryChoice = node("span", "journey-category-choice");
       categoryChoice.append(select);
-      function updateCategoryColor() {
-        const color = mapCategories?.().find(item => item.id === select.value)?.color;
-        categoryChoice.style.setProperty("--category-color", color || "var(--muted)");
-      }
+      const categoryColor = () => mapCategories?.().find(item => item.id === select.value)?.color;
       const names = catalog();
       for (const [id, text] of [["", "Без категории"], ...names]) {
         const option = node("option", "", text);
@@ -190,6 +190,13 @@
       }
       const categoryId = existing?.categoryId ?? filter;
       select.value = names.has(categoryId) ? categoryId : "";
+      const markerEditor = root.SloiBookmarkStyle.editor({ marker: existing?.marker,
+        fallbackIcon: "route", categoryColor: categoryColor() });
+      function updateCategoryColor() {
+        const color = categoryColor();
+        categoryChoice.style.setProperty("--category-color", color || "var(--muted)");
+        markerEditor.setCategoryColor(color);
+      }
       updateCategoryColor();
       select.addEventListener("change", updateCategoryColor);
       select.id = "journey-category-select";
@@ -241,7 +248,7 @@
       save.type = "submit";
       if (existing) buttons.append(remove);
       buttons.append(cancel, save);
-      fields.append(nameLabel, category, feedback, pinLabel);
+      fields.append(nameLabel, category, feedback, pinLabel, markerEditor.element);
       form.append(header, fields, buttons);
       dialog.append(form);
       let deleting = false, addingCategory = false;
@@ -278,7 +285,7 @@
       function confirmDelete(value) {
         deleting = value;
         heading.textContent = value ? "Удалить маршрут «" + existing.name + "»?" : "Изменить маршрут";
-        for (const field of [nameLabel, category, pinLabel, remove, context]) field.hidden = value;
+        for (const field of [nameLabel, category, markerEditor.element, pinLabel, remove, context]) field.hidden = value;
         dialog.classList.toggle("is-deleting", value);
         save.textContent = value ? "Удалить" : "Сохранить";
         save.classList.toggle("is-delete", value);
@@ -341,7 +348,8 @@
         try {
           if (deleting) store.remove(existing.id);
           else store.save({ ...draft, id: existing?.id, name: input.value,
-            categoryId: catalog().has(select.value) ? select.value : "", pinned: pin.checked });
+            categoryId: catalog().has(select.value) ? select.value : "", pinned: pin.checked,
+            marker: markerEditor.value() });
         } catch (error) {
           feedback.textContent = error.message;
           feedback.scrollIntoView({ block: "nearest" });

@@ -20,9 +20,12 @@
     const name = value.role === "favorite" ? clean(value.name, 80) : roles[value.role];
     if (!name) return null;
     const categoryId = groups.some(group => group.id === value.categoryId) ? value.categoryId : "";
+    const marker = root.SloiBookmarkStyle?.normalize(value.marker);
     return { id: value.id, role: value.role, name, address, latitude: value.latitude, longitude: value.longitude,
-      categoryId, pinned: value.pinned === true };
+      categoryId, pinned: value.pinned === true, ...(marker ? { marker } : {}) };
   }
+
+  const copy = item => ({ ...item, ...(item.marker ? { marker: { ...item.marker } } : {}) });
 
   function mapPreferences(value, defaultColor) {
     return {
@@ -146,17 +149,17 @@
       if (typeof pinned !== "boolean") throw new Error("Проверьте настройку закрепления");
       const updated = { ...old, pinned };
       commit({ places: entries.map(item => item.id === id ? updated : item) });
-      return { ...updated };
+      return copy(updated);
     }
 
     function list() {
       const rank = { home: 0, work: 1, favorite: 2 };
-      return entries.map(entry => ({ ...entry })).sort((a, b) => rank[a.role] - rank[b.role]);
+      return entries.map(copy).sort((a, b) => rank[a.role] - rank[b.role]);
     }
     function find(point) {
       const entry = entries.find(item => item.id === point?.id && samePoint(item, point))
         || entries.find(item => samePoint(item, point));
-      return entry ? { ...entry } : null;
+      return entry ? copy(entry) : null;
     }
     function matching(query) {
       const tokens = fold(clean(query, 160)).match(/[\p{L}\p{N}]+/gu) || [];
@@ -172,12 +175,13 @@
       const id = old?.id || newId();
       const categoryId = value.categoryId ?? old?.categoryId ?? "";
       if (categoryId !== "" && !groups.some(group => group.id === categoryId)) throw new Error("Категория не найдена");
-      const item = normalize({ ...value, id, categoryId, pinned: value.pinned ?? old?.pinned }, groups);
+      const marker = Object.hasOwn(value, "marker") ? value.marker : old?.marker;
+      const item = normalize({ ...value, id, categoryId, pinned: value.pinned ?? old?.pinned, marker }, groups);
       if (!item) throw new Error("Проверьте название и координаты");
       const conflict = item.role !== "favorite" && entries.find(e => e.role === item.role && e.id !== id);
       if (conflict && !replaceRole) throw new Error("Этот адрес уже задан");
       commit({ places: [item, ...entries.filter(e => e.id !== id && e !== conflict)] });
-      return { ...item };
+      return copy(item);
     }
     function remove(id) {
       const next = entries.filter(item => item.id !== id);
