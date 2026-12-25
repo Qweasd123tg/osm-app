@@ -227,7 +227,7 @@
   overscroll-behavior-x: contain; scroll-snap-type: x mandatory; scrollbar-width: none;
 }
 .routing-options .routing-option {
-  display: flex; flex: 0 0 min(max(84%, 248px), calc(100% - 24px), 368px); flex-direction: column; align-items: stretch;
+  display: flex; flex: 0 0 min(max(89%, 264px), calc(100% - 20px), 394px); flex-direction: column; align-items: stretch;
   gap: 4px; min-width: 0; min-height: 92px; padding: 9px 11px 10px;
   border-radius: 17px; background: var(--container); scroll-snap-align: center; scroll-snap-stop: always;
   font-variant-numeric: tabular-nums;
@@ -241,12 +241,24 @@
   min-height: 74px; padding-block: 8px;
 }
 .routing-form:has(.routing-parameters[hidden]) .routing-option-top { grid-column: 1 / -1; }
+.routing-form:has(.routing-parameters[hidden]) .trip-timeline { grid-row: 3; grid-column: 1 / -1; }
 .routing-form:has(.routing-parameters[hidden]) .routing-option-legs { justify-content: end; margin: 0; }
 .routing-options .routing-option[aria-pressed="true"] {
   background: var(--accent-soft);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 24%, transparent);
 }
-.routing-option-top { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.routing-option-top {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  container: trip-header / inline-size;
+}
+.routing-option-top > * { white-space: nowrap; }
+.routing-option-distance { font-size: 13px; font-weight: 550; color: var(--ink); }
+.routing-option-distance + .routing-option-arrival::before { content: "·"; margin-right: 6px; }
+@container trip-header (max-width: 268px) {
+  .routing-option-top .routing-start .routing-icon { display: none; }
+  .routing-option-top .routing-start { padding-inline: 8px; }
+  .routing-option-top .routing-option-distance { font-size: 12px; }
+}
 .routing-start {
   display: inline-flex; flex: none; align-items: center; gap: 4px; margin-left: auto;
   min-height: 28px; padding: 4px 10px; border-radius: 14px; background: var(--surface);
@@ -270,7 +282,48 @@
 }
 .routing-option-arrival { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .routing-option strong { font-size: 19px; font-weight: 650; letter-spacing: -.02em; }
-.routing-option-meta { color: var(--muted); font-size: 12px; line-height: 1.3; }
+.routing-option-meta { color: var(--muted); font-size: 12px; line-height: 1.3; text-wrap: pretty; }
+.routing-approach { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+/* Every second has the same width, including the very shortest transfers.
+   Labels adapt inside each segment and never push its edges apart. */
+.trip-timeline {
+  display: flex; width: 100%; min-width: 0; flex: none; height: 22px; overflow: hidden;
+  border-radius: 7px; color: #fff; font-variant-numeric: tabular-nums;
+}
+.routing-option .trip-timeline { margin-block: 3px 1px; }
+.trip-timeline.is-simple { height: 6px; }
+.trip-part {
+  display: grid; grid-template-columns: minmax(0, 1fr); align-items: center; position: relative; min-width: 0; flex: 0 0 0;
+  container: trip-section / inline-size; overflow: hidden; background: var(--trip-color, #737e92);
+}
+.trip-part[data-kind="transit"] { background: color-mix(in srgb, var(--trip-color) 80%, #142039); }
+.trip-part[data-kind="walk"], .trip-part[data-kind="transfer"] { background: #198452; }
+.trip-part[data-kind="bicycle"] { background: #117970; }
+.trip-part[data-kind="wait"] {
+  color: #354061; background: repeating-linear-gradient(-55deg, #dce1f0 0 4px, #cdd4e8 4px 7px);
+}
+html[data-theme="dark"] .trip-part[data-kind="wait"] {
+  color: #f3f6ff; background: repeating-linear-gradient(-55deg, #505b77 0 4px, #434d65 4px 7px);
+}
+.trip-part + .trip-part::before { content: ""; position: absolute; inset: 0 auto 0 0; width: 1px; background: var(--surface-solid); }
+.trip-part-label {
+  display: flex; justify-content: center; align-items: center; gap: 3px; white-space: nowrap; padding-inline: 2px;
+  font-size: 11px; font-weight: 650; line-height: 1;
+}
+.trip-part-label .routing-icon { flex: none; width: 14px; height: 14px; color: currentColor; }
+.trip-number { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 750; }
+.trip-minutes { flex: none; }
+.trip-minutes::after { content: "′"; }
+.trip-number + .trip-minutes::before { content: "· "; }
+@container trip-section (max-width: 18px) { .trip-part-label { display: none; } }
+@container trip-section (max-width: 39px) { .trip-number, .trip-minutes { display: none; } }
+@container trip-section (max-width: 72px) { .trip-number + .trip-minutes { display: none; } }
+@container trip-section (min-width: 60px) { .trip-minutes:where(:not(.trip-number + *))::after { content: " мин"; } }
+@container trip-section (min-width: 101px) { .trip-number + .trip-minutes::after { content: " мин"; } }
+@media (prefers-reduced-motion: no-preference) {
+  .routing-option[aria-pressed="true"] .trip-timeline { animation: trip-reveal 220ms var(--panel-enter); }
+}
+@keyframes trip-reveal { from { opacity: .4; clip-path: inset(0 12% 0 0 round 7px); } to { opacity: 1; clip-path: inset(0 round 7px); } }
 .routing-local-note { color: var(--muted); padding: 2px 4px; font-size: 12px; line-height: 1.4; }
 .routing-boarding {
   container-type: inline-size;
@@ -291,10 +344,10 @@
 .routing-boarding-stop { overflow-wrap: anywhere; }
 .routing-boarding-info { display: grid; gap: 1px; align-content: start; }
 .routing-time-separator { display: none; }
-.routing-boarding-clock { color: var(--ink); font-size: 14px; font-variant-numeric: tabular-nums; }
+.routing-boarding-clock { color: var(--ink); font-size: 13px; font-variant-numeric: tabular-nums; }
 .routing-boarding-interval { min-height: 17px; }
 .routing-boarding-info:has(.routing-boarding-interval) { min-height: 37px; }
-@container (min-width: 310px) {
+@container (min-width: 395px) {
   .routing-boarding .routing-boarding-info:has(.routing-boarding-interval) { display: block; min-height: 20px; }
   .routing-boarding .routing-time-separator { display: inline; }
 }
@@ -310,6 +363,22 @@ html[data-theme="dark"] .routing-boarding > .routing-icon { color: color-mix(in 
 .routing-option-legs {
   display: flex; align-items: center; flex-wrap: nowrap; gap: 4px; margin-top: auto;
   color: var(--muted); font-size: 12px; line-height: 1.4;
+  container: leg-row / inline-size;
+}
+.routing-form:has(.routing-parameters[hidden]) .routing-option-legs { container-type: normal; }
+.routing-wait-badge {
+  display: inline-flex; gap: 3px; align-items: center; white-space: nowrap; font-variant-numeric: tabular-nums;
+  color: var(--ink); font-size: 12px;
+}
+.routing-wait-badge .routing-icon { color: var(--muted); width: 15px; height: 15px; }
+@container leg-row (max-width: 300px) {
+  .routing-option-legs:has(.routing-leg-badge:nth-last-child(n+6)) .routing-wait-label {
+    position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+  }
+  .routing-leg-separator { font-size: 10px; }
+}
+@container leg-row (max-width: 258px) {
+  .routing-wait-badge, .routing-leg-badge { font-size: 11px; }
 }
 .routing-leg-badge {
   display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%;
@@ -449,6 +518,8 @@ body.is-guiding .map-scale { left: 16px; }
 .guide-symbol .routing-icon { width: 28px; height: 28px; }
 .guide-symbol[data-kind="subway"] .routing-icon { width: 39px; height: 39px; }
 .guide-copy { flex: 1; min-width: 0; display: grid; gap: 3px; overflow-wrap: anywhere; }
+.guide-boarding { color: var(--accent-strong); font-size: 12px; font-weight: 550; line-height: 1.35; }
+.guide-boarding[data-status="attention"] { color: var(--warning); }
 .guide-title { font-size: 16px; line-height: 1.22; font-weight: 650; }
 .guide-cue > .routing-icon { color: var(--muted); transform: rotate(-90deg); transition: transform .18s var(--spatial); }
 .guide-cue[aria-expanded="true"] > .routing-icon { transform: rotate(90deg); }
@@ -483,6 +554,7 @@ html[data-theme="dark"] .guide-symbol { color: color-mix(in srgb, var(--guide-co
   .guide-total { font-size: 11px; }
 }
 @media (max-width: 354px) {
+  .routing-option-meta { font-size: 11px; }
   .routing-page { display: none; }
   .routing-modes button { flex-direction: column; gap: 2px; padding-block: 4px; }
   .routing-header-actions button { max-width: 42px; }

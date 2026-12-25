@@ -15,12 +15,35 @@ from test_navigation_browser import GEO, set_ends
 from test_routing_browser import TRANSIT
 
 
+def check_timeline(page, number, wait):
+    card = page.locator(".routing-option").first
+    line = card.locator(".trip-timeline")
+    expect(card.locator(".routing-option-distance")).to_have_text("4,2 км")
+    expect(line.locator(".trip-number")).to_have_text(number)
+    expect(line).to_have_attribute("role", "img")
+    parts = line.evaluate("""line => {
+        const r = line.getBoundingClientRect();
+        const parent = line.parentElement;
+        const style = getComputedStyle(parent);
+        const inner = parent.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        return { full: Math.abs(r.width - inner) < 1, width:r.width, parts:[...line.children].map(el =>
+          [el.dataset.kind, el.getBoundingClientRect().width]) };
+    }""")
+    assert parts["full"] and parts["width"] > 190
+    assert [kind for kind, _ in parts["parts"]] == ["walk", "wait", "transit"]
+    for (_, width), mins in zip(parts["parts"], [2, wait, 18]):
+        assert abs(width - parts["width"] * mins / (20 + wait)) < .7, parts
+    expect(card.locator(".routing-wait-badge")).to_contain_text(f"ждать {wait} мин")
+    expect(page.locator(".routing-approach")).to_contain_text("Пешком 2 мин · на остановке в")
+
+
 def run(page, pending, schedules):
     page.locator("#route-open").tap()
     page.locator('[data-mode="transit"]').tap()
     set_ends(page)
     row = page.locator(".routing-boarding")
     expect(row).to_contain_text("интервал уточняется")
+    check_timeline(page, "11", 17)
     select = page.locator(".routing-run-select")
     assert select.evaluate("""el => {
         const style = getComputedStyle(el);
@@ -43,6 +66,7 @@ def run(page, pending, schedules):
     select.select_option("1")
     expect(page.locator(".routing-option").first).to_contain_text("43 мин")
     expect(row).to_contain_text("ждать 23 мин")
+    check_timeline(page, "12", 23)
     expect(row).to_contain_text("интервал неизвестен")
     select.select_option("0")
     select.select_option("1")
@@ -53,6 +77,7 @@ def run(page, pending, schedules):
     assert page.locator(".routing-boarding").evaluate("el=>getComputedStyle(el).animationName") == "none"
     for size in [{"width": 320, "height": 600}, {"width": 640, "height": 320}]:
         page.set_viewport_size(size)
+        check_timeline(page, "12", 23)
         select.scroll_into_view_if_needed()
         expect(select).to_be_visible()
         assert page.locator("#routing-panel").evaluate("el=>el.scrollWidth===el.clientWidth")

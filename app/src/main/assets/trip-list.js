@@ -25,14 +25,27 @@
     return button;
   }
 
-  function matchTrip(route, query) {
-    const terms = words(query);
+  const searchLabels = new WeakMap();
+  function matchTrip(route, terms) {
     if (!terms.length) return true;
-    // Partial names and numbers work for both ordinary and lettered routes.
-    return rides(route).some(leg => {
-      const labels = words(`${vehicleName(leg)} ${leg.routeNumber || ""}`);
-      return terms.every(term => labels.some(label => label.startsWith(term)));
-    });
+    if (!searchLabels.has(route)) {
+      searchLabels.set(route, rides(route).map(leg => words(`${vehicleName(leg)} ${leg.routeNumber || ""}`)));
+    }
+    // Match the type and number of the same leg. Route labels are fixed
+    // for a planned departure and can be reused throughout the search.
+    return searchLabels.get(route).some(labels => terms.every(term => labels.some(label => label.startsWith(term))));
+  }
+
+  function sameOrder(a, b) {
+    return a === b || (a.length === b.length && a.every((route, index) => route === b[index]));
+  }
+
+  function setHidden(element, value) {
+    if (element.hidden !== value) element.hidden = value;
+  }
+
+  function setText(element, value) {
+    if (element.textContent !== value) element.textContent = value;
   }
 
   function transferText(count) {
@@ -54,14 +67,22 @@
     const button = node("button", "trip-list-route");
     button.type = "button";
     const head = node("span", "trip-list-route-head");
+    const overview = node("span", "trip-list-route-overview");
     const length = root.SloiRoutingUI.duration(route.duration);
-    head.append(node("strong", "trip-list-duration", route.local ? "≈ " + length : length));
+    overview.append(node("strong", "trip-list-duration", route.local ? "≈ " + length : length));
     if (Number.isFinite(route.arrivalTime)) {
-      head.append(node("span", "trip-list-arrival", "К " + time.format(route.arrivalTime)));
+      overview.append(node("span", "trip-list-arrival", "К " + time.format(route.arrivalTime)));
+    }
+    if (Number.isFinite(route.distance) && route.distance >= 0) {
+      const totalDistance = root.SloiRoutingUI.distance(route.distance);
+      const distance = node("span", "trip-list-distance", totalDistance);
+      distance.setAttribute("aria-label", "Весь путь " + totalDistance);
+      distance.title = "Общая длина пути";
+      overview.append(distance);
     }
     const arrow = root.SloiIcons.create("next");
     arrow.classList.add("trip-list-arrow");
-    head.append(arrow);
+    head.append(overview, arrow);
     button.append(head);
 
     const lines = node("span", "trip-list-lines");
@@ -83,6 +104,13 @@
       lines.append(chip);
     }
     button.append(lines);
+
+    const timeline = root.SloiTripTimeline?.create(route);
+    if (timeline) {
+      const track = node("span", "trip-list-timeline");
+      track.append(timeline);
+      button.append(track);
+    }
 
     const metrics = [root.SloiRoutingUI.distance(route.walkingDistance) + " пешком · " + transferText(route.transfers),
       route.local ? "Без расписания" : waitText(route.waitSeconds)];
@@ -141,55 +169,86 @@
     dialog.append(heading, controls, scroll);
     document.body.append(dialog);
 
-    let routes = [], busy = false, partial = false, opener = null, disposed = false;
+    let routes = [], routeSet = new Set(), busy = false, partial = false, opener = null, disposed = false;
+    let filteredSource = null, filteredQuery = "", filtered = [], displayed = [];
     let resetScroll = false;
-    let rows = new Map();
+    let rows = new WeakMap();
     let outsidePress = false;
     const hold = root.SloiSearch.holdResults(list, render);
+
+    function renderRows(visible, reset) {
+      const focused = list.contains(document.activeElement) ? document.activeElement : null;
+      const scrollTop = scroll.scrollTop;
+      const top = scroll.getBoundingClientRect().top;
+      // Preserve the first visible row and its position when faster trips
+      // arrive above it. A binary search avoids measuring every row above it.
+      let anchor;
+      const visibleSet = new Set(visible);
+      if (!reset && scrollTop > 0) {
+        let low = 0, high = displayed.length;
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2);
+          if (rows.get(displayed[middle]).getBoundingClientRect().bottom <= top) low = middle + 1;
+          else high = middle;
+        }
+        for (; low < displayed.length; low++) {
+          if (!visibleSet.has(displayed[low])) continue;
+          anchor = rows.get(displayed[low]);
+          break;
+        }
+      }
+      const anchorOffset = anchor ? anchor.getBoundingClientRect().top - top : 0;
+      // Remove excluded routes before reconciling order. Filtering out a
+      // row must not detach and reinsert all the rows that followed it.
+      for (const route of displayed) {
+        if (!visibleSet.has(route)) rows.get(route).remove();
+      }
+      let cursor = list.firstElementChild;
+      for (const route of visible) {
+        let row = rows.get(route);
+        if (!row) {
+          row = createRow(route, selected => {
+            if (routeSet.has(selected)) onChoose(selected);
+          });
+          rows.set(route, row);
+        }
+        if (row !== cursor) list.insertBefore(row, cursor);
+        cursor = row.nextElementSibling;
+      }
+      displayed = visible;
+
+      if (focused && focused.isConnected) {
+        if (document.activeElement !== focused) focused.focus({ preventScroll: true });
+      } else if (focused) closeButton.focus({ preventScroll: true });
+      if (reset) scroll.scrollTop = 0;
+      else if (anchor) scroll.scrollTop += anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchorOffset;
+      else scroll.scrollTop = scrollTop;
+    }
 
     function render({ reset = false } = {}) {
       if (!dialog.open) return;
       reset ||= resetScroll;
       resetScroll = false;
-      const visible = routes.filter(route => matchTrip(route, query.value));
-      const focused = list.contains(document.activeElement) ? document.activeElement : null;
-      const scrollTop = scroll.scrollTop;
-      const top = scroll.getBoundingClientRect().top;
-      // Preserve the first visible row and its position when faster trips
-      // arrive above it. Keep the same elements for already displayed trips.
-      const anchor = !reset && scrollTop > 0 && [...list.children].find(row => row.getBoundingClientRect().bottom > top);
-      const anchorOffset = anchor ? anchor.getBoundingClientRect().top - top : 0;
-      const nextRows = new Map();
-      let cursor = list.firstElementChild;
-      for (const route of visible) {
-        const row = rows.get(route) || createRow(route, selected => {
-          if (routes.includes(selected)) onChoose(selected);
-        });
-        nextRows.set(route, row);
-        if (row !== cursor) list.insertBefore(row, cursor);
-        cursor = row.nextElementSibling;
+      const searched = query.value.trim();
+      if (routes !== filteredSource || searched !== filteredQuery) {
+        const terms = words(searched);
+        filtered = terms.length ? routes.filter(route => matchTrip(route, terms)) : routes;
+        filteredSource = routes;
+        filteredQuery = searched;
       }
-      for (; cursor;) {
-        const next = cursor.nextElementSibling;
-        cursor.remove();
-        cursor = next;
-      }
-      rows = nextRows;
-      const total = "Найдено " + routes.length;
-      const countText = query.value.trim() ? `${visible.length} из ${routes.length}` : total;
-      if (count.textContent !== countText) count.textContent = countText;
-      loading.hidden = !busy;
-      warning.hidden = !partial;
-      clear.hidden = !query.value;
-      empty.hidden = !!visible.length;
-      if (!visible.length) empty.textContent = busy ? "Варианты ещё загружаются…" : query.value.trim()
-        ? "Маршруты с таким номером не найдены" : "Подходящие варианты не найдены";
+      if (!sameOrder(displayed, filtered)) renderRows(filtered, reset);
+      else if (reset) scroll.scrollTop = 0;
 
-      if (focused && focused.isConnected) focused.focus({ preventScroll: true });
-      else if (focused) closeButton.focus({ preventScroll: true });
-      if (reset) scroll.scrollTop = 0;
-      else if (anchor && anchor.isConnected) scroll.scrollTop += anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top - anchorOffset;
-      else scroll.scrollTop = scrollTop;
+      // A final progress update is common even without new routes. It has
+      // no reason to touch the rows or synchronously read their geometry.
+      const total = "Найдено " + routes.length;
+      setText(count, searched ? `${filtered.length} из ${routes.length}` : total);
+      setHidden(loading, !busy);
+      setHidden(warning, !partial);
+      setHidden(clear, !query.value);
+      setHidden(empty, !!filtered.length);
+      if (!filtered.length) setText(empty, busy ? "Варианты ещё загружаются…" : searched
+        ? "Маршруты с таким номером не найдены" : "Подходящие варианты не найдены");
     }
 
     function searchChanged() {
@@ -199,18 +258,26 @@
 
     function update(nextRoutes, options = {}) {
       if (disposed) return;
-      const previous = routes;
-      routes = nextRoutes;
-      if (!routes.length && !dialog.open) {
-        hold.reset();
-        list.replaceChildren(); rows.clear();
-        query.value = ""; resetScroll = true;
-        return;
+      const changed = !sameOrder(routes, nextRoutes);
+      let reset = false;
+      if (changed) {
+        const next = new Set(nextRoutes);
+        reset = routes.length > 0 && !routes.some(route => next.has(route));
+        // Keep an owned ordering snapshot. A producer can sort its array
+        // in place before publishing the next batch.
+        routes = nextRoutes.slice();
+        routeSet = next;
       }
       busy = Boolean(options.busy);
       partial = Boolean(options.partial);
-      const next = new Set(routes);
-      const reset = previous.length > 0 && !previous.some(route => next.has(route));
+      if (!routes.length && !dialog.open) {
+        hold.reset();
+        list.replaceChildren();
+        rows = new WeakMap();
+        displayed = []; filtered = []; filteredSource = null;
+        query.value = ""; resetScroll = true;
+        return;
+      }
       if (reset) {
         query.value = "";
         resetScroll = true;
@@ -248,7 +315,8 @@
       close();
       disposed = true;
       hold.dispose();
-      rows.clear();
+      rows = new WeakMap();
+      routes = []; routeSet.clear(); displayed = []; filtered = []; filteredSource = null;
       dialog.remove();
     }
     return Object.freeze({ open, update, isOpen: () => dialog.open, close, dispose });

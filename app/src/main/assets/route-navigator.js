@@ -5,14 +5,16 @@
   // It does not replace the user's saved pin or start another routing request.
   function install({ map, panel, header, form, attribution, node, icon, iconButton, legIcon, legColor,
     distance, duration, clock, buildLegList, clearStop, mapArea, onFit, onBack, onFinish, onReplan }) {
-    let session = null, watch = null, generation = 0, marker = null;
+    let session = null, watch = null, generation = 0, marker = null, scheduleTimer = null;
     const guide = node("div", "route-guide");
     guide.hidden = true;
     const turn = node("button", "guide-cue"); turn.type = "button";
     const symbol = node("span", "guide-symbol");
     const copy = node("span", "guide-copy");
     const title = node("strong", "guide-title"); title.setAttribute("aria-live", "polite");
-    const detail = node("span", "guide-detail"); copy.append(title, detail);
+    const detail = node("span", "guide-detail"), boarding = node("span", "guide-boarding");
+    boarding.hidden = true;
+    copy.append(title, detail, boarding);
     turn.append(symbol, copy, icon("next"));
     const list = node("div", "guide-stops"); list.id = "guide-stops"; list.hidden = true;
     const runs = node("div", "guide-runs"); runs.setAttribute("role", "group");
@@ -56,7 +58,7 @@
       recovery.dataset.action = action; recovery.textContent = label;
     }
 
-    function cue(state) {
+    function cue(state, timing) {
       const { route, destination, tracker } = session;
       const index = state?.legIndex ?? 0;
       const leg = route.legs[index], next = route.legs.slice(index + 1).find(item => item.mode === "transit");
@@ -67,13 +69,17 @@
       }
       const label = stop => root.SloiStopRoutes.displayName(stop.name);
       if (leg.mode === "transit") {
-        if (leg.boardingTime && (state?.atPlatform || !state)) {
+        if (state?.atPlatform || !state) {
+          const primary = leg.label + (leg.stops.length ? " · " + label(leg.stops[0]) : "");
+          if (!Number.isFinite(leg.boardingTime)) {
+            return { kind: legIcon(leg), primary, secondary: "Посадка на остановке" };
+          }
           const when = clock.format(leg.boardingTime);
           const interval = leg.headwaySeconds
             ? " · интервал ≈ " + Math.max(1, Math.round(leg.headwaySeconds / 60)) + " мин" : "";
-          const secondary = leg.boardingTime >= Date.now() ? "Посадка по расписанию в " + when + interval
-            : "По расписанию в " + when + " · Проверьте отправление";
-          return { kind: legIcon(leg), primary: leg.label + (leg.stops.length ? " · " + label(leg.stops[0]) : ""), secondary };
+          const secondary = timing.nextBoarding?.status === "check" ? "По расписанию в " + when + interval
+            : "Посадка по расписанию в " + when + interval;
+          return { kind: legIcon(leg), primary, secondary };
         }
         const stop = leg.stops[state?.nextStopIndex ?? 1];
         const last = leg.stops.at(-1);
@@ -88,7 +94,7 @@
           .reduce((sum, item) => sum + item.distance, meters);
         return { kind: "walk", primary: "Пешком → " + toward,
           secondary: distance(remainingWalk) + (next ? " · " + next.label : " до цели")
-            + (next?.boardingTime ? " в " + clock.format(next.boardingTime) : "") };
+            + (Number.isFinite(next?.boardingTime) ? " в " + clock.format(next.boardingTime) : "") };
       }
       const instruction = root.SloiRoadCues.next(route.cues, (state?.progress || 0) * tracker.total);
       if (instruction && instruction.icon !== "arrive") {
@@ -99,25 +105,100 @@
         secondary: route.drawbridge ? "Уточните время разводки моста" : leg.label + " · " + distance(meters) };
     }
 
-    function render() {
+    const setText = (element, text) => { if (element.textContent !== text) element.textContent = text; };
+    const waitLabel = seconds => seconds === 0 ? "без ожидания" : "ждать " + (seconds < 60 ? "< 1 мин" : duration(seconds));
+
+    function updateCurrentWait(next) {
+      if (list.hidden) return;
+      const step = next && list.firstElementChild?.children[next.legIndex];
+      const waitRow = step?.querySelector(".routing-boarding-summary .routing-step-wait");
+      const old = session.liveWait;
+      if (old?.element !== waitRow) {
+        if (old?.element.isConnected) setText(old.element, old.planned);
+        session.liveWait = waitRow ? { element: waitRow, planned: waitRow.textContent } : null;
+      }
+      if (!waitRow || !Number.isFinite(next.boardingTime)) return;
+      const prefix = session.liveWait.planned.startsWith(" · ") ? " · " : "";
+      const label = next.status === "check" ? "проверьте отправление"
+        : next.status === "uncertain" ? "ожидание уточняется" : Number.isFinite(next.waitSeconds) ? waitLabel(next.waitSeconds) : null;
+      setText(waitRow, label === null ? session.liveWait.planned : prefix + label);
+    }
+
+    function boardingHint(state, next) {
+      if (!next || state?.state === "arrived") return { text: "" };
+      const index = state?.legIndex ?? 0;
+      const leg = session.route.legs[index];
+      const platform = leg.mode === "transit" && next.legIndex === index;
+      if (!platform && leg.mode !== "walk") return { text: "" };
+      if (next.status === "uncertain") return { text: "Время подхода уточняется" };
+      const walk = !platform && next.walkSeconds > 0 ? "До остановки ≈ " + duration(next.walkSeconds) + " · " : "";
+      if (next.status === "check") {
+        return { text: walk + (platform ? "Проверьте отправление" : "Посадка под вопросом · проверьте расписание"), attention: true };
+      }
+      const wait = next.waitSeconds;
+      if (Number.isFinite(wait)) {
+        const prefix = platform ? "Ждать " : "ждать после подхода ";
+        return { text: walk + (wait === 0 ? "по плану без ожидания" : prefix + (wait < 60 ? "< 1 мин" : "≈ " + duration(wait))) };
+      }
+      if (Number.isFinite(next.plannedWait)) {
+        return { text: walk + (next.plannedWait > 0 ? "по плану ждать " + duration(next.plannedWait) : "по плану без ожидания") };
+      }
+      return { text: walk + "ожидание неизвестно" };
+    }
+
+    // The clock only updates text. GPS projections, the map marker and
+    // camera updates stay in the location-fix handler.
+    function renderTiming() {
+      if (!session) return;
       const { state, route } = session, done = state?.state === "arrived";
-      const { kind, primary, secondary } = cue(state);
+      const now = Date.now();
+      // A long pause without an accurate walking fix cannot establish how
+      // much of the approach was covered. At the last known platform the
+      // schedule remains useful even when the phone is stationary.
+      const stale = state && !state.atPlatform && (session.timingUncertain || now - session.fixAt > 45000);
+      const timing = session.tracker.estimate(stale ? { ...state, state: "uncertain" } : state, now);
+      const { kind, primary, secondary } = cue(state, timing);
       if (symbol.dataset.kind !== kind) {
         symbol.replaceChildren(icon(kind)); symbol.dataset.kind = kind;
       }
-      if (title.textContent !== primary) title.textContent = primary;
-      detail.textContent = secondary;
+      setText(title, primary);
+      setText(detail, secondary);
+      const next = boardingHint(state, timing.nextBoarding);
+      updateCurrentWait(timing.nextBoarding);
+      setText(boarding, next.text);
+      if (boarding.hidden !== !next.text) boarding.hidden = !next.text;
+      const status = next.attention ? "attention" : "";
+      if (boarding.dataset.status !== status) boarding.dataset.status = status;
+      setText(left, done ? "Готово" : timing.remainingSeconds === null ? "Время уточняется"
+        : "≈ " + duration(timing.remainingSeconds));
+      const arrival = Number.isFinite(timing.arrivalTime) ? " · к " + clock.format(timing.arrivalTime)
+        : Number.isFinite(route.arrivalTime) ? " · по плану к " + clock.format(route.arrivalTime)
+        : route.mode === "transit" && route.local ? " · без учёта ожидания" : "";
+      setText(total, done ? "" : distance(state?.remaining ?? route.distance) + arrival);
+    }
+
+    function render() {
+      renderTiming();
+      const { state, route } = session;
       const segment = route.legs[state?.legIndex ?? 0];
       guide.style.setProperty("--guide-color", legColor(segment));
       progress.value = state?.progress ?? 0;
-      left.textContent = done ? "Готово" : "≈ " + duration(state?.remainingSeconds ?? route.duration);
-      const arrival = Number.isFinite(route.arrivalTime) ? " · к " + clock.format(route.arrivalTime)
-        : route.mode === "transit" && route.local ? " · без ожидания" : "";
-      total.textContent = done ? "" : distance(state?.remaining ?? route.distance) + arrival;
       guide.dataset.status = state?.state || "waiting";
       for (const [index, row] of [...list.querySelectorAll(".routing-steps > li")].entries()) {
         row.classList.toggle("is-current", index === (state?.legIndex ?? 0));
       }
+    }
+
+    function stopClock() {
+      if (scheduleTimer !== null) root.clearInterval(scheduleTimer);
+      scheduleTimer = null;
+    }
+    function startClock() {
+      stopClock();
+      if (!session || session.finished || document.hidden) return;
+      const next = session.tracker.estimate(session.state).nextBoarding;
+      if (!Number.isFinite(next?.boardingTime)) return;
+      scheduleTimer = root.setInterval(renderTiming, 5000);
     }
 
     function showPosition(state, focus = false) {
@@ -164,16 +245,23 @@
           if (!current() || !fix?.coords) return;
           if (Number.isFinite(fix.timestamp) && Date.now() - fix.timestamp > 30000) return;
           const result = session.tracker.update(fix.coords);
-          if (result.state === "uncertain") { setMessage("Низкая точность GPS"); return; }
+          if (result.state === "uncertain") {
+            session.timingUncertain = true; renderTiming(); setMessage("Низкая точность GPS"); return;
+          }
           session.state = result;
+          session.fixAt = Number.isFinite(fix.timestamp) ? Math.min(fix.timestamp, Date.now()) : Date.now();
+          session.timingUncertain = false;
           render(); showPosition(result);
+          if (!result.nextBoarding || result.nextBoarding.boardingTime === null) stopClock();
+          else if (scheduleTimer === null) startClock();
           if (result.state === "off-route") {
             setMessage("Вы вне маршрута", "replan", "От меня");
           } else if (result.state === "arrived") {
-            session.finished = true; setMessage(); stopWatch(); setFollowing(false);
+            session.finished = true; setMessage(); stopWatch(); stopClock(); setFollowing(false);
           } else setMessage();
         }, error => {
           if (!current()) return;
+          session.timingUncertain = true; renderTiming();
           if (error.code === 1) {
             stopWatch(); setFollowing(false);
             const settings = !!root.AndroidHost?.openAppSettings;
@@ -195,6 +283,8 @@
     function showRun(route, tracker) {
       const current = session;
       current.route = route; current.tracker = tracker; current.state = null; current.finished = false;
+      current.fixAt = 0; current.timingUncertain = false;
+      current.liveWait = null;
       current.centered = false;
       marker?.remove(); marker = null;
       list.replaceChildren(); collapse();
@@ -209,7 +299,7 @@
       for (const [index, button] of [...runs.children].entries()) {
         button.setAttribute("aria-pressed", String(current.routes[index] === route));
       }
-      render(); resize(); startWatch();
+      render(); resize(); startWatch(); startClock();
     }
     function start(routes, route, destination, select) {
       const tracker = root.SloiRouteProgress.create(route);
@@ -250,7 +340,7 @@
 
     function stop() {
       if (!session) return;
-      session = null; stopWatch(); observer.disconnect();
+      session = null; stopWatch(); stopClock(); observer.disconnect();
       marker?.remove(); marker = null; clearStop();
       document.body.classList.remove("is-guiding"); document.body.style.removeProperty("--guide-inset");
       panel.classList.remove("is-guiding"); panel.removeAttribute("aria-label");
@@ -260,7 +350,12 @@
     }
     function showAll() { untether(); collapse(); resize(); onFit(); }
     function goBack() { if (!list.hidden) collapse(); else onBack(); }
-    function visibility() { if (!session) return; if (document.hidden) stopWatch(); else startWatch(); }
+    function suspend() { stopWatch(); stopClock(); }
+    function visibility() {
+      if (!session) return;
+      if (document.hidden) suspend();
+      else { renderTiming(); startWatch(); startClock(); }
+    }
     turn.addEventListener("click", () => {
       if (!session || turn.disabled) return;
       if (!list.hidden) { collapse(); return; }
@@ -287,11 +382,11 @@
     full.addEventListener("click", showAll);
     close.addEventListener("click", onFinish);
     document.addEventListener("visibilitychange", visibility);
-    root.addEventListener("pagehide", stopWatch);
+    root.addEventListener("pagehide", suspend);
     return { start, stop, isActive: () => !!session, back: goBack, untether,
       dispose() {
         stop(); observer.disconnect(); document.removeEventListener("visibilitychange", visibility);
-        root.removeEventListener("pagehide", stopWatch); guide.remove();
+        root.removeEventListener("pagehide", suspend); guide.remove();
       } };
   }
   root.SloiRouteNavigator = Object.freeze({ install });

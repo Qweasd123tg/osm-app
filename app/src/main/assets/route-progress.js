@@ -10,7 +10,8 @@
     // City-scale local metres. Store one cumulative length per vertex and a
     // bounding box per 32 segments; no per-segment allocations during GPS updates.
     const LON = LAT * Math.cos(lat * Math.PI / 180);
-    const legs = [];
+    const legs = [], legByIndex = new Map();
+    const timed = route.legs.some(leg => leg.mode === "transit" && Number.isFinite(leg.boardingTime));
     let total = 0, length = 0, seconds = 0;
     route.legs.forEach((leg, index) => {
       const points = leg.geometry.coordinates, along = new Float64Array(points.length), blocks = [];
@@ -28,7 +29,7 @@
       const span = along.at(-1);
       if (!span) {
         // Some station transfers consist of two identical points.
-        seconds += leg.duration || 0;
+        seconds += (leg.duration || 0) + (leg.waitSeconds || 0);
         return;
       }
       const distance = leg.distance > 0 ? leg.distance : span;
@@ -37,6 +38,7 @@
       seconds += wait;
       legs.push({ points, along, blocks, index, span, distance, duration, start: length, wait,
         before: total, elapsed: seconds, stops: leg.stops || [] });
+      legByIndex.set(index, legs.at(-1));
       total += distance; length += span; seconds += duration;
     });
     if (!legs.length) throw new Error("Нет линии для ведения по маршруту");
@@ -96,7 +98,46 @@
       return offsets;
     }
 
-    function snapshot(state, position) {
+    // Re-evaluate the schedule against the last spatial fix. The predicted
+    // platform arrival is now + remaining travel, so the walk is never
+    // subtracted twice from the wait. Future waits absorb changes to the
+    // approach only until the corresponding scheduled departure is passed.
+    function estimate(state, now = Date.now()) {
+      if (state?.state === "arrived") return { remainingSeconds: 0, arrivalTime: null, nextBoarding: null };
+      const index = state?.legIndex ?? 0, fraction = state?.legFraction ?? 0;
+      const atPlatform = state?.atPlatform ?? (route.legs[index].mode === "transit");
+      const positioned = !state || state.state === "on-route";
+      const projected = state && legByIndex.get(index);
+      const elapsed = projected ? projected.elapsed - (atPlatform ? projected.wait : 0) + fraction * projected.duration : 0;
+      const nominal = Math.max(0, duration * (1 - (seconds ? elapsed / seconds : state?.progress || 0)));
+      let remaining = 0, walkSeconds = 0, nextBoarding = null, reliable = positioned;
+      for (let i = index; i < route.legs.length; i++) {
+        const leg = route.legs[i];
+        const boarding = leg.mode === "transit" && (i !== index || atPlatform);
+        if (boarding) {
+          const boardingTime = Number.isFinite(leg.boardingTime) ? leg.boardingTime : null;
+          const plannedWait = Number.isFinite(leg.waitSeconds) ? Math.max(0, leg.waitSeconds) : null;
+          const slack = boardingTime === null ? null : (boardingTime - now) / 1000 - remaining;
+          const canPredict = reliable && slack !== null;
+          const waitSeconds = canPredict && slack >= 0 ? slack : null;
+          if (!nextBoarding) {
+            const status = !positioned ? "uncertain" : boardingTime === null ? "unknown" : slack < 0 ? "check" : "expected";
+            nextBoarding = { legIndex: i, boardingTime, approachSeconds: remaining, walkSeconds,
+              waitSeconds, plannedWait, status };
+          }
+          if (waitSeconds === null) reliable = false;
+          remaining += waitSeconds ?? plannedWait ?? 0;
+        }
+        const untraveled = i === index && !boarding ? 1 - fraction : 1;
+        const travel = (leg.duration || 0) * untraveled;
+        remaining += travel;
+        if (leg.mode === "walk") walkSeconds += travel;
+      }
+      return { remainingSeconds: timed ? reliable ? remaining : null : nominal,
+        arrivalTime: timed && reliable ? now + remaining * 1000 : null, nextBoarding };
+    }
+
+    function snapshot(state, position, now) {
       const leg = current?.leg || legs[0], offset = current?.offset || 0;
       const fraction = clamp(offset / leg.span);
       const progress = clamp((leg.before + fraction * leg.distance) / total);
@@ -104,44 +145,40 @@
       // A wait belongs to the platform. Moving along the ride must not
       // gradually consume time already spent waiting for that vehicle.
       const atPlatform = offset <= 10 && route.legs[leg.index].mode === "transit";
-      let waiting = atPlatform ? leg.wait : 0;
-      const boarding = route.legs[leg.index].boardingTime;
-      if (atPlatform && boarding) waiting = Math.max(0, (boarding - Date.now()) / 1000);
-      const elapsed = leg.elapsed - waiting + fraction * leg.duration;
-      const remainingSeconds = state === "arrived" ? 0 : duration * (1 - (seconds ? elapsed / seconds : progress));
       const offsets = stopOffsets(leg);
       const nextStopIndex = offsets.findIndex(value => value > offset + 6);
       const nextStopMeters = nextStopIndex < 0 ? null : (offsets[nextStopIndex] - offset) * leg.distance / leg.span;
-      return { state, position, legIndex: leg.index, legRemaining, progress, remaining: (1 - progress) * total,
-        remainingSeconds, atPlatform, nextStopIndex, nextStopMeters };
+      const spatial = { state, position, legIndex: leg.index, legFraction: fraction, legRemaining, progress,
+        remaining: (1 - progress) * total, atPlatform, nextStopIndex, nextStopMeters };
+      return { ...spatial, ...estimate(spatial, now) };
     }
 
-    function update({ longitude: x, latitude: y, accuracy } = {}) {
-      if (!valid(x, y)) return snapshot("uncertain", current ? [current.x, current.y] : [lon, lat]);
-      if (!Number.isFinite(accuracy) || accuracy < 0 || accuracy > 50) return snapshot("uncertain", [x, y]);
+    function update({ longitude: x, latitude: y, accuracy } = {}, now = Date.now()) {
+      if (!valid(x, y)) return snapshot("uncertain", current ? [current.x, current.y] : [lon, lat], now);
+      if (!Number.isFinite(accuracy) || accuracy < 0 || accuracy > 50) return snapshot("uncertain", [x, y], now);
       const best = { score: Infinity };
       const previous = current?.at ?? (Math.hypot((x - lon) * LON, (y - lat) * LAT) < 20 ? 0 : null);
       for (const leg of legs) project(leg, x, y, best, previous, Math.max(30, accuracy * 1.5));
-      if (!best.leg) return snapshot("off-route", [x, y]);
+      if (!best.leg) return snapshot("off-route", [x, y], now);
       const finishRadius = Math.min(15, length / 3);
       const endGap = Math.hypot((x - end[0]) * LON, (y - end[1]) * LAT);
       // A projection beyond the end of the line clamps to the endpoint.
       // Do not advance to 100% while the fix is still outside the arrival area.
       if (best.at >= length && endGap > finishRadius) {
-        return snapshot(endGap > finishRadius + accuracy ? "off-route" : "uncertain", [x, y]);
+        return snapshot(endGap > finishRadius + accuracy ? "off-route" : "uncertain", [x, y], now);
       }
       if (length - best.at <= finishRadius && endGap <= finishRadius) {
-        if (accuracy > 20) return snapshot("uncertain", [x, y]);
+        if (accuracy > 20) return snapshot("uncertain", [x, y], now);
         const leg = legs.at(-1);
         current = { leg, offset: leg.span, at: length, x: end[0], y: end[1] };
-        return snapshot("arrived", [...end]);
+        return snapshot("arrived", [...end], now);
       }
       // Hysteresis suppresses small backwards jumps at stops and leg joins.
       const change = best.at - (current?.at ?? 0);
       if (!current || change >= Math.min(4, accuracy * .25) || change < -Math.max(10, accuracy)) current = best;
-      return snapshot("on-route", [current.x, current.y]);
+      return snapshot("on-route", [current.x, current.y], now);
     }
-    return { total, update };
+    return { total, update, estimate };
   }
 
   root.SloiRouteProgress = Object.freeze({ create });

@@ -74,10 +74,16 @@
 }
 .trip-list-route:active { background: var(--accent-soft); transform: scale(.99); }
 .trip-list-route:focus-visible, .trip-list-dialog button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.trip-list-route-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-variant-numeric: tabular-nums; }
+.trip-list-route-head {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start;
+  gap: 8px; min-width: 0; font-variant-numeric: tabular-nums;
+}
+.trip-list-route-overview { display: flex; align-items: baseline; flex-wrap: wrap; gap: 3px 8px; min-width: 0; }
 .trip-list-duration { font-size: 20px; font-weight: 680; line-height: 1.15; }
-.trip-list-arrival { color: var(--muted); font-size: 13px; }
-.trip-list-arrow { width: 19px; height: 19px; align-self: center; margin-left: auto; color: var(--muted); }
+.trip-list-duration, .trip-list-arrival, .trip-list-distance { white-space: nowrap; }
+.trip-list-arrival, .trip-list-distance { color: var(--muted); font-size: 12px; }
+.trip-list-distance { padding-inline-start: 7px; border-inline-start: 1px solid var(--line); }
+.trip-list-arrow { width: 19px; height: 19px; margin-top: 2px; color: var(--muted); }
 .trip-list-lines { display: flex; flex-wrap: wrap; gap: 4px 5px; align-items: center; min-width: 0; }
 .trip-list-line {
   display: inline-flex; max-width: 100%; align-items: center; flex-wrap: wrap; gap: 4px; padding: 5px 7px;
@@ -95,6 +101,7 @@
 .trip-list-number { font-weight: 650; overflow-wrap: anywhere; }
 .trip-list-board-time { color: var(--muted); font-size: 11px; }
 .trip-list-transfer { color: var(--muted); font-size: 16px; line-height: 1; }
+.trip-list-timeline { display: block; min-width: 0; width: 100%; }
 .trip-list-metrics { display: flex; min-width: 0; flex-wrap: wrap; gap: 4px 12px; color: var(--muted); font-size: 12px; line-height: 1.3; }
 .trip-list-metrics > span:last-child { color: var(--ink); font-weight: 550; }
 .trip-list-empty { margin: 0; padding: 26px 10px; text-align: center; color: var(--muted); font-size: 14px; line-height: 1.45; }

@@ -56,6 +56,14 @@ def verify(page, queries, delayed):
     expect(modal.locator(".trip-list-warning")).to_be_visible()
     search.fill("")
     expect(rows).to_have_count(4)
+    expect(modal.locator(".trip-list-timeline .trip-timeline")).to_have_count(4)
+    expect(rows.first.locator(".trip-list-distance")).to_have_text("4,2 км")
+    assert rows.first.evaluate("""row => {
+        const inner = row.querySelector(".trip-list-timeline .trip-timeline").getBoundingClientRect();
+        const style = getComputedStyle(row);
+        const width = row.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+        return Math.abs(inner.width - width) < 1 && inner.height > 0;
+    }""")
     search.fill("45")
     rows.first.tap()
     expect(modal).to_be_hidden()
@@ -70,6 +78,88 @@ def verify(page, queries, delayed):
     assert len(queries) == 15
     page.locator(".routing-option[aria-pressed=true]").tap()
     expect(page.locator(".guide-detail")).to_contain_text("Трамвай 45")
+
+
+def verify_large_list(page):
+    """Keep the same row nodes across a 150-route search and status updates."""
+    page.evaluate("""() => {
+        const makeRoute = number => ({
+            mode: "transit", provider: "spb-transit", duration: 2040, distance: 5100,
+            walkingDistance: 500, transfers: 0, waitSeconds: 120,
+            departureTime: Date.UTC(2026, 11, 25, 20, 0),
+            arrivalTime: Date.UTC(2026, 11, 25, 20, 34),
+            legs: [
+                { mode: "walk", duration: 420, distance: 500 },
+                { mode: "transit", type: "bus", routeNumber: String(number), duration: 1500, distance: 4600,
+                  waitSeconds: 120, boardingTime: Date.UTC(2026, 11, 25, 20, 9), stops: [] },
+            ],
+        });
+        const sample = Array.from({ length: 150 }, (_, i) => makeRoute(i + 100));
+        window.largeTripList = SloiTripList.install({ onChoose: () => {}, onClose: () => largeTripList.close() });
+        largeTripList.update(sample, { busy: true });
+        largeTripList.open();
+        const dialog = [...document.querySelectorAll(".trip-list-dialog")].at(-1);
+        dialog.id = "large-trip-list";
+        const list = dialog.querySelector(".trip-list-results");
+        const scroll = dialog.querySelector(".trip-list-scroll");
+        const anchor = list.children[100];
+        scroll.scrollTop += anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        anchor.firstElementChild.focus({ preventScroll: true });
+        const offset = anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        const mutations = new MutationObserver(() => {});
+        mutations.observe(list, { childList: true, subtree: true, attributes: true });
+        let reads = 0;
+        const rectangles = new Map();
+        for (const element of [scroll, ...list.children]) {
+            const read = element.getBoundingClientRect;
+            rectangles.set(element, read);
+            element.getBoundingClientRect = function () { reads++; return read.call(this); };
+        }
+        largeTripList.update(sample.slice(), { busy: false });
+        window.listPerfStatus = { reads, mutations: mutations.takeRecords().length,
+            focused: document.activeElement === anchor.firstElementChild };
+        mutations.disconnect();
+        for (const [element, read] of rectangles) element.getBoundingClientRect = read;
+        // The array can be updated in place by the route producer. A single
+        // insertion above the viewport should preserve the old row and focus.
+        sample.unshift(makeRoute(9000));
+        largeTripList.update(sample, { busy: false });
+        window.listPerfInsert = {
+            same: list.children[101] === anchor,
+            offset: Math.abs(anchor.getBoundingClientRect().top - scroll.getBoundingClientRect().top - offset),
+            focused: document.activeElement === anchor.firstElementChild,
+        };
+        window.listPerfRows = [...list.children];
+    }""")
+    modal = page.locator("#large-trip-list")
+    rows = modal.locator(".trip-list-route")
+    expect(rows).to_have_count(151)
+    assert page.evaluate("listPerfStatus") == {"reads": 0, "mutations": 0, "focused": True}
+    inserted = page.evaluate("listPerfInsert")
+    assert inserted["same"] and inserted["focused"] and inserted["offset"] < 1, inserted
+    search = modal.get_by_role("searchbox")
+    search.fill("автобус 194")
+    expect(rows).to_have_count(1)
+    expect(rows.first).to_contain_text("194")
+    search.fill("")
+    expect(rows).to_have_count(151)
+    assert page.evaluate("""() => [...document.querySelector("#large-trip-list .trip-list-results").children]
+        .every((row, i) => row === listPerfRows[i])""")
+    # Check the card's complete width in both themes and orientations.
+    for theme, viewport in [("light", {"width": 320, "height": 568}), ("dark", {"width": 568, "height": 320})]:
+        page.set_viewport_size(viewport)
+        page.evaluate("(theme) => { document.documentElement.dataset.theme = theme; }", theme)
+        expect(rows.first.locator(".trip-list-timeline .trip-timeline")).to_be_visible()
+        assert rows.first.evaluate("""row => {
+            const box = row.getBoundingClientRect();
+            const distance = row.querySelector(".trip-list-distance").getBoundingClientRect();
+            const bar = row.querySelector(".trip-timeline").getBoundingClientRect();
+            return row.scrollWidth <= row.clientWidth + 1 && distance.right <= box.right && bar.right <= box.right
+                && box.left >= 0 && box.right <= innerWidth;
+        }""")
+    page.evaluate("largeTripList.close(); largeTripList.update([])")
+    expect(rows).to_have_count(0)
+    page.evaluate("largeTripList.dispose(); delete window.largeTripList; delete window.listPerfRows")
 
 
 def main():
@@ -115,12 +205,13 @@ def main():
             page.goto(origin)
             wait_for_map(page)
             verify(page, queries, delayed)
+            verify_large_list(page)
             assert not errors, errors
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
-    print("All trips OK: tram 45, combinations, live filter, partial failure, Back and exact departure")
+    print("All trips OK: tram 45, combinations, timeline, distance, live filter, partial failure, Back, exact departure and 150 stable rows")
 
 
 if __name__ == "__main__":

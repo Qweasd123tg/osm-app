@@ -6,7 +6,7 @@ const code = fs.readFileSync(new URL('../app/src/main/assets/stop-routes.js', im
 const stop = { id: '39881', coordinates: [30.319456, 59.841115], name: 'Ул. Галстяна' };
 const leg = { type: 'bus', routeId: '1306', routeNumber: '11', stops: [stop],
   boardingTime: Date.parse('2030-07-01T11:31:00+03:00') }; // Monday
-const now = Date.parse("2026-12-25T10:00:00+03:00");
+let now = Date.parse("2026-12-25T10:00:00+03:00");
 class CurrentDate extends Date { static now() { return now; } }
 const route = { RouteId: '1306', RouteNumber: '11', TransportType: 'bus' };
 const weekday = { ServiceId: '174624', ServiceName: 'Будние дни' };
@@ -34,7 +34,20 @@ function harness(handler = () => new Response(null, { status: 204 }), options = 
     },
   };
   vm.runInNewContext(code, { window, AbortController, TextDecoder, URLSearchParams, setTimeout, clearTimeout, Date: CurrentDate });
-  return { headway: window.SloiStopRoutes.headway, requests };
+  return { headway: window.SloiStopRoutes.headway, load: window.SloiStopRoutes.load, requests };
+}
+
+function deferredHarness() {
+  const responses = [];
+  const h = harness((url, init) => new Promise(resolve => responses.push(resolve)));
+  return { ...h, responses };
+}
+
+async function waitForRequests(h, count) {
+  for (let i = 0; h.requests.length < count && i < 100; ++i) {
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(h.requests.length, count);
 }
 
 {
@@ -116,4 +129,133 @@ function harness(handler = () => new Response(null, { status: 204 }), options = 
   const big = harness(() => new Response('[]', { headers: { 'content-length': '1048577' } }));
   assert.equal(await big.headway(leg), null);
 }
-console.log('Stop frequency OK: scheduled service and direction, ordinary and special days, gap fallback, ambiguity, cache and cancellation');
+
+{
+  // Viewing three equivalent departures at once should reuse both portal
+  // endpoints. Cancelling one view must not disrupt the other consumers.
+  const h = deferredHarness(), abort = new AbortController();
+  const removed = h.headway(leg, abort.signal);
+  const rejected = assert.rejects(removed, { name: 'AbortError' });
+  const a = h.headway(leg);
+  const b = h.headway({ ...leg, boardingTime: leg.boardingTime + 7 * 60000 });
+  assert.equal(h.requests.length, 1);
+  h.responses[0](Response.json(plan));
+  await waitForRequests(h, 2);
+  abort.abort();
+  await rejected;
+  assert.equal(h.requests[1].signal.aborted, false);
+  h.responses[1](Response.json(freq));
+  assert.deepEqual(await Promise.all([a, b]), [444, 444]);
+  assert.equal(h.requests.length, 2, 'A concurrent group shares one plan and one frequency request');
+}
+{
+  // Card A is destroyed and B immediately opens at the same boarding point.
+  // The aborted owner must never receive A's answer or trigger frequency.
+  const h = deferredHarness(), abort = new AbortController();
+  const first = h.headway(leg, abort.signal);
+  const rejected = assert.rejects(first, { name: 'AbortError' });
+  abort.abort();
+  const second = h.headway({ ...leg, boardingTime: leg.boardingTime + 7 * 60000 });
+  await rejected;
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].signal.aborted, false, 'Same-turn handoff keeps one shared request alive');
+  h.responses[0](Response.json(plan));
+  await waitForRequests(h, 2);
+  h.responses[1](Response.json(freq));
+  assert.equal(await second, 444);
+}
+{
+  // Simulate a transport that still resolves an aborted fetch. A subsequent
+  // fresh request must be independent and the old data must not be cached.
+  const h = deferredHarness(), abort = new AbortController();
+  const initial = h.headway(leg, abort.signal);
+  abort.abort();
+  await assert.rejects(initial, { name: 'AbortError' });
+  assert(h.requests[0].signal.aborted);
+  const fresh = h.headway(leg);
+  await waitForRequests(h, 2);
+  h.responses[1](Response.json(plan));
+  await waitForRequests(h, 3);
+  h.responses[2](Response.json([frequency(weekday, 510)]));
+  assert.equal(await fresh, 510);
+  h.responses[0](Response.json([]));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(await h.headway(leg), 510);
+  assert.equal(h.requests.length, 3, 'A cancelled old response cannot poison the current cache');
+}
+{
+  const h = deferredHarness(), abort = new AbortController();
+  const pending = h.headway(leg, abort.signal);
+  abort.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  h.responses[0](Response.json(plan));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.requests.length, 1, 'A departed consumer does not trigger a follow-up frequency request');
+}
+{
+  let attempt = 0;
+  const h = harness(url => {
+    if (url.pathname.endsWith('/plan')) {
+      if (++attempt === 1) return new Response('busy', { status: 503 });
+      if (attempt === 2) return Response.json({ error: 'invalid timetable' });
+      return Response.json(plan);
+    }
+    return Response.json(freq);
+  });
+  assert.equal(await h.headway(leg), null);
+  assert.equal(await h.headway(leg), null);
+  assert.equal(await h.headway(leg), 444);
+  assert.deepEqual(h.requests.map(row => row.url.pathname.split('/').at(-1)), ['plan', 'plan', 'plan', 'frequency']);
+}
+{
+  // A temporary frequency failure produces the current departure gap. A
+  // later request can still obtain the official period without repeating plan.
+  const h = deferredHarness();
+  const first = h.headway(leg), second = h.headway(leg);
+  h.responses[0](Response.json(plan));
+  await waitForRequests(h, 2);
+  h.responses[1](new Response('busy', { status: 503 }));
+  assert.deepEqual(await Promise.all([first, second]), [420, 420]);
+  const retry = h.headway(leg);
+  await waitForRequests(h, 3);
+  h.responses[2](Response.json(freq));
+  assert.equal(await retry, 444);
+  assert.deepEqual(h.requests.map(row => row.url.pathname.split('/').at(-1)), ['plan', 'frequency', 'frequency']);
+}
+{
+  const h = harness(url => Response.json(url.pathname.endsWith('/plan') ? plan : freq));
+  const initial = now;
+  assert.equal(await h.headway(leg), 444);
+  now += 5 * 60000;
+  assert.equal(await h.headway(leg), 444);
+  assert.equal(h.requests.length, 4, 'Expired responses must be fetched again');
+  now = initial;
+  assert.equal(await h.headway(leg), 444);
+  assert.equal(h.requests.length, 6, 'A backwards clock change expires cached data too');
+  for (let id = 2000; id < 2016; ++id) await h.headway({ ...leg, routeId: String(id) });
+  assert.equal(h.requests.length, 22);
+  assert.equal(await h.headway(leg), 444);
+  assert.equal(h.requests.length, 24, 'A large set of viewed routes evicts older timetable data');
+}
+{
+  const today = new Date(now + 3 * 3600000).toISOString().slice(0, 10);
+  const active = { ServiceId: '174626', ServiceName: 'Праздничные дни' };
+  const platform = { Id: stop.id, Name: 'УЛ. ГАЛСТЯНА', Longitude: stop.coordinates[0],
+    Latitude: stop.coordinates[1], TransportType: 'bus',
+    Routes: [{ Id: '1306', ShortName: '11', TransportType: 'bus', Direction: true, ...active }] };
+  const h = deferredHarness();
+  const routes = h.load(stop);
+  const timetable = h.headway({ ...leg, boardingTime: Date.parse(today + 'T11:31:00+03:00') });
+  assert.equal(h.requests.length, 2);
+  h.responses[1](Response.json([...plan, departure('11:31:00', active, true)]));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.requests.length, 2, 'The stop card and service discovery share the platform request');
+  h.responses[0](Response.json(platform));
+  await waitForRequests(h, 3);
+  h.responses[2](Response.json([frequency(active, 620)]));
+  assert.equal((await routes).routes[0].number, '11');
+  assert.equal(await timetable, 620);
+  assert.equal((await h.load(stop)).routes.length, 1);
+  assert.equal(h.requests.length, 3);
+}
+console.log('Stop frequency OK: schedules, intervals, LRU/TTL, concurrent consumers, handoff, retry and cancellation');

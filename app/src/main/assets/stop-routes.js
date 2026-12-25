@@ -10,8 +10,9 @@
     trolley: "Троллейбус",
   });
   const collator = new Intl.Collator("ru", { numeric: true, sensitivity: "base" });
-  const cache = new Map();
+  const stopCache = new Map();
   const scheduleCache = new Map();
+  const pendingData = new Map();
   const dataError = () => new Error("Портал вернул повреждённые данные остановки");
   const cancelled = () => Object.assign(new Error("Загрузка отменена"), { name: "AbortError" });
   const check = signal => { if (signal?.aborted) throw cancelled(); };
@@ -148,21 +149,68 @@
 
   const numberKey = number => clean(String(number ?? ""), 48).normalize("NFKC").toUpperCase().replace(/\s+/gu, "");
 
-  async function scheduleData(path, signal) {
+  function subscribeData(path, entry, signal) {
+    return new Promise((resolve, reject) => {
+      entry.readers++;
+      let settled = false;
+      function finish(callback, value) {
+        if (settled) return;
+        settled = true;
+        signal?.removeEventListener("abort", cancel);
+        entry.readers--;
+        callback(value);
+        if (!entry.readers && pendingData.get(path) === entry) {
+          // Changing itinerary cards aborts the previous view and immediately
+          // opens the next. Let it subscribe to the same pending stop data.
+          Promise.resolve().then(() => {
+            if (!entry.readers && pendingData.get(path) === entry) {
+              pendingData.delete(path);
+              entry.controller.abort();
+            }
+          });
+        }
+      }
+      const cancel = () => finish(reject, cancelled());
+      entry.promise.then(data => finish(resolve, data), error => finish(reject, error));
+      signal?.addEventListener("abort", cancel, { once: true });
+      if (signal?.aborted) cancel();
+    });
+  }
+
+  async function stopData(path, signal) {
     check(signal);
-    const saved = scheduleCache.get(path);
-    if (saved && Date.now() >= saved.time && Date.now() - saved.time < cacheTtl) {
-      scheduleCache.delete(path);
-      scheduleCache.set(path, saved);
+    const stopId = idOf(path.slice(1));
+    const cache = stopId ? stopCache : scheduleCache;
+    const saved = cache.get(path), now = Date.now();
+    if (saved && now >= saved.time && now - saved.time < cacheTtl) {
+      cache.delete(path);
+      cache.set(path, saved);
       return saved.data;
     }
-    scheduleCache.delete(path);
-    const data = await request(path, null, signal);
-    check(signal);
-    if (data !== null) {
-      scheduleCache.set(path, { time: Date.now(), data });
-      while (scheduleCache.size > 16) scheduleCache.delete(scheduleCache.keys().next().value);
+    cache.delete(path);
+    let entry = pendingData.get(path);
+    if (!entry) {
+      entry = { controller: new AbortController(), readers: 0 };
+      pendingData.set(path, entry);
+      entry.promise = request(path, null, entry.controller.signal).then(data => {
+        check(entry.controller.signal);
+        if (data !== null) {
+          const valid = stopId ? platformOf(data)?.id === stopId && Array.isArray(data.Routes) : Array.isArray(data);
+          if (!valid) throw dataError();
+          // Only the current request with interested readers may update the
+          // cache. A late response after cancellation cannot overwrite it.
+          if (entry.readers && pendingData.get(path) === entry) {
+            cache.set(path, { time: Date.now(), data });
+            while (cache.size > (stopId ? 50 : 16)) cache.delete(cache.keys().next().value);
+          }
+        }
+        return data;
+      }).finally(() => {
+        if (pendingData.get(path) === entry) pendingData.delete(path);
+      });
     }
+    const data = await subscribeData(path, entry, signal);
+    check(signal);
     return data;
   }
 
@@ -193,7 +241,7 @@
       // Actual service IDs can differ from the ordinary weekday timetable
       // on holidays. Prefer the portal's active service where it is known.
       try {
-        const data = await scheduleData("/" + idOf(stop.id), signal);
+        const data = await stopData("/" + idOf(stop.id), signal);
         const platform = platformOf(data);
         if (platform?.id === idOf(stop.id) && Array.isArray(data.Routes)
           && validPosition(stop.coordinates) && distance(stop.coordinates, platform.coordinates) <= directMeters) {
@@ -231,7 +279,7 @@
       && row.TransportType === leg.type && numberKey(row[numberField]) === number;
     const query = new URLSearchParams({ stopId, routeId });
     try {
-      const rows = await scheduleData("/plan?" + query, signal);
+      const rows = await stopData("/plan?" + query, signal);
       check(signal);
       if (!Array.isArray(rows)) return null;
       const plan = await selectPlan(plansAt(rows, matchesRoute, seconds), stop, boarding, matchesRoute, signal);
@@ -241,7 +289,7 @@
       query.set("skip", "0");
       query.set("take", "9999");
       try {
-        const frequency = await scheduleData("/frequency?" + query, signal);
+        const frequency = await stopData("/frequency?" + query, signal);
         check(signal);
         const intervals = new Set();
         for (const row of Array.isArray(frequency) ? frequency : []) {
@@ -286,22 +334,12 @@
   }
 
   async function byId(id, coordinates, signal) {
-    const saved = cache.get(id);
-    let result = saved && Date.now() - saved.time < cacheTtl ? saved.result : null;
-    if (result) {
-      cache.delete(id); cache.set(id, saved);
-    } else {
-      cache.delete(id);
-      const data = await request("/" + id, null, signal);
-      if (!data) return { kind: "missing" };
-      const platform = platformOf(data);
-      if (!platform || platform.id !== id || !Array.isArray(data.Routes)) throw dataError();
-      result = { kind: "routes", platform, routes: routesOf(data.Routes) };
-      cache.set(id, { time: Date.now(), result });
-      while (cache.size > 50) cache.delete(cache.keys().next().value);
-    }
-    if (distance(coordinates, result.platform.coordinates) > directMeters) return { kind: "missing" };
-    return result;
+    const data = await stopData("/" + id, signal);
+    check(signal);
+    if (!data) return { kind: "missing" };
+    const platform = platformOf(data);
+    if (distance(coordinates, platform.coordinates) > directMeters) return { kind: "missing" };
+    return { kind: "routes", platform, routes: routesOf(data.Routes) };
   }
 
   async function load({ id, name, coordinates }, { signal } = {}) {
