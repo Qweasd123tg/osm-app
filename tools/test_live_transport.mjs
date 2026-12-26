@@ -12,18 +12,30 @@ const flush=async()=>{for(let i=0;i<20;i++)await tick();};
 function harness(fetch, canvasLabels=false, onJourneyPositions, overrideView, watchCallbacks = {}) {
   let now=AT,nextId=0;
   const timers=new Map(),visibility=new Set(),requests=[];
-  const work={parses:0,clocks:0,featureEncodes:0,publishes:[]};
+  const work={parses:0,isoFormats:0,clocks:0,featureEncodes:0,featureBuffers:0,scratchBuffers:0,publishes:[]};
+  let lastScratchBuffer;
   class Clock extends Date {
     static now(){return now;}
     static parse(value){work.parses++;return Date.parse(value);}
+    toISOString(){work.isoFormats++;return super.toISOString();}
   }
   class CountedDateTimeFormat extends Intl.DateTimeFormat {
     format(value){work.clocks++;return super.format(value);}
   }
   class CountedEncoder extends TextEncoder {
     encode(value){
-      if(typeof value==='string'&&value.startsWith('{"type":"Feature",'))work.featureEncodes++;
+      if(typeof value==='string'&&value.startsWith('{"type":"Feature",')){
+        work.featureEncodes++;
+        work.featureBuffers++;
+      }
       return super.encode(value);
+    }
+    encodeInto(value, target){
+      if(typeof value==='string'&&value.startsWith('{"type":"Feature",')){
+        work.featureEncodes++;
+        if(lastScratchBuffer!==target){work.scratchBuffers++;lastScratchBuffer=target;}
+      }
+      return super.encodeInto(value, target);
     }
   }
   const document={hidden:false,addEventListener(type,fn){assert.equal(type,'visibilitychange');visibility.add(fn);},removeEventListener(type,fn){visibility.delete(fn);}};
@@ -142,13 +154,15 @@ h=harness(async()=>response([]));
 let busyData=h.api.normalizeVehicles(busyFeed,busyOptions);
 assert.equal(Object.values(busyData).reduce((count, collection)=>count+collection.features.length,0),1000);
 assert.equal(h.work.parses,20,'Parse each shared timestamp once, including the clock-inference pass');
+assert.equal(h.work.isoFormats,20,'Reuse precise ISO strings only for shared timestamps');
 assert.equal(h.work.clocks,21,'Format twenty distinct seconds plus the common arrival time');
 const millisecondFeed=busyFeed.map((row,index)=>({
   ...row,DateTime:new Date(Date.parse(row.DateTime)-index-1).toISOString(),
 }));
-h.work.parses=0;h.work.clocks=0;
+h.work.parses=0;h.work.isoFormats=0;h.work.clocks=0;
 busyData=h.api.normalizeVehicles(millisecondFeed,busyOptions);
 assert.equal(h.work.parses,1000);
+assert.equal(h.work.isoFormats,1000);
 assert.equal(h.work.clocks,21);
 for(const feature of Object.values(busyData).flatMap(collection=>collection.features)){
   assert.equal(feature.properties.observationTime,millisecondFeed[Number(feature.properties.vehicleId)-1].DateTime);
@@ -170,6 +184,9 @@ await h.host.enable('spb-live');
 assert.equal(h.requests.length,5);
 assert.deepEqual(h.work.publishes,['bus','tram','trolley','bus','tram','trolley']);
 assert.equal(h.work.featureEncodes,1000,'Refined pages reuse the retained feature sizes');
+assert.equal(h.work.featureBuffers,0,'Small records use a shared byte buffer');
+assert.equal(h.work.scratchBuffers,1);
+assert.equal(h.work.parses,25,'Shared timestamps are parsed once across the parent and child pages, and merge reuses the accepted time');
 assert.equal(h.work.clocks,21,'Refined pages reuse already accepted observation labels');
 const acceptedTram=h.data('tram'), acceptedTrolley=h.data('trolley');
 const otherBusReceipt=h.data().features.find(feature=>feature.id==='bus:4').properties.receivedAt;
@@ -177,6 +194,9 @@ await h.advance(16000);
 assert.equal(h.requests.length,10);
 assert.deepEqual(h.work.publishes.slice(6),['bus']);
 assert.equal(h.work.featureEncodes,1001);
+assert.equal(h.work.featureBuffers,0);
+assert.equal(h.work.scratchBuffers,1);
+assert.equal(h.work.parses,51,'The next poll has an independent cache and one additional new observation');
 assert.equal(h.work.clocks,23,'Only the new bus needs its Moscow-time label formatted');
 assert.equal(h.data('tram'),acceptedTram);
 assert.equal(h.data('trolley'),acceptedTrolley);
@@ -724,6 +744,38 @@ const currentIds=new Set(h.data().features.map(f=>f.id));
 assert.equal(currentIds.size,h.data().features.length);
 for(let id=4000;id<5800;id++)assert(currentIds.has('bus:'+id));
 assert(currentIds.size<3600);
+h.host.dispose();
+
+// Account for the original byte budget with escaped strings, Cyrillic and
+// supplementary Unicode characters. Keep the same accepted and retained
+// records in insertion order even when the two snapshots exceed the limit.
+const unicodeFrame = n => Array.from({length:1400}, (_,i)=>({
+  ...fix(`машина-🚌-"\\-${n}-${i}`,(n-1)*16000,30.33), RouteShortName:'К "45" 🚌',
+  VehicleLabel:'Борт-🚌-"\\-123456789', LicencePlate:'Р677ТО198',
+}));
+const unicodeFrames=[unicodeFrame(1),unicodeFrame(2)];
+h=harness(async(_u,_o,n)=>snapshot(unicodeFrames[n-1],(n-1)*16000));
+const [oldUnicode,newUnicode]=unicodeFrames.map((frame,index)=>h.api.normalizeVehicles(frame,{
+  bounds,types,receivedAt:AT+index*16000,
+}).bus.features);
+const byteCost=feature=>Buffer.byteLength(JSON.stringify(feature),'utf8')+384;
+const byteLimit=2*1024*1024-1024;
+let usedBytes=newUnicode.reduce((sum,feature)=>sum+byteCost(feature),0);
+assert(usedBytes<byteLimit);
+const retainedUnicode=[];
+for(const feature of oldUnicode){
+  const bytes=byteCost(feature);
+  if(usedBytes+bytes>byteLimit)continue;
+  retainedUnicode.push(feature.id);usedBytes+=bytes;
+}
+assert(retainedUnicode.length>0&&retainedUnicode.length<oldUnicode.length);
+await h.host.enable('spb-live');
+await h.advance(16000);
+assert.equal(state(h).status,'ready');
+assert.deepEqual(plain(h.data().features.map(feature=>feature.id)),[
+  ...retainedUnicode,...newUnicode.map(feature=>feature.id),
+]);
+assert.equal(h.work.featureBuffers,0);
 h.host.dispose();
 
 // Recoverable statuses, fetch rejection and interrupted stream reads also work

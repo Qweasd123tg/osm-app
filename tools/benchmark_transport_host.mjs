@@ -39,7 +39,7 @@ const options = {
   pointType: "vehicleType", pointLabel: "label", pointLabelStyle: "vehicle", pointLabelColorProperty: "labelColor",
 };
 const count = 1000;
-const times = [];
+const times = [], cpuTimes = [];
 for (let tick = 0; tick < 30; tick++) {
   const receivedAt = Date.UTC(2026, 9, 1) + tick * 16000;
   const stamp = new Date(receivedAt).toISOString();
@@ -50,9 +50,16 @@ for (let tick = 0; tick < 30; tick++) {
     Location: { Longitude: 30.31 + i / 10000 + tick / 100000, Latitude: 59.88 + i / 20000 },
   }));
   const data = SloiLiveTransport.normalizeVehicles(rows, { receivedAt, types: ["bus"], bounds: [[30, 59], [31, 60]] }).bus;
+  const cpu = process.threadCpuUsage?.();
   const start = performance.now();
   context.setGeoJson("bus", data, options);
-  if (tick >= 5) times.push(performance.now() - start);
+  if (tick >= 5) {
+    times.push(performance.now() - start);
+    if (cpu) {
+      const elapsed = process.threadCpuUsage(cpu);
+      cpuTimes.push((elapsed.user + elapsed.system) / 1000);
+    }
+  }
   else paintWrites = uploads = 0;
   const output = sources.get("module-spb-live:bus-source").data.features;
   assert.equal(output.length, count);
@@ -65,5 +72,7 @@ for (let tick = 0; tick < 30; tick++) {
 }
 host.dispose();
 times.sort((a, b) => a - b);
+cpuTimes.sort((a, b) => a - b);
 const ms = quantile => +times[Math.ceil(times.length * quantile) - 1].toFixed(2);
-console.log({ count, samples: times.length, medianMs: ms(.5), p90Ms: ms(.9), uploads, paintWrites });
+const medianThreadCpuMs = cpuTimes.length ? +cpuTimes[Math.floor(cpuTimes.length / 2)].toFixed(2) : null;
+console.log({ count, samples: times.length, medianMs: ms(.5), p90Ms: ms(.9), medianThreadCpuMs, uploads, paintWrites });

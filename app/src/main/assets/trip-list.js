@@ -42,6 +42,27 @@
     return searchLabels.get(route).some(labels => terms.every(term => labels.some(label => label.startsWith(term))));
   }
 
+  function createTripFilter() {
+    let source = null, query = "", terms = [], matches = [];
+    function search(routes, text) {
+      if (routes === source && text === query) return matches;
+      const nextTerms = words(text);
+      const sameSource = routes === source;
+      const sameTerms = nextTerms.length === terms.length && nextTerms.every((term, index) => term === terms[index]);
+      if (!sameSource || !sameTerms) {
+        // Every result matching the new, more specific terms must also
+        // have matched the previous terms. Recheck just those candidates.
+        // Backspacing and newly arrived routes restore the full scan.
+        const narrower = sameSource && terms.every(term => nextTerms.some(next => next.startsWith(term)));
+        matches = nextTerms.length ? (narrower ? matches : routes).filter(route => matchTrip(route, nextTerms)) : routes;
+      }
+      source = routes; query = text; terms = nextTerms;
+      return matches;
+    }
+    function clear() { source = null; query = ""; terms = []; matches = []; }
+    return Object.freeze({ search, clear });
+  }
+
   function sameOrder(a, b) {
     return a === b || (a.length === b.length && a.every((route, index) => route === b[index]));
   }
@@ -175,7 +196,8 @@
     document.body.append(dialog);
 
     let routes = [], routeSet = new Set(), busy = false, partial = false, opener = null, disposed = false;
-    let filteredSource = null, filteredQuery = "", filtered = [], displayed = [];
+    const filter = createTripFilter();
+    let displayed = [];
     let resetScroll = false;
     let rows = new WeakMap();
     let outsidePress = false;
@@ -244,12 +266,7 @@
       reset ||= resetScroll;
       resetScroll = false;
       const searched = query.value.trim();
-      if (routes !== filteredSource || searched !== filteredQuery) {
-        const terms = words(searched);
-        filtered = terms.length ? routes.filter(route => matchTrip(route, terms)) : routes;
-        filteredSource = routes;
-        filteredQuery = searched;
-      }
+      const filtered = filter.search(routes, searched);
       if (!sameOrder(displayed, filtered)) renderRows(filtered, reset);
       else if (reset) scroll.scrollTop = 0;
 
@@ -288,7 +305,7 @@
         hold.reset();
         list.replaceChildren();
         rows = new WeakMap();
-        displayed = []; filtered = []; filteredSource = null;
+        displayed = []; filter.clear();
         query.value = ""; resetScroll = true;
         return;
       }
@@ -330,11 +347,11 @@
       disposed = true;
       hold.dispose();
       rows = new WeakMap();
-      routes = []; routeSet.clear(); displayed = []; filtered = []; filteredSource = null;
+      routes = []; routeSet.clear(); displayed = []; filter.clear();
       dialog.remove();
     }
     return Object.freeze({ open, update, isOpen: () => dialog.open, close, dispose });
   }
 
-  root.SloiTripList = Object.freeze({ install });
+  root.SloiTripList = Object.freeze({ install, createTripFilter });
 })(window);

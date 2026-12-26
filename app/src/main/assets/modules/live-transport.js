@@ -15,12 +15,19 @@
   });
   const EMPTY = () => ({ type: "FeatureCollection", features: [] });
   const cancelled = () => Object.assign(new Error("Загрузка отменена"), { name: "AbortError" });
-  const number = (value) => (typeof value === "number" || typeof value === "string" && value.trim()) && Number.isFinite(Number(value)) ? Number(value) : null;
+  function number(value) {
+    if (typeof value === "string" && value.trim()) value = Number(value);
+    return Number.isFinite(value) ? value : null;
+  }
   function position(longitude, latitude) {
     const lon = number(longitude), lat = number(latitude);
     return lon !== null && lat !== null && Math.abs(lon) <= 180 && Math.abs(lat) <= 85 ? [lon, lat] : null;
   }
-  const text = (value, limit = 120) => typeof value === "string" || typeof value === "number" ? String(value).replace(/\s+/g, " ").trim().slice(0, limit) : "";
+  function text(value, limit = 120) {
+    if (typeof value === "number") return String(value).slice(0, limit);
+    if (typeof value !== "string") return "";
+    return (/\s/u.test(value) ? value.replace(/\s+/g, " ").trim() : value).slice(0, limit);
+  }
   function vehicleNumber(value) {
     const result = text(value, 33);
     return result.length <= 32 && !/[\u0000-\u001f\u007f]/u.test(result) ? result : "";
@@ -31,7 +38,7 @@
     // The current city feed repeats the fleet number in LicencePlate for
     // electric transport. Preserve a separate value if the source has one.
     const fleetNumber = label || (type !== "bus" && /^\d+$/u.test(licence) ? licence : "");
-    const plateNumber = licence.toUpperCase() !== fleetNumber.toUpperCase() ? licence : "";
+    const plateNumber = licence && licence !== fleetNumber && licence.toUpperCase() !== fleetNumber.toUpperCase() ? licence : "";
     const numbers = {};
     if (fleetNumber) numbers.fleetNumber = fleetNumber;
     if (plateNumber) numbers.plateNumber = plateNumber;
@@ -46,7 +53,10 @@
   const inCoverage = ([lon, lat]) => lon >= COVERAGE_WEST && lon <= COVERAGE_EAST && lat >= COVERAGE_SOUTH && lat <= COVERAGE_NORTH;
   const hidden = () => root.document?.hidden === true;
   const routeKey = (type, route) => `${type}:${route.toLocaleLowerCase("ru")}`;
-  const portalRouteId = value => /^[1-9]\d{0,15}$/u.test(String(value ?? "")) ? String(value) : "";
+  function portalRouteId(value) {
+    const id = String(value ?? "");
+    return /^[1-9]\d{0,15}$/u.test(id) ? id : "";
+  }
   const serviceKey = (type, number) => routeKey(type, root.SloiBundledModules?.normalizeRouteNumber?.(number) || number);
   const clockFormatter = new Intl.DateTimeFormat("ru-RU", { timeZone: "Europe/Moscow", hour: "2-digit", minute: "2-digit", second: "2-digit" });
   const retryMessage = "Не удалось обновить транспорт. Повторим автоматически.";
@@ -226,11 +236,11 @@
       && feature.geometry.coordinates[0] === point[0] && feature.geometry.coordinates[1] === point[1];
   }
   function normalizeVehicles(payload, { bounds, types, displayTypes = types, route = "", routes = null, routeId = "",
-    receivedAt, referenceTime = receivedAt, onStale, onExcluded, watchedVehicle, onWatchedObservation, retainedFixes }) {
+    receivedAt, referenceTime = receivedAt, onStale, onExcluded, watchedVehicle, onWatchedObservation, retainedFixes },
+    parsedTimes = new Map(), seen = new Map()) {
     if (!Array.isArray(payload) || payload.length > MAX_ROWS) throw new Error("Источник транспорта вернул несовместимый список");
     const selection = normalizeRoutes(routes), selected = selection === null ? null : new Map(selection.map(item => [serviceKey(item.type, item.number), item]));
     const previewColor = routeId && selection?.length === 1 ? selection[0].color : "";
-    const parsedTimes = new Map();
     function parseTime(raw) {
       let parsed = parsedTimes.get(raw);
       if (parsed === undefined) {
@@ -252,8 +262,16 @@
     }
     const inferredOffset = local > utc ? moscowOffset : 0;
     const result = Object.fromEntries(Object.keys(TYPES).map(type => [type, EMPTY()]));
-    const seen = new Map(), wanted = text(route, 12).toLocaleLowerCase("ru");
-    const routeSelections = new Map(), lowerRouteNames = new Map();
+    const wanted = text(route, 12).toLocaleLowerCase("ru");
+    const routeSelections = new Map(), lowerRouteNames = new Map(), routeNames = new Map();
+    function routeNameOf(raw) {
+      let name = routeNames.get(raw);
+      if (name === undefined) {
+        name = text(raw, 12);
+        routeNames.set(raw, name);
+      }
+      return name;
+    }
     function selectedRoute(type, name) {
       if (!selected) return null;
       const key = `${type}:${name}`;
@@ -276,6 +294,8 @@
     // contain hundreds of distinct millisecond timestamps from the same
     // few seconds, so format each displayed second only once per response.
     const clockLabels = new Map();
+    // ISO conversion is only worth caching if many fixes share timestamps.
+    const observationLabels = parsedTimes.size < payload.length / 2 ? new Map() : null;
     function clockLabel(observed) {
       const second = Math.floor(observed / 1000);
       let label = clockLabels.get(second);
@@ -285,12 +305,21 @@
       }
       return label;
     }
+    function observationLabel(observed) {
+      if (!observationLabels) return new Date(observed).toISOString();
+      let label = observationLabels.get(observed);
+      if (label === undefined) {
+        label = new Date(observed).toISOString();
+        observationLabels.set(observed, label);
+      }
+      return label;
+    }
     let receivedTime, watchedObservation, watchNumber;
     for (const item of payload) {
       const type = item?.TransportType;
       if (!Object.hasOwn(TYPES, type) || !types.includes(type)) continue;
       const point = position(item.Location?.Longitude, item.Location?.Latitude);
-      const id = text(item.VehicleId, 64), routeName = text(item.RouteShortName, 12);
+      const id = text(item.VehicleId, 64), routeName = routeNameOf(item.RouteShortName);
       const reportedRoute = portalRouteId(item.RouteId);
       if (!point || !id || !routeName) continue;
       const chosen = selectedRoute(type, routeName);
@@ -345,7 +374,7 @@
         color: previewColor || chosen?.color || TYPES[type].color, labelColor: previewColor || chosen?.color || TYPES[type].labelColor, vehicleType: type,
         // Layer properties only carry numeric values up to 1e12. Keep the
         // millisecond timestamp intact when reading a tapped map feature.
-        heading, rawTimestamp, observationTime: new Date(adjusted).toISOString(), receivedAt: String(receivedAt),
+        heading, rawTimestamp, observationTime: observationLabel(adjusted), receivedAt: String(receivedAt),
         timeConfirmed: confirmed, route: routeName, vehicleId: id, routeId: reportedRoute,
         ...(routeDirection === 0 || routeDirection === 1 ? { routeDirection: routeDirection + 1 } : {}),
       }, geometry: { type: "Point", coordinates: point } };
@@ -418,6 +447,7 @@
     // Keep a bounded timestamp after expiry so replayed packets cannot revive a fix.
     const recent = new Map(), latest = new Map();
     const featureCosts = new WeakMap();
+    let costBuffer;
     let expiryTimer = null, renderedEmpty = false;
     function forget() {
       clearTimeout(expiryTimer); expiryTimer = null;
@@ -469,7 +499,7 @@
       }
       return before !== recent.size;
     }
-    function merge(bounds, data, response, partial = false) {
+    function merge(bounds, data, response, partial = false, observations) {
       const next = new Set(), used = new Map();
       const now = Date.now();
       let changed = prune(bounds);
@@ -481,7 +511,11 @@
         if (!encoder) return 0;
         let bytes = featureCosts.get(feature);
         if (bytes === undefined) {
-          bytes = encoder.encode(JSON.stringify(feature)).length + 384;
+          const serialized = JSON.stringify(feature);
+          // Reuse a scratch buffer for the usual small records. The fallback
+          // keeps the exact UTF-8 byte count even for unusually long records.
+          const encoded = encoder.encodeInto?.(serialized, costBuffer ??= new Uint8Array(4096));
+          bytes = (encoded?.read === serialized.length ? encoded.written : encoder.encode(serialized).length) + 384;
           featureCosts.set(feature, bytes);
         }
         return bytes;
@@ -490,7 +524,7 @@
         for (const feature of data?.[type].features || []) {
           const { id, properties } = feature;
           const known = recent.get(id);
-          const observed = known?.feature === feature ? known.observed : Date.parse(properties.observationTime);
+          const observed = observations.get(id).time;
           const previous = latest.get(id) ?? -Infinity;
           if (observed <= previous) {
             // Refitting the map can make two requests within one GPS tick.
@@ -566,11 +600,15 @@
       const inView = () => isCurrent() && sameArea(bounds, viewArea(ctx.getView()));
       const started = Date.now();
       let stale = false;
+      // A refinement overlaps the first page. Keep parsed source timestamps
+      // for this poll only, independently of each page's clock correction.
+      const parsedTimes = new Map();
       function accept(response, partial = false) {
         const currentBounds = viewArea(ctx.getView());
         const activeWatch = getWatchedVehicle?.();
         syncWatch(activeWatch);
         let observedWatch;
+        const observations = new Map();
         const data = normalizeVehicles(response.data, { bounds: currentBounds, types: requestTypes, displayTypes: types, route, routes, routeId,
           watchedVehicle: activeWatch, onWatchedObservation(observation) { observedWatch = observation; },
           retainedFixes: recent, receivedAt: response.receivedAt, referenceTime: response.referenceTime, onStale: () => { stale = true; },
@@ -579,8 +617,8 @@
               latest.set(id, observed);
               recent.get(id).expires = 0;
             }
-          } });
-        merge(currentBounds, data, response, partial);
+          } }, parsedTimes, observations);
+        merge(currentBounds, data, response, partial, observations);
         // Publish the map frame before its watch marker so both can follow
         // the same interpolated position when the vehicle is visible.
         if (observedWatch) updateWatchObservation(observedWatch);

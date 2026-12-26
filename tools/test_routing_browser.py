@@ -470,6 +470,11 @@ def main():
             assert "T07:40:" in transit_query(requested[-1])["startTime"][0]
             assert page.locator(".routing-option").count() == 1
             assert_cards_visible(page)
+            # On a tall phone revealing the controls must not push the
+            # origin out of view, even if the disclosure animation finished
+            # after the result arrived.
+            assert page.locator(".routing-form").evaluate(
+                "form => form.scrollHeight <= form.clientHeight + 1")
             assert page.locator(".routing-option").get_attribute("aria-pressed") == "true"
             assert "Без пересадок" in page.locator(".routing-option").inner_text()
             assert page.locator(".routing-parameters").evaluate("e=>e.open"), "A response must not collapse filters being edited"

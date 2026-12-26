@@ -119,6 +119,19 @@ assert.equal(new Set(data().map(f=>f.properties.__moduleVehicleIconImage)).size,
 const count=images.size;
 for(let heading=0;heading<360;heading+=5)render([feature(heading),feature(null,'tram'),feature(heading,'trolley')]);
 assert.equal(images.size,count,'Heading changes reuse sprites instead of allocating rotated bitmaps');
+// A full fleet can share just two body styles. Compute contrast once per
+// style while preserving the distinct type glyphs and the individual courses.
+let contrastCalls = 0;
+sandbox.window.SloiVehicleMarkers = { ...renderer, foreground(color) {
+  contrastCalls++;
+  return renderer.foreground(color);
+} };
+render(Array.from({length:1000}, (_, i) => feature(i % 2 ? i % 360 : null, ['bus','tram','trolley'][i % 3])));
+assert.equal(contrastCalls, 2);
+assert.equal(new Set(data().map(f=>f.properties.__moduleVehicleIconImage)).size,3);
+assert.equal(data()[999].properties.__moduleVehicleHeading,279);
+assert.equal(data()[998].properties.__moduleVehicleHeadingKnown,false);
+sandbox.window.SloiVehicleMarkers = renderer;
 assert.throws(()=>context.setGeoJson('bad',{type:'FeatureCollection',features:[]},{pointMarker:'bad'}),/маркер/);
 assert.throws(()=>context.setGeoJson('bad',{type:'FeatureCollection',features:[]},{pointMarker:'vehicle',pointHeading:'x;injection'}),/поле/);
 render([null,-1,360,'90'].map(h=>feature(h)));

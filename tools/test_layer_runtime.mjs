@@ -245,6 +245,40 @@ assert(!Object.hasOwn(shadowed.data.features[0].properties,"constructor"));
 assert.equal(shadowed.data.features[0].properties.receivedAt,"1798233327549");
 assert.throws(() => validateGeoJson("🌲".repeat(524289)), /2 МиБ/);
 
+// Compare the module snapshot path with the original object validator.
+// A module owns its data even when every property and coordinate is valid.
+const { validateLabeledGeoJson } = context.window.SloiLayerRuntime;
+const fixtures = [
+  { label: "45", receivedAt: "1798233327549", __moduleLabelImage: "label-2", weight: .8 },
+  { label: "🚎", name: "я".repeat(199) + "🚎", badTimestamp: 1798233327549, active: false },
+  { constructor: "x", ["__proto__"]: "y", hasOwnProperty: "yes", nested: [0], "": true, toString: 1 },
+  Object.fromEntries(Array.from({ length: 70 }, (_, i) => ["field" + i, i])),
+  null,
+];
+const snapshot = { type: "FeatureCollection", features: fixtures.map((properties, i) => ({
+  id: i, type: "Feature", properties, geometry: { type: "Point", coordinates: [30 + i / 100, 59, 1] },
+})) };
+const encoded = JSON.stringify(snapshot);
+const reference = validateGeoJson(vm.runInContext("JSON.parse", context)(encoded));
+assert.deepEqual(validateLabeledGeoJson(snapshot), reference);
+assert.deepEqual(validateGeoJson(encoded), reference);
+assert.equal(JSON.stringify(snapshot), encoded);
+assert.throws(() => validateLabeledGeoJson({ ...snapshot, padding: "🚌".repeat(524288) }), /лимит/);
+assert.throws(() => validateLabeledGeoJson({ ...snapshot, features: [
+  { ...snapshot.features[0], geometry: { type: "Point", coordinates: [180, 86] } },
+] }), /границ/);
+// Missing property bags expand during normalization. The decorated input
+// fits, but the normalized collection must still obey the same byte limit.
+const dense = { type: "FeatureCollection", features: Array.from({ length: 4000 }, () => ({
+  type: "Feature", geometry: { type: "Point", coordinates: [30, 60] },
+})) };
+for (const item of dense.features.slice(0, 1000)) {
+  item.properties = { a: "я".repeat(450), b: "я".repeat(435) };
+}
+const denseSize = Buffer.byteLength(JSON.stringify(dense));
+assert.ok(denseSize < 2 ** 21 && denseSize + 3000 * (',"properties":{}').length > 2 ** 21, denseSize);
+assert.throws(() => validateLabeledGeoJson(dense), /2 МиБ/);
+
 const denseCoordinates = Array.from({ length: 50001 }, (_, index) => [30, 59 + index / 1000000]);
 assert.throws(() => validateGeoJson(JSON.stringify({
   type: "LineString", coordinates: denseCoordinates,

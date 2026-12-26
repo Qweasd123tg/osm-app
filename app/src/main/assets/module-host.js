@@ -409,11 +409,6 @@
         vehicles.dispose();
       });
       const labelKey = (text, color, style) => (style === "text" ? `text-${root.document?.documentElement?.dataset?.theme || "light"}|` : `${style}|`) + color + "|" + text;
-      const labelImage = (value, color, style) => {
-        const text = labelText(value);
-        if (!text) return "";
-        return labels.image(labelKey(text, color, style), () => drawLabel(text, color, style));
-      };
       const drawLabel = (text, color, style) => {
         const canvas = root.document.createElement("canvas"), context = canvas.getContext("2d");
         if (!context) return "";
@@ -566,8 +561,10 @@
             && supportsImages && typeof root.Path2D === "function";
           const vehicleMarkers = pointMarker === "vehicle" && supportsMarkerSprites;
           const pointIcons = pointIcon !== null && supportsMarkerSprites;
-          if (vehicleMarkers && safe?.type === "FeatureCollection" && Array.isArray(safe.features)) {
-            const points = safe.features.filter(feature => feature?.geometry?.type === "Point");
+          const rasterLabels = pointLabel !== null && supportsImages;
+          const points = (vehicleMarkers || rasterLabels) && safe?.type === "FeatureCollection" && Array.isArray(safe.features)
+            ? safe.features.filter(feature => feature?.geometry?.type === "Point") : null;
+          if (vehicleMarkers && points) {
             const heading = feature => typeof feature.properties?.[pointHeading] === "number" && Number.isFinite(feature.properties[pointHeading])
               && feature.properties[pointHeading] >= 0 && feature.properties[pointHeading] < 360 ? feature.properties[pointHeading] : null;
             const bodyKey = (color, directed) => `body|${color}|${directed ? "directional" : "neutral"}`;
@@ -575,50 +572,70 @@
             const commonKeys = [bodyKey(neutralColor, true), bodyKey(neutralColor, false), ...markerSprites.types.flatMap(type => [iconKey(type, "#ffffff"), iconKey(type, "#1f2937")])];
             const fallbackKeys = [bodyKey(color, true), bodyKey(color, false)];
             const wanted = new Set(points.length ? [...commonKeys, ...fallbackKeys] : []);
-            for (const feature of points) {
-              wanted.add(bodyKey(featureColor(feature), heading(feature) !== null));
-              const type = feature.properties?.[pointType];
-              if (markerSprites.types.includes(type)) wanted.add(iconKey(type, markerSprites.foreground(featureColor(feature))));
-            }
+            // Both glyph contrasts for every transport type are already
+            // reserved. Only bodies depend on the incoming palette.
+            const bodies = new Map();
+            const styles = points.map(feature => {
+              const tint = featureColor(feature), directed = heading(feature) !== null;
+              const key = bodyKey(tint, directed);
+              let style = bodies.get(key);
+              if (!style) {
+                style = { tint, directed };
+                bodies.set(key, style);
+                wanted.add(key);
+              }
+              return style;
+            });
             vehicles.updateKeys(localId, wanted);
             // Reserve each source's default bodies before optional custom colors.
             // An exhausted texture budget must not hide a vehicle entirely.
             const common = points.length ? Object.fromEntries([true, false].map(directed => [String(directed), vehicleImage(bodyKey(neutralColor, directed), () => root.SloiVehicleMarkers.body(neutralColor, directed))])) : {};
             if (points.length) for (const type of markerSprites.types) for (const foreground of ["#ffffff", "#1f2937"]) iconImage(type, foreground);
             const defaults = points.length ? Object.fromEntries([true, false].map(directed => [String(directed), vehicleImage(bodyKey(color, directed), () => root.SloiVehicleMarkers.body(color, directed)) || common[String(directed)]])) : {};
-            for (const feature of points) {
-              const course = heading(feature), directed = course !== null, type = feature.properties?.[pointType], tint = featureColor(feature);
-              const customBody = vehicleImage(bodyKey(tint, directed), () => root.SloiVehicleMarkers.body(tint, directed));
+            for (const [key, style] of bodies) {
+              const { tint, directed } = style;
+              const customBody = vehicleImage(key, () => root.SloiVehicleMarkers.body(tint, directed));
               const fallback = defaults[String(directed)];
-              const body = customBody || fallback || "";
+              style.body = customBody || fallback || "";
               const actualTint = customBody ? tint : fallback === common[String(directed)] ? neutralColor : color;
-              const foreground = markerSprites.foreground(actualTint);
-              const icon = markerSprites.types.includes(type) ? iconImage(type, foreground) : "";
+              style.foreground = markerSprites.foreground(actualTint);
+            }
+            for (let i = 0; i < points.length; i++) {
+              const feature = points[i], type = feature.properties?.[pointType], course = heading(feature);
+              const { body, foreground } = styles[i];
               const props = styleProperties(feature);
               props.__moduleVehicleBodyImage = body;
-              props.__moduleVehicleIconImage = icon;
+              props.__moduleVehicleIconImage = markerSprites.types.includes(type) ? iconImage(type, foreground) : "";
               props.__moduleVehicleHeading = course ?? 0;
               props.__moduleVehicleHeadingKnown = course !== null;
             }
           }
           // Locally rasterized badges avoid a dependency on the basemap's font
           // server: a failed glyph request must not hide the entire live source.
-          const rasterLabels = pointLabel !== null && supportsImages;
-          if (rasterLabels && safe?.type === "FeatureCollection" && Array.isArray(safe.features)) {
-            labels.updateKeys(localId, new Set(safe.features.filter(feature => feature?.geometry?.type === "Point")
-              .filter(feature => labelText(feature.properties?.[pointLabel])).map(feature => labelKey(labelText(feature.properties?.[pointLabel]), featureLabelColor(feature), pointLabelStyle))));
-            for (const feature of safe.features) if (feature?.geometry?.type === "Point") {
-              styleProperties(feature).__moduleLabelImage = labelImage(feature.properties?.[pointLabel], featureLabelColor(feature), pointLabelStyle);
+          if (rasterLabels && points) {
+            const badges = new Map();
+            const styles = points.map(feature => {
+              const text = labelText(feature.properties?.[pointLabel]);
+              if (!text) return null;
+              const tint = featureLabelColor(feature), key = labelKey(text, tint, pointLabelStyle);
+              let badge = badges.get(key);
+              if (!badge) badges.set(key, badge = { text, tint });
+              return badge;
+            });
+            labels.updateKeys(localId, new Set(badges.keys()));
+            for (const [key, badge] of badges) {
+              badge.image = labels.image(key, () => drawLabel(badge.text, badge.tint, pointLabelStyle));
             }
-            // Only bounded, host-generated sprite ids and paint values were
-            // added. Enforce the extended size without a second deep copy.
-            checkSize(JSON.stringify(safe), "GeoJSON", limits.maxGeoJsonBytes);
+            for (let i = 0; i < points.length; i++) {
+              styleProperties(points[i]).__moduleLabelImage = styles[i]?.image || "";
+            }
           }
           // A viewport can legitimately contain no features. Imports still use
           // their stricter validator, while modules can clear an owned source.
           const checked = safe && safe.type === "FeatureCollection" && Array.isArray(safe.features) && safe.features.length === 0
             ? { data: safe, bounds: null, featureCount: 0 }
-            : runtime.validateGeoJson(safe);
+            : rasterLabels && points
+              ? runtime.validateLabeledGeoJson(safe) : runtime.validateGeoJson(safe);
           if (pointIcons) {
             const points = checked.data.features.filter(feature => ["Point", "MultiPoint"].includes(feature.geometry.type));
             const colors = points.map(featureColor);

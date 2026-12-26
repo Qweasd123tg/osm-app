@@ -2,8 +2,9 @@
   "use strict";
   const MIN_ZOOM = 15, LABEL_MIN_ZOOM = 15.5, MAX_BYTES = 512 * 1024;
   const MAX_VISIBLE = 512, OVERVIEW_SPACING_PX = 32;
+  const CELL_SCALE = 100; // Hundredths of a degree in the immutable city catalogue.
   const EMPTY = () => ({ type: "FeatureCollection", features: [] });
-  let cached = null;
+  let cached = null, cachedCells = null;
   const overlays = new WeakMap();
   const aborted = () => Object.assign(new Error("Загрузка отменена"), { name: "AbortError" });
   const stopsVisible = view => Number.isFinite(view?.zoom) && (view.distanceVisible ?? (view.zoom >= MIN_ZOOM));
@@ -37,9 +38,52 @@
       }
       text += decoder.decode();
       if (signal.aborted) throw aborted();
-      cached = validate(JSON.parse(text)); return cached;
+      cached = validate(JSON.parse(text));
+      cachedCells = null;
+      return cached;
     } catch (error) { await reader.cancel().catch(() => {}); throw error; }
     finally { reader.releaseLock(); }
+  }
+  const cellKey = (col, row) => col * 65536 + row;
+  function indexCells(stops) {
+    const cells = new Map();
+    for (let i = 0; i < stops.length; i++) {
+      const key = cellKey(Math.floor(stops[i][2] * CELL_SCALE), Math.floor(stops[i][3] * CELL_SCALE));
+      if (!cells.has(key)) cells.set(key, []);
+      cells.get(key).push(i);
+    }
+    return cells;
+  }
+  function visibleStops(stops, view) {
+    const bounds = view?.bounds;
+    if (!stopsVisible(view) || !Array.isArray(bounds) || bounds.length !== 2 || !bounds.flat().every(Number.isFinite)) return null;
+    const [[west, south], [east, north]] = bounds;
+    const contains = row => row[2] >= west && row[2] <= east && row[3] >= south && row[3] <= north;
+    // Only the loaded catalogue is immutable. Stand-alone queries retain
+    // their original semantics for callers supplying their own arrays.
+    if (stops !== cached) return stops.filter(contains);
+    // Clamp to the bounds enforced when loading the catalogue. There is no
+    // longitude wrapping in this local data set.
+    const left = Math.max(29 * CELL_SCALE, Math.floor(west * CELL_SCALE));
+    const right = Math.min(32 * CELL_SCALE, Math.floor(east * CELL_SCALE));
+    const bottom = Math.max(59 * CELL_SCALE, Math.floor(south * CELL_SCALE));
+    const top = Math.min(61 * CELL_SCALE, Math.floor(north * CELL_SCALE));
+    if (left > right || bottom > top) return [];
+    const cells = cachedCells ??= indexCells(stops);
+    const cellCount = (right - left + 1) * (top - bottom + 1);
+    // A city-wide view would visit thousands of mostly empty cells and then
+    // sort the results. A single linear scan is cheaper in that case.
+    if (cellCount >= cells.size / 4) return stops.filter(contains);
+    const indices = [];
+    for (let col = left; col <= right; col++) for (let row = bottom; row <= top; row++) {
+      const bucket = cells.get(cellKey(col, row));
+      if (bucket) for (const i of bucket) if (contains(stops[i])) indices.push(i);
+    }
+    // Preserve the snapshot order. It decides which of overlapping captions
+    // wins and which points survive the visible-feature budget.
+    if (indices.length > stops.length / 4) return stops.filter(contains);
+    indices.sort((a, b) => a - b);
+    return indices.map(i => stops[i]);
   }
   function thinOverview(stops, zoom) {
     const worldPixels = 512 * 2 ** zoom;
@@ -53,19 +97,29 @@
     while (true) {
       const cells = new Map(), points = [];
       const minimumSquared = spacing * spacing;
+      // Coordinates are within the Mercator world. Leave space for either
+      // adjacent row, so packing the two cell numbers never overlaps keys.
+      const stride = Math.ceil(worldPixels / spacing) + 3;
       // Use world pixels so spacing is independent of the viewport origin.
       // Check the adjacent cells for markers just across a cell boundary.
       for (const { row, x, y } of projected) {
         const col = Math.floor(x / spacing), line = Math.floor(y / spacing);
+        const cell = col * stride + line;
         let tooClose = false;
         for (let dx = -1; dx <= 1 && !tooClose; dx++) {
+          const column = cell + dx * stride;
           for (let dy = -1; dy <= 1 && !tooClose; dy++) {
-            const neighbours = cells.get(`${col + dx}:${line + dy}`);
-            tooClose = neighbours?.some(point => (x - point.x) ** 2 + (y - point.y) ** 2 < minimumSquared) ?? false;
+            const neighbours = cells.get(column + dy);
+            if (!neighbours) continue;
+            for (const point of neighbours) {
+              if ((x - point.x) ** 2 + (y - point.y) ** 2 < minimumSquared) {
+                tooClose = true;
+                break;
+              }
+            }
           }
         }
         if (tooClose) continue;
-        const cell = `${col}:${line}`;
         if (!cells.has(cell)) cells.set(cell, []);
         cells.get(cell).push({ x, y });
         points.push(row);
@@ -75,11 +129,7 @@
       spacing *= Math.max(1.1, Math.sqrt(points.length / MAX_VISIBLE));
     }
   }
-  function forView(stops, view, covered) {
-    const bounds = view?.bounds;
-    if (!stopsVisible(view) || !Array.isArray(bounds) || bounds.length !== 2 || !bounds.flat().every(Number.isFinite)) return EMPTY();
-    const [[west, south], [east, north]] = bounds;
-    const visible = stops.filter(row => row[2] >= west && row[2] <= east && row[3] >= south && row[3] <= north);
+  function featuresForView(visible, view, covered) {
     const showLabels = view.zoom >= LABEL_MIN_ZOOM;
     const labels = new Map();
     const captionFor = name => name.replace(/^станция метро\s+[«"]?(.+?)[»"]?$/iu, "м. $1");
@@ -112,6 +162,10 @@
     });
     return { type: "FeatureCollection", features };
   }
+  function forView(stops, view, covered) {
+    const visible = visibleStops(stops, view);
+    return visible ? featuresForView(visible, view, covered) : EMPTY();
+  }
   function showRouteStops(host, features) {
     const overlay = overlays.get(host);
     if (!overlay || !root.SloiStopRoutes?.coveredStopIds) return;
@@ -127,10 +181,12 @@
   }
   async function activate(ctx, overlay) {
     let generation = 0, request = null, disposed = false, renderedIds = null;
+    let selection = null;
     const render = data => {
-      // Coordinates and names are immutable in this bundled snapshot. The same
-      // ordered IDs need no worker upload, label rasterization or paint writes.
-      const ids = data.features.map(feature => feature.id + (feature.properties.label ? "+" : "-")).join("|");
+      // Names and coordinates are fixed. All captions use the same theme
+      // color, which can change even when every stop stays in view.
+      const tint = data.features[0]?.properties.labelColor || "";
+      const ids = tint + "|" + data.features.map(feature => feature.id + (feature.properties.label ? "+" : "-")).join("|");
       if (ids === renderedIds) return;
       ctx.setGeoJson("stops", data, {
         color: "#64828c", opacity: 1, pointMinZoom: MIN_ZOOM, pointLabelMinZoom: LABEL_MIN_ZOOM,
@@ -144,7 +200,18 @@
       // Match once per direction, using the full snapshot so panning past
       // the edge of the viewport cannot transfer a match to another sign.
       if (route) route.covered ??= root.SloiStopRoutes.coveredStopIds(stops, route.stops);
-      render(forView(stops, view, route?.covered));
+      const visible = visibleStops(stops, view);
+      if (!visible) { selection = null; render(EMPTY()); return; }
+      // Street-scale rendering is constant within each label range. A small
+      // pan with the same ordered stops does not need to rebuild features or
+      // run caption deduplication. Overview spacing depends on exact zoom.
+      const detail = view.zoom < MIN_ZOOM ? view.zoom : view.zoom < LABEL_MIN_ZOOM ? MIN_ZOOM : view.zoom < 17 ? LABEL_MIN_ZOOM : 17;
+      const covered = route?.covered;
+      const theme = root.document?.documentElement?.dataset?.theme;
+      if (selection && selection.detail === detail && selection.covered === covered && selection.theme === theme
+        && selection.visible.length === visible.length && visible.every((row, i) => row === selection.visible[i])) return;
+      render(featuresForView(visible, view, covered));
+      selection = { visible, detail, covered, theme };
     }
     function redraw() {
       if (!cached || disposed || ctx.signal.aborted) return;
@@ -155,7 +222,7 @@
     async function update(view = ctx.getView()) {
       const current = ++generation; request?.abort(); request = null;
       if (disposed || ctx.signal.aborted) return;
-      if (!stopsVisible(view)) { render(EMPTY()); return; }
+      if (!stopsVisible(view)) { selection = null; render(EMPTY()); return; }
       if (cached) { draw(cached, view); return; }
       const controller = new AbortController(); request = controller;
       try {

@@ -63,22 +63,45 @@
     return bytes > MAX_JSON_BYTES;
   }
 
-  function safeProperties(value, featureIndex) {
-    if (value == null) return {};
+  function safeProperties(value, featureIndex, counters) {
+    if (value == null) {
+      counters.checkOutputSize = true;
+      return {};
+    }
     const label = `Объект ${featureIndex + 1}, properties`;
     const source = plainObject(value, label);
-    const result = {};
+    // A private JSON.parse result has only own data fields. Reuse its
+    // property bag when all fields pass, including host-generated sprites.
+    // Objects passed by reference still undergo the descriptor checks.
+    const keys = Object.keys(source);
+    const reuse = counters.parsed && keys.length <= 64;
+    const result = reuse ? source : {};
     let copied = 0;
-    for (const key of Object.keys(source)) {
+    for (const key of keys) {
       if (copied >= 64) break;
       if (!key || key.length > 64 || /[\u0000-\u001f\u007f]/.test(key)
-        || unsafePropertyNames.has(key)) continue;
-      const item = ownValue(source, key, label);
+        || unsafePropertyNames.has(key)) {
+        if (reuse) delete result[key];
+        continue;
+      }
+      const item = counters.parsed ? source[key] : ownValue(source, key, label);
       let safe;
-      if (typeof item === "string") safe = item.slice(0, key === "name" ? 200 : 512);
+      if (typeof item === "string") {
+        const limit = key === "name" ? 200 : 512;
+        safe = item.length <= limit ? item : item.slice(0, limit);
+        // Cutting a surrogate pair can increase encoded JSON size.
+        if (item.length > limit) counters.checkOutputSize = true;
+      }
       else if (typeof item === "boolean") safe = item;
       else if (typeof item === "number" && Number.isFinite(item) && Math.abs(item) <= 1e12) safe = item;
-      else continue;
+      else {
+        if (reuse) delete result[key];
+        continue;
+      }
+      if (reuse) {
+        if (safe !== item) result[key] = safe;
+        continue;
+      }
       // Normal fields can be assigned directly. Never invoke an inherited
       // setter, even for a layer with a custom property name.
       if (key in result) Object.defineProperty(result, key, {
@@ -176,7 +199,7 @@
     if (geometry == null) throw new Error(`${label}: geometry не может быть null`);
     const result = {
       type: "Feature",
-      properties: safeProperties(ownValue(feature, "properties", label), featureIndex),
+      properties: safeProperties(ownValue(feature, "properties", label), featureIndex, counters),
       geometry: normalizeGeometry(geometry, counters, bounds, `${label}.geometry`),
     };
     const id = ownValue(feature, "id", label);
@@ -197,6 +220,20 @@
         throw new Error("GeoJSON содержит ошибку синтаксиса");
       }
     }
+    return normalizeCollection(value, typeof input === "string", true);
+  }
+
+  // Module labels have a separate budget after decoration. Measure the
+  // canonical representation once and validate a private copy. For complete
+  // collections normalization only removes fields/coordinates. Synthesizing
+  // wrappers, adding properties and shortening strings require another check.
+  function validateLabeledGeoJson(input) {
+    const serialized = JSON.stringify(input);
+    if (exceedsJsonLimit(serialized)) throw new Error("GeoJSON: превышен лимит данных");
+    return normalizeCollection(JSON.parse(serialized), true, false);
+  }
+
+  function normalizeCollection(value, parsed, checkOutputSize) {
     const rootObject = plainObject(value, "GeoJSON");
     const type = ownValue(rootObject, "type", "GeoJSON");
     let rawFeatures;
@@ -214,12 +251,12 @@
     if (rawFeatures.length > MAX_FEATURES) {
       throw new Error(`GeoJSON содержит больше ${MAX_FEATURES} объектов`);
     }
-    const counters = { coordinates: 0 };
+    const counters = { coordinates: 0, parsed, checkOutputSize: checkOutputSize || type !== "FeatureCollection" };
     const bounds = [Infinity, Infinity, -Infinity, -Infinity];
     const features = safeArrayMap(rawFeatures, "GeoJSON.features", (feature, index) =>
       normalizeFeature(feature, index, counters, bounds));
     const data = { type: "FeatureCollection", features };
-    if (exceedsJsonLimit(JSON.stringify(data))) throw new Error("GeoJSON больше 2 МиБ");
+    if (counters.checkOutputSize && exceedsJsonLimit(JSON.stringify(data))) throw new Error("GeoJSON больше 2 МиБ");
     return {
       data,
       bounds: [[bounds[0], bounds[1]], [bounds[2], bounds[3]]],
@@ -461,5 +498,5 @@
     return { sourceId, layers, bindings };
   }
 
-  root.SloiLayerRuntime = Object.freeze({ Runtime, validateGeoJson, geoJsonStyle });
+  root.SloiLayerRuntime = Object.freeze({ Runtime, validateGeoJson, validateLabeledGeoJson, geoJsonStyle });
 })(typeof window !== "undefined" ? window : globalThis);

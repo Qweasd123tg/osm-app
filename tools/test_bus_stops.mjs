@@ -13,7 +13,19 @@ function harness(fetch) {
   const signal=new AbortController(),renders=[];
   const ctx={signal:signal.signal,getView:()=>view,onMove(fn){move=fn;return()=>unsubscribed++;},setGeoJson(id,data,options){assert.equal(id,'stops');renders.push({data,options});}};
   return{api,ctx,signal,renders,start:()=>factory(ctx),reserve:features=>api.showRouteStops(host,features),
-    move:async patch=>{view={...view,...patch};return move(view);},calls:()=>calls,unsubscribed:()=>unsubscribed};
+    setTheme:theme=>{sandbox.window.document={documentElement:{dataset:{theme}}};},
+    move:async patch=>{view={...view,...patch};return move(view);},calls:()=>calls,unsubscribed:()=>unsubscribed,
+    countTextReplacements:()=>vm.runInContext(`
+      (() => {
+        let calls = 0;
+        const replace = String.prototype.replace;
+        String.prototype.replace = function (...args) {
+          calls++;
+          return replace.apply(this, args);
+        };
+        return () => calls;
+      })()
+    `,sandbox)};
 }
 let h=harness(async()=>new Response(JSON.stringify(data)));
 assert.equal(h.api.validate(data).length,4518);
@@ -35,10 +47,12 @@ assert.equal(h.renders.at(-1).options.color,'#64828c');
 const readIds=()=>Array.from(h.renders.at(-1).data.features,f=>f.id);
 const streetIds=readIds();
 const unchanged=h.renders.length;
+const textReplacements=h.countTextReplacements();
 await h.move({});await h.move({zoom:15.6});await h.move({zoom:16});
 assert.equal(h.renders.length,unchanged,'An unchanged stop set and label range need no upload');
 await h.move({bounds:[[30.31-1e-9,59.92-1e-9],[30.35+1e-9,59.95+1e-9]]});
 assert.equal(h.renders.length,unchanged,'A small pan with identical stops also avoids a worker upload');
+assert.equal(textReplacements(),0,'Unchanged street selection and label range do not rebuild captions');
 await h.move({zoom:15.49});
 assert.deepEqual(readIds(),streetIds,'Platforms remain selectable below the label threshold');
 assert(h.renders.at(-1).data.features.every(f=>!Object.hasOwn(f.properties,'label')));
@@ -53,6 +67,37 @@ await h.move({zoom:14});assert.equal(h.renders.at(-1).data.features.length,0);
 const overview=h.renders.length;await h.move({zoom:13});await h.move({zoom:14});
 assert.equal(h.renders.length,overview,'Repeated overview moves do not resubmit the empty source');
 await h.move({zoom:16});assert(h.renders.at(-1).data.features.length>0,'Returning to street scale restores points');
+
+// The spatial index used for the loaded city catalogue must keep the same
+// ordered results as a linear scan, including precise edges and coverage.
+const indexedCatalogue=await h.api.catalog({signal:h.signal.signal});
+for(const zoom of [9,14.999,15,15.5,16,17]) {
+  const views=[
+    [[29,59],[32,61]], [[-180,-85],[180,85]], [[29,58],[29.2,58.5]],
+    [[30.31,59.92],[30.31,59.93]], [[30.5,60],[30.3,59.9]]
+  ];
+  for(const [i,row] of data.stops.entries()) {
+    if(i%271!==0) continue;
+    views.push([[row[2]-.008,row[3]],[row[2],row[3]+.007]]);
+    views.push([row.slice(2),row.slice(2)]);
+  }
+  const covered=new Set(data.stops.filter((_,i)=>i%13===0).map(row=>row[0]));
+  for(const bounds of views) {
+    const view={zoom,bounds,distanceVisible:true};
+    assert.equal(JSON.stringify(h.api.forView(indexedCatalogue,view,covered)),JSON.stringify(h.api.forView(data.stops,view,covered)),
+      'Indexed viewport retains coordinates, source order, selected IDs and label text');
+  }
+}
+let coordinateReads=0;
+for(const row of indexedCatalogue) {
+  const longitude=row[2];
+  Object.defineProperty(row,2,{get(){coordinateReads++;return longitude;},configurable:true});
+}
+const narrowBounds=[[30.30,59.93],[30.31,59.94]];
+assert.equal(JSON.stringify(h.api.forView(indexedCatalogue,{zoom:16,bounds:narrowBounds})),
+  JSON.stringify(h.api.forView(data.stops,{zoom:16,bounds:narrowBounds})));
+assert(coordinateReads<250,'A street-scale index query reads coordinates from a small part of the catalogue');
+for(const row of indexedCatalogue) Object.defineProperty(row,2,{value:row[2],writable:true,configurable:true});
 cleanup();cleanup();assert.equal(h.unsubscribed(),1);
 const count=h.renders.length;await h.move({zoom:16});assert.equal(h.renders.length,count);
 for(const modified of [{...data,license:'unknown'},{...data,stops:[data.stops[0],data.stops[0]]},{...data,stops:[['1','bad',200,0]]}])assert.throws(()=>h.api.validate(modified),/повреждены/);
@@ -105,6 +150,13 @@ releaseFirst();
 assert.deepEqual(signIds(),['osm-1']);
 releaseSecond();
 assert.deepEqual(signIds(),['osm-1','osm-2']);
+const lightCount=h.renders.length;
+assert.equal(h.renders.at(-1).data.features[0].properties.labelColor,'#425f76');
+h.setTheme('dark');
+await h.move({});
+await h.move({});
+assert.equal(h.renders.length,lightCount+1,'A new theme refreshes unchanged stop labels exactly once');
+assert.equal(h.renders.at(-1).data.features[0].properties.labelColor,'#aac3d6');
 assert.equal(h.calls(),1);
 const releaseLast=h.reserve(platform(pair[0]));
 h.signal.abort();

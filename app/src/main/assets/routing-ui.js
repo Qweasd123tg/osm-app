@@ -50,6 +50,92 @@
     return `${transfers} ${lastTwo >= 11 && lastTwo <= 14 ? "пересадок" : last === 1 ? "пересадка" : last >= 2 && last <= 4 ? "пересадки" : "пересадок"}`;
   };
 
+  function routeFeatures(route, from, to) {
+    const features = route.legs.map(leg => ({
+      type: "Feature", geometry: leg.geometry,
+      properties: {
+        kind: leg.mode, transportType: leg.type || leg.mode, routeColor: legColor(leg),
+        walkConnector: route.mode === "transit" && leg.mode === "walk",
+      },
+    }));
+    const seen = new Set();
+    for (const leg of route.legs) for (const stop of leg.stops || []) {
+      const key = stop.coordinates.join(","); if (seen.has(key)) continue; seen.add(key);
+      features.push({ type: "Feature", id: seen.size, properties: { kind: "stop", name: stop.name, routeColor: legColor(leg),
+        transportType: leg.type, metro: leg.type === "subway" }, geometry: { type: "Point", coordinates: stop.coordinates } });
+    }
+    for (const [index, point] of [from, to].entries()) features.push({ type: "Feature", properties: { kind: "endpoint", number: index + 1 }, geometry: { type: "Point", coordinates: point } });
+    return { type: "FeatureCollection", features };
+  }
+
+  const equalPoint = (a, b) => a === b || (a.length === 2 && b.length === 2 && a[0] === b[0] && a[1] === b[1]);
+  function equalGeometry(a, b) {
+    if (a === b) return true;
+    if (a.type !== b.type) return false;
+    if (a.type === "Point") return equalPoint(a.coordinates, b.coordinates);
+    if (a.type !== "LineString") return false;
+    const points = a.coordinates, other = b.coordinates;
+    if (points === other) return true;
+    return points.length === other.length && points.every((point, index) => equalPoint(point, other[index]));
+  }
+
+  function equalRouteData(a, b) {
+    return a.features.length === b.features.length && a.features.every((feature, index) => {
+      const other = b.features[index];
+      const keys = Object.keys(feature.properties);
+      return feature.id === other.id
+        && keys.length === Object.keys(other.properties).length
+        && keys.every(key => Object.hasOwn(other.properties, key) && feature.properties[key] === other.properties[key])
+        && equalGeometry(feature.geometry, other.geometry);
+    });
+  }
+
+  // A grouped departure may change the timetable and vehicle filter while
+  // leaving every map feature identical. The route paths and stops of an
+  // accepted trip are fixed. Confirm their exact coordinates and properties
+  // before retaining MapLibre's tiles and stop feature state.
+  function createRouteRenderer(map) {
+    let submittedSource = null, submitted = null;
+    const invalidate = () => { submittedSource = submitted = null; };
+    function publish(source, route, from, to, resetStates) {
+      const next = routeFeatures(route, from, to);
+      if (source === submittedSource && equalRouteData(next, submitted)) return;
+      invalidate();
+      if (resetStates) map.removeFeatureState({ source: SOURCE });
+      submittedSource = source; submitted = next;
+      try { source.setData(next); }
+      catch (error) { invalidate(); throw error; }
+    }
+    return Object.freeze({ publish, invalidate });
+  }
+
+  // A run selector can contain hundreds of departures. The selected trip's
+  // headway changes independently of these fixed option labels and order.
+  function createRunSelector(onChange) {
+    let select = null, previous = null;
+    function render(route, group) {
+      if (!previous || previous.length !== group.length || previous.some((item, i) => item !== group[i])) {
+        const choices = group.slice();
+        const control = node("select", "routing-run-select");
+        control.setAttribute("aria-label", "Выбрать рейс для этого пути");
+        for (const other of choices) {
+          const vehicles = other.legs.filter(leg => leg.mode === "transit");
+          const boarding = vehicles[0].boardingTime;
+          const line = vehicles.map(leg => leg.label).join(" → ");
+          const text = [line, boarding && arrival.format(boarding), duration(other.duration)].filter(Boolean).join(" · ");
+          control.append(new Option(text, String(control.length), false, route === other));
+        }
+        control.addEventListener("change", () => onChange(choices[control.selectedIndex], control));
+        select = control;
+        previous = choices;
+      } else {
+        select.selectedIndex = Math.max(0, group.indexOf(route));
+      }
+      return select;
+    }
+    return Object.freeze({ render, clear() { select = previous = null; } });
+  }
+
   function routeBounds(geometry, from, to) {
     const lines = geometry?.type === "LineString" ? [geometry.coordinates]
       : geometry?.type === "MultiLineString" && Array.isArray(geometry.coordinates) ? geometry.coordinates : [];
@@ -185,6 +271,7 @@
   function install(options) {
     const map = options?.map;
     if (!map || !root.SloiRouting || typeof options.searchPlaces !== "function") throw new Error("Построение маршрутов недоступно");
+    const routeRenderer = createRouteRenderer(map);
     let disposed = false, opened = false, active = null, generation = 0, mode = "walk", selectedRoute = null, source = null;
     let fromPlace = null, toPlace = null, useLocation = true, opener = null, fitOnReady = true, externalDestinationKey = null, picking = null;
     let routePoints = null, fitCamera = null, stopMarker = null, focusedStop = null;
@@ -378,9 +465,9 @@
       }
       return sortedTrips.values;
     }
-    function updateTrips() {
+    function updateTrips(prepare = false) {
       if (tripCount.textContent !== String(alternatives.length)) tripCount.textContent = alternatives.length;
-      if (!tripList?.isOpen()) return;
+      if (!tripList || (!prepare && !tripList.isOpen())) return;
       tripList.update(orderedTrips(), {
         busy: !!extraRequest, partial: partialTrips,
       });
@@ -389,6 +476,9 @@
       if (!tripList || !alternatives.length || guide.isActive()) return;
       if (browsing) finishSwipe();
       flushTrips();
+      // Publish an up-to-date list before opening the modal. A previously
+      // opened list may still contain an older batch or sorting order.
+      updateTrips(true);
       tripList.open(allTrips);
       if (expandTrips && !fullRequested) {
         fullRequested = true;
@@ -1027,24 +1117,6 @@
       });
     }
 
-    function routeFeatures(route, from, to) {
-      const features = route.legs.map(leg => ({
-        type: "Feature", geometry: leg.geometry,
-        properties: {
-          kind: leg.mode, transportType: leg.type || leg.mode, routeColor: legColor(leg),
-          walkConnector: route.mode === "transit" && leg.mode === "walk",
-        },
-      }));
-      const seen = new Set();
-      for (const leg of route.legs) for (const stop of leg.stops || []) {
-        const key = stop.coordinates.join(","); if (seen.has(key)) continue; seen.add(key);
-        features.push({ type: "Feature", id: seen.size, properties: { kind: "stop", name: stop.name, routeColor: legColor(leg),
-          transportType: leg.type, metro: leg.type === "subway" }, geometry: { type: "Point", coordinates: stop.coordinates } });
-      }
-      for (const [index, point] of [from, to].entries()) features.push({ type: "Feature", properties: { kind: "endpoint", number: index + 1 }, geometry: { type: "Point", coordinates: point } });
-      return { type: "FeatureCollection", features };
-    }
-
     // The journey and the city catalogue use separate stop IDs and can
     // disagree by a few metres. Suppress rings matched by platform or overlapping a sign,
     // including changes of zoom, metro entrances or disabled stop layers.
@@ -1151,8 +1223,8 @@
       const hadRoute = Boolean(selectedRoute);
       selectedGroup = group;
       ensureSource();
-      if (selectedRoute?.mode === "transit") map.removeFeatureState({ source: SOURCE });
-      source.setData(routeFeatures(route, from, to)); selectedRoute = route; routePoints = [from, to]; updateDraftMarkers();
+      routeRenderer.publish(source, route, from, to, selectedRoute?.mode === "transit");
+      selectedRoute = route; routePoints = [from, to]; updateDraftMarkers();
       const primaryLeg = route.legs.find(leg => leg.mode === "transit") || route.legs[0];
       resume.replaceChildren(icon(legIcon(primaryLeg)), node("span", "", `${route.local ? "≈ " : ""}${duration(route.duration)} · ${distance(route.distance)}`));
       resume.setAttribute("aria-label", `Открыть маршрут, ${duration(route.duration)}, ${distance(route.distance)}`);
@@ -1384,25 +1456,15 @@
       ? "интервал ≈ " + Math.max(1, Math.round(seconds / 60)) + " мин"
       : "интервал неизвестен";
 
-    function runSelector(route) {
-      const select = node("select", "routing-run-select");
-      select.setAttribute("aria-label", "Выбрать рейс для этого пути");
-      for (const other of selectedGroup) {
-        const vehicles = other.legs.filter(leg => leg.mode === "transit");
-        const boarding = vehicles[0].boardingTime;
-        const line = vehicles.map(leg => leg.label).join(" → ");
-        const text = [line, boarding && arrival.format(boarding), duration(other.duration)].filter(Boolean).join(" · ");
-        select.append(new Option(text, String(select.length), false, route === other));
-      }
-      select.addEventListener("change", () => {
-        const card = results.querySelector('[aria-pressed="true"]');
-        // Switching between runs with equivalent geometry preserves the
-        // map position, including a user's manually chosen view.
-        previews.get(card)?.(selectedGroup[select.selectedIndex], false);
-        details.querySelector(".routing-run-select")?.focus({ preventScroll: true });
-      });
-      return select;
-    }
+    const runs = createRunSelector((route, select) => {
+      if (!route || !details.contains(select)) return;
+      const card = results.querySelector('[aria-pressed="true"]');
+      // Switching between runs with equivalent geometry preserves the
+      // map position, including a user's manually chosen view.
+      previews.get(card)?.(route, false);
+      details.querySelector(".routing-run-select")?.focus({ preventScroll: true });
+    });
+    const runSelector = route => runs.render(route, selectedGroup);
 
     function timetableLine(leg, pending) {
       const time = node("span", "routing-boarding-info");
@@ -1544,6 +1606,7 @@
       }
       cancelPreview(); pageNumber.hidden = true; allTrips.hidden = true; cameraTarget = null;
       guide.stop(); alternatives = []; selectedGroup = null;
+      runs.clear(); routeRenderer.invalidate();
       tripIndex = sortedTrips = null;
       railDirty = false; expandTrips = null;
       tripList?.update([]);
@@ -1846,7 +1909,12 @@
         else if (cameraTarget === "stop") centerStop(0);
       });
     }
+    function routeSourceFailed(event) {
+      // Cancelling a tile during a pan does not invalidate its source data.
+      if (event.sourceId === SOURCE && !event.tile && !event.coord) routeRenderer.invalidate();
+    }
     for (const event of ["sourcedata", "styledata", "moveend"]) map.on(event, queueStopRings);
+    for (const event of ["error", "dataabort"]) map.on(event, routeSourceFailed);
     map.on("move", cameraMoved);
     map.on("resize", reflow);
     function dispose(mapRemoved = false) {
@@ -1861,6 +1929,8 @@
       }
       document.removeEventListener("keydown", keydown, true); map.off("remove", onRemove);
       for (const event of ["sourcedata", "styledata", "moveend"]) map.off(event, queueStopRings);
+      for (const event of ["error", "dataabort"]) map.off(event, routeSourceFailed);
+      runs.clear(); routeRenderer.invalidate();
       map.off("render", syncStopRings);
       map.off("move", cameraMoved); map.off("resize", positionTarget);
       map.off("resize", reflow); root.cancelAnimationFrame(layoutFrame);
@@ -1882,5 +1952,5 @@
       setJourneyPositions(positions) { if (!disposed) locator.setPositions(positions); },
       isPicking: () => picking !== null, back, close: closePanel, clear: discardJourney, dispose, invalidateSearchData, updateTheme });
   }
-  root.SloiRoutingUI = Object.freeze({ install, duration, distance, legColor, legIcon, icon });
+  root.SloiRoutingUI = Object.freeze({ install, duration, distance, legColor, legIcon, icon, createRouteRenderer, createRunSelector });
 })(typeof window !== "undefined" ? window : globalThis);

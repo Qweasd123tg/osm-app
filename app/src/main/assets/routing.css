@@ -49,7 +49,9 @@ html[data-theme="dark"] {
   min-height: 0;
 }
 .routing-panel:not(.is-keyboard-inset,.is-guiding):has(.routing-parameters[open]:not([hidden])) {
-  max-height: min(640px, 100dvh - max(8px, env(safe-area-inset-top)) - max(8px, var(--navigation-inset)));
+  /* Fit both endpoints, the full filter grid and a two-line trip card on
+     tall phones. Small screens still scroll inside the safe viewport. */
+  max-height: min(680px, 100dvh - max(8px, env(safe-area-inset-top)) - max(8px, var(--navigation-inset)));
 }
 .routing-heading { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .routing-header h2 { margin: 0 0 0 4px; font-size: 21px; font-weight: 550; outline: 0; }
