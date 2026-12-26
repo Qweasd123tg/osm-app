@@ -1825,6 +1825,7 @@ function applyBundle(bundle, requestedName, keepCamera = false, background = fal
   data = {
     region: { ...region, name: requestedName || region.name || "Выбранный район" },
     buildings,
+    roofBounds: background ? buildingBounds(buildings) : null,
     shadeFrames: normalizedFrames,
     background,
     source: bundle.source,
@@ -1956,6 +1957,7 @@ function scheduleShadowViewport() {
         shadowFailedView = key;
         shadowFailureBounds = displayBounds;
         shadowRetryAt = Date.now() + 60000;
+        if (data && activeRoofs === data) updateBuildingVisibility();
         setShadowStatus(error.message, true);
       });
   }, 550);
@@ -2731,6 +2733,36 @@ function needsLocalBuildings() {
     || (offlineBasemap.isUsingStreets() && buildingScale() < buildingDetail.flatScaleMeters));
 }
 
+// A house can have a different estimated height in each source. Acquiring
+// local coverage requires the whole visible grid. Keeping it only requires
+// roofs already being drawn in the overlapping part of the next view.
+let activeRoofs = null;
+
+function canKeepLocalRoofs(bounds) {
+  // A pending edge can fill in. A failed cell or the edge of the
+  // installed city cannot, so allow the complete fallback to take over.
+  if (viewport.blockedSignature && viewport.blockedSignature === viewport.signature) return false;
+  const pack = viewport.pack?.bounds;
+  if (pack && (bounds.west < pack.west || bounds.south < pack.south
+    || bounds.east > pack.east || bounds.north > pack.north)) return false;
+  for (const id of viewport.failures.keys()) {
+    if (boundsIntersect(viewport.desired.get(id)?.bounds, bounds)) return false;
+  }
+  for (const entry of viewport.loaded.values()) {
+    if (entry.renderable && boundsIntersect(entry.bounds, bounds)) return true;
+  }
+  return false;
+}
+
+function sceneRoofCoverage(bounds) {
+  const [sw, ne] = data.region.bounds;
+  if (sw[0] <= bounds.west && sw[1] <= bounds.south && ne[0] >= bounds.east && ne[1] >= bounds.north) return true;
+  // Only the automatic shadow layer can extend an overlapping scene.
+  if (activeRoofs !== data || !shadowExtensionActive || !boundsIntersect(data.roofBounds, bounds)) return false;
+  return shadowViewSupported() && !(shadowFailureBounds && Date.now() < shadowRetryAt
+    && window.SloiShadowViewport.contains(shadowFailureBounds, currentViewportBox()));
+}
+
 function buildingView(scale = buildingScale()) {
   const near = state.buildings && scale < buildingDetail.flatScaleMeters;
   const volume = near && state.mode === "3d" && scale < volumeLimit();
@@ -2738,26 +2770,30 @@ function buildingView(scale = buildingScale()) {
   const localFlat = flat && offlineBasemap.isUsingStreets();
   const hasScene = Boolean(data?.buildings.features.length);
   const bounds = (volume || localFlat) && (hasScene || viewport.loaded.size) ? viewportBounds() : null;
-  const fromViewport = bounds && hasViewportBuildings(bounds);
-  // A shadow scene may cover only a corner after a pan. It cannot replace
-  // the screen-wide fallback until the entire viewport fits again.
-  const sceneCoversView = hasScene && bounds &&
-    data.region.bounds[0][0] <= bounds.west && data.region.bounds[0][1] <= bounds.south &&
-    data.region.bounds[1][0] >= bounds.east && data.region.bounds[1][1] >= bounds.north;
+  const vectorAvailable = volume && (hasScene || viewport.desired.size > 0 || viewport.loaded.size > 0)
+    && !offlineBasemap.isUsingStreets();
+  // A late worker reply must not swap sources halfway through a gesture.
+  // The final moveend / touch release evaluates full local coverage again.
+  const keepVector = vectorAvailable && activeRoofs === "vector" && (mapTouchActive || map.isMoving())
+    && hasVectorRoofs(undefined, true);
+  const fromViewport = !keepVector && bounds && (
+    (volume && activeRoofs === viewport && canKeepLocalRoofs(bounds)) || hasViewportBuildings(bounds));
+  const sceneCoversView = !keepVector && !fromViewport && hasScene && bounds && sceneRoofCoverage(bounds);
   const base = volume && !sceneCoversView && !fromViewport;
   // A street-only city pack has no building fallback. Show each local cell
   // as it arrives there, or when the network has no usable roofs.
-  const vectorFallback = base && (hasScene || viewport.desired.size > 0 || viewport.loaded.size > 0)
-    && !offlineBasemap.isUsingStreets() && hasVectorRoofs();
+  const vectorFallback = base && vectorAvailable && (keepVector || hasVectorRoofs(undefined, activeRoofs === "vector"));
   const holdLocal = volume && !fromViewport && (sceneCoversView || vectorFallback);
-  return { volume, flat, localFlat, fromViewport, alpha: buildingAlpha(scale), base,
+  const owner = !volume ? null : fromViewport ? viewport : sceneCoversView ? data : vectorFallback ? "vector" : null;
+  return { volume, flat, localFlat, fromViewport, alpha: buildingAlpha(scale), base, owner,
     holdLocal, holdScene: hasScene && vectorFallback };
 }
 
 let buildingViewKey = "", buildingViewAlpha;
 function updateBuildingVisibility(force = false, scale) {
   if (!mapReady) return;
-  const { volume, flat, localFlat, fromViewport, alpha, base, holdLocal, holdScene } = buildingView(scale);
+  const { volume, flat, localFlat, fromViewport, alpha, base, owner, holdLocal, holdScene } = buildingView(scale);
+  activeRoofs = owner;
   const key = [volume, flat, localFlat, Boolean(fromViewport), base, holdLocal, holdScene].join("/");
   const visibilityChanged = force || key !== buildingViewKey;
   const opacityChanged = visibilityChanged || alpha !== buildingViewAlpha;
@@ -2961,6 +2997,7 @@ function cancelViewportRequest(keep) {
 }
 
 function discardViewportTiles(cancel = false) {
+  if (activeRoofs === viewport) activeRoofs = null;
   if (cancel) cancelViewportRequest();
   else {
     window.clearTimeout(viewport.timer);
@@ -2979,12 +3016,13 @@ function discardViewportTiles(cancel = false) {
   elements.dataStatus.textContent = sceneDataStatus;
 }
 
-function hasVectorRoofs(cache = map.style?.sourceCaches?.openmaptiles) {
+function hasVectorRoofs(cache = map.style?.sourceCaches?.openmaptiles, retain = false) {
   if (!cache) return false;
   // A single available vector tile cannot stand in for a missing quarter
   // of the map. Keep drawing local cells while that area has no parent.
   for (const id in cache._tiles) {
     const tile = cache._tiles[id];
+    if (retain && tile.state !== "errored") continue;
     if (!tile.aborted && !tile.hasData() && !cache.hasRenderableParent(tile.tileID)) return false;
   }
   return cache.getRenderableIds().some(id => cache._tiles[id]?.buckets?.["basemap-volumes"]);
@@ -3031,10 +3069,13 @@ function viewportSourceReady(event) {
       const tiles = Object.values(cache._tiles);
       const settled = map.getSource(sourceId)?.loaded() && tiles.every(tile =>
         tile.aborted || tile.hasData() || cache.hasRenderableParent(tile.tileID));
-      const ready = settled && tiles.some(tile => tile.hasData() &&
-        (tile.buckets?.[entry.layers.extrusion] || tile.buckets?.[entry.layers.flat]));
-      if (entry.ready !== ready || entry.settled !== settled) changed = true;
-      entry.ready = ready;
+      const renderable = cache.getRenderableIds().some(id => {
+        const buckets = cache._tiles[id]?.buckets;
+        return buckets?.[entry.layers.extrusion] || buckets?.[entry.layers.flat];
+      });
+      if (entry.renderable !== renderable || entry.settled !== settled) changed = true;
+      entry.renderable = renderable;
+      entry.ready = settled && renderable;
       entry.settled = settled;
     }
     changedBuildingSources.clear();
@@ -3108,7 +3149,10 @@ function disableViewportForCurrentSignature(message) {
 function finishViewportTile(id, error = null) {
   if (!viewport.pending.delete(id)) return;
   viewport.reads.delete(id);
-  if (error) viewport.failures.set(id, error);
+  if (error) {
+    viewport.failures.set(id, error);
+    if (activeRoofs === viewport) updateBuildingVisibility();
+  }
   // A failed or dense neighbour must not discard the rest of the batch.
   // Native completion can precede the last asynchronous file read.
   if (!viewport.pending.size) {
