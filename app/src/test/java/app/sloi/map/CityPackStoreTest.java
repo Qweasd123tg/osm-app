@@ -324,6 +324,67 @@ public final class CityPackStoreTest {
         }
     }
 
+    @Test public void viewportReaderKeepsRevisionUntilTheInstalledPackageChanges() throws Exception {
+        File root = temporary.newFolder();
+        CityPackStore store = new CityPackStore(root);
+        File directory = new File(root, "city-packs");
+        File installed = new File(directory, CityPackStore.ID + ".gpkg");
+        File metadata = new File(directory, CityPackStore.ID + ".meta");
+        try {
+            Files.write(installed.toPath(), new byte[] {1, 2, 3});
+            CityPackStore.writeMeta(metadata, new CityPackStore.PackMeta(3, "first", "fixture"));
+            try (CityPackStore.ViewportReader reader = store.openViewportReader()) {
+                String revision = store.installedViewportRevision();
+                // Outside the pack, a valid tile uses no SQLite connection.
+                for (int i = 0; i < 3; i++) {
+                    CityPackStore.ViewportSelection empty = reader.load(0, i, 1, i + 1);
+                    assertEquals(revision, empty.revision);
+                    assertTrue(empty.features.isEmpty());
+                }
+                // Cancelling a staged download does not change installed data.
+                store.cancelDownload(CityPackStore.ID);
+                assertEquals(revision, reader.currentRevision());
+
+                File replacement = new File(root, "new.gpkg");
+                File replacementMeta = new File(root, "new.meta");
+                Files.write(replacement.toPath(), new byte[] {4, 5, 6, 7});
+                CityPackStore.writeMeta(replacementMeta, new CityPackStore.PackMeta(4, "second", "fixture"));
+                CityPackStore.installImportedPair(replacement, replacementMeta, directory);
+                assertThrows(IOException.class, reader::currentRevision);
+                assertThrows(IOException.class, reader::checkActive);
+            }
+            try (CityPackStore.ViewportReader reader = store.openViewportReader()) {
+                assertEquals(store.installedViewportRevision(), reader.currentRevision());
+                store.delete(CityPackStore.ID);
+                assertThrows(IOException.class, reader::checkActive);
+                assertThrows(IOException.class, reader::currentRevision);
+            }
+            try (CityPackStore.ViewportReader reader = store.openViewportReader()) {
+                assertNull(reader.load(0, 0, 1, 1));
+                store.close();
+                assertThrows(IOException.class, reader::checkActive);
+            }
+        } finally { store.close(); }
+    }
+
+    @Test public void interruptedViewportReaderClosesOnLeavingTheBatch() throws Exception {
+        CityPackStore store = new CityPackStore(temporary.newFolder());
+        CityPackStore.ViewportReader reader = store.openViewportReader();
+        try {
+            try (CityPackStore.ViewportReader ignored = reader) {
+                Thread.currentThread().interrupt();
+                assertThrows(IOException.class, reader::currentRevision);
+                assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+            assertThrows(IOException.class, reader::checkActive);
+            try (CityPackStore.ViewportReader fresh = store.openViewportReader()) {
+                assertNull(fresh.currentRevision());
+            }
+        } finally { store.close(); }
+    }
+
     @Test public void metadataReaderAcceptsOnlyTheExactLegacyLiteralBackslashNFormat() throws Exception {
         File directory = Files.createTempDirectory("sloi-legacy-meta-").toFile();
         File metadata = new File(directory, "saint-petersburg.meta");

@@ -723,6 +723,12 @@ public final class MainActivity extends Activity {
             backInvokedCallback = null;
         }
         clearPendingLocationRequest(false);
+        // Stop the reader before closing the city store. Its current query
+        // can hold the installed-pack lock while decoding a dense cell.
+        synchronized (taskLock) {
+            viewportGeneration++;
+            cancel(viewportFuture);
+        }
         sceneEngine.close();
         cityPackStore.close();
         transitPacks.close();
@@ -742,7 +748,6 @@ public final class MainActivity extends Activity {
             cancel(localRouteFuture);
             cancel(packFuture);
             cancel(packCatalogFuture);
-            cancel(viewportFuture);
             cancel(importFuture);
             offlineBasemapGeneration++;
             cancel(offlineBasemapFuture);
@@ -1566,24 +1571,26 @@ public final class MainActivity extends Activity {
                     if (!isViewportCurrent(generation)) return;
                     sceneEngine.prepareViewportBatch();
                     if (!isViewportCurrent(generation)) return;
-                    for (OnDeviceSceneEngine.ViewportTile tile : request.tiles) {
-                        if (!isViewportCurrent(generation)) return;
-                        try {
-                            OnDeviceSceneEngine.ViewportTileBuildResult result = sceneEngine.buildViewportTile(tile);
+                    try (CityPackStore.ViewportReader reader = cityPackStore.openViewportReader()) {
+                        for (OnDeviceSceneEngine.ViewportTile tile : request.tiles) {
                             if (!isViewportCurrent(generation)) return;
-                            String url = APP_ORIGIN + "/viewport/" + result.file;
-                            dispatchViewportJavascript(generation,
-                                "window.SloiApp&&window.SloiApp.onViewportTileReady("
-                                    + quoted(request.requestId) + "," + quoted(result.tileId) + ","
-                                    + quoted(url) + ")"
-                            );
-                        } catch (Throwable error) {
-                            if (!isViewportCurrent(generation)) return;
-                            dispatchViewportJavascript(generation,
-                                "window.SloiApp&&window.SloiApp.onViewportTileError("
-                                    + quoted(request.requestId) + "," + quoted(tile.id()) + ","
-                                    + quoted(viewportErrorCode(error)) + "," + quoted(messageOf(error)) + ")"
-                            );
+                            try {
+                                OnDeviceSceneEngine.ViewportTileBuildResult result = sceneEngine.buildViewportTile(tile, reader);
+                                if (!isViewportCurrent(generation)) return;
+                                String url = APP_ORIGIN + "/viewport/" + result.file;
+                                dispatchViewportJavascript(generation,
+                                    "window.SloiApp&&window.SloiApp.onViewportTileReady("
+                                        + quoted(request.requestId) + "," + quoted(result.tileId) + ","
+                                        + quoted(url) + ")"
+                                );
+                            } catch (Throwable error) {
+                                if (!isViewportCurrent(generation)) return;
+                                dispatchViewportJavascript(generation,
+                                    "window.SloiApp&&window.SloiApp.onViewportTileError("
+                                        + quoted(request.requestId) + "," + quoted(tile.id()) + ","
+                                        + quoted(viewportErrorCode(error)) + "," + quoted(messageOf(error)) + ")"
+                                );
+                            }
                         }
                     }
                     if (isViewportCurrent(generation)) {

@@ -200,6 +200,48 @@ def main():
             assert page.evaluate("map.getSource(fixtureIds.source)===originalBuildingSource")
             assert page.evaluate("missingBuildingFrames") == 0
             assert not page.evaluate("heightWrites"), page.evaluate("heightWrites")
+            # A 4x5 field fits the economy mode. Its 6x7 speculative
+            # neighbourhood does not. A dense neighbour, broken payload
+            # and out-of-order native completion must not lose good cells.
+            batch = page.evaluate("""async () => {
+                discardViewportTiles(true);
+                viewport.signature = viewport.blockedSignature = null;
+                const original = {bounds:viewportBounds, read:readViewportJson, economy:economyMode};
+                const a=tileBounds(15,19142,9524), b=tileBounds(15,19145,9528);
+                const box={west:a.west+.00001,north:a.north-.00001,east:b.east-.00001,south:b.south+.00001};
+                try {
+                    economyMode=true;
+                    viewportBounds=()=>box;
+                    refreshViewportTiles();
+                    const request=viewport.requestId, ids=[...viewport.pending];
+                    if (!request) return {error: viewport.error};
+                    const visible=ids.filter(id=>boundsIntersect(parseViewportTileId(id).bounds,box));
+                    const payload=id=>{
+                        const t=parseViewportTileId(id), b=t.bounds;
+                        return {schemaVersion:1, pack:{id:'fixture',revision:'1'},featureCount:0,
+                            tile:{...t,bounds:[[b.west,b.south],[b.east,b.north]]},
+                            buildings:{type:'FeatureCollection',features:[]}};
+                    };
+                    let release;
+                    readViewportJson=async id=>id===ids[0] ? new Promise(resolve=>{release=()=>resolve(payload(id))}) :
+                        id===ids.at(-2) ? {} : payload(id);
+                    const initial=buildingRequests.length;
+                    SloiApp.onViewportTileError(request,ids.at(-1),'TOO_DENSE','dense');
+                    const delayed=SloiApp.onViewportTileReady(request,ids[0],ids[0]);
+                    await Promise.all(ids.slice(1,-1).map(id=>SloiApp.onViewportTileReady(request,id,id)));
+                    SloiApp.onViewportBatchComplete(request);
+                    const pending=viewport.pending.size;
+                    release(); await delayed;
+                    refreshViewportTiles();
+                    return {size:ids.length,visible:visible.length,first:visible.every((id,i)=>ids[i]===id),
+                        pending, loaded:viewport.loaded.size, failures:viewport.failures.size,
+                        done:viewport.requestId===null, retried:buildingRequests.length!==initial};
+                } finally {
+                    viewportBounds=original.bounds;readViewportJson=original.read;economyMode=original.economy;
+                }
+            }""")
+            assert batch == dict(size=32, visible=20, first=True, pending=1, loaded=30,
+                                 failures=2, done=True, retried=False), batch
             browser.close()
     finally:
         server.shutdown()

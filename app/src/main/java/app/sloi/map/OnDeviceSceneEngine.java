@@ -328,23 +328,28 @@ public final class OnDeviceSceneEngine {
 
     /** Builds only one local building tile. It never accesses scene contexts, shadows, wind, or HTTP. */
     public ViewportTileBuildResult buildViewportTile(ViewportTile tile) throws IOException {
+        if (cityPackStore == null) throw new ViewportException("NOT_INSTALLED", "No installed city pack");
+        try (CityPackStore.ViewportReader reader = cityPackStore.openViewportReader()) {
+            return buildViewportTile(tile, reader);
+        }
+    }
+
+    ViewportTileBuildResult buildViewportTile(ViewportTile tile, CityPackStore.ViewportReader reader) throws IOException {
         if (tile == null) throw new IllegalArgumentException("Viewport tile is required");
         tile.validate();
         checkInterrupted();
-        if (cityPackStore == null) throw new ViewportException("NOT_INSTALLED", "No installed city pack");
         Bbox bounds = tileBounds(tile.z, tile.x, tile.y);
-        String revision = cityPackStore.installedViewportRevision();
+        String revision = reader.currentRevision();
         if (revision == null) throw new ViewportException("NOT_INSTALLED", "City pack is not installed");
         File output = new File(viewportDir, viewportCacheFileName(revision, tile));
         if (cachedViewport(output, revision, tile)) {
+            reader.checkActive();
             output.setLastModified(System.currentTimeMillis());
             return new ViewportTileBuildResult(tile.id(), output.getName(), true);
         }
-        CityPackStore.ViewportSelection pack = cityPackStore.loadViewportBuildings(
+        CityPackStore.ViewportSelection pack = reader.load(
             bounds.south, bounds.west, bounds.north, bounds.east);
         if (pack == null) throw new ViewportException("NOT_INSTALLED", "City pack is not installed");
-        // A delete/replace may have happened after the cheap revision check; use its new identity.
-        if (!revision.equals(pack.revision)) output = new File(viewportDir, viewportCacheFileName(pack.revision, tile));
 
         Geometry tileGeometry = GF.toGeometry(new Envelope(bounds.west, bounds.east, bounds.south, bounds.north));
         JSONArray features = new JSONArray();
@@ -388,8 +393,10 @@ public final class OnDeviceSceneEngine {
         p(root, "schemaVersion", VIEWPORT_FORMAT_VERSION); p(root, "tile", tileJson); p(root, "pack", packJson);
         p(root, "featureCount", count); p(root, "buildings", collection);
         checkInterrupted();
+        reader.checkActive();
         byte[] bytes = writeAtomicLimited(output, root.toString(), MAX_VIEWPORT_RESPONSE_BYTES);
         verifiedTiles.putCandidate(tile.id() + "|" + pack.revision, tileDigest().digest(bytes));
+        reader.checkActive();
         return new ViewportTileBuildResult(tile.id(), output.getName(), false);
     }
 

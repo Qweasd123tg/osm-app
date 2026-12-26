@@ -78,7 +78,8 @@ def check_sources(page, colours):
         window.AndroidHost={requestViewportBuildings(){}, cancelViewportBuildings(){}};
         cityPacks.set('fixture',{id:'fixture',status:'installed',revision:'1',bounds:[[30,59],[31,60.5]]});
         refreshViewportTiles();
-        window.baseVisible = () => map.getLayoutProperty('basemap-volumes','visibility') !== 'none';
+        window.baseVisible = () => map.getLayoutProperty('basemap-volumes','visibility') !== 'none'
+            && map.getPaintProperty('basemap-volumes','fill-extrusion-opacity') > 0;
         window.addCell = (id, coords) => {
             const features = coords ? [{type:'Feature', properties:{height:12,min_height:0},
                 geometry:{type:'Polygon',coordinates:[coords]}}] : [];
@@ -97,7 +98,28 @@ def check_sources(page, colours):
         && !map.getLayer(emptyCell.extrusion) && !map.getLayer(emptyCell.flat)
         && !map.getLayer(emptyCell.numbers) && !farRequests""")
     assert page.evaluate("map.queryRenderedFeatures([195,422],{layers:['basemap-volumes']}).length > 0")
+    assert page.evaluate("""() => {
+        const previous = data, bounds = viewportBounds();
+        try {
+            const corner = [[bounds.west, bounds.south], [(bounds.west + bounds.east) / 2, bounds.north]];
+            data = { buildings: {features:[{}]}, region: {bounds:corner} };
+            const partial = buildingView();
+            corner[1][0] = bounds.east;
+            const full = buildingView();
+            const gap = { _tiles: { a:{hasData:()=>true, buckets:{"basemap-volumes":{}}},
+                b:{hasData:()=>false} }, getRenderableIds:()=>['a'], hasRenderableParent:()=>false };
+            return partial.base && partial.holdScene && !full.base && !full.holdScene && !hasVectorRoofs(gap);
+        } finally { data = previous; }
+    }"""), "A partial shadow scene or vector tile must not hide the remaining buildings"
 
+    # The initially empty neighbour has not arrived in this new batch. The
+    # west cell must not remove the fallback for the rest of the screen.
+    page.evaluate("""() => {
+        viewport.loaded.delete('15/19145/9527');
+        window.baseReloads = 0;
+        const source = map.getSource('openmaptiles'), load = source.loadTile.bind(source);
+        source.loadTile = (...args) => { baseReloads++; return load(...args); };
+    }""")
     # Hold real GeoJSON tile requests, allowing metadata to finish first.
     # The east wing will become renderable before the central and west parts.
     result = page.evaluate("""ring => {
@@ -132,9 +154,30 @@ def check_sources(page, colours):
             && map.queryRenderedFeatures(centre, {layers:['basemap-volumes']}).length > 0;
     }"""), "The first non-empty tile hid the fallback before the west wing loaded"
     page.evaluate("releaseWest()")
+    page.wait_for_function("map.isSourceLoaded(homeCell.source) && viewport.loaded.get(owner).ready")
+    wait_for_idle(page)
+    assert page.evaluate("baseVisible()"), "A single ready cell hid 3D buildings in a pending neighbour"
+    assert page.evaluate("map.getPaintProperty(homeCell.extrusion,'fill-extrusion-opacity')") == 0, \
+        "Two overlapping translucent roofs would be darker than either source"
+    page.evaluate("""() => {
+        const bounds = viewportBounds();
+        for (const cell of viewport.desired.values()) {
+            if (!viewport.loaded.has(cell.id) && boundsIntersect(cell.bounds, bounds)) addCell(cell.id, null);
+        }
+    }""")
     page.wait_for_function("""map.isSourceLoaded(homeCell.source) && viewport.loaded.get(owner).ready && !baseVisible()
         && map.queryRenderedFeatures([195,422],{layers:[homeCell.extrusion]}).length > 0""")
+    wait_for_idle(page)
+    assert page.evaluate("baseReloads") == 0, "Switching roofs should not reload the whole vector basemap"
     local = page.evaluate("homeCell.extrusion")
+    # At these street scales the source already has full geometry. A
+    # closer look must not start a new worker request for the same roofs.
+    before = page.evaluate("({...homeRequests})")
+    for zoom in [18.25, 19, 17]:
+        page.evaluate("zoom=>{map.jumpTo({zoom})}", zoom)
+        check_rgb(sample(page, local), colours["dark"]["flat"], "overzoomed local roof")
+        assert page.evaluate("homeRequests") == before, "Overzoom rebuilt local geometry"
+        assert not page.evaluate("baseVisible()")
     for theme in ["dark", "light"]:
         page.evaluate("theme => {themePreference=theme; applyTheme()}", theme)
         roof = sample(page, local)

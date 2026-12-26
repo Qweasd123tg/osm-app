@@ -75,6 +75,8 @@ final class CityPackStore {
         }, new ThreadPoolExecutor.DiscardPolicy());
     /** Guards only installed-pack visibility; downloads and index construction must not block it. */
     private final Object ioLock = new Object();
+    private final Set<ViewportReader> viewportReaders = new HashSet<>();
+    private boolean closed;
     private long installGeneration;
     private volatile boolean downloadInProgress;
 
@@ -190,6 +192,7 @@ final class CityPackStore {
             writeMeta(preparedMeta, new PackMeta(prepared.length(), java.time.Instant.now().toString(), validation));
             synchronized (ioLock) {
                 checkInstallCurrent(generation);
+                closeViewportReaders();
                 installImportedPair(prepared, preparedMeta, packsDir);
                 discardArchive();
                 deleteQuietly(readyFile(id)); deleteSqliteSidecars(readyFile(id));
@@ -293,6 +296,7 @@ final class CityPackStore {
             writeMeta(preparedMeta, new PackMeta(ready.length(), updatedAt, "MD5 + ZIP CRC + GeoPackage EPSG/schema"));
             synchronized (ioLock) {
                 checkInstallCurrent(generation);
+                closeViewportReaders();
                 installImportedPair(ready, preparedMeta, packsDir);
                 discardArchive();
             }
@@ -319,7 +323,14 @@ final class CityPackStore {
         });
     }
 
-    void close() { cancelActiveRequests(); disconnectExecutor.shutdown(); }
+    void close() {
+        synchronized (ioLock) {
+            closed = true;
+            closeViewportReaders();
+        }
+        cancelActiveRequests();
+        disconnectExecutor.shutdown();
+    }
 
     void cancelDownload(String id) {
         requireId(id);
@@ -334,6 +345,7 @@ final class CityPackStore {
     void delete(String id) {
         cancelDownload(id);
         synchronized (ioLock) {
+            closeViewportReaders();
             deleteQuietly(installedFile(id)); deleteQuietly(metadataFile(id));
             if (!downloadInProgress) cleanupPartFiles(stagingDir, null);
         }
@@ -381,77 +393,146 @@ final class CityPackStore {
         }
     }
 
-    /**
-     * Reads one Web Mercator tile worth of local buildings.  Unlike scene loading, a tile may
-     * partly lie outside the city-pack envelope: an installed pack then simply yields no rows.
-     * A missing pack is deliberately reported as null so the bridge can distinguish it from an
-     * empty, valid tile.
-     */
-    ViewportSelection loadViewportBuildings(double south, double west, double north, double east)
-        throws IOException {
-        Bbox request = new Bbox(south, west, north, east);
+    /** One lazy read-only SQLite connection per viewport request. */
+    ViewportReader openViewportReader() {
         synchronized (ioLock) {
-            File file = installedFile(ID);
-            PackMeta meta = readMeta(metadataFile(ID));
-            if (!file.isFile() || meta == null) return null;
-            String revision = revision(file, meta);
-            if (!PETERSBURG_BOUNDS.intersects(request)) {
-                return new ViewportSelection(ID, revision, Collections.<PackedFeature>emptyList());
-            }
+            ViewportReader reader = new ViewportReader();
+            if (closed) reader.closed = true;
+            else viewportReaders.add(reader);
+            return reader;
+        }
+    }
 
-            SQLiteDatabase db = null;
-            Cursor cursor = null;
-            List<PackedFeature> result = new ArrayList<PackedFeature>();
+    // Installed files can be renamed or deleted while a batch is between
+    // tiles. Release the corresponding SQLite pools before changing the pair.
+    // A running query retains the same ioLock used by the old tile reader.
+    private void closeViewportReaders() {
+        for (ViewportReader reader : new ArrayList<>(viewportReaders)) reader.close();
+    }
+
+    /** Owns a lazily opened database and its SQL for one viewport batch. */
+    final class ViewportReader implements AutoCloseable {
+        private SQLiteDatabase db;
+        private String query, batchRevision;
+        private boolean revisionSelected, closed;
+
+        private ViewportReader() {}
+
+        String currentRevision() throws IOException {
+            synchronized (ioLock) {
+                checkActive();
+                String revision = installedViewportRevision();
+                if (revisionSelected && !java.util.Objects.equals(batchRevision, revision)) {
+                    close();
+                    throw new IOException("City pack changed during viewport request");
+                }
+                batchRevision = revision;
+                revisionSelected = true;
+                return revision;
+            }
+        }
+
+        void checkActive() throws IOException {
+            synchronized (ioLock) {
+                checkCancelled();
+                if (closed) throw new IOException("City pack changed or viewport reader was closed");
+            }
+        }
+
+        private void openDatabase() throws IOException {
+            if (db != null) return;
+            SQLiteDatabase connection = SQLiteDatabase.openDatabase(installedFile(ID).getPath(), null, SQLiteDatabase.OPEN_READONLY);
             try {
-                db = SQLiteDatabase.openDatabase(file.getPath(), null, SQLiteDatabase.OPEN_READONLY);
-                Schema schema = schema(db);
+                Schema schema = schema(connection);
                 String nameExpression = schema.nameColumn == null ? "NULL" : "m." + qi(schema.nameColumn);
                 String tagsExpression = schema.tagsColumn == null ? "NULL" : "m." + qi(schema.tagsColumn);
                 String buildingExpression = schema.buildingColumn == null ? "NULL" : "m." + qi(schema.buildingColumn);
-                String q = "SELECT m." + qi(schema.idColumn) + ",m." + qi(schema.geometryColumn) + ","
+                query = "SELECT m." + qi(schema.idColumn) + ",m." + qi(schema.geometryColumn) + ","
                     + nameExpression + "," + tagsExpression + "," + buildingExpression
                     + " FROM sloi_city_rtree r JOIN sloi_city_features f ON f.index_id=r.id JOIN "
                     + qi(schema.table) + " m ON m." + qi(schema.idColumn) + "=f.feature_id"
                     + " WHERE r.maxx>=? AND r.minx<=? AND r.maxy>=? AND r.miny<=?"
                     + " ORDER BY m." + qi(schema.idColumn) + " ASC LIMIT " + (MAX_VIEWPORT_QUERY_ROWS + 1);
-                cursor = db.rawQuery(q, new String[] {
-                    String.valueOf(west), String.valueOf(east), String.valueOf(south), String.valueOf(north)
-                });
-                WKBReader reader = new WKBReader();
-                long bytes = 0;
-                int rows = 0;
-                int coordinates = 0;
-                while (cursor.moveToNext()) {
-                    checkCancelled();
-                    if (++rows > MAX_VIEWPORT_QUERY_ROWS) throw new ViewportTooDenseException("Tile contains more than 1500 buildings");
-                    byte[] gpkg = cursor.isNull(1) ? null : cursor.getBlob(1);
-                    if (gpkg == null) continue;
-                    if (gpkg.length > MAX_VIEWPORT_GEOMETRY_BYTES || bytes + gpkg.length > MAX_VIEWPORT_GEOMETRY_BYTES) {
-                        throw new ViewportTooDenseException("Tile geometry exceeds the 4 MiB safety limit");
-                    }
-                    bytes += gpkg.length;
-                    checkCancelled();
-                    Geometry geometry = readGeoPackageGeometry(gpkg, reader);
-                    checkCancelled();
-                    if (geometry == null || geometry.isEmpty()) continue;
-                    int nextCoordinates = coordinates + geometry.getNumPoints();
-                    if (nextCoordinates > MAX_VIEWPORT_COORDINATES) {
-                        throw new ViewportTooDenseException("Tile coordinate budget is exceeded");
-                    }
-                    coordinates = nextCoordinates;
-                    String name = cursor.isNull(2) ? null : cursor.getString(2);
-                    Map<String, String> tags = parseHstore(cursor.isNull(3) ? null : cursor.getString(3));
-                    if (!cursor.isNull(4) && cursor.getString(4).length() > 0) tags.put("building", cursor.getString(4));
-                    if (name == null || name.length() == 0) name = tags.get("name");
-                    result.add(new PackedFeature(cursor.getLong(0), geometry, tags, name, SOURCE));
-                }
-                return new ViewportSelection(ID, revision, result);
-            } catch (Exception e) {
-                if (e instanceof IOException) throw (IOException) e;
-                throw new IOException("Cannot read installed city pack", e);
+                db = connection;
             } finally {
-                if (cursor != null) cursor.close();
-                if (db != null) db.close();
+                if (db == null) connection.close();
+            }
+        }
+
+        /**
+         * A tile may partly lie outside the city envelope and yield no rows.
+         * A missing pack yields null so the bridge distinguishes an empty tile.
+         */
+        ViewportSelection load(double south, double west, double north, double east) throws IOException {
+            Bbox request = new Bbox(south, west, north, east);
+            synchronized (ioLock) {
+                String revision = currentRevision();
+                if (revision == null) return null;
+                if (!PETERSBURG_BOUNDS.intersects(request)) {
+                    return new ViewportSelection(ID, revision, Collections.<PackedFeature>emptyList());
+                }
+
+                List<PackedFeature> result = new ArrayList<PackedFeature>();
+                try {
+                    openDatabase();
+                    try (Cursor cursor = db.rawQuery(query, new String[] {
+                        String.valueOf(west), String.valueOf(east), String.valueOf(south), String.valueOf(north)
+                    })) {
+                        WKBReader reader = new WKBReader();
+                        long bytes = 0;
+                        int rows = 0;
+                        int coordinates = 0;
+                        while (cursor.moveToNext()) {
+                            checkCancelled();
+                            if (++rows > MAX_VIEWPORT_QUERY_ROWS) throw new ViewportTooDenseException("Tile contains more than 1500 buildings");
+                            byte[] gpkg = cursor.isNull(1) ? null : cursor.getBlob(1);
+                            if (gpkg == null) continue;
+                            if (gpkg.length > MAX_VIEWPORT_GEOMETRY_BYTES || bytes + gpkg.length > MAX_VIEWPORT_GEOMETRY_BYTES) {
+                                throw new ViewportTooDenseException("Tile geometry exceeds the 4 MiB safety limit");
+                            }
+                            bytes += gpkg.length;
+                            checkCancelled();
+                            Geometry geometry = readGeoPackageGeometry(gpkg, reader);
+                            checkCancelled();
+                            if (geometry == null || geometry.isEmpty()) continue;
+                            int nextCoordinates = coordinates + geometry.getNumPoints();
+                            if (nextCoordinates > MAX_VIEWPORT_COORDINATES) {
+                                throw new ViewportTooDenseException("Tile coordinate budget is exceeded");
+                            }
+                            coordinates = nextCoordinates;
+                            String name = cursor.isNull(2) ? null : cursor.getString(2);
+                            Map<String, String> tags = parseHstore(cursor.isNull(3) ? null : cursor.getString(3));
+                            if (!cursor.isNull(4) && cursor.getString(4).length() > 0) tags.put("building", cursor.getString(4));
+                            if (name == null || name.length() == 0) name = tags.get("name");
+                            result.add(new PackedFeature(cursor.getLong(0), geometry, tags, name, SOURCE));
+                        }
+                        return new ViewportSelection(ID, revision, result);
+                    }
+                } catch (ViewportTooDenseException e) {
+                    // Other tiles in this batch can still be valid.
+                    throw e;
+                } catch (Exception e) {
+                    closeDatabase();
+                    if (e instanceof IOException) throw (IOException) e;
+                    throw new IOException("Cannot read installed city pack", e);
+                }
+            }
+        }
+
+        private void closeDatabase() {
+            if (db != null) {
+                SQLiteDatabase connection = db;
+                db = null;
+                query = null;
+                connection.close();
+            }
+        }
+
+        @Override public void close() {
+            synchronized (ioLock) {
+                closed = true;
+                viewportReaders.remove(this);
+                closeDatabase();
             }
         }
     }

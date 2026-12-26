@@ -152,6 +152,14 @@ def main():
                 clearTimeout(viewport.timer);
                 const buildings = map.getSource('buildings')._data;
                 addViewportTile('15/19147/9528', {buildings, featureCount:buildings.features.length});
+                // Finish the visible grid before the viewport can take
+                // ownership of labels from the already rendered scene.
+                const bounds = viewportBounds();
+                for (const cell of desiredViewportTiles(bounds, bounds, 15).values()) {
+                    if (!viewport.loaded.has(cell.id)) addViewportTile(cell.id, {
+                        buildings:{type:'FeatureCollection',features:[]},featureCount:0
+                    });
+                }
                 applyMapState();
             }""")
             page.wait_for_function("""() => {

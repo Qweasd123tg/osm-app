@@ -59,6 +59,21 @@ for(const theme of ['light','dark']) {
   const layers=api.createStyle(theme).layers;
   const ground=layers.find(l=>l.id===`base-${theme}:background`).paint['background-color'];
   const road=layers.find(l=>l.id===`base-${theme}:highway_major_inner`).paint['line-color'];
+  const vegetation = layers.find(layer => layer.id === `base-${theme}:${theme === 'dark' ? 'landuse_park' : 'park'}`);
+  const canopy = layers.find(layer => layer.id === `base-${theme}:landcover_wood`);
+  const residential = layers.findIndex(layer => layer.id === `base-${theme}:landuse_residential`);
+  const water = layers.findIndex(layer => layer.id === `base-${theme}:water`);
+  assert.equal(vegetation['source-layer'], 'landuse', 'Protected districts in the general park source stay excluded');
+  assert.deepEqual(plain(vegetation.filter), ['all', ['==', ['geometry-type'], 'Polygon'],
+    ['match', ['get', 'class'], ['park', 'garden', 'recreation_ground', 'grass', 'meadow'], true, false]]);
+  assert.deepEqual(plain(canopy.filter), ['all', ['==', ['geometry-type'], 'Polygon'],
+    ['match', ['get', 'class'], ['wood', 'grass'], true, false]]);
+  for (const layer of [vegetation, canopy]) {
+    const index = layers.indexOf(layer);
+    assert(residential < index && index < water, 'Vegetation stays above residential land and below water');
+    assert.equal(layer.paint['fill-opacity'], 1);
+    assert.equal(layer.paint['fill-color'], theme === 'dark' ? '#20362e' : '#d8ead7');
+  }
   assert(contrast(road,ground)<2.1,`${theme} roads should recede behind the selected route`);
   assert(contrast(theme==='dark'?'#f0ad4e':'#396cc4',ground)>contrast(road,ground)*1.5,'Route colors remain more prominent');
   assert.notEqual(road,'#ffffff');

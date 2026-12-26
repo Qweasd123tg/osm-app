@@ -95,6 +95,7 @@ const viewport = {
   blockedSignature: null,
   desired: new Map(),
   pending: new Set(),
+  failures: new Map(),
   loaded: new Map(),
   pack: null,
   packRevision: null,
@@ -2735,28 +2736,38 @@ function buildingView(scale = buildingScale()) {
   const hasScene = Boolean(data?.buildings.features.length);
   const bounds = (volume || localFlat) && (hasScene || viewport.loaded.size) ? viewportBounds() : null;
   const fromViewport = bounds && hasViewportBuildings(bounds);
-  const sceneCoversView = hasScene && bounds && boundsIntersect(bounds, {
-    west: data.region.bounds[0][0], south: data.region.bounds[0][1],
-    east: data.region.bounds[1][0], north: data.region.bounds[1][1],
-  });
-  return { volume, flat, localFlat, fromViewport, alpha: buildingAlpha(scale),
-    base: volume && !sceneCoversView && !fromViewport };
+  // A shadow scene may cover only a corner after a pan. It cannot replace
+  // the screen-wide fallback until the entire viewport fits again.
+  const sceneCoversView = hasScene && bounds &&
+    data.region.bounds[0][0] <= bounds.west && data.region.bounds[0][1] <= bounds.south &&
+    data.region.bounds[1][0] >= bounds.east && data.region.bounds[1][1] >= bounds.north;
+  const base = volume && !sceneCoversView && !fromViewport;
+  // A street-only city pack has no building fallback. Show each local cell
+  // as it arrives there, or when the network has no usable roofs.
+  const vectorFallback = base && (hasScene || viewport.desired.size > 0 || viewport.loaded.size > 0)
+    && !offlineBasemap.isUsingStreets() && hasVectorRoofs();
+  const holdLocal = volume && !fromViewport && (sceneCoversView || vectorFallback);
+  return { volume, flat, localFlat, fromViewport, alpha: buildingAlpha(scale), base,
+    holdLocal, holdScene: hasScene && vectorFallback };
 }
 
 let buildingViewKey = "", buildingViewAlpha;
 function updateBuildingVisibility(force = false, scale) {
   if (!mapReady) return;
-  const { volume, flat, localFlat, fromViewport, alpha, base } = buildingView(scale);
-  const key = [volume, flat, localFlat, Boolean(fromViewport), base].join("/");
+  const { volume, flat, localFlat, fromViewport, alpha, base, holdLocal, holdScene } = buildingView(scale);
+  const key = [volume, flat, localFlat, Boolean(fromViewport), base, holdLocal, holdScene].join("/");
   const visibilityChanged = force || key !== buildingViewKey;
-  const opacityChanged = force || alpha !== buildingViewAlpha;
+  const opacityChanged = visibilityChanged || alpha !== buildingViewAlpha;
   if (!visibilityChanged && !opacityChanged) return;
   buildingViewKey = key;
   buildingViewAlpha = alpha;
   // The opacity changes over dozens of zoom steps. Visibility only
   // changes at a threshold or when a different data source takes over.
-  if (visibilityChanged) setLayerVisibility("basemap-volumes", base);
-  if (opacityChanged) setPaintIfChanged("basemap-volumes", "fill-extrusion-opacity", alpha);
+  // Changing a layout property reloads every tile of the shared vector
+  // source. Keep both sets of buckets warm during a 3D handover and swap
+  // their paint in one render, with no fade or double translucent roofs.
+  if (visibilityChanged) setLayerVisibility("basemap-volumes", volume);
+  if (opacityChanged) setPaintIfChanged("basemap-volumes", "fill-extrusion-opacity", base ? alpha : 0);
   for (const ids of [sceneLayers, ...viewportLayers()]) {
     if (visibilityChanged) {
       const scene = ids === sceneLayers;
@@ -2766,7 +2777,8 @@ function updateBuildingVisibility(force = false, scale) {
       setLayerVisibility(ids.extrusion, volume && available);
       setLayerVisibility(ids.numbers, (footprint || volume) && available);
     }
-    if (opacityChanged) setPaintIfChanged(ids.extrusion, "fill-extrusion-opacity", alpha);
+    if (opacityChanged) setPaintIfChanged(ids.extrusion, "fill-extrusion-opacity",
+      (ids === sceneLayers ? holdScene : holdLocal) ? 0 : alpha);
   }
   if (!volume && !localFlat && viewport.requestId) {
     cancelViewportRequest();
@@ -2945,6 +2957,7 @@ function discardViewportTiles(cancel = false) {
   }
   for (const tileId of viewport.loaded.keys()) removeViewportTile(tileId);
   viewport.loaded.clear();
+  viewport.failures.clear();
   windUI?.invalidate();
   viewport.desired.clear();
   viewport.pack = null;
@@ -2952,26 +2965,67 @@ function discardViewportTiles(cancel = false) {
   elements.dataStatus.textContent = sceneDataStatus;
 }
 
-function hasViewportBuildings(bounds) {
-  for (const entry of viewport.loaded.values()) {
-    if (entry.ready && boundsIntersect(entry.bounds, bounds)) return true;
+function hasVectorRoofs(cache = map.style?.sourceCaches?.openmaptiles) {
+  if (!cache) return false;
+  // A single available vector tile cannot stand in for a missing quarter
+  // of the map. Keep drawing local cells while that area has no parent.
+  for (const id in cache._tiles) {
+    const tile = cache._tiles[id];
+    if (!tile.aborted && !tile.hasData() && !cache.hasRenderableParent(tile.tileID)) return false;
   }
-  return false;
+  return cache.getRenderableIds().some(id => cache._tiles[id]?.buckets?.["basemap-volumes"]);
 }
 
-// Adding a GeoJSON source starts an asynchronous worker. Keep the current
-// buildings until a tile carrying actual geometry becomes renderable.
+function hasViewportBuildings(bounds) {
+  // An owner cell can contain a footprint extending into another cell.
+  // Check both the visible grid and the actual geometry envelopes. The
+  // prefetch margin alone must never delay the handover.
+  const z = viewportTileZoom(map.getZoom());
+  const left = Math.floor(longitudeToTileX(bounds.west, z)), right = Math.ceil(longitudeToTileX(bounds.east, z));
+  const top = Math.floor(latitudeToTileY(bounds.north, z)), bottom = Math.ceil(latitudeToTileY(bounds.south, z));
+  if ((right - left) * (bottom - top) > viewport.loaded.size) return false;
+  for (let x = left; x < right; x++) for (let y = top; y < bottom; y++) {
+    if (!viewport.loaded.has(viewportTileId(z, canonicalTileX(x, z), y))) return false;
+  }
+  let found = false;
+  for (const entry of viewport.loaded.values()) {
+    if (!entry.layers || !boundsIntersect(entry.bounds, bounds)) continue;
+    if (!entry.settled) return false;
+    if (entry.ready) found = true;
+  }
+  return found;
+}
+
+// SourceCache changes its visible tiles during a camera update. Read the
+// final set after synchronous loading events, including re-entry on a pan.
+const changedBuildingSources = new Set();
 function viewportSourceReady(event) {
-  if (!event.sourceId?.startsWith("viewport-buildings-")) return;
-  const id = event.sourceId.slice("viewport-buildings-".length).replaceAll("-", "/");
-  const entry = viewport.loaded.get(id);
-  if (!entry?.layers || entry.ready) return;
-  if (event.tile?.hasData() && Object.keys(event.tile.buckets || {}).length) entry.hasGeometry = true;
-  // A single city cell can span several worker tiles at street zoom. Keep
-  // the fallback while another visible portion of this cell is still loading.
-  if (!entry.hasGeometry || !map.isSourceLoaded(event.sourceId)) return;
-  entry.ready = true;
-  updateBuildingVisibility();
+  const source = event.sourceId;
+  if (!(source === "openmaptiles" || source?.startsWith("viewport-buildings-"))) return;
+  if (!viewport.loaded.size && !data?.buildings.features.length) return;
+  const scheduled = changedBuildingSources.size > 0;
+  changedBuildingSources.add(source);
+  if (scheduled) return;
+  queueMicrotask(() => {
+    let changed = changedBuildingSources.has("openmaptiles");
+    for (const sourceId of changedBuildingSources) {
+      if (sourceId === "openmaptiles") continue;
+      const id = sourceId.slice("viewport-buildings-".length).replaceAll("-", "/");
+      const entry = viewport.loaded.get(id);
+      const cache = map.style?.sourceCaches?.[sourceId];
+      if (!entry?.layers || !cache) continue;
+      const tiles = Object.values(cache._tiles);
+      const settled = map.getSource(sourceId)?.loaded() && tiles.every(tile =>
+        tile.aborted || tile.hasData() || cache.hasRenderableParent(tile.tileID));
+      const ready = settled && tiles.some(tile => tile.hasData() &&
+        (tile.buckets?.[entry.layers.extrusion] || tile.buckets?.[entry.layers.flat]));
+      if (entry.ready !== ready || entry.settled !== settled) changed = true;
+      entry.ready = ready;
+      entry.settled = settled;
+    }
+    changedBuildingSources.clear();
+    if (changed && (viewport.loaded.size || data?.buildings.features.length)) updateBuildingVisibility();
+  });
 }
 
 function buildingBounds(buildings) {
@@ -3013,6 +3067,15 @@ function updateViewportStatus() {
     return;
   }
   if (!viewport.pack || !viewport.desired.size) return;
+  if (viewport.failures.size) {
+    const bounds = viewportBounds();
+    for (const [id, message] of viewport.failures) {
+      if (boundsIntersect(viewport.desired.get(id)?.bounds, bounds)) {
+        elements.dataStatus.textContent = message;
+        return;
+      }
+    }
+  }
   let count = 0;
   for (const [tileId, entry] of viewport.loaded) {
     if (viewport.desired.has(tileId)) count += entry.featureCount;
@@ -3025,6 +3088,18 @@ function disableViewportForCurrentSignature(message) {
   viewport.blockedSignature = viewport.signature;
   cancelViewportRequest();
   applyMapState();
+  updateViewportStatus();
+}
+
+function finishViewportTile(id, error = null) {
+  if (!viewport.pending.delete(id)) return;
+  if (error) viewport.failures.set(id, error);
+  // A failed or dense neighbour must not discard the rest of the batch.
+  // Native completion can precede the last asynchronous file read.
+  if (!viewport.pending.size) {
+    viewport.requestId = null;
+    windUI?.invalidate();
+  }
   updateViewportStatus();
 }
 
@@ -3078,10 +3153,15 @@ function addViewportTile(tileId, payload) {
   }
   const before = viewportInsertBeforeLayer();
   const color = buildingColors();
-  const { localFlat, volume } = buildingView();
+  const { localFlat, volume, holdLocal } = buildingView();
   const bounds = buildingBounds(payload.buildings);
-  map.addSource(ids.source, { type: "geojson", data: payload.buildings, buffer: 128 });
-  restrictBuildingTiles(map.getSource(ids.source), bounds);
+  // Local footprints have the same detail at every street zoom. Keep
+  // precise geometry and reuse the z16 buckets (including house numbers)
+  // instead of sending the same buildings back through workers at z17–19.
+  map.addSource(ids.source, { type: "geojson", data: payload.buildings, buffer: 128, maxzoom: 16, tolerance: 0 });
+  const source = map.getSource(ids.source);
+  source.reparseOverscaled = false;
+  restrictBuildingTiles(source, bounds);
   map.addLayer({
     id: ids.flat,
     type: "fill",
@@ -3094,7 +3174,7 @@ function addViewportTile(tileId, payload) {
     type: "fill-extrusion",
     source: ids.source,
     layout: { visibility: volume ? "visible" : "none" },
-    paint: extrusionPaint(),
+    paint: { ...extrusionPaint(), ...(holdLocal ? { "fill-extrusion-opacity": 0 } : {}) },
   }, before);
   if (payload.buildings.features.some(feature => feature.properties?.house_number)) {
     const numbers = window.SloiBuildingInfo.labelLayer(ids.numbers, ids.source, state.basemap);
@@ -3107,7 +3187,7 @@ function addViewportTile(tileId, payload) {
       map.on("mouseleave", layerId, viewportBuildingLeave);
     }
   }
-  viewport.loaded.set(tileId, { featureCount: payload.featureCount, byteSize, bounds, layers: ids, ready: false,
+  viewport.loaded.set(tileId, { featureCount: payload.featureCount, byteSize, bounds, layers: ids, ready: false, settled: false,
     features: payload.buildings.features });
   return true;
 }
@@ -3135,9 +3215,22 @@ function refreshViewportTiles() {
     return;
   }
   const z = viewportTileZoom(zoom);
-  const desired = desiredViewportTiles(bounds, pack.bounds, z);
+  let desired = desiredViewportTiles(bounds, pack.bounds, z);
+  const capacity = Math.min(viewportMaxTiles, viewportBudget().tiles);
+  const center = map.getCenter();
+  const priority = (left, right) => Number(boundsIntersect(right.bounds, bounds)) - Number(boundsIntersect(left.bounds, bounds))
+    || viewportTileCenterDistance(left, center) - viewportTileCenterDistance(right, center)
+    || left.id.localeCompare(right.id);
+  // The surrounding ring is speculative. Trim it before refusing a view
+  // whose actual on-screen cells would fit, including in economy mode.
+  if (desired.size > capacity) {
+    const ordered = [...desired.values()].sort(priority);
+    if (!boundsIntersect(ordered[capacity].bounds, bounds)) {
+      desired = new Map(ordered.slice(0, capacity).map(tile => [tile.id, tile]));
+    }
+  }
   const signature = `${pack.id}|${pack.catalogRevision}|${z}|${[...desired.keys()].sort().join(",")}`;
-  if (desired.size > Math.min(viewportMaxTiles, viewportBudget().tiles)) {
+  if (desired.size > capacity) {
     viewport.signature = signature;
     disableViewportForCurrentSignature("Приблизьте карту для 3D-зданий");
     return;
@@ -3169,14 +3262,12 @@ function refreshViewportTiles() {
   viewport.signature = signature;
   viewport.blockedSignature = null;
   viewport.error = null;
+  viewport.failures.clear();
   viewport.pack = pack;
   viewport.desired = desired;
-  const center = map.getCenter();
   const tiles = [...desired.values()]
     .filter((tile) => !viewport.loaded.has(tile.id))
-    .sort((left, right) => Number(boundsIntersect(right.bounds, bounds)) - Number(boundsIntersect(left.bounds, bounds))
-      || viewportTileCenterDistance(left, center) - viewportTileCenterDistance(right, center)
-      || left.id.localeCompare(right.id));
+    .sort(priority);
   updateBuildingVisibility();
   if (!tiles.length) {
     updateViewportStatus();
@@ -3198,8 +3289,9 @@ function refreshViewportTiles() {
 
 function scheduleViewportTiles() {
   window.clearTimeout(viewport.timer);
-  if (mapTouchActive || !mapReady || map.isMoving()) return;
-  viewport.timer = window.setTimeout(refreshViewportTiles, 180);
+  if (mapTouchActive || !mapReady || map.isMoving() || document.hidden) return;
+  if (!viewport.loaded.size && !viewport.requestId && !activeInstalledPack()) return;
+  viewport.timer = window.setTimeout(refreshViewportTiles, 48);
 }
 
 async function readGeneratedJson(url) {
@@ -3410,26 +3502,26 @@ Object.assign(window.SloiApp, {
       }
       viewport.packRevision = payload.pack.revision;
       if (!addViewportTile(expectedTile.id, payload)) throw new Error("Не удалось добавить viewport-тайл на карту");
-      viewport.pending.delete(expectedTile.id);
-      // One native request often returns nine cells. Re-solve the district
-      // once for the completed batch, not once per arriving building tile.
-      if (!viewport.pending.size) windUI?.invalidate();
-      updateViewportStatus();
+      finishViewportTile(expectedTile.id);
     } catch (error) {
       if (String(requestId) === viewport.requestId && currentEpoch === viewport.epoch) {
-        disableViewportForCurrentSignature(`Не удалось загрузить 3D-здания: ${error.message}. Приблизьте карту.`);
+        finishViewportTile(expectedTile.id, `Часть зданий недоступна. ${error.message}`);
       }
     }
   },
   onViewportTileError(requestId, tileId, code, message) {
     if (String(requestId) !== viewport.requestId) return;
+    if (!tileId && code === "INVALID_REQUEST") {
+      disableViewportForCurrentSignature("Не удалось запросить здания для этой области");
+      return;
+    }
     const tile = parseViewportTileId(tileId);
     if (!tile || !viewport.desired.has(tile.id) || !viewport.pending.has(tile.id)) return;
     const detail = String(message || code || "ошибка движка");
     const tooDense = String(code || "").toLowerCase() === "too_dense";
-    disableViewportForCurrentSignature(tooDense
-      ? "Приблизьте карту для 3D-зданий"
-      : `Не удалось загрузить 3D-здания: ${detail}. Приблизьте карту.`);
+    finishViewportTile(tile.id, tooDense
+      ? "Слишком много зданий на одном участке. Остальные участки доступны."
+      : `Часть зданий недоступна. ${detail}`);
   },
   onViewportBatchComplete(requestId) {
     if (String(requestId) !== viewport.requestId) return;
@@ -4655,6 +4747,9 @@ try {
   };
   map.on("sourcedata", compactAttribution);
   map.on("sourcedata", viewportSourceReady);
+  map.on("sourcedataloading", viewportSourceReady);
+  map.on("error", viewportSourceReady);
+  map.on("dataabort", viewportSourceReady);
   map.on("styledata", compactAttribution);
   compactAttribution();
 
@@ -4860,7 +4955,8 @@ try {
     }
     if (moduleFeature) showCustomPopup({ features: [routeStopAt(moduleFeature, event.point) || moduleFeature], lngLat: event.lngLat });
     else {
-      const buildings = features.filter(feature => window.SloiBuildingInfo.isBuildingLayer(feature.layer.id));
+      const buildings = features.filter(feature => window.SloiBuildingInfo.isBuildingLayer(feature.layer.id)
+        && (feature.layer.type !== "fill-extrusion" || map.getPaintProperty(feature.layer.id, "fill-extrusion-opacity") !== 0));
       if (buildings.length) buildingPopup(event, buildings);
       else if (!placesUI.isEditing()) placesUI.close();
     }

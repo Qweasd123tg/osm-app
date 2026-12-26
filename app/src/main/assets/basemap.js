@@ -47,6 +47,28 @@
     return { fill, outline, roof };
   }
 
+  // Keep both online themes and the local city preview on the same land
+  // classification. The generic OpenMapTiles park source also contains
+  // protected districts, which need not be vegetation.
+  function vegetationFilter(sourceLayer) {
+    const classes = sourceLayer === "landuse"
+      ? ["park", "garden", "recreation_ground", "grass", "meadow"]
+      : ["wood", "grass"];
+    return ["all", ["==", ["geometry-type"], "Polygon"],
+      ["match", ["get", "class"], classes, true, false]];
+  }
+
+  function orderedGeography(layers) {
+    // Residential land can overlap a park. Keep vegetation above it at
+    // every zoom, and place water above both. Preserve other layer order.
+    const order = ["landuse_residential", "landcover_wood", "park", "landuse_park", "water"];
+    const selected = new Map(layers.filter(layer => order.includes(layer.id)).map(layer => [layer.id, layer]));
+    const index = layers.findIndex(layer => selected.has(layer.id));
+    const result = layers.filter(layer => !selected.has(layer.id));
+    result.splice(index, 0, ...order.map(id => selected.get(id)).filter(Boolean));
+    return result;
+  }
+
   // Keep streets legible on a phone, with detail appearing only as it becomes useful.
   function styleForPhone(layer, mode) {
     const dark = mode === "dark";
@@ -65,14 +87,15 @@
     if (id === "landuse_residential") paint["fill-color"] = colors.residential;
     // In city centres the OpenMapTiles 'park' polygons can cover entire
     // protected historic districts. Use actual park land use in both themes.
-    if (id === "park") {
-      layer["source-layer"] = "landuse";
-      layer.filter = ["match", ["get", "class"], ["park", "garden", "recreation_ground"], true, false];
+    if (id === "park" || id === "landuse_park") layer["source-layer"] = "landuse";
+    if (id === "park" || id === "landuse_park" || id === "landcover_wood") {
+      layer.filter = vegetationFilter(layer["source-layer"]);
+      paint["fill-color"] = colors.park;
+      paint["fill-opacity"] = 1;
+      paint["fill-antialias"] = false;
+      // The bundled sprite has no wood texture.
+      delete paint["fill-pattern"];
     }
-    if (id === "park" || id === "landuse_park" || id === "landcover_wood") paint["fill-color"] = colors.park;
-    // The bundled sprite has no wood texture; the calm forest fill is complete
-    // on its own and must not trigger missing-image requests on every map load.
-    if (id === "landcover_wood") delete paint["fill-pattern"];
     if (id === "water") paint["fill-color"] = colors.water;
     if (id === "waterway") paint["line-color"] = colors.water;
     if (id === "building") {
@@ -194,7 +217,7 @@
     const places = templates.light.layers.filter(layer => layer["source-layer"] === "place");
     for (const mode of ["light", "dark"]) {
       const layers = templates[mode].layers.filter(layer => layer["source-layer"] !== "place");
-      for (const original of layers.concat(places)) {
+      for (const original of orderedGeography(layers).concat(places)) {
         const layer = styleForPhone(clone(original), mode);
         const visibility = layer.layout?.visibility === "none" ? "none" : "visible";
         layer.id = `base-${mode}:${original.id}`;
@@ -230,5 +253,5 @@
     }
   }
 
-  root.SloiBasemap = Object.freeze({ createStyle, applyTheme, transformRequest, buildingPalette });
+  root.SloiBasemap = Object.freeze({ createStyle, applyTheme, transformRequest, buildingPalette, vegetationFilter });
 })(typeof window !== "undefined" ? window : globalThis);

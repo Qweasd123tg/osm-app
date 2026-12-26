@@ -11,9 +11,12 @@
     ["motorway", "trunk", "primary", "secondary", "tertiary"], major, minor];
   const land = { type: "fill", paint: { "fill-antialias": false } };
   const layers = [
-    { ...land, from: "landcover", color: "park" },
-    { ...land, from: "landuse", color: "park" },
-    { ...land, from: "water", color: "water" },
+    { ...land, from: "landcover", color: "park", minzoom: 10,
+      filter: root.SloiBasemap.vegetationFilter("landcover") },
+    { ...land, from: "landuse", color: "park",
+      filter: root.SloiBasemap.vegetationFilter("landuse") },
+    { ...land, from: "water", color: "water", filter: ["all", ["==", ["geometry-type"], "Polygon"],
+      ["!=", ["get", "brunnel"], "tunnel"]] },
     { type: "line", from: "waterway", color: "water", layout: lines, paint: {
       "line-width": ["interpolate", ["linear"], ["zoom"], 9, 1, 16, 4] } },
     { type: "line", from: "transportation", color: "road", layout: lines, paint: {
@@ -35,7 +38,25 @@
   const OVERVIEW = "city-street-overview";
   function install(map, initialTheme) {
     let theme = initialTheme, revision = null, detailed = false, disposed = false;
-    let visible = false, coarse = false, warming = false;
+    let visible = false, geographyVisible = false, geographyDirty = false, coarse = false, warming = false;
+    function markGeography() {
+      geographyDirty = detailed;
+    }
+    function updateGeography() {
+      if (!geographyDirty) return;
+      geographyDirty = false;
+      if (!detailed || !revision) return;
+      // The road preview can fill partial gaps. Older polygon extents,
+      // however, can spill into an already rendered online tile and flash
+      // with each peripheral request. Use local fills only while the whole
+      // online view lacks renderable coverage, including cached parents.
+      const show = !map.style?.sourceCaches?.[MAIN]?.getRenderableIds().length;
+      if (show === geographyVisible) return;
+      geographyVisible = show;
+      for (const { id, type, from } of layers) if (from !== "transportation") {
+        map.setPaintProperty(id, type + "-opacity", show ? 1 : 0);
+      }
+    }
     function missing(id) {
       // isSourceLoaded alone is also true when some tiles failed.
       const cache = map.style?.sourceCaches?.[id];
@@ -51,8 +72,13 @@
         visible = showDetail;
         // Constant opacity keeps ready buckets. Toggling layout visibility
         // while moving would evict them just before they are needed.
-        for (const { id, type } of layers) map.setPaintProperty(id, type + "-opacity", visible ? 1 : 0);
+        map.setPaintProperty(SOURCE + ":transportation", "line-opacity", visible ? 1 : 0);
       }
+      // Source loading events can arrive during SourceCache.update(), before
+      // cached parents and retained tiles are established. Evaluate the
+      // polygon handover after the rendered frame has a consistent cache.
+      if (event?.type === "idle") updateGeography();
+      else if (event?.sourceId !== SOURCE) markGeography();
       const showCoarse = gaps && (!detailed || missing(SOURCE));
       if (showCoarse !== coarse) {
         coarse = showCoarse;
@@ -68,7 +94,7 @@
       detailed = false;
       for (const { id } of layers) if (map.getLayer(id)) map.removeLayer(id);
       if (map.getSource(SOURCE)) map.removeSource(SOURCE);
-      visible = false;
+      visible = geographyVisible = geographyDirty = false;
     }
     function clear() {
       if (!revision) return;
@@ -104,15 +130,17 @@
       if (online) {
         // Residential roads are present by z13, paths and labels aren't needed.
         source(SOURCE, "tiles", 8, 13);
-        for (const { id, from, type, color, layout, paint } of layers) {
-          map.addLayer({ id, type, source: SOURCE, "source-layer": from, minzoom: 8,
-            layout: { ...layout }, paint: { ...paint, [type + "-color"]: colors[color], [type + "-opacity"]: 1,
+        for (const { id, from, type, color, layout, paint, minzoom = 8, filter } of layers) {
+          map.addLayer({ id, type, source: SOURCE, "source-layer": from, minzoom, ...(filter ? { filter } : {}),
+            layout: { ...layout }, paint: { ...paint, [type + "-color"]: colors[color],
+              [type + "-opacity"]: from === "transportation" ? 1 : 0,
               [type + "-opacity-transition"]: { duration: 0, delay: 0 } } }, anchor);
         }
         detailed = visible = true;
       } else if (detailed) clearDetail();
       revision = next;
       update();
+      updateGeography();
     }
     function setTheme(next) {
       if (theme === next || disposed) return;
@@ -124,9 +152,13 @@
     }
     const events = ["sourcedataloading", "sourcedata", "error", "moveend", "idle"];
     for (const event of events) map.on(event, update);
+    map.on("move", markGeography);
+    map.on("render", updateGeography);
     map.once("remove", () => {
       disposed = true;
       for (const event of events) map.off(event, update);
+      map.off("move", markGeography);
+      map.off("render", updateGeography);
     });
     return { setRecord, setTheme };
   }
