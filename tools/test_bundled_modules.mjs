@@ -99,6 +99,48 @@ const broken = api.parseRoute(missing, 1, '49', false).features;
 assert.deepEqual(plain(broken.map(f => f.geometry.coordinates)), [[west, entry, platform], [platform, returnPoint, east]],
   'Neither a terminal nor a gap is bridged by cleaning');
 
+// Neighboring intervals can independently round the same stop. A difference
+// of 0.000001 degrees of latitude (11 cm) must not split the rendered line.
+const roundedPlatform = [platform[0], platform[1] + .000001];
+const rounded = adjacent([roundedPlatform, returnPoint, east], 1473, roundedPlatform);
+const roundedFeatures = api.parseRoute(rounded, 1, '49', true).features;
+assert.deepEqual(plain(roundedFeatures.filter(f => f.geometry.type === 'LineString').map(f => f.geometry.coordinates)),
+  [[west, entry, returnPoint, east]], 'Join the two rounded endpoints and clean the confirmed handoff');
+assert.deepEqual(plain(roundedFeatures.find(f => f.properties.stopId === '1473').geometry.coordinates),
+  platform, 'The stop retains its own coordinates');
+assert.deepEqual(getLine(adjacent(undefined, 1473, roundedPlatform)), [west, entry, returnPoint, east],
+  'Independently rounded stop positions can confirm an otherwise exact shape join');
+assert.deepEqual(getLine(adjacent([roundedPlatform, entry, west], 1473, roundedPlatform)),
+  [west, entry, platform, entry, west], 'A rounded seam preserves a real reversal');
+assert.deepEqual(getLine(adjacent([roundedPlatform, east], 1473, roundedPlatform)),
+  [west, entry, platform, east], 'Use one continuous join even when the route continues through the platform');
+
+const splitLine = (payload) => plain(api.parseRoute(payload, 1, '49', false).features.map(f => f.geometry.coordinates));
+const expectSplit = (payload, secondStart, reason) => {
+  const lines = splitLine(payload);
+  assert.equal(lines.length, 2, reason);
+  assert.deepEqual(lines[0], [west, entry, platform], reason);
+  assert.deepEqual(lines[1][0], secondStart, reason);
+};
+expectSplit(adjacent([roundedPlatform, returnPoint, east], 9000, roundedPlatform), roundedPlatform,
+  'A small gap between different stop identities remains separate');
+expectSplit(adjacent([roundedPlatform, returnPoint, east], '', roundedPlatform), roundedPlatform,
+  'An unidentified endpoint cannot justify a new shape join');
+expectSplit(adjacent([roundedPlatform, returnPoint, east], 1473, returnPoint), roundedPlatform,
+  'The shared stop identity must agree with the shape endpoints and stop positions');
+const distantPlatform = [platform[0], platform[1] + .00002];
+expectSplit(adjacent([distantPlatform, returnPoint, east], 1473, distantPlatform), distantPlatform,
+  'Do not bridge a real gap despite matching stop identities');
+const skippedInterval = adjacent([roundedPlatform, returnPoint, east], 1473, roundedPlatform);
+skippedInterval.Directions[0].Items[1].Order = 3;
+expectSplit(skippedInterval, roundedPlatform, 'A gap in interval ordering remains separate');
+const noStopPosition = adjacent([roundedPlatform, returnPoint, east], 1473, roundedPlatform);
+noStopPosition.Directions[0].Items[1].StartStopLatitude = null;
+expectSplit(noStopPosition, roundedPlatform, 'Both reported stop positions are required');
+const interrupted = adjacent([roundedPlatform, returnPoint, east], 1473, roundedPlatform);
+interrupted.Directions[0].Items.splice(1, 0, segment(1.5, null));
+expectSplit(interrupted, roundedPlatform, 'Missing shape data prevents a rounded join');
+
 // Only useful optional modules are registered; no legacy test grid remains.
 assert.deepEqual([...definitions.keys()],['spb-bus']);
 assert.equal(api.gridGeometry,undefined);

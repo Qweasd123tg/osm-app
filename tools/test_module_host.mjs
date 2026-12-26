@@ -335,6 +335,7 @@ const routeLine={type:'FeatureCollection',features:[{type:'Feature',properties:{
 preciseHost.register(manifest('precision'),ctx=>{preciseContext=ctx;ctx.setGeoJson('route',routeLine,{geometryTolerance:0,pointMinZoom:10,pointMaxZoom:15,pointLabel:'name',pointLabelMinZoom:12,pointLabelPlacement:'right'});});
 await preciseHost.enable('precision');
 assert.equal(preciseMap.sources.get('module-precision:route-source').tolerance,0);
+assert.equal(preciseMap.sources.get('module-precision:route-source').maxzoom,19);
 assert.equal(preciseMap.layers.get('module-precision:route-point').maxzoom,15);
 assert.equal(preciseMap.layers.get('module-precision:route-label').maxzoom,undefined,'An unspecified label maximum keeps labels independent of marker limits');
 assert.equal(preciseMap.layers.get('module-precision:route-label').layout['text-anchor'],'left');

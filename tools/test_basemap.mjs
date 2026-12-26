@@ -59,6 +59,12 @@ for(const theme of ['light','dark']) {
   const layers=api.createStyle(theme).layers;
   const ground=layers.find(l=>l.id===`base-${theme}:background`).paint['background-color'];
   const road=layers.find(l=>l.id===`base-${theme}:highway_major_inner`).paint['line-color'];
+  const minor = layers.find(layer => layer.id === `base-${theme}:highway_minor`);
+  const widths = minor.paint['line-width'];
+  const service = ['==', ['get', 'class'], 'service'];
+  assert.deepEqual(plain(widths[widths.indexOf(18)+1]), ['case', service, 3.5, 8]);
+  assert.deepEqual(plain(minor.paint['line-opacity'].slice(0, 3)),
+    ['case', ['all', service, ['==', ['get', 'brunnel'], 'tunnel']], .3]);
   const vegetation = layers.find(layer => layer.id === `base-${theme}:${theme === 'dark' ? 'landuse_park' : 'park'}`);
   const canopy = layers.find(layer => layer.id === `base-${theme}:landcover_wood`);
   const residential = layers.findIndex(layer => layer.id === `base-${theme}:landuse_residential`);

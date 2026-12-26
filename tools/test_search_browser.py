@@ -269,6 +269,7 @@ def main():
             assert page.evaluate("JSON.parse(moduleHost.get('spb-live').settings.routes)[0].number") == '26'
             assert page.evaluate("map.getLayoutProperty('module-spb-bus:route-line','line-join')") == 'round'
             assert page.evaluate("map.getStyle().sources['module-spb-bus:route-source'].tolerance") == 0
+            assert page.evaluate("map.getSource('module-spb-bus:route-source').maxzoom") == 19
             assert panel.locator('[data-route-stop]').all_text_contents() == ['Купчино', 'Проспект Юрия Гагарина']
             point = page.evaluate("""() => {
                 map.jumpTo({ center:[30.31,59.91], zoom:16, pitch:0, bearing:0 });

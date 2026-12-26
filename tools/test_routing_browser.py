@@ -343,6 +343,7 @@ def main():
             page.wait_for_function("map.queryRenderedFeatures({layers:['route-plan-line']}).some(f=>f.properties.kind==='walk'&&f.properties.routeColor==='#23b34b')")
             assert_vehicle_layer_order(page)
             assert page.evaluate("map.getStyle().sources['route-plan-source'].tolerance") == 0
+            assert page.evaluate("map.getSource('route-plan-source').maxzoom") == 19
             # Recreating vehicle layers while the route is active must preserve the order.
             page.evaluate("moduleHost.disable('spb-live')")
             assert not page.evaluate("map.getLayer('module-spb-live:bus-point') !== undefined")

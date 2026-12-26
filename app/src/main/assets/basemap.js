@@ -115,7 +115,15 @@
     if (id === "highway_minor") {
       layer.minzoom = 13;
       paint["line-color"] = colors.minor;
-      paint["line-width"] = ["interpolate", ["exponential", 1.3], ["zoom"], 13, .6, 15, 2, 18, 8, 20, 18];
+      // Courtyard entrances often start beside a platform. Keep the access
+      // road but distinguish it from a residential street, especially when
+      // it passes through an arch under a building.
+      const service = ["==", ["get", "class"], "service"];
+      const width = (street, driveway) => ["case", service, driveway, street];
+      paint["line-width"] = ["interpolate", ["exponential", 1.3], ["zoom"],
+        13, width(.6, .4), 15, width(2, 1), 18, width(8, 3.5), 20, width(18, 8)];
+      paint["line-opacity"] = ["case", ["all", service, ["==", ["get", "brunnel"], "tunnel"]],
+        .3, paint["line-opacity"] ?? 1];
     }
     if (id === "highway_path") {
       layer.minzoom = 15;

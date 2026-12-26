@@ -662,7 +662,10 @@
             });
             try {
               if (this.map.getSource(source) || record.layers.some((layerId) => this.map.getLayer(layerId))) throw new Error("Ресурсы модуля уже существуют на карте");
-              this.map.addSource(source, { type: "geojson", data: checked.data, tolerance: geometryTolerance });
+              // Only precise transport lines need a native tile at the
+              // highest street zoom. Keep the usual budget for other layers.
+              this.map.addSource(source, { type: "geojson", data: checked.data, tolerance: geometryTolerance,
+                ...(geometryTolerance === 0 ? { maxzoom: 19 } : {}) });
               record.ownedSource = this.map.getSource(source);
               const specs = [
                 { id: record.layers[0], type: "fill", source, filter: ["==", ["geometry-type"], "Polygon"], paint: { "fill-color": paintColor, "fill-opacity": opacity * 0.4 } },

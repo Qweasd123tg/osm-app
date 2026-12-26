@@ -3,6 +3,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 
 const source = fs.readFileSync(process.argv[2] || new URL("../app/src/main/assets/journey-cache.js", import.meta.url), "utf-8");
+const spurs = fs.readFileSync(new URL("../app/src/main/assets/stop-spurs.js", import.meta.url), "utf-8");
 const modes = ["bus", "tram", "trolley", "subway"];
 const input = { from: [30.32, 59.85], to: [30.34, 59.86], mode: "transit",
   preferences: { directOnly: false, localOnly: false, transportTypes: modes } };
@@ -47,9 +48,24 @@ function harness(get, collide = false) {
     }
     return serialized;
   } };
-  vm.runInNewContext(collide ? "Math.imul = () => 0;\n" + source : source,
+  vm.runInNewContext(spurs + "\n" + (collide ? "Math.imul = () => 0;\n" + source : source),
     { window, JSON: json, Date, setTimeout, clearTimeout });
   return { cache: window.SloiJourneyCache, requests, stats: () => ({ keys, keyChars, clears }) };
+}
+
+{
+  const legacy = makeRoute("legacy");
+  const west = [30.32, 59.85], join = [30.321, 59.85], east = [30.322, 59.85];
+  const platform = [30.321, 59.850101];
+  const shape = [west, join, [30.321, 59.8501], join, east];
+  legacy.legs[0].geometry.coordinates = shape;
+  legacy.legs[0].stops = [west, platform, east].map(coordinates => ({ name: "Остановка", coordinates }));
+  const h = harness(types => types.length === 4 ? row([legacy]) : null);
+  const [result] = await h.cache.offlinePath(input);
+  assert.deepEqual(Array.from(result.legs[0].geometry.coordinates), [west, join, east]);
+  assert.equal(result.geometry.coordinates[0], result.legs[0].geometry.coordinates);
+  assert.deepEqual(result.legs[0].stops[1].coordinates, platform);
+  assert.equal(legacy.legs[0].geometry.coordinates.length, 5, "Do not rewrite the old record");
 }
 
 for (const collide of [false, true]) {

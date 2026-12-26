@@ -4,6 +4,7 @@
   // Only the result of a particular planner is reusable. A GTFS fallback
   // must never displace a timetable after the network comes back.
   const DAY = 86400000;
+  const STOP_SHAPE_VERSION = 2;
   const memory = new Map();
   let generation = 0, expiry;
   function expireLocations() {
@@ -57,7 +58,16 @@
     if (mode !== "transit") return route.legs.length === 1 ? { ...route, geometry: route.legs[0].geometry } : null;
     if (!rides || !Number.isInteger(route.transfers) || route.transfers < rides - 1
       || !nonnegative(route.walkingDistance) || (preferences.directOnly && route.transfers)) return null;
-    return { ...route, geometry: { type: "MultiLineString", coordinates: route.legs.map(leg => leg.geometry.coordinates) } };
+    // Older offline itineraries can stay on disk for a week. Repair only
+    // their validated surface paths, keeping timetable and stop positions.
+    const { stopShapeVersion, ...restored } = route;
+    const legs = stopShapeVersion === STOP_SHAPE_VERSION ? route.legs : route.legs.map(leg => {
+      if (leg.mode !== "transit" || !["bus", "tram", "trolley"].includes(leg.type) || leg.stops.length < 3) return leg;
+      const path = leg.geometry.coordinates;
+      const coordinates = root.SloiStopSpurs.clean(path, leg.stops.slice(1, -1).map(s => s.coordinates));
+      return coordinates === path ? leg : { ...leg, geometry: { ...leg.geometry, coordinates } };
+    });
+    return { ...restored, legs, geometry: { type: "MultiLineString", coordinates: legs.map(leg => leg.geometry.coordinates) } };
   }
 
   async function lookup(kind, input, offlinePath = false) {
@@ -108,7 +118,10 @@
       || routes.some(route => !providers[kind].includes(route.provider) || route.drawbridge || route.legs.some(leg => leg.drawbridge))) return routes;
     const savedAt = Date.now();
     const ttl = input.dynamicLocation ? 30000 : input.departureSlot ? 300000 : kind === "local" ? 7 * DAY : DAY;
-    const row = { savedAt, expiresAt: savedAt + ttl, routes: routes.map(({ geometry, ...route }) => route) };
+    const row = { savedAt, expiresAt: savedAt + ttl, routes: routes.map(({ geometry, ...route }) => {
+      if (route.mode === "transit") route.stopShapeVersion = STOP_SHAPE_VERSION;
+      return route;
+    }) };
     if (input.dynamicLocation) {
       if (routes.reduce((n, r) => n + r.legs.reduce((m, l) => m + l.geometry.coordinates.length, 0), 0) > 24000) return routes;
       memory.delete(key);

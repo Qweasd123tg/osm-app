@@ -225,12 +225,27 @@
     return stops;
   }
 
-  function isStopHandoff(previous, next, point) {
+  function closeShapePoint(a, b) {
+    if (samePoint(a, b)) return true;
+    const latitudeMeters = 111195;
+    const longitudeMeters = latitudeMeters * Math.cos((a[1] + b[1]) * Math.PI / 360);
+    return Math.hypot((a[0] - b[0]) * longitudeMeters, (a[1] - b[1]) * latitudeMeters) <= .8;
+  }
+
+  function isStopHandoff(previous, next, end, begin) {
     const id = routeId(previous.FinishStopId);
     if (!id || id !== routeId(next.StartStopId)) return false;
     const finish = stopPosition(previous, "FinishStop");
     const start = stopPosition(next, "StartStop");
-    return finish && start && samePoint(finish, point) && samePoint(start, point);
+    if (!finish || !start) return false;
+    if (samePoint(end, begin) && samePoint(finish, end) && samePoint(start, end)) return true;
+    // Independently rounded Shape/stop coordinates can describe one platform.
+    // Only permit this at consecutive intervals with a confirmed stop identity
+    // and mutually agreeing endpoints and stop positions.
+    if (numeric(next.Order) !== numeric(previous.Order) + 1) return false;
+    return closeShapePoint(end, begin) && closeShapePoint(finish, start)
+      && closeShapePoint(end, finish) && closeShapePoint(begin, start)
+      && closeShapePoint(end, start) && closeShapePoint(begin, finish);
   }
 
   function shapeCoordinates(shape) {
@@ -276,11 +291,14 @@
       const coordinates = shapeCoordinates(item.Shape);
       if (coordinates) {
         const end = part?.coordinates.at(-1), start = coordinates[0];
-        // A shared vertex becomes one real line join. Leave missing or
-        // disconnected stretches as separate parts with their original ends.
-        if (end && samePoint(end, start)) {
-          if (isStopHandoff(previous, item, start)) part.stopHandoffs.push(start);
-          for (let i = 1; i < coordinates.length; i++) part.coordinates.push(coordinates[i]);
+        const handoff = end && isStopHandoff(previous, item, end, start);
+        // Use a single vertex where shapes share a point or a confirmed
+        // platform. Keep the previous endpoint to avoid accumulating offsets
+        // and preserve separate stretches wherever continuity is uncertain.
+        if (end && (samePoint(end, start) || handoff)) {
+          if (handoff) part.stopHandoffs.push(end);
+          const first = samePoint(end, coordinates[1]) ? 2 : 1;
+          for (let i = first; i < coordinates.length; i++) part.coordinates.push(coordinates[i]);
         } else {
           part = { coordinates, stopHandoffs: [], order: numeric(item.Order) };
           parts.push(part);
