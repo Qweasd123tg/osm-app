@@ -164,6 +164,33 @@ await assert.rejects(metro.catalog({ signal: alreadyAborted.signal }), { name: '
   assert.equal(entrances.data.features.find(item => item.id === 'node:255154184').properties.labelColor, '#b5d2ff');
 }
 
+// Verify every station pair and both directions against the real snapshot.
+// Terminals of lines 1, 3, 4 and the curved line 5 sections used to fail.
+{
+  const metres = (a, b) => 111195 * Math.hypot((b[0] - a[0]) * Math.cos(a[1] * Math.PI / 180), b[1] - a[1]);
+  let pairs = 0;
+  for (const line of snapshot.lines) {
+    const stations = line.stations.map(station => station.coordinates);
+    const trackVertices = new Set(line.geometry.coordinates
+      .filter(part => part[0].join(",") !== part.at(-1).join(","))
+      .flatMap(part => part.map(point => point.join(","))));
+    for (let a = 0; a < stations.length; a++) for (let b = 0; b < stations.length; b++) {
+      if (a === b) continue;
+      const stops = stations.slice(Math.min(a, b), Math.max(a, b) + 1);
+      if (a > b) stops.reverse();
+      const distance = stops.reduce((sum, p, i) => sum + (i ? metres(stops[i - 1], p) : 0), 0);
+      const label = line.id + " " + line.stations[a].name + " → " + line.stations[b].name;
+      const geometry = await metro.journeyGeometry({ lineId: line.id, coordinates: [stops[0], stops.at(-1)], stops, distance });
+      assert.ok(geometry?.coordinates.length > 2, label);
+      assert.deepEqual(plain(geometry.coordinates[0]), stops[0], label);
+      assert.deepEqual(plain(geometry.coordinates.at(-1)), stops.at(-1), label);
+      assert.ok(geometry.coordinates.slice(2, -2).every(point => trackVertices.has(point.join(","))), label);
+      pairs++;
+    }
+  }
+  assert.equal(pairs, 1064);
+}
+
 // A small gap between geometry parts cannot be treated as a connected rail
 // edge, even when their endpoints can be snapped within the station radius.
 {

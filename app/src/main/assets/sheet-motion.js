@@ -3,12 +3,16 @@
 
   // Only the top grip or title owns this gesture. The map, text fields,
   // scrollers and horizontal route cards keep their own pointer streams.
-  function bind(panel, handles, dismiss, enabled = () => true) {
+  function bind(panel, handles, dismiss, enabled = () => true, onDrag) {
     const mobile = matchMedia("(max-width: 799px)");
     const reduce = matchMedia("(prefers-reduced-motion: reduce)");
     const layers = panel.id === "layers-sheet";
     let drag, rebound;
     function move(distance) {
+      if (drag && !drag.started && distance > drag.initialOffset) {
+        drag.started = true;
+        onDrag?.();
+      }
       panel.classList.add("is-dragging");
       if (layers) panel.style.setProperty("--sheet-drag", distance + "px");
       else panel.style.translate = "0 " + distance + "px";

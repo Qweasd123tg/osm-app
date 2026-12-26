@@ -105,7 +105,8 @@ def main():
               closeSheet();map.jumpTo({center:[30.33,59.93],zoom:17,pitch:40,bearing:30});
               moduleHost.register({id:'motion-proof',apiVersion:1,version:'1',title:'Motion',capabilities:['geojson'],defaults:{}},ctx=>{window.motionProof=ctx});
               await moduleHost.enable('motion-proof');
-              await moduleHost.disable('spb-stops');
+              // Isolate the marker's rendered pixels from nearby stop captions.
+              map.setLayoutProperty('stop-names','visibility','none');
               window.motionOptions={pointMarker:'vehicle',pointHeading:'heading',pointType:'vehicleType',pointLabel:'label',pointLabelStyle:'vehicle',pointLabelColorProperty:'labelColor',pointTransitionMs:1200,color:'#1a73f0',opacity:1};
               window.fix=(lon,heading,time)=>({type:'FeatureCollection',features:[{type:'Feature',id:'bus:1',properties:{route:'49',label:'49',labelColor:'#436abd',vehicleType:'bus',heading,rawTimestamp:time},geometry:{type:'Point',coordinates:[lon,59.93]}}]});
               motionProof.setGeoJson('positions',fix(30.3297,359,'2026-11-24T12:00:00Z'),motionOptions);

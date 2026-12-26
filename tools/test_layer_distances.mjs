@@ -58,10 +58,13 @@ assert.throws(() => ranges.set("buildings", 300));
 assert.throws(() => ranges.set("shadows", -1));
 assert.throws(() => ranges.set("__proto__", 100));
 full = false;
-disk = '{"version":1,"ranges":{"unknown":200,"bookmarks":"200","spb-bus":1000,"spb-metro":{},"__proto__":50}}';
+disk = '{"version":1,"ranges":{"unknown":200,"bookmarks":"200","spb-bus":1000,"spb-stops":500,"spb-live":300,"spb-metro":{},"__proto__":50}}';
 const restored = create({ storage });
-for (const id of ["bookmarks","unknown","spb-metro","__proto__"]) assert.equal(restored.visible(id), undefined);
+for (const id of ["bookmarks","unknown","spb-stops","spb-metro","__proto__"]) assert.equal(restored.visible(id), undefined);
 assert.equal(restored.value("spb-bus"), 1000);
+assert.equal(restored.value("spb-live"), 300);
+assert.equal(restored.supports("spb-stops"), false);
+assert.throws(() => restored.set("spb-stops", 500));
 const specs = [
   {id:"route-line",type:"line"},
   {id:"route-point-icon",type:"symbol",minzoom:15,maxzoom:24},
@@ -77,18 +80,25 @@ const map = {
 };
 restored.update(900);
 const release = restored.bindSource(map,"spb-bus","route",specs);
-assert.equal(writes.length,0);
-restored.set("spb-stops", 500);
+assert.equal(writes.length,1);
+assert.equal(layers.get("route-point-icon").minzoom,0);
 assert.equal(layers.get("route-line").visibility, undefined);
-assert.equal(layers.get("route-point-icon").visibility,"none");
+assert.equal(layers.get("route-point-icon").visibility, undefined);
 assert.equal(layers.get("route-label").minzoom,15.5);
 restored.update(450);
 assert.equal(layers.get("route-point-icon").minzoom,0);
-assert.equal(layers.get("route-point-icon").visibility,"visible");
+assert.equal(writes.length,1, "The removed stop threshold has no effect");
 restored.update(1100);
 assert.equal(layers.get("route-line").visibility,"none");
-restored.set("spb-stops",0);
+assert.equal(layers.get("route-point-icon").visibility,"none");
+assert.equal(layers.get("route-label").visibility,"none");
+restored.set("spb-bus",0);
 assert.equal(layers.get("route-point-icon").minzoom,15);
+assert.equal(layers.get("route-label").minzoom,15.5);
+assert.equal(layers.get("route-point-icon").visibility,"visible");
+assert.deepEqual(JSON.parse(disk).ranges, {"spb-live":300});
+restored.set("spb-bus",1000);
+assert.equal(layers.get("route-point-icon").minzoom,0);
 assert.equal(layers.get("route-point-icon").visibility,"none");
 layers.set("route-line",{visibility:"none"});
 restored.update(100);

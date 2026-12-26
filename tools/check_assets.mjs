@@ -98,7 +98,7 @@ for (const relative of [
   "modules/live-transport.js",
   "modules/metro.js",
   "modules/metro-spb.json",
-  "modules/bus-stops.js",
+  "stop-names.js",
   "modules/bus-stops-spb.json",
   "transport-presets.js",
   "transport-ui.js",

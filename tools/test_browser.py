@@ -23,6 +23,21 @@ def wait_for_map(page):
     assert page.evaluate("mapReady"), page.locator("#fatal-message").inner_text()
 
 
+def assert_public_stop_names(page):
+    """The base map owns a single text-only stop layer outside the module host."""
+    page.wait_for_function("moduleHost && map.getSource('stop-names') && map.getLayer('stop-names')")
+    assert page.evaluate("""() => {
+        const layers = map.getStyle().layers;
+        const names = layers.filter(layer => layer.source === 'stop-names');
+        return !moduleHost.entries.has('spb-stops')
+            && !map.getSource('module-spb-stops:stops-source')
+            && !layers.some(layer => layer.id.startsWith('module-spb-stops:'))
+            && names.length === 1 && names[0].id === 'stop-names'
+            && names[0].type === 'symbol' && names[0].minzoom === 15.5
+            && !!names[0].layout?.['text-field'] && !names[0].layout?.['icon-image'];
+    }""")
+
+
 def open_panel(page, panel="layers"):
     """Use the working sheet or the separate Settings page through real controls."""
     # The outgoing page may still be fading after Back. Only its active
@@ -132,9 +147,8 @@ def main():
             page.goto(origin)
             wait_for_map(page)
             load_scene_fixture(page)
-            # A fresh profile also enables the bundled stops layer.
-            page.wait_for_function("moduleHost.get('spb-stops').status === 'ready'")
-            assert page.locator("#active-count").inner_text() == "2"
+            assert_public_stop_names(page)
+            assert page.locator("#active-count").inner_text() == "1"
             assert page.locator("#layers-sheet").evaluate("node => node.inert")
             open_panel(page)
             assert page.locator("#map").evaluate("node => node.inert")
@@ -149,10 +163,10 @@ def main():
             assert page.evaluate("[map.getBearing(), map.getPitch()]") == camera_before_style
             page.locator("#confidence-toggle").check()
             assert page.locator("#height-legend").is_visible()
-            assert page.locator("#active-count").inner_text() == "2"
+            assert page.locator("#active-count").inner_text() == "1"
             enabled = buildings.get_by_role("checkbox", name="Показывать на карте")
             enabled.uncheck(force=True)
-            assert page.locator("#active-count").inner_text() == "1"
+            assert page.locator("#active-count").inner_text() == "0"
             assert page.locator("#confidence-toggle").is_disabled()
             assert not page.locator("#height-legend").is_visible()
             enabled.check(force=True)

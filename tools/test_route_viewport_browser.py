@@ -73,6 +73,29 @@ def metro_overview(page):
     }""")
     assert result["room"] >= 40, result
     assert set(result["visible"]) == {name for name, _, _ in STATIONS}, result
+    # No route ID and only straight links in the timetable reply. The map
+    # itself must receive the detailed line, not just the station markers.
+    geometry = page.evaluate("""() => {
+      const source = map.getSource('route-plan-source');
+      const line = source._data.features.find(f => f.geometry.type==='LineString' &&
+        f.properties.transportType==='subway');
+      const points = line.geometry.coordinates;
+      window.beforeSettings = {source, line, camera:[...map.getCenter().toArray(),map.getZoom(),map.getPitch(),map.getBearing()]};
+      return {first:points[0],last:points.at(-1),length:points.length};
+    }""")
+    assert geometry["first"] == list(STATIONS[0][1:]) and geometry["last"] == list(STATIONS[-1][1:]), geometry
+    assert geometry["length"] > 50, geometry
+    for panel in ["settings", "layers"]:
+        page.evaluate("panel => openSheet(panel)", panel)
+        assert page.locator("#routing-panel").is_hidden()
+        assert page.evaluate("SloiApp.closeTransientUi()")
+        page.locator("#routing-panel").wait_for(state="visible")
+        assert page.evaluate("""() => {
+          const {source, line, camera} = beforeSettings;
+          return source === map.getSource('route-plan-source') && source._data.features.includes(line) &&
+            [...map.getCenter().toArray(),map.getZoom(),map.getPitch(),map.getBearing()].every((n,i)=>Math.abs(n-camera[i])<1e-7);
+        }""")
+    print("Metro path vertices on the map", geometry["length"])
 
 
 def main():

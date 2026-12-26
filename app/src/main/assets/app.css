@@ -555,3 +555,10 @@ html[data-theme="dark"] .maplibregl-ctrl-attrib-button { filter: invert(1); }
   .sheet-title h2 { font-size: 19px; }
   .section-label { margin-top: 12px; margin-bottom: 6px; }
 }
+
+/* Preserve panel dimensions and scroll positions under temporary overlays. */
+body.map-covered :is(#routing-panel, .routing-vehicle-locator, #routing-picker, .routing-picker-target,
+  #transport-route-panel, #transport-panel, #place-card, #point-picker, .routing-chip) {
+  visibility: hidden;
+  pointer-events: none;
+}

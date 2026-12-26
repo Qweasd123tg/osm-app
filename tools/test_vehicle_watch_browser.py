@@ -38,6 +38,116 @@ def swipe_panel(page, cdp, panel):
     drag(page, cdp, "#" + panel.get_attribute("id") + " .transport-grip", 110)
 
 
+def route_camera_settled(page, route):
+    route.evaluate("""async el => {
+        await Promise.allSettled(el.getAnimations().map(a => a.finished));
+        await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)));
+    }""")
+    page.wait_for_function("!map.isMoving()")
+
+
+def verify_route_overlays(page, route):
+    direction = route.locator('[data-route-direction="2"]')
+    direction.tap()
+    expect(direction).to_have_attribute("aria-pressed", "true")
+    page.wait_for_function("""moduleHost.get('spb-bus').status === 'ready'
+        && map.getSource('module-spb-bus:route-source') && !map.isMoving()""")
+    route_camera_settled(page, route)
+    page.evaluate("""() => {
+        window.savedRouteSource = map.getSource('module-spb-bus:route-source');
+        window.savedRouteSession = moduleHost.entries.get('spb-bus').session;
+        window.savedRouteGeometry = JSON.stringify(savedRouteSource._data);
+        window.savedRouteStops = document.querySelector('.transport-route-stops').textContent;
+        window.routeCamera = () => [...map.getCenter().toArray(), map.getZoom(), map.getPitch(), map.getBearing()];
+        window.savedRouteCamera = routeCamera();
+        window.routeCameraMoves = [];
+        window.recordRouteCamera = () => routeCameraMoves.push(routeCamera());
+        map.on('move', recordRouteCamera);
+    }""")
+
+    def same_route():
+        expect(route).to_be_visible()
+        expect(route.locator(".transport-route-summary")).to_have_attribute("aria-expanded", "true")
+        expect(direction).to_have_attribute("aria-pressed", "true")
+        assert page.evaluate("""() => savedRouteSource === map.getSource('module-spb-bus:route-source')
+            && savedRouteSession === moduleHost.entries.get('spb-bus').session
+            && savedRouteGeometry === JSON.stringify(savedRouteSource._data)
+            && savedRouteStops === document.querySelector('.transport-route-stops').textContent
+            && !document.getElementById('transport-route-panel').inert""")
+
+    try:
+        page.evaluate("openSettingsPage('settings')")
+        expect(page.locator("#settings-page")).to_be_visible()
+        page.locator("#settings-back").tap()
+        expect(page.locator("#settings-page")).to_be_hidden()
+        same_route()
+
+        page.evaluate("openSettingsPage('settings')")
+        expect(page.locator("#settings-page")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.locator("#settings-page")).to_be_hidden()
+        same_route()
+
+        page.locator("#layers-button").tap()
+        expect(page.locator("#layers-sheet")).to_have_attribute("aria-hidden", "false")
+        assert page.evaluate("SloiApp.closeTransientUi()")
+        expect(page.locator("#layers-sheet")).to_have_attribute("aria-hidden", "true")
+        same_route()
+
+        page.locator("#layers-button").tap()
+        page.locator("#nav-settings").tap()
+        expect(page.locator("#settings-page")).to_be_visible()
+        assert page.evaluate("SloiApp.closeTransientUi()")
+        expect(page.locator("#settings-page")).to_be_hidden()
+        if page.locator("#layers-sheet").get_attribute("aria-hidden") == "false":
+            page.keyboard.press("Escape")
+            expect(page.locator("#layers-sheet")).to_have_attribute("aria-hidden", "true")
+        same_route()
+        route_camera_settled(page, route)
+        assert page.evaluate("""() => !map.isMoving()
+            && routeCamera().every((value, axis) => Math.abs(value - savedRouteCamera[axis]) < 1e-8)
+            && routeCameraMoves.length === 0"""), page.evaluate("routeCameraMoves")
+    finally:
+        page.evaluate("map.off('move', recordRouteCamera)")
+
+
+def verify_route_swipe_camera(page, cdp, route):
+    summary = route.locator(".transport-route-summary")
+    # Focus a stop immediately before dragging, so the route still has an
+    # automatic camera target that would otherwise be reapplied on collapse.
+    page.evaluate("map.jumpTo({pitch:25,bearing:25})")
+    route.locator(".transport-route-stop").first.tap()
+    route_camera_settled(page, route)
+    page.evaluate("""() => {
+        savedRouteCamera = routeCamera();
+        routeCameraMoves = [];
+        map.on('move', recordRouteCamera);
+    }""")
+    try:
+        swipe_panel(page, cdp, route)
+        expect(summary).to_have_attribute("aria-expanded", "false")
+        route_camera_settled(page, route)
+        assert page.evaluate("""() => !map.isMoving()
+            && routeCamera().every((value, axis) => Math.abs(value - savedRouteCamera[axis]) < 1e-8)
+            && routeCameraMoves.length === 0"""), page.evaluate("routeCameraMoves")
+        summary.tap()
+        expect(summary).to_have_attribute("aria-expanded", "true")
+        route_camera_settled(page, route)
+        assert page.evaluate("""() => !map.isMoving()
+            && routeCamera().every((value, axis) => Math.abs(value - savedRouteCamera[axis]) < 1e-8)
+            && routeCameraMoves.length === 0"""), page.evaluate("routeCameraMoves")
+        # Leave the route collapsed for the existing return-to-workspace
+        # assertion, and also exercise one more swipe on the expanded panel.
+        swipe_panel(page, cdp, route)
+        expect(summary).to_have_attribute("aria-expanded", "false")
+        route_camera_settled(page, route)
+        assert page.evaluate("""() => !map.isMoving()
+            && routeCamera().every((value, axis) => Math.abs(value - savedRouteCamera[axis]) < 1e-8)
+            && routeCameraMoves.length === 0"""), page.evaluate("routeCameraMoves")
+    finally:
+        page.evaluate("map.off('move', recordRouteCamera)")
+
+
 def verify(page):
     page.evaluate("map.jumpTo({center:[30.33,59.93],zoom:16,pitch:0,bearing:0})")
     page.evaluate("moduleHost.enable('spb-live')")
@@ -186,6 +296,7 @@ def verify(page):
     transport.locator(".transport-recent").get_by_role("button", name="Автобус 11").tap()
     route = page.locator("#transport-route-panel")
     expect(route.locator(".transport-route-stop").first).to_be_visible()
+    verify_route_overlays(page, route)
     page.evaluate("SloiApp.closeTransientUi()")
     expect(route.locator(".transport-route-stop").first).to_be_hidden()
     expect(route).to_be_visible()
@@ -193,7 +304,7 @@ def verify(page):
     cdp = page.context.new_cdp_session(page)
     route.locator(".transport-route-summary").tap()
     expect(route.locator(".transport-route-summary")).to_have_attribute("aria-expanded", "true")
-    swipe_panel(page, cdp, route)
+    verify_route_swipe_camera(page, cdp, route)
     expect(route.locator(".transport-route-summary")).to_have_attribute("aria-expanded", "false")
     page.evaluate("SloiApp.closeTransientUi()")
     expect(transport).to_be_visible()

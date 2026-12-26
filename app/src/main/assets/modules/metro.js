@@ -174,7 +174,11 @@
     return [...entries.values()];
   }
 
-  const MAX_STATION_OFFSET = 60;
+  // Station nodes and planner platforms can refer to different ends of a
+  // long platform. The line and ordered catalogue stations must also match.
+  const MAX_STATION_OFFSET = 110;
+  const MAX_PLATFORM_OFFSET = 200;
+  const MAX_CHORD_OFFSET = 8;
   const MAX_SNAP_CANDIDATES = 8;
   const LATITUDE_METERS = 111195;
   const graphs = new WeakMap();
@@ -193,7 +197,7 @@
     };
     // The relation contains intersecting and disconnected parts. Nodes share
     // an edge only when that edge actually occurs in a source polyline.
-    for (const part of line.geometry.coordinates) for (let i = 1; i < part.length; i++) {
+    for (const part of displayGeometry(line).coordinates) for (let i = 1; i < part.length; i++) {
       const a = vertex(part[i - 1]), b = vertex(part[i]);
       if (a === b || a.neighbors.has(b)) continue;
       const length = meters(a.coordinates, b.coordinates);
@@ -215,10 +219,9 @@
     return { coordinates, fraction, offset: graph.meters(point, coordinates) };
   }
 
-  function stationCandidates(station, endpoint, graph) {
-    return graph.edges.map(edge => ({ edge, ...project(station, edge.a.coordinates, edge.b.coordinates, graph) }))
-      .filter(candidate => candidate.offset <= MAX_STATION_OFFSET
-        && graph.meters(candidate.coordinates, endpoint) <= MAX_STATION_OFFSET)
+  function stationCandidates(endpoint, graph) {
+    return graph.edges.map(edge => ({ edge, ...project(endpoint, edge.a.coordinates, edge.b.coordinates, graph) }))
+      .filter(candidate => candidate.offset <= MAX_STATION_OFFSET)
       .sort((a, b) => a.offset - b.offset).slice(0, MAX_SNAP_CANDIDATES);
   }
 
@@ -302,29 +305,102 @@
     return geometry;
   }
 
-  async function journeyGeometry({ lineId, coordinates, stops, distance, signal } = {}) {
+  function stationRun(line, stops, graph, distinct = false) {
+    // Match the city planner's coordinates to the ordered stations on this
+    // line. Dedicated station coordinates need not be identical across sources.
+    const indices = stops.map(stop => {
+      let nearest = -1, offset = MAX_PLATFORM_OFFSET;
+      line.stations.forEach((station, i) => {
+        const distance = graph.meters(station.coordinates, stop);
+        if (distance < offset) { nearest = i; offset = distance; }
+      });
+      return nearest;
+    });
+    const first = indices[0], last = indices.at(-1);
+    if (indices.some(i => i < 0) || first === last) return null;
+    const direction = Math.sign(last - first);
+    if (indices.some((i, n) => n && ((i - indices[n - 1]) * direction < 0
+      || (distinct && i === indices[n - 1])))) return null;
+    const stations = line.stations.slice(Math.min(first, last), Math.max(first, last) + 1);
+    if (direction < 0) stations.reverse();
+    return stations;
+  }
+
+  function followsChords(path, stops, graph) {
+    // The portal can densify its straight station links. Vertex count alone
+    // cannot distinguish straight geometry from a detailed rail trace.
+    const deduped = withoutRepeatedNodes(stops);
+    let segment = 1, progress = 0;
+    for (const p of path) {
+      if (!point(p)) return false;
+      while (segment < deduped.length) {
+        const a = deduped[segment - 1], b = deduped[segment];
+        const snap = project(p, a, b, graph);
+        const along = snap.fraction * graph.meters(a, b);
+        if (snap.offset <= MAX_CHORD_OFFSET && along >= progress - MAX_CHORD_OFFSET) {
+          progress = Math.max(progress, along);
+          break;
+        }
+        segment++;
+        progress = 0;
+      }
+      if (segment === deduped.length) return false;
+    }
+    return true;
+  }
+
+  async function journeyGeometry({ lineId, routeNumber, coordinates, stops = [], distance, signal } = {}) {
     if (signal?.aborted) throw cancelled();
-    if (!lines.some(line => line.id === lineId) || !Number.isFinite(distance) || distance <= 0
-      || !Array.isArray(coordinates) || coordinates.length < 2 || !Array.isArray(stops) || stops.length < 2 || stops.length > 32
+    if (!Number.isFinite(distance) || distance <= 0 || !Array.isArray(coordinates)
+      || coordinates.length < 2 || coordinates.length > 80000 || !Array.isArray(stops) || stops.length > 32
       || !point(coordinates[0]) || !point(coordinates.at(-1)) || !stops.every(point)) return null;
     const { data } = await load(signal);
     if (signal?.aborted) throw cancelled();
-    const graph = railGraph(data.lines.find(line => line.id === lineId));
     const first = coordinates[0], last = coordinates.at(-1);
-    if (graph.meters(first, stops[0]) > MAX_STATION_OFFSET || graph.meters(last, stops.at(-1)) > MAX_STATION_OFFSET) return null;
-    const starts = stationCandidates(stops[0], first, graph), ends = stationCandidates(stops.at(-1), last, graph);
+    const anchors = withoutRepeatedNodes([first, ...stops, last]);
+    if (anchors.length < 2) return null;
+    // The public route number identifies the line. The planner's internal
+    // identifier may be absent or belong to another namespace.
+    const requested = [routeNumber, lineId].find(id => lines.some(line => line.id === id));
+    const candidates = [];
+    for (const line of data.lines) {
+      if (requested && line.id !== requested) continue;
+      const graph = railGraph(line), stations = stationRun(line, anchors, graph);
+      if (stations) candidates.push({ line, graph, stations });
+    }
+    if (candidates.length !== 1) return null;
+    const { line, graph, stations } = candidates[0];
+    const stationPoints = stations.map(station => station.coordinates);
+    // Preserve detailed provider geometry that already follows a curve.
+    // Also accept a single straight chord across multiple stations.
+    let approximate = followsChords(coordinates, anchors, graph) || followsChords(coordinates, [first, last], graph);
+    let inferredStops = null;
+    if (!approximate && !stops.length) {
+      // Some replies supply only path vertices at the stops. Treat those
+      // as station waypoints only if each is a distinct ordered station.
+      const vertices = withoutRepeatedNodes(coordinates);
+      if (vertices.length <= 32 && vertices.every(point) && stationRun(line, vertices, graph, true)) {
+        approximate = true;
+        inferredStops = vertices;
+      }
+    }
+    if (!approximate) return null;
+    const starts = stationCandidates(first, graph), ends = stationCandidates(last, graph);
     if (!starts.length || !ends.length) return null;
-    // Tolerate differences between the journey's distance and the rail trace,
-    // while refusing a route that detours around a gap or skips a long section.
-    const match = shortestRailPath(starts, ends, distance * 1.25 + MAX_STATION_OFFSET);
+    // Curved sections on line 5 are more than 25% longer than their station
+    // chords. Keep a bounded distance check and verify every catalogue
+    // station along the connected rail path, including any closed stations.
+    const match = shortestRailPath(starts, ends, distance * 1.5 + MAX_STATION_OFFSET);
     if (!match || match.length < distance * .75 - MAX_STATION_OFFSET) return null;
     const track = [match.end.coordinates];
     for (let state = match.state; state; state = state.previous) track.push(state.vertex.coordinates);
     track.push(match.start.coordinates); track.reverse();
     const detailed = withoutRepeatedNodes(track);
-    if (detailed.length <= withoutRepeatedNodes(coordinates).length || !matchesStops(detailed, stops, graph)) return null;
+    const waypoints = inferredStops || withoutRepeatedNodes(stops);
+    if (detailed.length < 2 || !matchesStops(detailed, stationPoints, graph)
+      || (waypoints.length > 1 && !matchesStops(detailed, waypoints, graph))) return null;
     // Keep the provider's join with preceding/following legs. The only new
-    // off-track spans are the bounded station offsets at either end.
+    // off-track spans are the bounded joins at either end.
     return { type: "LineString", coordinates: withoutRepeatedNodes([first, ...detailed, last]).map(point => [...point]) };
   }
 

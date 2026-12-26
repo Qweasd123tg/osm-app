@@ -17,7 +17,7 @@
   function icon(type) {
     return root.SloiTransportSymbols.create(type) || root.SloiTransportSymbols.create("bus");
   }
-  function grip(panel, dismiss, enabled) {
+  function grip(panel, dismiss, enabled, onDrag) {
     if (!root.SloiSheetMotion) return;
     const handle = node("div", "transport-grip");
     handle.setAttribute("aria-hidden", "true");
@@ -27,7 +27,7 @@
       if (event.cancelable) event.preventDefault();
     }, { passive: false });
     panel.prepend(handle);
-    root.SloiSheetMotion.bind(panel, [handle], dismiss, enabled);
+    root.SloiSheetMotion.bind(panel, [handle], dismiss, enabled, onDrag);
   }
   function routeChip(route) {
     const chip = node("span", "transport-route-chip");
@@ -121,7 +121,7 @@
     feedback.setAttribute("role", "status");
     body.append(directions, stops, feedback);
     panel.append(header, body);
-    grip(panel, () => setCollapsed(true), () => session && !session.collapsed);
+    grip(panel, () => setCollapsed(true), () => session && !session.collapsed, holdCamera);
     document.body.append(panel);
 
     function terminal(direction) {
@@ -150,10 +150,17 @@
     }
 
     let resizeAnimation;
+    function holdCamera() {
+      if (!session) return;
+      session.fit = null;
+      root.cancelAnimationFrame(reflowFrame);
+      if (session.camera && map.isMoving()) map.stop();
+    }
     function setCollapsed(collapsed) {
       if (!session) return;
       // Read the visible header before the grip releases its drag offset.
-      // The layout and map camera use the new panel size immediately.
+      // Only resize the card. A real viewport resize can still refit the line.
+      if (session.collapsed != null && session.collapsed !== collapsed) holdCamera();
       const animate = session.collapsed != null && session.collapsed !== collapsed
         && !root.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const previousTop = animate ? panel.getBoundingClientRect().top : 0;
@@ -175,7 +182,6 @@
           { translate: "0 0", clipPath: "inset(0 round " + shape + ")" },
         ], { duration: 200, easing: "cubic-bezier(.18,.82,.22,1)" });
       }
-      if (session.camera) resizeRoute();
     }
 
     function focusStop(stop, row) {
@@ -330,7 +336,7 @@
         if (session !== current || current.directionRequest !== request) return false;
         if (snapshot.status === "error") throw new Error(snapshot.error || "Не удалось показать маршрут");
         if (type !== "bus") showEndpoints(current);
-        if (snapshot.bounds && current.fit?.()) {
+        if (!panel.inert && snapshot.bounds && current.fit?.()) {
           current.camera = { bounds: snapshot.bounds };
           updateHeight();
           fitMapBounds(map, panel, snapshot.bounds, 16);
@@ -431,10 +437,10 @@
     let reflowFrame = 0;
     function resizeRoute() {
       root.cancelAnimationFrame(reflowFrame);
-      if (!session?.camera) return;
+      if (!session?.camera || panel.inert) return;
       const owner = session.camera;
       reflowFrame = root.requestAnimationFrame(() => {
-        if (session?.camera !== owner) return;
+        if (session?.camera !== owner || panel.inert) return;
         updateHeight();
         if (owner.stop) centerAt(map, panel, owner.stop, 0);
         else fitMapBounds(map, panel, owner.bounds, 16, 0);
@@ -458,6 +464,7 @@
     root.addEventListener("online", updateLivePreview);
     return {
       openRoute, closeRoute, isOpen: () => Boolean(session),
+      pauseCamera() { holdCamera(); manualMove(); },
       back() {
         if (!session) return false;
         if (!session.collapsed) setCollapsed(true);
@@ -876,12 +883,15 @@
     function onMove() { if (opened && tab === "presets") moduleMessage(); }
     map.on("moveend", onMove);
     function back() { if (routePanel.back()) return true; if (!opened) return false; closeWorkspace(); return true; }
-    const onKey = event => { if (event.key === "Escape" && back()) event.preventDefault(); };
+    const onKey = event => {
+      if (event.key === "Escape" && !event.defaultPrevented && !document.body.classList.contains("map-covered") && back()) event.preventDefault();
+    };
     document.addEventListener("keydown", onKey);
     refresh();
     return Object.freeze({ open, close, isOpen: () => opened || routePanel.isOpen(), back, refresh, refreshStatus, showEditor, showJourneyVehicles,
       openRoute: (selection, returnTo) => disposed ? Promise.resolve(false) : routePanel.openRoute(selection, returnTo),
       closeRoute: routePanel.closeRoute,
+      pauseCamera: routePanel.pauseCamera,
       editorBack() { if (editorMode !== "edit") return false; renderEditorList(); return true; },
       dispose() { if (disposed) return; showJourneyVehicles([]); closeWorkspace(false); routePanel.dispose(); disposed = true; ++operation; catalogRequest?.abort(); unsubscribe?.(); map.off("moveend", onMove); document.removeEventListener("keydown", onKey); panel.remove(); editor?.replaceChildren(); },
     });

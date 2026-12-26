@@ -29,7 +29,7 @@ function row(routes) {
   const savedAt = Date.now() - 1000;
   return { savedAt, expiresAt: savedAt + 60000, routes };
 }
-function harness(get, collide = false) {
+function harness(get, collide = false, includeMetro = false) {
   let keyChars = 0, keys = 0, clears = 0;
   const requests = [];
   const window = { SloiJourneyStore: {
@@ -48,8 +48,16 @@ function harness(get, collide = false) {
     }
     return serialized;
   } };
-  vm.runInNewContext(spurs + "\n" + (collide ? "Math.imul = () => 0;\n" + source : source),
-    { window, JSON: json, Date, setTimeout, clearTimeout });
+  let setup = spurs + "\n" + (collide ? "Math.imul = () => 0;\n" + source : source);
+  if (includeMetro) {
+    const assets = new URL("../app/src/main/assets/", import.meta.url);
+    window.fetch = async path => {
+      assert.equal(path, "modules/metro-spb.json");
+      return new Response(fs.readFileSync(new URL(path, assets)));
+    };
+    for (const path of ["modules/metro.js", "modules/routing.js"]) setup += "\n" + fs.readFileSync(new URL(path, assets), "utf8");
+  }
+  vm.runInNewContext(setup, { window, JSON: json, Date, setTimeout, clearTimeout, URL, URLSearchParams, AbortController, TextDecoder });
   return { cache: window.SloiJourneyCache, requests, stats: () => ({ keys, keyChars, clears }) };
 }
 
@@ -66,6 +74,28 @@ function harness(get, collide = false) {
   assert.equal(result.geometry.coordinates[0], result.legs[0].geometry.coordinates);
   assert.deepEqual(result.legs[0].stops[1].coordinates, platform);
   assert.equal(legacy.legs[0].geometry.coordinates.length, 5, "Do not rewrite the old record");
+}
+
+// Existing offline timetable records must be detailed too, without deleting
+// the saved trip or changing any boarding metadata.
+{
+  const snapshot = JSON.parse(fs.readFileSync(new URL("../app/src/main/assets/modules/metro-spb.json", import.meta.url), "utf8"));
+  const stations = snapshot.lines[4].stations.filter(station =>
+    ["Садовая", "Звенигородская", "Обводный канал"].includes(station.name));
+  assert.equal(stations.length, 3);
+  const legacy = makeRoute("legacy-metro");
+  const coords = stations.map(station => station.coordinates);
+  const leg = legacy.legs[0];
+  Object.assign(leg, { type: "subway", routeNumber: "5", routeId: "unknown", distance: 2380,
+    geometry: { type: "LineString", coordinates: coords },
+    stops: stations.map(({ id, name, coordinates }) => ({ id, name, coordinates })) });
+  const h = harness(types => types.join(",") === "subway" ? row([legacy]) : null, false, true);
+  const [trip] = await h.cache.offlinePath(input);
+  assert.ok(trip.legs[0].geometry.coordinates.length > 3);
+  assert.equal(trip.legs[0].geometry.coordinates, trip.geometry.coordinates[0]);
+  assert.deepEqual(JSON.parse(JSON.stringify(trip.legs[0].stops)), leg.stops);
+  assert.ok(trip.attribution.some(item => item.url === "https://www.openstreetmap.org/copyright"));
+  assert.equal(leg.geometry.coordinates.length, 3);
 }
 
 for (const collide of [false, true]) {

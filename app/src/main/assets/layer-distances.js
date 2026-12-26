@@ -5,7 +5,7 @@
   const choices = [0, 50, 100, 150, 200, 250, 300, 500, 750, 1000, 1500, 2000, 3000, 5000, 10000, 20000, -1];
   const names = new Map([
     ["spb-live", "Транспорт сейчас"], ["spb-bus", "Линии транспорта"],
-    ["spb-stops", "Остановки"], ["spb-metro", "Метро"], ["journey", "Маршрут А → Б"],
+    ["spb-metro", "Метро"], ["journey", "Маршрут А → Б"],
     ["bookmarks", "Закладки"], ["buildings", "3D-здания"], ["shadows", "Тени"],
     ["wind", "Ветер"], ["skate", "Покрытие для скейта"],
   ]);
@@ -86,17 +86,15 @@
     // and transitions. Only the primary symbol can appear earlier on request.
     function bindSource(map, id, localId, specs) {
       if (!names.has(id)) return () => {};
-      const route = id === "spb-bus";
       const captured = specs.map(spec => ({ spec, layer: map.getLayer(spec.id) }));
       function apply() {
         for (const { spec, layer } of captured) {
           if (!layer || map.getLayer(spec.id) !== layer) continue;
           const point = spec.type === "symbol" || spec.type === "circle";
-          const stop = point && route;
-          const allowed = visible(id) !== false && (!stop || visible("spb-stops") !== false);
+          const allowed = visible(id) !== false;
           const marker = point && !spec.id.endsWith("-label") && localId !== "entrances";
           if (marker && spec.minzoom) {
-            const manual = value(stop ? "spb-stops" : id) !== 0;
+            const manual = value(id) !== 0;
             const minZoom = manual ? 0 : spec.minzoom;
             if ((layer.minzoom || 0) !== minZoom) map.setLayerZoomRange(spec.id, minZoom, spec.maxzoom ?? 24);
           }
@@ -107,9 +105,7 @@
         }
       }
       apply();
-      const release = subscribe(id, apply);
-      const stops = route && subscribe("spb-stops", apply);
-      return () => { release(); if (stops) stops(); };
+      return subscribe(id, apply);
     }
 
     function control(id, title = names.get(id)) {

@@ -611,14 +611,13 @@
       ctx.setGeoJson("route", geometry, {
         color, opacity: .95, geometryTolerance: 0,
         pointMinZoom: 15, pointIcon: transportType, pointIconBackground: "rounded", pointIconSize: .7,
-        pointLabel: "label", pointLabelMinZoom: 15.5, pointLabelStyle: "text", pointLabelColorProperty: "labelColor",
+        pointLabel: "label", pointLabelMinZoom: 10, pointLabelStyle: "text", pointLabelColorProperty: "labelColor",
       });
       const source = received.get(payload);
       if (selected && source?.epoch === cacheEpoch && !source.saved) {
         source.saved = true;
         void cacheRequest("save", { payload, savedAt: source.time }).then(ok => { source.saved = !!ok; });
       }
-      if (stops) return root.SloiBusStops?.showRouteStops?.(host, geometry.features);
     });
     return host;
   }

@@ -406,12 +406,47 @@ assert.deepEqual(plain(reversedRoute.legs[1].geometry.coordinates.at(-1)), plain
 
 const misordered = plain(subwayJourney);
 [misordered.stages[1].stops[1], misordered.stages[1].stops[2]] = [misordered.stages[1].stops[2], misordered.stages[1].stops[1]];
-for (const [key, value] of [["routeID", "city-line-unknown"], ["distance", 1000], ["stops", misordered.stages[1].stops]]) {
+for (const [key, value] of [["routeNumber", "1"], ["distance", 1000], ["stops", misordered.stages[1].stops]]) {
   const unreliable = plain(subwayJourney);
   unreliable.stages[1] = { ...subway, [key]: value };
   const payload = { ...subwayPayload, result: [unreliable] };
   replies.push(() => json(payload));
   assert.deepEqual(plain((await routing.plan({ from, to, mode: "transit" }))[0]), plain(routing.normalizeTransit(payload)[0]));
 }
+
+// The public line, or a unique match of the ordered stations, identifies
+// a usable rail trace even if OTP omits its identifier or stop list.
+for (const patch of [
+  { routeID: "city-line-unknown" },
+  { routeID: undefined, routeNumber: undefined },
+  { routeID: undefined, stops: [] },
+]) {
+  const trip = plain(subwayJourney);
+  Object.assign(trip.stages[1], patch);
+  const payload = { ...subwayPayload, result: [trip] };
+  replies.push(() => json(payload));
+  const plan = (await routing.plan({ from, to, mode: "transit" }))[0];
+  assert.ok(plan.legs[1].geometry.coordinates.length > 80, JSON.stringify(patch));
+  assert.deepEqual(plain(plan.legs[1].geometry.coordinates[0]), plain(rawSubway.legs[1].geometry.coordinates[0]));
+  assert.deepEqual(plain(plan.legs[1].geometry.coordinates.at(-1)), plain(rawSubway.legs[1].geometry.coordinates.at(-1)));
+}
+
+// Hundreds of interpolated points along straight station chords still need
+// the true rail geometry. A detailed provider trace should remain untouched.
+const dense = plain(subwayJourney);
+dense.stages[1].path = metroStops.slice(1).flatMap(([lon, lat], i) => {
+  const [x, y] = metroStops[i];
+  return Array.from({ length: 100 }, (_, j) => ({
+    longitude: x + (lon - x) * j / 100, latitude: y + (lat - y) * j / 100,
+  }));
+});
+dense.stages[1].path.push(subwayJourney.stages[1].path.at(-1));
+replies.push(() => json({ ...subwayPayload, result: [dense] }));
+assert.ok((await routing.plan({ from, to, mode: "transit" }))[0].legs[1].geometry.coordinates.length < 501);
+const detailedProvider = plain(subwayJourney);
+detailedProvider.stages[1].path = detailedSubwayPlans[0].legs[1].geometry.coordinates.map(([longitude, latitude]) => ({ longitude, latitude }));
+const detailedPayload = { ...subwayPayload, result: [detailedProvider] };
+replies.push(() => json(detailedPayload));
+assert.deepEqual(plain((await routing.plan({ from, to, mode: "transit" }))[0]), plain(routing.normalizeTransit(detailedPayload)[0]));
 
 console.log("Routing OK: transport subsets, type/direct-only validation, alternatives, timestamps, walk/bicycle endpoints, throttling, detailed offline metro geometry, exact transfers, cancellation and safe fallback");

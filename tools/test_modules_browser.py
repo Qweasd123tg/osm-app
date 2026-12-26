@@ -8,7 +8,7 @@ import threading
 from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import expect, sync_playwright
-from test_browser import QuietHandler, open_extension, open_panel, wait_for_map
+from test_browser import QuietHandler, assert_public_stop_names, open_extension, open_panel, wait_for_map
 from test_map_gestures_browser import camera
 
 
@@ -207,9 +207,9 @@ def main():
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(origin)
             wait_for_map(page)
-            page.wait_for_function("""moduleHost && ['spb-bus','spb-live','spb-metro','spb-stops','shadows']
+            page.wait_for_function("""moduleHost && ['spb-bus','spb-live','spb-metro','shadows']
                 .every(id => moduleHost.entries.has(id))""")
-            wait_for_module(page, "spb-stops")
+            assert_public_stop_names(page)
 
             # Tabs expose one task at a time, and the modal owns keyboard input.
             open_panel(page)
@@ -231,9 +231,9 @@ def main():
             assert page.evaluate("document.documentElement.dataset.theme") == "dark"
             page.locator('#theme-options button[data-theme="dark"]').click()
 
-            # Stop symbols ship enabled. Optional modules own nothing until requested.
-            assert page.evaluate("moduleHost.get('spb-stops').enabled")
-            assert page.evaluate("moduleHost.list().filter(module=>module.id!=='spb-stops').every(module=>!module.enabled)")
+            # The base map owns the stop labels. Every optional module starts disabled.
+            assert_public_stop_names(page)
+            assert page.evaluate("moduleHost.list().every(module=>!module.enabled)")
             for module_id in ["spb-bus", "spb-live", "spb-metro"]:
                 assert_clean_module(page, module_id)
             open_panel(page, "layers")
@@ -242,6 +242,7 @@ def main():
             assert page.locator('[data-layer="shadows"]').is_hidden()
             assert page.locator('#scene-date-form').is_hidden()
             assert page.locator('[data-module="coordinate-grid"]').count() == 0
+            assert page.locator('[data-module="spb-stops"], [data-extension-open="spb-stops"]').count() == 0
 
             # Transport consumes the provider's bare list and nested Shape geometry.
             open_panel(page)

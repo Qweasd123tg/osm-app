@@ -1,4 +1,4 @@
-"""MapLibre must replace just the matching OSM platform while a line is shown."""
+"""Only selected routes have stop signs, with text-only labels for the ordinary map."""
 import argparse
 from functools import partial
 from http.server import ThreadingHTTPServer
@@ -26,43 +26,49 @@ LINE = {"RouteId": 1306, "Number": "11", "TransportType": "bus", "Directions": [
 TRAM_LINE = dict(LINE, RouteId=9001, Number="44", TransportType="tram")
 
 
+def wait_for_names(page):
+    page.wait_for_function("""() => map.getLayer('stop-names')
+        && map.queryRenderedFeatures({layers:['stop-names']})
+            .some(f => f.properties.name === 'Товарищеский проспект')""")
+
+
+def wait_for_hidden_names(page):
+    page.wait_for_function("""!map.getLayer('stop-names')
+        || !map.queryRenderedFeatures({layers:['stop-names']}).length""")
+
+
 def verify_platforms(page):
-    page.evaluate("map.jumpTo({center:[30.4911,59.9087],zoom:16,pitch:0,bearing:0})")
-    page.wait_for_function("moduleHost.get('spb-stops').status === 'ready'")
-    both = """([west, east]) => {
-        const icons = map.queryRenderedFeatures({layers:['module-spb-stops:stops-point-icon']})
-            .filter(f => f.properties.name === 'Товарищеский проспект');
-        return icons.length === 2 && [west, east].every(point =>
-            icons.some(f => map.project(f.geometry.coordinates).dist(map.project(point)) < 3));
-    }"""
-    page.wait_for_function(both, arg=[WEST, EAST])
-    assert not page.evaluate("map.queryRenderedFeatures({layers:['module-spb-stops:stops-point']}).length")
-    # Keep the camera stationary so opening or closing the line itself must
-    # refresh the nearby stops even without a subsequent map move.
-    result = page.evaluate("""moduleHost.setPreview('spb-bus', {enabled:true, settings:{
-        route:'11', routeId:'1306', transportType:'bus', direction:1, stops:true, color:'#1a73f0'
-    }})""")
-    assert result["status"] == "ready", result
-    page.wait_for_function("""() => map.isSourceLoaded('module-spb-stops:stops-source')
-        && map.isSourceLoaded('module-spb-bus:route-source')
-        && map.queryRenderedFeatures({layers:['module-spb-bus:route-point-icon']})
-            .some(f=>f.properties.stopId==='41000')""")
-    # The icons overlap, so a point hit-test alone cannot tell the platforms apart.
+    page.evaluate("map.jumpTo({center:[30.4911,59.9087],zoom:16.5,pitch:0,bearing:0})")
+    wait_for_names(page)
+    assert page.evaluate("""() => {
+        const layers = map.getStyle().layers.filter(layer => layer.source === 'stop-names');
+        return !moduleHost.entries.has('spb-stops')
+            && !map.getStyle().layers.some(layer => layer.id.startsWith('module-spb-stops:'))
+            && layers.length === 1 && layers[0].type === 'symbol' && !layers[0].layout['icon-image'];
+    }"""), "The ordinary map only owns a text layer for surface stops"
+
+    assert page.evaluate("transportUI.openRoute({type:'bus',number:'11',id:'1306'})")
+    page.wait_for_function("""map.getSource('module-spb-bus:route-source')
+        && moduleHost.get('spb-bus').status === 'ready' && !map.isMoving()""")
+    page.evaluate("map.jumpTo({center:[30.4911,59.9087],zoom:16.5,pitch:0,bearing:0})")
+    page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-bus:route-point-icon']})
+        .some(f=>f.properties.stopId==='41000')""")
+    wait_for_hidden_names(page)
+    # The selected route uses its official platform. Neither nearby OSM
+    # platform can contribute a sign to its source.
     visible = page.evaluate("""points => {
-        const icons = map.queryRenderedFeatures({layers:[
-            'module-spb-stops:stops-point-icon', 'module-spb-bus:route-point-icon']});
+        const icons = map.queryRenderedFeatures({layers:['module-spb-bus:route-point-icon']});
         return points.map(point => icons.filter(f =>
             map.project(f.geometry.coordinates).dist(map.project(point)) < 3)
-            .map(f => f.properties.stopId || f.properties.name));
+            .map(f => f.properties.stopId));
     }""", [WEST, EAST, OFFICIAL])
-    assert visible == [[], ["Товарищеский проспект"], ["41000"]], visible
+    assert visible == [[], [], ["41000"]], visible
     assert not page.evaluate("map.queryRenderedFeatures({layers:['module-spb-bus:route-point']}).length")
-    labels = page.evaluate("""map.queryRenderedFeatures({layers:['module-spb-bus:route-label']})
-        .filter(f=>f.properties.stopId==='41000').map(f=>f.properties.label)""")
-    assert labels == ["Товарищеский пр."], labels
-    page.evaluate("moduleHost.setPreview('spb-bus', null)")
+    page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-bus:route-label']})
+        .some(f=>f.properties.stopId==='41000' && f.properties.label==='Товарищеский пр.')""")
+    page.locator("[data-route-close]").tap()
     page.wait_for_function("!map.getSource('module-spb-bus:route-source')")
-    page.wait_for_function(both, arg=[WEST, EAST])
+    wait_for_names(page)
 
 
 def verify_preview(page):
@@ -72,6 +78,10 @@ def verify_preview(page):
     page.wait_for_function("!map.isMoving()")
     page.evaluate(overview)
     assert endpoints.count() == 2 and endpoints.first.is_visible()
+    page.evaluate("map.jumpTo({center:[30.4911,59.9087],zoom:16.5,pitch:0,bearing:0})")
+    page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-bus:route-point-icon']})
+        .some(f=>f.properties.stopId==='41000' && f.properties.transportType==='tram')""")
+    wait_for_hidden_names(page)
 
     assert page.evaluate("transportUI.openRoute({type:'bus',number:'11',id:'1306'})")
     page.wait_for_function("!map.isMoving()")
@@ -104,27 +114,23 @@ def verify_journey(page):
     page.locator(".routing-option").first.wait_for()
     page.wait_for_function("!map.isMoving()")
     page.evaluate("map.jumpTo({center:[30.4911,59.9087],zoom:16,pitch:0,bearing:0})")
-    rings = """expected => {
+    rings = """() => {
         const stops = map.queryRenderedFeatures({layers:['route-plan-stops']});
         const sign = stops.find(f=>f.properties.name.includes('Товарищеский'));
         const other = stops.find(f=>f.properties.name === 'Без знака');
-        return sign && other && !!sign.state.covered === expected && !other.state.covered;
+        return sign && other && !sign.state.covered && !other.state.covered;
     }"""
-    page.wait_for_function(rings, arg=True)
-    # At z17 the same platform's city coordinates fall outside its OSM
-    # icon. The name/position match must prevent a second marker here too.
+    page.wait_for_function(rings)
+    wait_for_hidden_names(page)
+    # Changing the camera and theme must preserve the planned stops and
+    # keep the unrelated text labels hidden.
     page.evaluate("map.jumpTo({center:[30.4906,59.9089],zoom:17,pitch:20,bearing:11})")
-    page.wait_for_function(rings, arg=True)
-    page.evaluate("moduleHost.disable('spb-stops')")
-    page.wait_for_function(rings, arg=False)
-    page.evaluate("moduleHost.enable('spb-stops')")
-    page.wait_for_function(rings, arg=True)
+    page.wait_for_function(rings)
+    wait_for_hidden_names(page)
     page.emulate_media(color_scheme="dark")
-    page.wait_for_function("""document.documentElement.dataset.theme === 'dark'
-        && map.queryRenderedFeatures({layers:['module-spb-stops:stops-point-icon']})
-            .some(f => f.properties.labelColor === '#aac3d6')""")
-    page.wait_for_function(rings, arg=True)
-    assert not page.evaluate("map.queryRenderedFeatures({layers:['module-spb-stops:stops-point']}).length")
+    page.wait_for_function("document.documentElement.dataset.theme === 'dark'")
+    page.wait_for_function(rings)
+    wait_for_hidden_names(page)
     page.locator(".routing-option").first.tap()
     page.locator(".guide-cue").tap()
     page.locator(".routing-stop-list > summary").tap()
@@ -142,6 +148,11 @@ def verify_journey(page):
     expect(pin).to_be_visible()
     page.evaluate("distances.set('journey',50)")
     expect(pin).to_be_visible()
+    page.evaluate("routingUI.close(); routingUI.clear()")
+    page.wait_for_function("""!map.getSource('route-plan-source')
+        || map.getSource('route-plan-source')._data.features.length === 0""")
+    page.evaluate("map.jumpTo({center:[30.4911,59.9087],zoom:16.5,pitch:0,bearing:0})")
+    wait_for_names(page)
 
 
 def main():

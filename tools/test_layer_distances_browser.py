@@ -13,9 +13,10 @@ from test_browser import QuietHandler, open_advanced, open_extension, open_panel
 from test_route_stops_browser import GEO, LINE, OFFICIAL, PORTAL, journey
 
 STORE = "sloi-layer-distances"
-STOPS = "module-spb-stops:stops-point-icon"
+STOPS = "stop-names"
 BUS = "module-spb-bus:route-line"
 SIGNS = "module-spb-bus:route-point-icon"
+LABELS = "module-spb-bus:route-label"
 METRO = "module-spb-metro:stations-point-icon"
 LIVE = "module-spb-live:bus-vehicle-icon"
 
@@ -36,8 +37,14 @@ def rendered(page, layer, visible=True):
 
 
 def settings(page):
+    # A saved range from the old stops module must have no effect on the
+    # names' zoom threshold and must not remove another saved preference.
+    page.evaluate("key=>appStorage.setItem(key, JSON.stringify({version:1,ranges:{'spb-stops':500,bookmarks:200}}))", STORE)
+    page.reload()
+    wait_for_map(page)
     zoom(page, 14)
-    page.wait_for_function("moduleHost.get('spb-stops').status==='ready'")
+    page.wait_for_function("moduleHost && map.getLayer('stop-names')")
+    assert not page.evaluate("distances.supports('spb-stops') || moduleHost.entries.has('spb-stops')")
     rendered(page, STOPS, False)
     current = page.evaluate("map.getCenter().toArray()")
     open_panel(page, "settings")
@@ -45,55 +52,71 @@ def settings(page):
     panel = page.locator("#panel-distances")
     expect(panel).to_be_visible()
     assert panel.evaluate("p=>p.scrollWidth<=p.clientWidth")
+    expect(panel.locator('[data-layer-distance="spb-stops"]')).to_have_count(0)
     options = {"spb-bus": "200", "spb-live": "5000", "spb-metro": "1000",
-               "spb-stops": "500", "journey": "200", "bookmarks": "200"}
+               "journey": "200", "bookmarks": "200"}
     for key, selected in options.items():
         control = panel.locator(f'[data-layer-distance="{key}"]')
-        expect(control).to_have_value("0")
+        expect(control).to_have_value("200" if key == "bookmarks" else "0")
         control.select_option(selected)
-    # User-selected range reaches beyond z15. No pan or reload is needed.
-    rendered(page, STOPS)
+    rendered(page, STOPS, False)
     assert page.evaluate("map.getCenter().toArray()") == current
     page.locator("#settings-back").tap()
     expect(page.locator("#nav-distances")).to_be_focused()
-    detail = open_extension(page, "spb-stops", True)
-    stop_range = detail.locator('[data-layer-distance="spb-stops"]')
-    expect(stop_range).to_have_value("500")
+    detail = open_extension(page, "spb-bus", True)
+    route_range = detail.locator('[data-layer-distance="spb-bus"]')
+    expect(route_range).to_have_value("200")
     fail_write(page, STORE)
-    stop_range.select_option("100")
-    expect(stop_range).to_have_value("500")
+    route_range.select_option("100")
+    expect(route_range).to_have_value("200")
     expect(detail.get_by_role("alert")).to_contain_text("Не удалось сохранить")
-    rendered(page, STOPS)
-    stop_range.select_option("0")
+    route_range.select_option("0")
     rendered(page, STOPS, False)
-    assert page.evaluate("id=>map.getLayer(id).minzoom", STOPS) == 15
-    stop_range.select_option("500")
+    assert page.evaluate("id=>map.getLayer(id).minzoom", STOPS) == 15.5
+    route_range.select_option("200")
     page.reload()
     wait_for_map(page)
     zoom(page, 14)
-    rendered(page, STOPS)
+    rendered(page, STOPS, False)
     assert page.evaluate("ids=>ids.map(id=>distances.value(id))", list(options)) == list(map(int, options.values()))
+    assert not page.evaluate("Object.hasOwn(JSON.parse(appStorage.getItem('sloi-layer-distances')).ranges,'spb-stops')")
 
 
 def route_and_stops(page):
     result = page.evaluate("""moduleHost.setPreview("spb-bus",{enabled:true,settings:{
         route:"11",routeId:"1306",transportType:"bus",direction:1,stops:true,color:"#1a73f0"}})""")
     assert result["status"] == "ready", result
-    # Independent layers. Hiding this route must restore the OSM platform.
     rendered(page, BUS, False)
     rendered(page, SIGNS, False)
-    rendered(page, STOPS)
-    page.wait_for_function("""id=>map.queryRenderedFeatures({layers:[id]})
-        .some(f=>f.properties.name==='Товарищеский проспект')""", arg=STOPS)
+    rendered(page, STOPS, False)
     zoom(page, 14.5)
     rendered(page, BUS)
     rendered(page, SIGNS)
+    rendered(page, LABELS)
+    # The single line threshold controls the stops as well. In automatic
+    # mode the marker and text retain their native zoom levels.
+    page.evaluate("distances.set('spb-bus',0)")
+    rendered(page, BUS)
+    rendered(page, SIGNS, False)
+    rendered(page, LABELS)
+    assert page.evaluate("id=>map.getLayer(id).minzoom", LABELS) == 10
+    assert page.evaluate("id=>map.getLayer(id).minzoom", SIGNS) == 15
+    zoom(page, 15.25)
+    rendered(page, SIGNS)
+    rendered(page, LABELS)
+    zoom(page, 16)
+    rendered(page, SIGNS)
+    rendered(page, LABELS)
+    rendered(page, STOPS, False)
+    page.evaluate("distances.set('spb-bus',200)")
     zoom(page, 12.5)
-    for layer in [BUS, SIGNS, STOPS]:
+    for layer in [BUS, SIGNS, LABELS, STOPS]:
         rendered(page, layer, False)
     zoom(page, 16)
     rendered(page, SIGNS)
     page.evaluate("moduleHost.setPreview('spb-bus',null)")
+    page.wait_for_function("!map.getSource('module-spb-bus:route-source')")
+    rendered(page, STOPS)
 
 
 def transport(page, requests):
@@ -241,7 +264,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Distance controls OK: cold restore, master/detail, platforms, vehicles, metro, trip, bookmarks and GeoJSON")
+    print("Distance controls OK: removed stop preference, line and stop thresholds, names, vehicles, metro, trip, bookmarks and GeoJSON")
 
 
 if __name__ == "__main__":

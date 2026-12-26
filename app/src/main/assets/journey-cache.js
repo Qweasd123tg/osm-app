@@ -5,6 +5,7 @@
   // must never displace a timetable after the network comes back.
   const DAY = 86400000;
   const STOP_SHAPE_VERSION = 2;
+  const METRO_SHAPE_VERSION = 1;
   const memory = new Map();
   let generation = 0, expiry;
   function expireLocations() {
@@ -60,7 +61,7 @@
       || !nonnegative(route.walkingDistance) || (preferences.directOnly && route.transfers)) return null;
     // Older offline itineraries can stay on disk for a week. Repair only
     // their validated surface paths, keeping timetable and stop positions.
-    const { stopShapeVersion, ...restored } = route;
+    const { stopShapeVersion, metroShapeVersion, ...restored } = route;
     const legs = stopShapeVersion === STOP_SHAPE_VERSION ? route.legs : route.legs.map(leg => {
       if (leg.mode !== "transit" || !["bus", "tram", "trolley"].includes(leg.type) || leg.stops.length < 3) return leg;
       const path = leg.geometry.coordinates;
@@ -83,8 +84,16 @@
       if (now - row.savedAt >= lifetime || row.routes.some(r => (r.arrivalTime != null && r.arrivalTime <= now)
         || (r.departureTime != null && r.departureTime < now))) return null;
     }
-    const routes = row.routes.map(route => restore(route, kind, input));
+    let routes = row.routes.map(route => restore(route, kind, input));
     if (!routes.length || routes.some(route => !route)) return null;
+    // Old timetable records may contain station-to-station chords. They
+    // remain usable offline and can be detailed by the bundled rail graph.
+    if (kind === "schedule" && root.SloiRouting?.detailMetroJourneys && row.routes.some(route =>
+      route.metroShapeVersion !== METRO_SHAPE_VERSION && route.legs.some(leg => leg.type === "subway"))) {
+      routes = await root.SloiRouting.detailMetroJourneys(routes, input.signal);
+      check(input.signal);
+      if (epoch !== generation || key !== keyFor(kind, input)) return null;
+    }
     if (!offlinePath) return routes;
     return routes.map(route => ({ ...route, local: true, cachedPath: true, estimatedDuration: true,
       legs: route.legs.map(({ waitAfter, waitSeconds, boardingTime, headwaySeconds, ...leg }) => leg),
@@ -120,6 +129,7 @@
     const ttl = input.dynamicLocation ? 30000 : input.departureSlot ? 300000 : kind === "local" ? 7 * DAY : DAY;
     const row = { savedAt, expiresAt: savedAt + ttl, routes: routes.map(({ geometry, ...route }) => {
       if (route.mode === "transit") route.stopShapeVersion = STOP_SHAPE_VERSION;
+      if (kind === "schedule") route.metroShapeVersion = METRO_SHAPE_VERSION;
       return route;
     }) };
     if (input.dynamicLocation) {

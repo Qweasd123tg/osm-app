@@ -54,6 +54,16 @@ def main():
             page.locator("#place-entrances").get_by_role("button", name="Вход/выход №1", exact=True).click()
             page.wait_for_function("!map.isMoving()")
             assert "№1" in page.locator("#place-subtitle").inner_text()
+            # A temporary overlay must preserve the selected entrance, its
+            # navigation trail and the camera, not just the map pin.
+            pos = page.evaluate("[...map.getCenter().toArray(), map.getZoom(), map.getPitch(), map.getBearing()]")
+            for overlay in ["settings", "layers"]:
+                page.evaluate("panel => openSheet(panel)", overlay)
+                assert page.locator("#place-card").is_hidden()
+                assert page.evaluate("SloiApp.closeTransientUi()")
+                page.locator("#place-card").wait_for(state="visible")
+                assert "№1" in page.locator("#place-subtitle").inner_text()
+                assert page.evaluate("[...map.getCenter().toArray(), map.getZoom(), map.getPitch(), map.getBearing()]") == pos
             # Android Back retraces entrance -> station -> original results.
             # It should not fire the remote geocoder or pop up the keyboard.
             assert page.evaluate("SloiApp.closeTransientUi()")

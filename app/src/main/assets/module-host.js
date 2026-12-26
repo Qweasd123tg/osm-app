@@ -357,7 +357,6 @@
         const distanceVisible = this.distances?.visible(entry.manifest.id);
         return Object.freeze({ center: Object.freeze([center.lng, center.lat]), zoom: this.map.getZoom(),
           ...(distanceVisible !== undefined ? { distanceVisible } : {}),
-          ...(entry.manifest.id === "spb-stops" && this.distances?.visible("spb-bus") === false ? { routeVisible: false } : {}),
           bounds: Object.freeze([[bounds.getWest(), bounds.getSouth()], [bounds.getEast(), bounds.getNorth()]].map(Object.freeze)) });
       };
       const labelText = value => typeof value === "string" || typeof value === "number" ? String(value).trim().slice(0, 48) : "";
@@ -501,7 +500,10 @@
           if (!["below", "right"].includes(pointLabelPlacement)) throw new Error("Некорректная позиция подписи точек");
           if (!Number.isFinite(pointMinZoom) || pointMinZoom < 0 || pointMinZoom > 24) throw new Error("Некорректный масштаб точек слоя");
           if (!Number.isFinite(pointMaxZoom) || pointMaxZoom < pointMinZoom || pointMaxZoom > 24) throw new Error("Некорректный верхний масштаб точек слоя");
-          if (!Number.isFinite(pointLabelMinZoom) || pointLabelMinZoom < pointMinZoom || pointLabelMinZoom > 24) throw new Error("Некорректный масштаб подписей слоя");
+          // Plain names can be useful on the overview before the individual
+          // signs appear. Badges still need a visible marker underneath.
+          const labelFloor = pointLabelStyle === "text" && pointLabel ? 0 : pointMinZoom;
+          if (!Number.isFinite(pointLabelMinZoom) || pointLabelMinZoom < labelFloor || pointLabelMinZoom > 24) throw new Error("Некорректный масштаб подписей слоя");
           if (pointLabelMaxZoom !== undefined && (!Number.isFinite(pointLabelMaxZoom) || pointLabelMaxZoom < pointLabelMinZoom || pointLabelMaxZoom > 24)) {
             throw new Error("Некорректный верхний масштаб подписей слоя");
           }
@@ -896,11 +898,9 @@
           };
           this.map.on("moveend", listener);
           const range = this.distances?.subscribe(entry.manifest.id, listener);
-          // A hidden route no longer covers the corresponding public stops.
-          const route = entry.manifest.id === "spb-stops" ? this.distances?.subscribe("spb-bus", listener) : null;
           const unsubscribe = () => {
             clearTimeout(timer); this.map.off("moveend", listener);
-            range?.(); route?.();
+            range?.();
           };
           session.cleanups.push(unsubscribe);
           return unsubscribe;

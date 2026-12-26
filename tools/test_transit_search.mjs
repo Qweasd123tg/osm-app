@@ -13,7 +13,7 @@ const env = vm.createContext({
     return new Response(fs.readFileSync(assets(name)), {headers:{'Content-Type':'application/json'}});
   },
 });
-for (const name of ['modules/bus-stops.js','modules/metro.js','transit-search.js']) {
+for (const name of ['stop-names.js','modules/metro.js','transit-search.js']) {
   vm.runInContext(fs.readFileSync(assets(name),'utf8'),env);
 }
 let center = { lng:30.316, lat:59.94 }, zoom = 15;

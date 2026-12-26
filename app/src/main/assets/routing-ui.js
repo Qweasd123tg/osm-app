@@ -304,7 +304,7 @@
     const close = iconButton("routing-close", "close", "Закрыть маршрут");
     const fit = iconButton("routing-fit", "fit", "Показать весь маршрут"); fit.hidden = true;
     function showOverview(duration) {
-      if (!selectedRoute || !routePoints || !opened) return;
+      if (!selectedRoute || !routePoints || !opened || panel.inert) return;
       cameraTarget = "route";
       fitRoute(map, panel, selectedRoute, ...routePoints, duration);
     }
@@ -315,7 +315,7 @@
     const save = iconButton("routing-save", "bookmark_add", "Сохранить маршрут"); save.hidden = true;
     const headerActions = node("div", "routing-header-actions"); headerActions.append(save, fit, close);
     header.append(grip, heading, headerActions);
-    root.SloiSheetMotion?.bind(panel, [header], closePanel, () => opened && !picking);
+    root.SloiSheetMotion?.bind(panel, [header], closePanel, () => opened && !picking, pauseCamera);
     const form = node("form", "routing-form"); form.id = "routing-form";
     const inputs = {}, mapButtons = {};
     const endpointGroup = node("div", "routing-endpoints");
@@ -1120,7 +1120,7 @@
     // The journey and the city catalogue use separate stop IDs and can
     // disagree by a few metres. Suppress rings matched by platform or overlapping a sign,
     // including changes of zoom, metro entrances or disabled stop layers.
-    const signLayers = ["module-spb-stops:stops-point-icon", "module-spb-bus:route-point-icon",
+    const signLayers = ["module-spb-bus:route-point-icon",
       "module-spb-metro:stations-point-icon", "module-spb-metro:entrances-point-icon"];
     const ringSources = new Set([SOURCE, ...signLayers.map(id => id.replace(/-point-icon$/, "-source"))]);
     let ringsPending = false;
@@ -1850,7 +1850,7 @@
       clear();
     }
     function keydown(event) {
-      if (!opened && !picking) return;
+      if ((!opened && !picking) || panel.inert || event.defaultPrevented) return;
       if (event.key === "Escape" && !event.isComposing) { event.preventDefault(); event.stopImmediatePropagation(); back(); }
     }
     function back() {
@@ -1897,12 +1897,18 @@
       if (event.sloiRouteFit) fitCamera = current;
       else if (current.some((value, index) => Math.abs(value - fitCamera[index]) > 1e-8)) manualMove();
     }
+    function pauseCamera() {
+      if (!opened && !picking) return;
+      root.cancelAnimationFrame(layoutFrame);
+      if (cameraTarget && map.isMoving()) map.stop();
+      manualMove();
+    }
     function reflow() {
       if (browsing) finishSwipe();
       root.cancelAnimationFrame(layoutFrame);
       if (!opened || !selectedRoute) return;
       layoutFrame = root.requestAnimationFrame(() => {
-        if (!opened || !selectedRoute || active || picking || searchField || disposed) return;
+        if (!opened || !selectedRoute || active || picking || searchField || disposed || panel.inert) return;
         if (!guide.isActive()) {
           const card = results.querySelector('[aria-pressed="true"]');
           if (card) results.scrollLeft += card.getBoundingClientRect().left - results.getBoundingClientRect().left
@@ -1951,7 +1957,7 @@
     }
     const isOpen = () => opened || picking !== null;
     const isActive = () => isOpen() || selectedRoute !== null;
-    return Object.freeze({ open, openForPlace, openTo, openSaved, refreshBookmark, lastMode: () => preferredMode, isOpen, isActive, isGuiding: guide.isActive,
+    return Object.freeze({ open, openForPlace, openTo, openSaved, refreshBookmark, pauseCamera, lastMode: () => preferredMode, isOpen, isActive, isGuiding: guide.isActive,
       setJourneyPositions(positions) { if (!disposed) locator.setPositions(positions); },
       isPicking: () => picking !== null, back, close: closePanel, clear: discardJourney, dispose, invalidateSearchData, updateTheme });
   }

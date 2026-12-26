@@ -11,7 +11,7 @@ from urllib.parse import urlparse
 from playwright.sync_api import expect, sync_playwright
 
 from extension_fixture import ExtensionHandler, install_packages
-from test_browser import open_extension, open_panel, wait_for_map
+from test_browser import assert_public_stop_names, open_extension, open_panel, wait_for_map
 
 
 RESOURCES = {
@@ -143,7 +143,8 @@ def uninstall_during_edit(page, requests):
 def scenario(page, origin, requests):
     page.goto(origin)
     wait_for_map(page)
-    page.wait_for_function("extensionLoader && moduleHost.get('spb-stops').status === 'ready'")
+    page.wait_for_function("extensionLoader")
+    assert_public_stop_names(page)
     assert not requests, requests
     check_packages(page)
     expect(page.locator("#skate-add")).to_be_hidden()
@@ -237,7 +238,8 @@ def scenario(page, origin, requests):
     page.evaluate("moduleHost.enable('wind')")
     page.reload()
     wait_for_map(page)
-    page.wait_for_function("extensionLoader && moduleHost.get('spb-stops').status === 'ready'")
+    page.wait_for_function("extensionLoader")
+    assert_public_stop_names(page)
     refresh(page, requests, {"wind": "6-12345"}, resource_paths("wind", "6-12345"))
     check_wind_settings(page, enabled=False)
 

@@ -1,4 +1,4 @@
-"""Exercise stop markers and platform routes through actual MapLibre map clicks."""
+"""Exercise stop labels, selected route markers and platform cards through real clicks."""
 
 import argparse
 from functools import partial
@@ -30,6 +30,28 @@ def bus(route_id, number):
 def click_stop(page, coordinates):
     point = page.evaluate("coordinates => map.project(coordinates)", coordinates)
     page.mouse.click(point["x"], point["y"])
+    popup = page.locator(".stop-popup")
+    expect(popup).to_be_visible()
+    return popup
+
+
+def click_stop_name(page, coordinates):
+    # The ordinary map shows only text. A label can be offset from its
+    # geographic anchor, so find a pixel that actually hits the platform.
+    hit = page.wait_for_function("""coordinates => {
+        const anchor = map.project(coordinates);
+        if (!map.getLayer('stop-names')) return false;
+        for (let radius = 0; radius <= 80; radius += 4) {
+            for (const [dx, dy] of [[0, radius], [0, -radius], [radius, 0], [-radius, 0],
+                    [radius, radius], [radius, -radius], [-radius, radius], [-radius, -radius]]) {
+                const point = {x:anchor.x + dx, y:anchor.y + dy};
+                if (map.queryRenderedFeatures([point.x, point.y], {layers:['stop-names']}).some(feature =>
+                        map.project(feature.geometry.coordinates).dist(anchor) < 3)) return point;
+            }
+        }
+        return false;
+    }""", arg=coordinates).json_value()
+    page.mouse.click(hit["x"], hit["y"])
     popup = page.locator(".stop-popup")
     expect(popup).to_be_visible()
     return popup
@@ -129,18 +151,25 @@ def main():
             page.goto(origin)
             wait_for_map(page)
             page.evaluate("map.jumpTo({center:[30.31954,59.84089],zoom:14.9,pitch:0,bearing:0})")
-            page.wait_for_function("moduleHost.get('spb-stops').status==='ready'")
-            assert page.evaluate("map.queryRenderedFeatures({layers:['module-spb-stops:stops-point-icon']}).length") == 0
+            assert not page.evaluate("moduleHost.entries.has('spb-stops')")
             page.evaluate("map.jumpTo({zoom:15.3})")
-            page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-stops:stops-point-icon']})
-                .some(f=>f.properties.name==='улица Галстяна')""")
-            assert page.evaluate("map.queryRenderedFeatures({layers:['module-spb-stops:stops-label']}).length") == 0
+            page.wait_for_function("!map.isMoving()")
+            assert page.evaluate("""!map.getLayer('stop-names')
+                || !map.queryRenderedFeatures({layers:['stop-names']}).length""")
             page.evaluate("map.jumpTo({zoom:17.5})")
-            page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-stops:stops-label']})
-                .some(f=>f.properties.name==='улица Галстяна')""")
+            page.wait_for_function("""map.getLayer('stop-names')
+                && map.queryRenderedFeatures({layers:['stop-names']})
+                    .some(f=>f.properties.name==='улица Галстяна')""")
+            assert page.evaluate("""() => {
+                const layers = map.getStyle().layers.filter(layer => layer.source === 'stop-names');
+                return layers.length === 1 && layers[0].type === 'symbol'
+                    && !layers[0].layout['icon-image']
+                    && layers[0].layout['text-field']
+                    && !map.getStyle().layers.some(layer => layer.id.startsWith('module-spb-stops:'));
+            }"""), "The ordinary map has text-only stop labels"
             assert requests == [], "Moving the map does not query routes through stops"
 
-            popup = click_stop(page, NORTH_POINT)
+            popup = click_stop_name(page, NORTH_POINT)
             expect(popup.locator("strong")).to_have_text("улица Галстяна")
             expect(popup.get_by_role("status")).to_have_text("Не удалось загрузить маршруты")
             nearby = "ready"
@@ -152,7 +181,7 @@ def main():
 
             nearby = "hold"
             with page.expect_request(PORTAL + "stop/all"):
-                popup = click_stop(page, SOUTH_POINT)
+                popup = click_stop_name(page, SOUTH_POINT)
             expect(popup.get_by_role("status")).to_have_text("Загружаю маршруты…")
             page.locator(".maplibregl-popup-close-button").click()
             assert page.locator(".stop-popup").count() == 0
@@ -163,7 +192,7 @@ def main():
                     # Chromium can dispose an intercepted request once the popup aborts it.
                     pass
             nearby = "ready"
-            popup = click_stop(page, SOUTH_POINT)
+            popup = click_stop_name(page, SOUTH_POINT)
             expect(popup.get_by_role("button", name="Автобус 3")).to_be_visible()
             expect(popup.get_by_role("button", name="Автобус 62")).to_be_visible()
             expect(popup.get_by_role("button", name="Автобус 11")).to_have_count(0)
@@ -171,7 +200,7 @@ def main():
             page.locator(".maplibregl-popup-close-button").click()
 
             nearby = "ambiguous"
-            popup = click_stop(page, NORTH_POINT)
+            popup = click_stop_name(page, NORTH_POINT)
             expect(popup.get_by_role("status")).to_have_text("Выберите площадку")
             expect(popup.locator(".stop-platform")).to_have_count(2)
             expect(popup.locator(".transport-route-chip")).to_have_count(0)
@@ -202,7 +231,7 @@ def main():
             assert len(requests) == count, requests
             page.locator(".maplibregl-popup-close-button").click()
             page.evaluate("selectedPlace=null;restoreSelectedLocation()")
-            popup = click_stop(page, NORTH_POINT)
+            popup = click_stop_name(page, NORTH_POINT)
             expect(popup.locator(".stop-platform")).to_have_count(2)
             popup.locator(".stop-platform").first.click()
             expect(popup.get_by_role("button", name="Автобус 11")).to_be_visible()
@@ -221,6 +250,8 @@ def main():
             page.evaluate("point => map.jumpTo({center:point,zoom:17.5,pitch:0,bearing:0})", ROUTE_POINT)
             page.wait_for_function("""map.queryRenderedFeatures({layers:['module-spb-bus:route-point-icon']})
                 .some(f=>f.properties.stopId==='41000')""")
+            assert page.evaluate("""!map.getLayer('stop-names')
+                || !map.queryRenderedFeatures({layers:['stop-names']}).length"""), "The selected line owns its stop labels"
             previous_requests = requests.copy()
             popup = click_stop(page, ROUTE_POINT)
             expect(popup.locator("strong")).to_have_text(ROUTE_STOP["Name"])
@@ -262,6 +293,7 @@ def main():
             # Search -> boarding point -> line. Two Back actions collapse and
             # leave the line. A third one restores the original search list.
             route_panel.locator("[data-route-close]").click()
+            page.wait_for_function("!map.getSource('module-spb-bus:route-source')")
             nearby = "good"
             page.locator("#search-button").click()
             field = page.locator("#place-query")
@@ -285,7 +317,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Stop cards OK: real markers, distinct platforms, retry, cancellation, exact route and direction, direct IDs and popup edge anchoring")
+    print("Stop cards OK: text-only labels, distinct platforms, retry, cancellation, exact route and direction, direct IDs and popup edge anchoring")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ import threading
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
-from test_browser import QuietHandler, open_advanced, open_panel, wait_for_map
+from test_browser import QuietHandler, assert_public_stop_names, open_advanced, open_panel, wait_for_map
 
 
 BRIDGE = """(() => {
@@ -36,9 +36,8 @@ def assert_empty_map(page):
         && typeof loadDemoScene === 'undefined' && !('SLOI_MAP_DATA' in window)""")
     assert page.locator("#demo-scenes, #load-demo, #demo-status").count() == 0
     assert page.locator("#time-card").is_hidden()
-    # The bundled stops can be enabled without any selected area or geometry.
-    page.wait_for_function("moduleHost?.get('spb-stops').status==='ready'")
-    assert page.locator("#active-count").inner_text() == "1"
+    assert_public_stop_names(page)
+    assert page.locator("#active-count").inner_text() == "0"
     assert page.evaluate("map.getSource('buildings')._data.features.length") == 0
     assert page.evaluate("map.getSource('shadows')._data.features.length") == 0
     assert not page.locator("#fatal").evaluate("node => node.classList.contains('is-visible')")
@@ -99,10 +98,18 @@ def main():
             page.wait_for_function("!!localStorage.getItem('sloi-map-camera')")
             saved = page.evaluate("JSON.parse(localStorage.getItem('sloi-map-camera'))")
             assert abs(saved["center"][0] - camera["center"][0]) < 1e-6
+            # An old installation may still have enabled the retired module.
+            # Restore that profile together with its saved camera.
+            page.evaluate("""() => {
+                const record = JSON.parse(appStorage.getItem('sloi-modules-state') || '{"version":1,"modules":{}}');
+                record.modules['spb-stops'] = {enabled: true, settings: {}};
+                appStorage.setItem('sloi-modules-state', JSON.stringify(record));
+            }""")
             page.reload()
             wait_for_map(page)
             page.wait_for_function("libraryLoaded")
             assert_empty_map(page)
+            assert page.locator('[data-module="spb-stops"], [data-extension-open="spb-stops"]').count() == 0
             restored = page.evaluate("({center:map.getCenter().toArray(), zoom:map.getZoom(), bearing:map.getBearing(), pitch:map.getPitch()})")
             for actual, expected in zip(restored["center"], camera["center"]):
                 assert abs(actual - expected) < 1e-6
@@ -200,7 +207,7 @@ def main():
             page.wait_for_function("customLayers.size === 1 && !importBusy")
             local_layer_id = page.evaluate("[...customLayers.keys()][0]")
             assert page.evaluate("data === null && frames.length === 0")
-            assert page.locator("#active-count").inner_text() == "2"
+            assert page.locator("#active-count").inner_text() == "1"
             page.locator("#preset-name").fill("Карта без расчёта")
             page.locator("#preset-form button").click()
             assert page.locator(".preset-name").inner_text() == "Карта без расчёта"

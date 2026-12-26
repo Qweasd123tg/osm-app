@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 import threading
 from playwright.sync_api import sync_playwright
-from test_browser import QuietHandler, wait_for_map
+from test_browser import QuietHandler, assert_public_stop_names, wait_for_map
 
 
 def main():
@@ -115,22 +115,20 @@ def main():
                 page.evaluate("kind=>setProofMarker(90,kind)",kind)
                 ids.append(page.evaluate("map.getSource('module-marker-proof:vehicles-source')._data.features[0].properties.__moduleVehicleIconImage"))
             assert len(set(ids)) == 3
-            # Restored stops are a bundled, independently visible layer; they
-            # survive without a live service or an opened route.
-            page.wait_for_function("moduleHost.get('spb-stops').status==='ready' && map.getSource('module-spb-stops:stops-source')._data.features.length>0")
-            assert page.evaluate("map.getLayer('module-spb-stops:stops-point').minzoom") == 15
-            assert page.evaluate("map.getLayer('module-spb-stops:stops-label').minzoom") == 15.5
-            assert page.evaluate("map.getLayer('module-spb-stops:stops-point-icon').minzoom") == 15
-            assert page.evaluate("map.getLayoutProperty('module-spb-stops:stops-point-icon','icon-pitch-alignment')") == 'viewport'
-            assert page.evaluate("map.getSource('module-spb-stops:stops-source')._data.features.every(f=>!!f.properties.__modulePointIconImage)")
+            # Stop names are ordinary map labels even without a live service.
+            assert_public_stop_names(page)
+            page.wait_for_function("map.getSource('stop-names')._data.features.length > 0")
+            assert page.evaluate("""() => map.getSource('stop-names')._data.features.every(feature =>
+                feature.geometry.type === 'Point' && feature.properties.kind === 'bus_stop'
+                && !feature.properties.__modulePointIconImage)""")
             page.evaluate("map.jumpTo({center:[30.33,59.93],bearing:0,pitch:0,zoom:14})")
-            page.wait_for_function("map.getSource('module-spb-stops:stops-source')._data.features.length===0")
+            page.wait_for_function("map.queryRenderedFeatures({layers:['stop-names']}).length === 0")
             page.evaluate("map.jumpTo({bearing:0,pitch:0,zoom:16});setProofMarker(45)")
             if args.screenshot: page.screenshot(path=args.screenshot)
             page.evaluate("moduleHost.disable('marker-proof')")
             assert page.evaluate("!map.listImages().some(id=>id.startsWith('module-marker-proof:'))")
             assert not errors, errors
-            print('Screen-facing vehicle circle/arrow pixels OK:',measurements,'; 3 distinct upright glyphs, neutral unknown course, static stop icons, complete cleanup')
+            print('Screen-facing vehicle circle/arrow pixels OK:',measurements,'; 3 distinct upright glyphs, neutral unknown course, text-only stop captions, complete cleanup')
             browser.close()
     finally:
         server.shutdown(); server.server_close()

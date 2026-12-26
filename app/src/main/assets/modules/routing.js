@@ -241,14 +241,14 @@
       check(signal);
       const coordinates = leg.geometry.coordinates;
       const stops = leg.stops.map(stop => stop.coordinates);
-      const key = JSON.stringify([leg.routeId, leg.distance, coordinates, stops]);
+      const key = JSON.stringify([leg.routeId, leg.routeNumber, leg.distance, coordinates, stops]);
       const previous = paths.get(key);
       if (previous) {
         const geometry = await previous;
         check(signal);
         return geometry && { ...geometry, coordinates: geometry.coordinates.map(point => [...point]) };
       }
-      const calculation = root.SloiMetro.journeyGeometry({ lineId: leg.routeId, coordinates,
+      const calculation = root.SloiMetro.journeyGeometry({ lineId: leg.routeId, routeNumber: leg.routeNumber, coordinates,
         stops, distance: leg.distance, signal });
       paths.set(key, calculation);
       return calculation;
@@ -257,7 +257,7 @@
 
   async function detailMetroGeometry(route, signal, geometryForLeg) {
     if (typeof root.SloiMetro?.journeyGeometry !== "function") return route;
-    const metroLegs = route.legs.filter(leg => leg.type === "subway" && /^[1-6]$/.test(leg.routeId) && leg.stops.length >= 2);
+    const metroLegs = route.legs.filter(leg => leg.type === "subway");
     if (!metroLegs.length || metroLegs.length > 12) return route;
     const details = await Promise.all(metroLegs.map(async leg => {
       try {
@@ -283,7 +283,13 @@
     });
     if (!changed) return route;
     return { ...route, legs, geometry: { type: "MultiLineString", coordinates: legs.map(leg => leg.geometry.coordinates) },
-      attribution: [...route.attribution, { title: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright" }] };
+      attribution: route.attribution.some(item => item.url === "https://www.openstreetmap.org/copyright")
+        ? route.attribution : [...route.attribution, { title: "© OpenStreetMap contributors", url: "https://www.openstreetmap.org/copyright" }] };
+  }
+
+  function detailMetroJourneys(routes, signal) {
+    const geometryForLeg = metroGeometryForResponse(signal);
+    return Promise.all(routes.map(route => detailMetroGeometry(route, signal, geometryForLeg)));
   }
 
   function petersburgTime(date = new Date()) {
@@ -409,8 +415,7 @@
         transports: types.join(","), startTime }).toString();
       const payload = await readJson(url.href, signal, timeout);
       const routes = normalizeTransit(payload, { ...preferences, transportTypes: types });
-      const geometryForLeg = metroGeometryForResponse(signal);
-      return Promise.all(routes.map(route => detailMetroGeometry(route, signal, geometryForLeg)));
+      return detailMetroJourneys(routes, signal);
     }
 
     const basic = ["tram", "trolley", "bus", "subway"].filter(type => allowed.includes(type)).map(type => [type]);
@@ -508,5 +513,5 @@
         () => root.SloiLocalRouting ? root.SloiLocalRouting.plan(input, roadPlan) : roadPlan(input));
     } });
   registerProvider({ id: "spb-transit", modes: ["transit"], preferences: ["directOnly", "transportTypes", "departureTime", "localOnly"], plan: transitPlan });
-  root.SloiRouting = Object.freeze({ plan, ordered, registerProvider, listProviders: () => [...providers.values()].map(({ id, modes }) => ({ id, modes: [...modes] })), normalizeTransit, petersburgTime, departureInfo });
+  root.SloiRouting = Object.freeze({ plan, ordered, registerProvider, listProviders: () => [...providers.values()].map(({ id, modes }) => ({ id, modes: [...modes] })), normalizeTransit, petersburgTime, departureInfo, detailMetroJourneys });
 })(typeof window !== "undefined" ? window : globalThis);

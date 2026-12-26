@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 
 from playwright.sync_api import sync_playwright
-from test_browser import QuietHandler, wait_for_map
+from test_browser import QuietHandler, assert_public_stop_names, wait_for_map
 
 
 def main():
@@ -54,16 +54,17 @@ def main():
             page.goto(origin)
             wait_for_map(page)
             page.evaluate("map.jumpTo({center:[30.33,59.93],zoom:16,bearing:0,pitch:0});closeSheet()")
-            page.wait_for_function("moduleHost.get('spb-stops').status==='ready' && map.getSource('module-spb-stops:stops-source')._data.features.length>0")
+            assert_public_stop_names(page)
+            page.wait_for_function("map.getSource('stop-names')._data.features.length > 0")
             page.wait_for_timeout(250)
             page.evaluate("""() => {
               window.stopUploads=0;
-              const source=map.getSource('module-spb-stops:stops-source'),setData=source.setData.bind(source);
+              const source=map.getSource('stop-names'),setData=source.setData.bind(source);
               source.setData=(data)=>{window.stopUploads++;return setData(data)};
               map.fire('moveend');map.fire('moveend');
             }""")
             page.wait_for_timeout(300)
-            assert page.evaluate('stopUploads') == 0, 'Identical stops must not be uploaded again'
+            assert page.evaluate('stopUploads') == 0, 'Unchanged stop labels must not be uploaded again'
             before = page.evaluate('({center:map.getCenter().toArray(),zoom:map.getZoom(),bearing:map.getBearing(),pitch:map.getPitch()})')
 
             page.evaluate("moduleHost.enable('spb-live')")
@@ -153,7 +154,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print('Transport recovery browser OK: unchanged stops avoid uploads; initial/repeated503 recover in the same session, warning UI clears, camera stays, metro selection/focus survives, overview/disable cancel retries,403 stays fatal (synthetic HTTP, accelerated poll interval)')
+    print('Transport recovery browser OK: unchanged stop labels avoid uploads; initial/repeated503 recover in the same session, warning UI clears, camera stays, metro selection/focus survives, overview/disable cancel retries,403 stays fatal (synthetic HTTP, accelerated poll interval)')
 
 
 if __name__ == '__main__':

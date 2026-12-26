@@ -38,6 +38,7 @@ let outsideSavedMap = false;
 let basemapWarning = "";
 let refreshWorldTheme;
 let streetPreview;
+let stopNames;
 let offlinePlaceState = null;
 let offlinePlaceRevision = "";
 let searchNeedsRefresh = false;
@@ -202,13 +203,11 @@ window.SloiApp = {
     return true;
   },
   closeTransientUi() {
+    if (!$("settings-page").hidden) { backSettingsPage(); return true; }
+    if (activePanel === "layers") { closeSheet(); return true; }
     if (vehicleWatch?.back()) return true;
     if (skateUI?.back() || windUI?.back()) return true;
     if (journeyBookmarks?.back()) return true;
-    if (!$("settings-page").hidden) {
-      backSettingsPage();
-      return true;
-    }
     if (backFromPlace()) return true;
     if (popup) { popup.remove(); popup = null; return true; }
     if (transportUI?.isOpen()) { transportUI.back(); return true; }
@@ -296,7 +295,7 @@ function extensionLink(title, detail, directory = false) {
   button.setAttribute("aria-controls", "panel-extension-detail");
   const id = button.dataset.extensionOpen;
   const glyph = document.createElement("span"); glyph.className = "extension-glyph";
-  const symbols = { "spb-bus": "route", "spb-stops": "stop", buildings: "buildings", shadows: "shadows",
+  const symbols = { "spb-bus": "route", buildings: "buildings", shadows: "shadows",
     bookmarks: "bookmark", wind: "wind", skate: "skate" };
   glyph.append(id === "spb-live" || id === "spb-metro" ? window.SloiTransportSymbols.create(id === "spb-live" ? "bus" : "metro")
     : window.SloiIcons.create(symbols[id] || (id.endsWith("spb-drinking-water") ? "water" : "layers")));
@@ -461,9 +460,9 @@ function applyTheme() {
   if (mapReady) applyMapState();
   if (mapReady && themeChanged && moduleHost) {
     routingUI?.updateTheme();
-    for (const id of ["spb-metro", "spb-stops"]) if (moduleHost.entries.has(id) && moduleHost.get(id).enabled) {
+    if (moduleHost.entries.has("spb-metro") && moduleHost.get("spb-metro").enabled) {
       // Locally rasterized text halos follow the basemap without moving it.
-      moduleHost.refresh(id).catch(error => console.debug("Transit theme refresh", error));
+      moduleHost.refresh("spb-metro").catch(error => console.debug("Transit theme refresh", error));
     }
   }
 }
@@ -472,6 +471,7 @@ applyTheme();
 
 const moduleCards = new Map();
 function renderModules(snapshots, change) {
+  stopNames?.hideFor("line", snapshots.some(m => m.id === "spb-bus" && (m.status === "loading" || m.status === "ready")));
   const statuses = { disabled: "Выключен", loading: "Загрузка…", ready: "На карте", paused: "Приостановлен", error: "Не удалось загрузить" };
   for (const module of snapshots) {
     if (module.example) continue;
@@ -678,7 +678,6 @@ function initializeModules() {
     onJourneyPositions: positions => routingUI?.setJourneyPositions(positions),
   });
   window.SloiMetro?.register(moduleHost);
-  window.SloiBusStops?.register(moduleHost);
   window.SloiNativeShadows.register(moduleHost);
   transportPresets = window.SloiTransportPresets.create({ storage,
     onSelect: async (routes, { isCurrent }) => {
@@ -715,10 +714,7 @@ function initializeModules() {
       openTransportPresets(create);
     },
   });
-  let hasSavedStops = false;
-  try { hasSavedStops = Object.hasOwn(JSON.parse(storage.getItem("sloi-modules-state") || "{}").modules || {}, "spb-stops"); } catch (_) {}
   moduleHost.restore();
-  if (!hasSavedStops) moduleHost.enable("spb-stops");
   $("skate-add").addEventListener("click", () => skateUI?.add());
   extensionLoader = window.SloiExtensionLoader.create({
     native: window.AndroidHost, mount: mountExtension, unmount: unmountExtension,
@@ -927,7 +923,7 @@ function showCustomPopup(event) {
   const vehicle = properties.kind === "vehicle" && feature.source?.startsWith("module-spb-live:");
   const officialStop = properties.kind === "stop" && feature.source === "module-spb-bus:route-source";
   const isStop = feature.geometry?.type === "Point" && (officialStop
-    || (properties.kind === "bus_stop" && feature.source === "module-spb-stops:stops-source"));
+    || (properties.kind === "bus_stop" && feature.source === "stop-names"));
   const isStation = properties.kind === "metro_station" && feature.source === "module-spb-metro:stations-source";
   const content = document.createElement("div");
   content.className = "building-popup";
@@ -971,7 +967,6 @@ function showCustomPopup(event) {
     const source = feature.source || "";
     const owner = /^module-([a-z0-9-]+):/.exec(source)?.[1] || source.replace(/-source$/, "");
     bindPopupDistance(opened, owner);
-    if (officialStop) bindPopupDistance(opened, "spb-stops");
   }
   if (vehicle) {
     opened.addClassName("vehicle-popup");
@@ -1685,7 +1680,7 @@ function choosePlace(place, options = {}) {
 
 function showSelectedStop(place) {
   showCustomPopup({ lngLat: [place.longitude, place.latitude], selectedStop: place, features: [{
-      source: place.stopId ? "module-spb-bus:route-source" : "module-spb-stops:stops-source",
+      source: place.stopId ? "module-spb-bus:route-source" : "stop-names",
       properties: { kind: place.stopId ? "stop" : "bus_stop", stopId: place.stopId, name: place.name },
       geometry: { type: "Point", coordinates: [place.longitude, place.latitude] },
   }] });
@@ -3964,6 +3959,7 @@ function applyMapState() {
   window.SloiBasemap.applyTheme(map, state.basemap, { buildings: state.buildings });
   bookmarkLayer?.setTheme(state.basemap);
   streetPreview?.setTheme(state.basemap);
+  stopNames?.setTheme(state.basemap);
   refreshWorldTheme?.();
   const alpha = state.buildingOpacity;
   setPaintIfChanged("base-" + state.basemap + ":building", "fill-opacity",
@@ -4131,7 +4127,6 @@ function showSettingsPanel(panel, { detail = null, focus = null, direction = "fo
 
 function openSettingsPage(panel = "settings", { detail = null, opener = document.activeElement, fromLayers = false } = {}) {
   cancelPendingLocation();
-  leavePlaceSurface();
   const page = $("settings-page");
   const opening = page.hidden;
   if (opening) {
@@ -4142,8 +4137,6 @@ function openSettingsPage(panel = "settings", { detail = null, opener = document
       const rootLink = panel === "offline" || panel === "distances" ? $("nav-" + panel) : $("nav-module-settings");
       settingsTrail.push({ panel: "settings", opener: rootLink });
     }
-    if (routingUI?.isOpen?.()) routingUI.close();
-    transportUI?.close();
     closeSheet(false);
     page.hidden = false;
     page.inert = false;
@@ -4195,14 +4188,17 @@ function backSettingsPage() {
 }
 
 function openSheet(panel = "layers", { focusSearch = false } = {}) {
-  cancelPendingLocation();
   if (["offline", "settings", "module-settings", "transport-presets", "distances"].includes(panel)) { openSettingsPage(panel); return; }
+  cancelPendingLocation();
   const search = panel === "search";
   panel = search ? "search" : "layers";
   const opener = document.activeElement;
-  leavePlaceSurface();
-  if (routingUI?.isOpen?.()) routingUI.close();
-  transportUI?.close();
+  // Settings and layers cover the current map task without ending it.
+  if (search) {
+    leavePlaceSurface();
+    if (routingUI?.isOpen?.()) routingUI.close();
+    transportUI?.close();
+  }
   if (!$("settings-page").hidden) closeSettingsPage(false);
   if (panel !== activePanel) {
     if (activePanel) closeSheet(false);
@@ -4264,7 +4260,14 @@ function closeSheet(restoreFocus = true) {
 }
 
 function setMapInert(inert) {
-  for (const node of document.querySelectorAll("#map, .topbar, #quick-bookmarks, #wind-ui, #place-card, #point-picker, .map-actions, .bottom-nav, #time-card, .routing-chip")) {
+  if (inert) {
+    transportUI?.pauseCamera();
+    routingUI?.pauseCamera();
+    if (pendingPlaceCenter && map?.isMoving()) map.stop();
+    pendingPlaceCenter = null;
+  }
+  document.body.classList.toggle("map-covered", inert);
+  for (const node of document.querySelectorAll("#map, .topbar, #quick-bookmarks, #wind-ui, #place-card, #point-picker, .map-actions, .bottom-nav, #time-card, .routing-chip, #transport-route-panel, #transport-panel, #routing-panel, #routing-picker, .routing-vehicle-locator")) {
     node.inert = inert;
   }
 }
@@ -4521,7 +4524,10 @@ elements.presetForm.addEventListener("submit", (event) => {
 window.SloiSheetMotion.bind(elements.layersSheet, elements.layersSheet.querySelectorAll(".sheet-title,.sheet-handle"),
   () => closeSheet(), () => activePanel === "layers");
 window.SloiSheetMotion.bind($("place-card"), document.querySelectorAll(".place-card-header"),
-  () => placesUI.back(), () => placesUI?.isOpen() && !placesUI.isEditing());
+  () => placesUI.back(), () => placesUI?.isOpen() && !placesUI.isEditing(), () => {
+    if (pendingPlaceCenter && map.isMoving()) map.stop();
+    pendingPlaceCenter = null;
+  });
 elements.layersButton.addEventListener("click", () => openSheet("layers"));
 elements.searchButton.addEventListener("click", () => openSheet("search", { focusSearch: true }));
 $("route-open").addEventListener("click", () => routingUI?.open());
@@ -5013,6 +5019,7 @@ try {
     for (const id of buildingInfo.baseNumberLayers) map.moveLayer(id, "building-numbers");
     mapReady = true;
     streetPreview = window.SloiStreetPreview.install(map, state.basemap);
+    stopNames = window.SloiBusStops.install(map, state.basemap);
     refreshWorldTheme = window.SloiWorldOverview.install(map, () => state.basemap, elements.locate);
     offlineBasemap.refresh();
     initializeLayerRuntime();
@@ -5035,7 +5042,10 @@ try {
         leavePlaceSurface(); transportUI?.close(); closeSheet(false); cancelSearch(); invalidateLocation();
         setLayerVisibility("selected-location", false);
       },
-      onRouteChange: active => setLayerVisibility("selected-location", !active && !routingUI?.isOpen()),
+      onRouteChange(active) {
+        stopNames.hideFor("journey", active);
+        setLayerVisibility("selected-location", !active && !routingUI?.isOpen());
+      },
       onJourneyChange: journeys => {
         if (popup?.getElement()?.classList.contains("vehicle-popup")) popup.remove();
         transportUI?.showJourneyVehicles(journeys);
@@ -5097,7 +5107,7 @@ try {
     if (!mapReady || routingUI?.isPicking?.() || pointGesture.consumed() || placesUI.isEditing()) return;
     if (vehicleWatch?.picking()) {
       const stop = map.queryRenderedFeatures(event.point).find(feature => feature.geometry.type === "Point" &&
-        ["module-spb-bus:route-source", "module-spb-stops:stops-source", "route-plan-source"].includes(feature.source)
+        ["module-spb-bus:route-source", "stop-names", "route-plan-source"].includes(feature.source)
         && ["stop", "bus_stop"].includes(feature.properties.kind));
       vehicleWatch.pick(stop?.geometry.coordinates || event.lngLat.wrap().toArray(), stop?.properties.name);
       return;
@@ -5118,7 +5128,7 @@ try {
       popup?.remove(); placesUI.open(selectedPlace); return;
     }
     const moduleFeature = (navigator.onLine && pointGesture.takeTarget(event.point))
-      || features.find(feature => bookmarkLayer.hit(feature) || /^(?:module|custom)-/.test(feature.layer.id));
+      || features.find(feature => bookmarkLayer.hit(feature) || feature.source === "stop-names" || /^(?:module|custom)-/.test(feature.layer.id));
     if (moduleFeature && bookmarkLayer.hit(moduleFeature)) {
       const input = cameraInputGeneration;
       bookmarkLayer.activate(moduleFeature, () => input === cameraInputGeneration && !map.isMoving()

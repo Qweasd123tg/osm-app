@@ -121,22 +121,27 @@ def check_viewport(browser, origin, width, height):
     assert camera(page) == before
     assert page.evaluate("selectedPlace") == pin
     assert page.evaluate("settingsSource===map.getSource('shadows')")
-    # Routing shares the live map. Opening another working panel replaces its
-    # editor instead of leaving two panels stacked on top of each other.
+    # Temporary surfaces leave the editor mounted, but prevent interaction
+    # with its input fields and the Escape/Back handler beneath the overlay.
     page.evaluate("closeSettingsPage()")
-    for panel, entry in [("layers", "layers-button"), ("search", "search-button")]:
-        page.locator("#route-open").click()
-        assert page.evaluate("routingUI.isOpen()")
-        if panel == "search":
-            # The route editor occupies the bottom search launcher. Exercise
-            # its shared navigation entry directly, rather than clicking through
-            # the editor that correctly receives hits in that part of the map.
-            page.evaluate("openSheet('search')")
+    page.locator("#route-open").click()
+    assert page.evaluate("routingUI.isOpen()")
+    page.evaluate("window.originalEditor = document.getElementById('routing-panel'); true")
+    for panel in ["layers", "settings"]:
+        if panel == "layers":
+            page.locator("#layers-button").click()
         else:
-            page.locator(f"#{entry}").click()
-        assert not page.evaluate("routingUI.isOpen()")
+            page.evaluate("openSettingsPage()")
         assert page.locator(f"#panel-{panel}").is_visible()
-        page.locator("#close-search" if panel == "search" else "#close-sheet").click()
+        assert page.evaluate("routingUI.isOpen() && originalEditor.inert")
+        assert not page.locator("#routing-panel").is_visible()
+        page.keyboard.press("Escape")
+        page.locator("#routing-panel").wait_for(state="visible")
+        assert page.evaluate("routingUI.isOpen() && !originalEditor.inert && originalEditor===document.getElementById('routing-panel')")
+    page.evaluate("openSheet('search')")
+    assert not page.evaluate("routingUI.isOpen()")
+    assert page.locator("#panel-search").is_visible()
+    page.locator("#close-search").click()
     assert camera(page) == before
     assert page.evaluate("selectedPlace") == pin
     assert not errors, errors

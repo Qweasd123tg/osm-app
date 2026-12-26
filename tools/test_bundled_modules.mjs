@@ -65,7 +65,7 @@ assert.equal(features[1].properties.stopId,'16267');
 assert.equal(features[1].properties.label,'Начало');
 assert.equal(features[1].properties.transportType,'tram');
 assert.equal(state.rendered[0][2].pointIcon,'bus');
-assert.equal(state.rendered[0][2].pointLabelMinZoom,15.5);
+assert.equal(state.rendered[0][2].pointLabelMinZoom,10,'The selected line names its stops at the metro overview scale');
 
 // Two adjacent portions of the city feed for bus 49 at Dvinskaya ul. 15.
 // The vehicle continues east, with an 11m out-and-back to the platform.
