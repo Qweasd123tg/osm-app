@@ -347,6 +347,53 @@ for (const route of detailedSubwayPlans) {
   assert.equal(route.transfers, rawSubway.transfers);
   assert.ok(route.attribution.some(item => item.url === "https://www.openstreetmap.org/copyright"));
 }
+assert.notEqual(detailedSubwayPlans[0].legs[1].geometry.coordinates, detailedSubwayPlans[1].legs[1].geometry.coordinates);
+assert.notEqual(detailedSubwayPlans[0].legs[1].geometry.coordinates[1], detailedSubwayPlans[1].legs[1].geometry.coordinates[1],
+  "Shared rail calculations must leave each trip's geometry independently editable");
+
+// A schedule may offer many departures over the same tracks. Only identical
+// rail inputs share a calculation, regardless of the departure clock.
+const realMetro = context.SloiMetro;
+let railCalculations = 0;
+context.SloiMetro = { ...realMetro, journeyGeometry(input) {
+  railCalculations++;
+  return realMetro.journeyGeometry(input);
+} };
+try {
+  replies.push(url => {
+    const start = Date.parse(new URL(url).searchParams.get("startTime"));
+    const departures = Array.from({ length: 32 }, (_, i) => ({
+      ...subwayJourney,
+      startTime: new Date(start + i * 60000).toISOString(),
+      endTime: new Date(start + i * 60000 + subwayJourney.sumTime * 1000).toISOString(),
+    }));
+    const otherDistance = plain(departures[0]);
+    otherDistance.stages[1].distance = 1000;
+    const otherStops = plain(departures[0]);
+    [otherStops.stages[1].stops[1], otherStops.stages[1].stops[2]]
+      = [otherStops.stages[1].stops[2], otherStops.stages[1].stops[1]];
+    const otherPath = plain(departures[0]);
+    otherPath.stages[1].path[2].longitude += .000001;
+    return json({ success: true, result: [...departures, otherDistance, otherStops, otherPath] });
+  });
+  const scheduled = await routing.plan({ from, to, mode: "transit", preferences: { departureTime: "23:58" } });
+  assert.equal(scheduled.length, 35);
+  assert.equal(railCalculations, 4, "Only the same line, distance, path and stop coordinates share a calculation");
+  for (let i = 0; i < 32; i++) {
+    assert.equal(scheduled[i].waitSeconds, i * 60);
+    assert.equal(scheduled[i].legs[1].boardingTime, scheduled[i].departureTime + 120000);
+    assert.deepEqual(plain(scheduled[i].legs[1].geometry.coordinates), plain(detailedSubwayPlans[0].legs[1].geometry.coordinates));
+  }
+  assert.equal(scheduled[32].legs[1].geometry.coordinates.length, rawSubway.legs[1].geometry.coordinates.length);
+  assert.equal(scheduled[33].legs[1].geometry.coordinates.length, rawSubway.legs[1].geometry.coordinates.length);
+  assert.equal(scheduled[34].legs[1].geometry.coordinates.length, detailedSubwayPlans[0].legs[1].geometry.coordinates.length);
+  const previousTrack = detailedSubwayPlans[0].legs[1].geometry.coordinates;
+  scheduled[0].legs[1].geometry.coordinates[1][0] += .001;
+  assert.deepEqual(plain(scheduled[1].legs[1].geometry.coordinates), plain(previousTrack));
+  replies.push(() => json(subwayPayload));
+  await routing.plan({ from, to, mode: "transit" });
+  assert.equal(railCalculations, 5, "A later response can recompute the supplement");
+} finally { context.SloiMetro = realMetro; }
 
 const reversed = plain(subwayJourney);
 reversed.stages[1].stops.reverse();

@@ -17,23 +17,31 @@
   }
 
   function geometryState(points, cache) {
-    if (cache.has(points)) return cache.get(points);
+    if (cache.points.has(points)) return cache.points.get(points);
     let state = geometryMemo.get(points);
     // Validate once per grouping operation. A caller may edit a coordinate
     // in place, and cached lengths and path comparisons must then be replaced.
-    if (state?.values.length === points.length * 2 && points.every((point, i) =>
-      point[0] === state.values[i * 2] && point[1] === state.values[i * 2 + 1])) {
-      cache.set(points, state);
-      return state;
+    if (!(state?.values.length === points.length * 2 && points.every((point, i) =>
+      point[0] === state.values[i * 2] && point[1] === state.values[i * 2 + 1]))) {
+      const values = new Float64Array(points.length * 2);
+      for (let i = 0; i < points.length; i++) {
+        values[i * 2] = points[i][0];
+        values[i * 2 + 1] = points[i][1];
+      }
+      state = { values, lengths: null, matches: new WeakMap() };
     }
-    const values = new Float64Array(points.length * 2);
-    for (let i = 0; i < points.length; i++) {
-      values[i * 2] = points[i][0];
-      values[i * 2 + 1] = points[i][1];
-    }
-    state = { values, lengths: null, matches: new WeakMap() };
+    // Equivalent copies of a path can share measurements and comparison
+    // results. The hash only locates candidates, then every coordinate is
+    // checked. Each original array remains independent and is validated
+    // again the next time it is grouped.
+    const hash = geometryHash(state);
+    let candidates = cache.paths.get(hash);
+    if (!candidates) cache.paths.set(hash, candidates = []);
+    const exact = candidates.find(candidate => candidate === state || equalCoordinates(candidate.values, state.values));
+    if (exact) state = exact;
+    else candidates.push(state);
     geometryMemo.set(points, state);
-    cache.set(points, state);
+    cache.points.set(points, state);
     return state;
   }
 
@@ -101,6 +109,7 @@
     // Most unrelated paths can be rejected without measuring or storing them.
     if (meters(a[0], b[0], scale) > tolerance || meters(a.at(-1), b.at(-1), scale) > tolerance) return false;
     const stateA = geometryState(a, cache), stateB = geometryState(b, cache);
+    if (stateA === stateB) return true;
     let matches = stateA.matches.get(stateB);
     if (!matches) stateA.matches.set(stateB, matches = new Map());
     if (!matches.has(tolerance)) matches.set(tolerance, comparePaths(a, b, tolerance, stateA, stateB));
@@ -166,9 +175,9 @@
   // Keep groups in the order of their first trip, and compare only groups
   // whose leg types, stop counts and transfers could possibly match.
   function groupDistinct(routes) {
-    const groups = [], buckets = new Map(), cache = new WeakMap();
+    const groups = [], buckets = new Map(), cache = { points: new WeakMap(), paths: new Map() };
     const ids = new Map(), dataIds = new WeakMap();
-    const pathBuckets = new Map(), pathIds = new WeakMap();
+    const pathIds = new WeakMap();
     let nextPathId = 0;
     function exactStopId(value) {
       const object = value && typeof value === "object";
@@ -186,13 +195,7 @@
       // A path without two points could not have matched any other member.
       const state = geometryState(points, cache);
       if (pathIds.has(state)) return pathIds.get(state);
-      const hash = geometryHash(state);
-      let candidates = pathBuckets.get(hash);
-      if (!candidates) pathBuckets.set(hash, candidates = []);
-      // The hash only narrows candidates. Confirm every coordinate.
-      const match = candidates.find(candidate => equalCoordinates(state.values, candidate.state.values));
-      const id = match ? match.id : nextPathId++;
-      if (!match) candidates.push({ state, id });
+      const id = nextPathId++;
       pathIds.set(state, id);
       return id;
     }

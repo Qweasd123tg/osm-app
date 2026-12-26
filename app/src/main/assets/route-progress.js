@@ -6,21 +6,32 @@
   const valid = (lon, lat) => Number.isFinite(lon) && Number.isFinite(lat) && Math.abs(lon) <= 180 && Math.abs(lat) <= 90;
 
   function groupBlocks(blocks) {
-    // Short routes already have few bounding boxes to check. On longer
-    // routes, each group covers up to 1024 consecutive segments.
-    if (blocks.length < 64) return [{ blocks }];
+    // A flat, ordered hierarchy of bounding boxes. A rejected group jumps
+    // past all its descendants at once, while accepted blocks still visit
+    // segments in route order. Short routes need only the original blocks.
+    if (blocks.length < 64) return blocks;
     const groups = [];
-    for (let i = 0; i < blocks.length; i += 32) {
-      const batch = blocks.slice(i, i + 32);
-      const bounds = { ...batch[0], end: batch.at(-1).end };
-      for (const block of batch) {
-        bounds.left = Math.min(bounds.left, block.left);
-        bounds.right = Math.max(bounds.right, block.right);
-        bounds.bottom = Math.min(bounds.bottom, block.bottom);
-        bounds.top = Math.max(bounds.top, block.top);
+    let width = 8;
+    while (blocks.length > width * 8) width *= 8;
+    function add(start, end, span) {
+      if (span === 1) {
+        groups.push(blocks[start]);
+        return blocks[start];
       }
-      groups.push({ blocks: batch, bounds });
+      const bounds = { ...blocks[start], end: blocks[end - 1].end };
+      groups.push(bounds);
+      const childSpan = span / 8;
+      for (let i = start; i < end; i += childSpan) {
+        const child = add(i, Math.min(i + childSpan, end), childSpan);
+        bounds.left = Math.min(bounds.left, child.left);
+        bounds.right = Math.max(bounds.right, child.right);
+        bounds.bottom = Math.min(bounds.bottom, child.bottom);
+        bounds.top = Math.max(bounds.top, child.top);
+      }
+      bounds.skip = groups.length;
+      return bounds;
     }
+    for (let i = 0; i < blocks.length; i += width) add(i, Math.min(i + width, blocks.length), width);
     return groups;
   }
 
@@ -63,7 +74,7 @@
     if (!legs.length) throw new Error("Нет линии для ведения по маршруту");
     const end = legs.at(-1).points.at(-1);
     const duration = route.duration > 0 ? route.duration : seconds;
-    let current = null;
+    let current = null, lastProjection = null;
 
     // For a fix, prefer the nearby branch when two passages overlap. Cap
     // this bias so the first fix after a metro tunnel can skip the entire leg.
@@ -78,51 +89,75 @@
       }
       // A group can be skipped only when every enclosed block is outside
       // the search threshold. Preserve the original segment order and ties.
-      for (const group of leg.groups) {
-        if (group.bounds && !canReach(group.bounds)) continue;
-        for (const block of group.blocks) {
-          if (!canReach(block)) continue;
-          for (let i = block.start + 1; i <= block.end; i++) {
-            const size = along[i] - along[i - 1];
-            if (!size || along[i] < minimum) continue;
-            const a = points[i - 1], b = points[i];
-            const dx = (b[0] - a[0]) * LON, dy = (b[1] - a[1]) * LAT;
-            const px = (x - a[0]) * LON, py = (y - a[1]) * LAT;
-            const t = clamp((px * dx + py * dy) / (size * size));
-            const offset = along[i - 1] + size * t;
-            if (offset < minimum) continue;
-            const gap = Math.sqrt((px - t * dx) ** 2 + (py - t * dy) ** 2);
-            if (gap > radius) continue;
-            const at = leg.start + offset;
-            const jump = previous == null ? 0 : Math.abs(at - previous);
-            const score = gap + (jump <= 100 ? jump * .12 : 16 - 400 / jump);
-            // An exact joint belongs to the outgoing leg.
-            if (score > best.score || (score === best.score && at !== best.at)) continue;
-            best.leg = leg; best.score = score; best.at = at; best.offset = offset;
-            best.x = a[0] + (b[0] - a[0]) * t; best.y = a[1] + (b[1] - a[1]) * t;
-          }
+      for (let blockIndex = 0; blockIndex < leg.groups.length;) {
+        const block = leg.groups[blockIndex++];
+        if (!canReach(block)) {
+          blockIndex = block.skip ?? blockIndex;
+          continue;
+        }
+        if (block.skip !== undefined) continue;
+        for (let i = block.start + 1; i <= block.end; i++) {
+          const size = along[i] - along[i - 1];
+          if (!size || along[i] < minimum) continue;
+          const a = points[i - 1], b = points[i];
+          const dx = (b[0] - a[0]) * LON, dy = (b[1] - a[1]) * LAT;
+          const px = (x - a[0]) * LON, py = (y - a[1]) * LAT;
+          const t = clamp((px * dx + py * dy) / (size * size));
+          const offset = along[i - 1] + size * t;
+          if (offset < minimum) continue;
+          const gap = Math.sqrt((px - t * dx) ** 2 + (py - t * dy) ** 2);
+          if (gap > radius) continue;
+          const at = leg.start + offset;
+          const jump = previous == null ? 0 : Math.abs(at - previous);
+          const score = gap + (jump <= 100 ? jump * .12 : 16 - 400 / jump);
+          // An exact joint belongs to the outgoing leg.
+          if (score > best.score || (score === best.score && at !== best.at)) continue;
+          best.leg = leg; best.score = score; best.at = at; best.offset = offset;
+          best.x = a[0] + (b[0] - a[0]) * t; best.y = a[1] + (b[1] - a[1]) * t;
         }
       }
     }
 
-    function stopOffsets(leg) {
-      if (leg.offsets) return leg.offsets;
-      const offsets = leg.offsets = new Float64Array(leg.stops.length);
-      let minimum = 0;
-      for (let i = 0; i < offsets.length; i++) {
+    function nextStop(leg, offset) {
+      if (!leg.stops.length) return null;
+      const threshold = offset + 6;
+      const cursor = leg.stopCursor ??= { next: 0, found: [] };
+      const { found } = cursor;
+      // Valid projections are monotonically ordered. Use the first cached
+      // stop ahead of the fix, including when GPS moves backwards along a leg.
+      let left = 0, right = found.length;
+      while (left < right) {
+        const middle = Math.floor((left + right) / 2);
+        if (found[middle].offset <= threshold) left = middle + 1;
+        else right = middle;
+      }
+      if (left < found.length) return found[left];
+      // Project only the stops reached so far and the next stop ahead.
+      // Unmatched stops do not advance the minimum for the following stop.
+      let minimum = found.at(-1)?.offset ?? 0;
+      while (cursor.next < leg.stops.length) {
+        const i = cursor.next++;
         const [x, y] = leg.stops[i].coordinates;
         const last = leg.points.at(-1);
+        let at;
         // The terminus can repeat the departure platform on a circular line.
-        if (i && i === offsets.length - 1 && Math.hypot((x - last[0]) * LON, (y - last[1]) * LAT) <= 30) {
-          offsets[i] = leg.span;
+        if (i && i === leg.stops.length - 1 && Math.hypot((x - last[0]) * LON, (y - last[1]) * LAT) <= 30) {
+          at = leg.span;
         } else {
           const best = { score: Infinity };
           project(leg, x, y, best, null, 120, minimum);
-          offsets[i] = best.offset ?? -1;
-          if (best.leg) minimum = best.offset;
+          if (!best.leg) continue;
+          at = best.offset;
         }
+        // Equal offsets always select the earlier stop. A terminus clamped
+        // to the span can also be behind a rounded projection by one ULP.
+        if (found.length && at <= minimum) continue;
+        const stop = { index: i, offset: at };
+        found.push(stop);
+        minimum = at;
+        if (at > threshold) return stop;
       }
-      return offsets;
+      return null;
     }
 
     // Re-evaluate the schedule against the last spatial fix. The predicted
@@ -172,9 +207,9 @@
       // A wait belongs to the platform. Moving along the ride must not
       // gradually consume time already spent waiting for that vehicle.
       const atPlatform = offset <= 10 && route.legs[leg.index].mode === "transit";
-      const offsets = stopOffsets(leg);
-      const nextStopIndex = offsets.findIndex(value => value > offset + 6);
-      const nextStopMeters = nextStopIndex < 0 ? null : (offsets[nextStopIndex] - offset) * leg.distance / leg.span;
+      const stop = nextStop(leg, offset);
+      const nextStopIndex = stop?.index ?? -1;
+      const nextStopMeters = stop ? (stop.offset - offset) * leg.distance / leg.span : null;
       const spatial = { state, position, legIndex: leg.index, legFraction: fraction, legRemaining, progress,
         remaining: (1 - progress) * total, atPlatform, nextStopIndex, nextStopMeters };
       return { ...spatial, ...estimate(spatial, now) };
@@ -183,9 +218,20 @@
     function update({ longitude: x, latitude: y, accuracy } = {}, now = Date.now()) {
       if (!valid(x, y)) return snapshot("uncertain", current ? [current.x, current.y] : [lon, lat], now);
       if (!Number.isFinite(accuracy) || accuracy < 0 || accuracy > 50) return snapshot("uncertain", [x, y], now);
-      const best = { score: Infinity };
       const previous = current?.at ?? (Math.hypot((x - lon) * LON, (y - lat) * LAT) < 20 ? 0 : null);
-      for (const leg of legs) project(leg, x, y, best, previous, Math.max(30, accuracy * 1.5));
+      // Stationary fixes often repeat exactly. The previous progress is
+      // part of the projection key because it disambiguates self-crossings.
+      // Keeping the spatial result still lets each snapshot update its ETA.
+      let best;
+      if (lastProjection && Object.is(x, lastProjection.x) && Object.is(y, lastProjection.y)
+        && accuracy === lastProjection.accuracy && previous === lastProjection.previous) {
+        best = lastProjection.best;
+      } else {
+        best = { score: Infinity };
+        const radius = Math.max(30, accuracy * 1.5);
+        for (const leg of legs) project(leg, x, y, best, previous, radius);
+        lastProjection = { x, y, accuracy, previous, best };
+      }
       if (!best.leg) return snapshot("off-route", [x, y], now);
       const finishRadius = Math.min(15, length / 3);
       const endGap = Math.hypot((x - end[0]) * LON, (y - end[1]) * LAT);

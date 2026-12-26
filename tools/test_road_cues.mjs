@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import "../app/src/main/assets/road-cues.js";
 
-const { fromOSRM, next } = globalThis.SloiRoadCues;
+const { fromOSRM, next, createLookup } = globalThis.SloiRoadCues;
 const step = (distance, type, modifier, exit) => ({ distance, maneuver: { type, modifier, exit } });
 const route = (...steps) => ({ legs: [{ steps }] });
 const arrive = step(0, "arrive");
@@ -36,4 +36,25 @@ for (const bad of [-1, NaN, Infinity, "1", null]) {
 assert.deepEqual(fromOSRM(route({ distance: 5 }, step(3, "turn"), step(1, "turn", "<b>left</b>"),
   step(1, "unknown", "right"), arrive)), [{ at: 10, icon: "arrive", text: "Конец маршрута" }]);
 assert.equal(fromOSRM(route(step(2, "rotary", "left", "<b>")))[0].text, "Въезд на круг");
+
+// Long road routes may contain thousands of instructions. Keep exact ties
+// (the first instruction at an offset), and support backward GPS movement.
+let reads = 0;
+const long = Array.from({ length: 8000 }, (_, i) => ({
+  get at() { reads++; return Math.floor(i / 2) * 30; }, icon: "left", text: String(i),
+}));
+const lookup = createLookup(long);
+const distances = [0, 1, 60015, 119970, 119971, 900, 900.1, -1, NaN, Infinity];
+const expected = distances.map(distance => next(long, distance));
+reads = 0;
+assert.deepEqual(distances.map(lookup), expected);
+assert(reads < 150, "Instruction search should not scan the remaining route on every fix");
+const unsorted = [...long.slice(0, 50)].reverse();
+const sparse = long.slice(0, 80);
+delete sparse[79];
+const invalid = [...long.slice(0, 50), null];
+for (const legacy of [[], undefined, unsorted, sparse, invalid]) {
+  const find = createLookup(legacy);
+  assert.deepEqual(distances.map(find), distances.map(distance => next(legacy, distance)));
+}
 console.log("Road cues OK");

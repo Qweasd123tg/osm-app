@@ -96,6 +96,28 @@ function harness({ onReload = () => {}, online = true } = {}) {
   return api;
 }
 
+// Source events and transport animation can wake a settled basemap many
+// times. Preserve silent 404 detection without sorting tiles on every event.
+{
+  const h = harness();
+  let queries = 0;
+  const renderable = h.cache.getRenderableIds;
+  h.cache.getRenderableIds = function () { queries++; return renderable.call(this); };
+  for (let i = 0; i < 300; i++) {
+    h.map.emit('sourcedata', { sourceId: SOURCE, tile: h.cache._tiles.a });
+    h.map.emit('idle');
+  }
+  assert.equal(queries, 0);
+  assert.equal(h.timers.size, 0);
+  h.cache._tiles.a.state = h.cache._tiles.b.state = 'errored';
+  h.map.emit('idle');
+  h.advance(1200);
+  assert.deepEqual(h.warnings, ['Подложка недоступна']);
+  h.succeed();
+  assert.deepEqual(h.warnings, ['Подложка недоступна', '']);
+  h.dispose();
+}
+
 // A partial retry needs to preserve the healthy tile and skip a replaced
 // tile, even if the key was reused for a different failing request.
 {

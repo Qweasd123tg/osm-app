@@ -103,24 +103,37 @@
     }
 
     function visibleTilesFailed() {
-      const tiles = activeTiles();
       // Tiles returning HTTP 404 need not emit an error in MapLibre 4.7.1.
-      return metadataFailed || (tiles.length > 0 && tiles.every(tile => tile.state === "errored"));
+      if (metadataFailed) return true;
+      const tiles = sourceCache()?._tiles;
+      let any = false;
+      for (const key in tiles) {
+        if (!Object.hasOwn(tiles, key)) continue;
+        if (tiles[key].state !== "errored") return false;
+        any = true;
+      }
+      return any;
     }
 
     function updateWarning() {
+      // An unrelated overlay can trigger idle for every animation frame.
+      // With no warning to clear, the first healthy or still-loading tile
+      // rules out an outage. Avoid asking MapLibre to sort renderable IDs.
+      const offline = sourceUrl === ONLINE_URL && !isOnline();
+      const outage = !moving && !document.hidden && visibleTilesFailed();
+      if (!status && !offline && !outage) { cancelWarning(); return; }
       if (!hasNoUsableBasemap()) {
         cancelWarning();
         setStatus("");
         return;
       }
-      if (sourceUrl === ONLINE_URL && !isOnline()) {
+      if (offline) {
         cancelWarning();
         setStatus("Нет сети");
         return;
       }
       if (status === "Нет сети") setStatus("");
-      if (document.hidden || moving || !visibleTilesFailed()) { cancelWarning(); return; }
+      if (!outage) { cancelWarning(); return; }
       if (status === UNAVAILABLE || warningTimer !== null) return;
       warningTimer = window.setTimeout(() => {
         warningTimer = null;
@@ -194,7 +207,7 @@
       if (event.sourceId !== SOURCE_ID || !syncSource()) return;
       // A full metadata reload discards good tile data too. Keep a usable
       // partial map rather than replacing it while retrying missing tiles.
-      if (!hasNoUsableBasemap() && !missingTiles(sourceCache()).length) cancel();
+      if (timer !== null && !hasNoUsableBasemap() && !missingTiles(sourceCache()).length) cancel();
       if (recovered()) reset();
       updateWarning();
     }

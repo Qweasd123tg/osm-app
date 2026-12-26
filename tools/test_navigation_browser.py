@@ -147,9 +147,21 @@ def verify_alternatives(page, requests):
     expect(page.locator(".guide-run span")).to_have_count(3)
     page.locator(".guide-run").last.tap()
     expect(page.locator(".guide-run").last).to_have_attribute("aria-pressed", "true")
-    assert page.evaluate("guideUploads") == 1, "Switching to another trip must still update the route"
+    assert page.evaluate("guideUploads") == 0, "Equal displayed paths should keep the current source"
     expect(page.locator(".guide-total")).to_contain_text("09:22")
     expect(page.locator(".guide-detail")).to_contain_text("Автобус 191")
+    # The middle departure is grouped with the others but serves a
+    # slightly shifted platform. Its actual sign must still move.
+    page.locator(".guide-run").nth(1).tap()
+    expect(page.locator(".guide-detail")).to_contain_text("Автобус 27")
+    assert page.evaluate("guideUploads") == 1
+    middle_lat = """map.getSource('route-plan-source')._data.features.find(
+        f=>f.properties.kind==='stop' && f.properties.name==='Промежуточная').geometry.coordinates[1]"""
+    assert abs(page.evaluate(middle_lat) - 59.85551) < 1e-9
+    page.locator(".guide-run").last.tap()
+    expect(page.locator(".guide-detail")).to_contain_text("Автобус 191")
+    assert page.evaluate("guideUploads") == 2
+    assert abs(page.evaluate(middle_lat) - 59.8555) < 1e-9
     page.evaluate("position(30.3255,59.8555)")
     expect(page.locator(".guide-title")).to_contain_text("Автобус 191 → Конечная")
     expect(page.locator(".guide-detail")).to_contain_text("до выхода")
@@ -239,6 +251,8 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     requests, errors = [], []
+    trips = deepcopy(TRIPS["result"])
+    trips[1]["stages"][1]["stops"][1]["stopLatitude"] = 59.85551
 
     def reply(route):
         url = route.request.url
@@ -251,7 +265,7 @@ def main():
             requests.append(url)
             types = parse_qs(urlparse(url).query)["transports"][0].split(",")
             route.fulfill(json={"success": True, "result": [
-                t for t in TRIPS["result"] if t["stages"][1]["type"] in types]})
+                t for t in trips if t["stages"][1]["type"] in types]})
         else:
             route.abort()
 

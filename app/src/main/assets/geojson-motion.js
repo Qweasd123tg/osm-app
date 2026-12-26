@@ -69,8 +69,9 @@
 
   function nextPoint(feature, previous, time, duration, headingProperty, typeProperty) {
     const observed = timeOf(feature);
-    const point = { target: feature, displayed: feature, acceptedAt: time,
+    const point = { target: feature, coordinates: feature.geometry.coordinates, acceptedAt: time,
       observed, latestObserved: observed, targetHeading: headingOf(feature), positionMove: null, headingMove: null };
+    point.heading = point.targetHeading;
     if (!compatiblePoint(feature, previous, typeProperty)) return point;
 
     const older = observed < previous.latestObserved;
@@ -87,29 +88,30 @@
       point.acceptedAt = previous.acceptedAt;
       point.observed = previous.observed;
     }
-    point.displayed = point.target;
+    point.coordinates = nextTarget;
+    point.heading = point.targetHeading;
     if (!duration) return point;
 
     const elapsed = observed > previous.observed ? observed - previous.observed : time - previous.acceptedAt;
     if (!sameTarget && !allowedMove(previousTarget, nextTarget, elapsed)) return point;
 
-    const from = previous.displayed.geometry.coordinates;
+    const from = previous.coordinates;
     if (sameTarget) point.positionMove = previous.positionMove;
     else if (!samePoint(from, nextTarget)) point.positionMove = {
       from, longitudeDelta: angularDelta(from[0], nextTarget[0]), start: time, end: time + duration,
     };
 
-    const heading = point.targetHeading, fromHeading = headingOf(previous.displayed);
+    const heading = point.targetHeading, fromHeading = previous.heading;
     if (heading === previous.targetHeading) point.headingMove = previous.headingMove;
     else if (heading !== null && fromHeading !== null && heading !== fromHeading) {
       point.headingMove = { from: fromHeading, delta: angularDelta(fromHeading, heading), start: time, end: time + duration };
     }
-    point.displayed = atPosition(point.target,
-      point.positionMove ? from : nextTarget, point.headingMove ? fromHeading : heading, heading);
+    if (point.positionMove) point.coordinates = from;
+    if (point.headingMove) point.heading = fromHeading;
     return point;
   }
 
-  function advance(point, time) {
+  function advance(point, time, changes) {
     const target = point.target.geometry.coordinates;
     let coordinates = target, heading = point.targetHeading;
     const position = point.positionMove;
@@ -130,16 +132,27 @@
         heading = (rotation.from + rotation.delta * progress + 360) % 360;
       }
     }
-    point.displayed = atPosition(point.target, coordinates, heading, point.targetHeading);
+    if (changes) {
+      const moved = coordinates !== point.coordinates && !samePoint(coordinates, point.coordinates);
+      const turned = heading !== point.heading;
+      if (moved || turned) {
+        const change = { id: point.target.id };
+        if (moved) change.newGeometry = { type: "Point", coordinates };
+        if (turned) change.addOrUpdateProperties = [{ key: HEADING, value: heading }];
+        changes.push(change);
+      }
+    }
+    point.coordinates = coordinates;
+    point.heading = heading;
   }
 
   function create({ onFrame, now = () => root.performance?.now() ?? Date.now(),
     requestFrame = root.requestAnimationFrame?.bind(root), cancelFrame = root.cancelAnimationFrame?.bind(root),
     document = root.document, matchMedia = root.matchMedia?.bind(root),
-    headingProperty = "heading", typeProperty = "vehicleType", ready = null }) {
+    headingProperty = "heading", typeProperty = "vehicleType", ready = null, canPatch = null, onPatch = null }) {
     if (typeof onFrame !== "function") throw new TypeError("An animation frame callback is required");
     const preference = matchMedia?.("(prefers-reduced-motion: reduce)");
-    let data = null, points = new Map(), displayedFeatures = [], differences = 0, moving = [];
+    let data = null, points = new Map(), moving = [];
     let transition = null;
     let pending = null, lastFrameAt = -Infinity, disposed = false, deferred = false;
     const canAnimate = () => typeof requestFrame === "function" && typeof cancelFrame === "function"
@@ -150,38 +163,45 @@
       pending = null;
     }
 
-    function syncDisplayed(point) {
-      const index = point.index, original = data.features[index];
-      if (displayedFeatures[index] === original) {
-        if (point.displayed !== original) differences++;
-      } else if (point.displayed === original) {
-        differences--;
-      }
-      displayedFeatures[index] = point.displayed;
+    // Intermediate worker updates need only the new geometry and course.
+    // Materialize a full feature on demand for the watched vehicle, and a
+    // complete immutable snapshot for full uploads and error recovery.
+    function displayed(point) {
+      return atPosition(point.target, point.coordinates, point.heading, point.targetHeading);
+    }
+
+    function featureAt(index) {
+      const feature = data?.features[index];
+      if (!feature) return null;
+      const point = points.get(feature.id);
+      return point?.index === index ? displayed(point) : feature;
+    }
+
+    function snapshot() {
+      if (!moving.length) return data;
+      const features = data.features.slice();
+      for (const point of moving) features[point.index] = displayed(point);
+      return { ...data, features };
     }
 
     function finishMoves() {
       deferred = false;
       for (const point of moving) {
         point.positionMove = point.headingMove = null;
-        point.displayed = point.target;
-        syncDisplayed(point);
+        point.coordinates = point.target.geometry.coordinates;
+        point.heading = point.targetHeading;
       }
       moving = [];
       cancelPending();
     }
 
-    function publish(time) {
+    function publish(time, changes = null) {
       lastFrameAt = time;
-      // Static features stay in place. Only moving points update the array
-      // between frames, and the published array belongs to that frame.
-      const collection = differences ? { ...data, features: displayedFeatures.slice() } : data;
-      // A new snapshot gets a fresh list, even if the moving slots coincide.
-      // Its identity tells the uploader whether the worker has the right
-      // baseline. Keep completed slots until all movement has stopped so
-      // coalescing frames cannot drop the last position of an early finisher.
       if (!moving.length) transition = null;
-      try { onFrame(collection, transition); }
+      try {
+        if (transition && changes && onPatch(changes)) return;
+        onFrame(snapshot(), transition);
+      }
       catch (error) { finishMoves(); throw error; }
     }
 
@@ -202,14 +222,15 @@
         // A blocked map worker can take several ticks. Stop requesting
         // frames rather than building snapshots which could never be drawn.
         if (ready && !ready()) { deferred = true; return; }
+        const changes = transition && canPatch?.(transition) ? [] : null;
         let active = 0;
         for (const point of moving) {
-          advance(point, time);
-          syncDisplayed(point);
+          // Emit the exact endpoint of an early finisher before retiring it.
+          advance(point, time, changes);
           if (point.positionMove || point.headingMove) moving[active++] = point;
         }
         moving.length = active;
-        publish(time);
+        publish(time, changes);
       }
       schedule();
     }
@@ -248,8 +269,6 @@
       const oldPoints = points;
       data = collection;
       points = new Map();
-      displayedFeatures = [];
-      differences = 0;
       moving = [];
       // A source larger than the motion budget still gets the full snapshot.
       if (data.features.length > MAX_FEATURES) {
@@ -259,7 +278,7 @@
         onFrame(data);
         return;
       }
-      displayedFeatures = data.features.slice();
+      let patchable = Boolean(onPatch);
       for (const [index, feature] of data.features.entries()) {
         const id = identity(feature);
         const point = id === undefined || points.has(id) ? null
@@ -267,13 +286,21 @@
         if (!point) continue;
         point.index = index;
         points.set(id, point);
-        syncDisplayed(point);
+        if (point.target !== feature) {
+          // An older GPS fix can carry newer display fields. Store the
+          // corrected target without mutating the incoming collection.
+          if (data === collection) data = { ...collection, features: collection.features.slice() };
+          data.features[index] = point.target;
+        }
+        // A module may already have used all 64 property slots. Never
+        // introduce a synthetic heading omitted from the validated source.
+        if (point.headingMove && !Object.hasOwn(point.target.properties, HEADING)) patchable = false;
         if (point.positionMove || point.headingMove) moving.push(point);
       }
       // MapLibre diffs require a unique id on every feature. A collection
       // with duplicate/missing ids or non-points uses full snapshots.
-      transition = moving.length && points.size === data.features.length
-        ? moving.map(point => point.index) : null;
+      // A fresh token makes reordered inputs start with a complete baseline.
+      transition = patchable && moving.length && points.size === data.features.length ? {} : null;
       if (!moving.length) cancelPending();
       publish(time);
       schedule();
@@ -296,10 +323,9 @@
       data = null;
       transition = null;
       points.clear();
-      displayedFeatures = [];
     }
 
-    return Object.freeze({ prepare, update, resumeDeferred, dispose });
+    return Object.freeze({ prepare, update, snapshot, featureAt, resumeDeferred, dispose });
   }
 
   root.SloiGeoJsonMotion = Object.freeze({ create });

@@ -118,6 +118,38 @@ editedPath[1][1] += 30 / 111195;
 assert.deepEqual(group(repeated), [repeated.slice(0, -1), [repeated.at(-1)]]);
 editedPath[1] = point(500);
 assert.deepEqual(group(repeated), [repeated]);
+
+// Independently decoded copies of long, almost identical paths should
+// share their measurements and proximity results while retaining every
+// departure. An in-place edit must only invalidate the changed copy.
+const longPath = offset => Array.from({ length: 600 }, (_, i) => point(i * 4, offset * Math.sin(i * Math.PI / 599)));
+const longTrips = Array.from({ length: 60 }, (_, i) => ({
+  ...trip(bus("24", { geometry: { type: "LineString", coordinates: longPath(i % 3 * 5) } })),
+  departureTime: 30000 + i * 1000,
+}));
+measurements = 0;
+try {
+  Math.hypot = (...args) => { measurements++; return originalHypot(...args); };
+  assert.deepEqual(groupDistinct(longTrips), [longTrips]);
+} finally {
+  Math.hypot = originalHypot;
+}
+assert.ok(measurements < 30000, "Only distinct long paths need a complete proximity comparison");
+const lastPath = longTrips.at(-1).legs[1].geometry.coordinates;
+const previousValue = lastPath[300][1];
+lastPath[300][1] += 40 / 111195;
+assert.deepEqual(groupDistinct(longTrips), [longTrips.slice(0, -1), [longTrips.at(-1)]]);
+assert.equal(longTrips.at(-4).legs[1].geometry.coordinates[300][1], previousValue);
+lastPath[300][1] = previousValue;
+assert.deepEqual(groupDistinct(longTrips), [longTrips]);
+// Even a forced hash collision must not merge distinct tracks.
+const collideA = bare(point(0), point(500, 0), point(1000));
+const collideB = bare(point(0), point(500, 30), point(1000));
+const originalImul = Math.imul;
+try {
+  Math.imul = () => 0;
+  assert.deepEqual(groupDistinct([collideA, collideB]), [[collideA], [collideB]]);
+} finally { Math.imul = originalImul; }
 separate(first, connection("24", "100", { ...walk, type: "subwaytransfer" }));
 separate(first, connection("27", "101", { ...transfer, geometry: line(point(-100), point(-60, 30), point(0)) }));
 console.log("Transit grouping tests passed");

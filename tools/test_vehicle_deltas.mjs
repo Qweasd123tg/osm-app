@@ -33,7 +33,7 @@ const map = {
   addImage: (id, image) => images.set(id, image), removeImage: id => images.delete(id),
 };
 const id = "module-spb-live:bus-source";
-const watch = { vehicleId: "0", number: "45", type: "bus" };
+let watch = { vehicleId: "0", number: "45", type: "bus" };
 let ctx, watched;
 const host = new window.SloiModules.Host({ map, getWatchedVehicle: () => watch,
   onVehicleFrame(source, feature) { assert.equal(source, id); watched = feature; } });
@@ -58,7 +58,16 @@ const source = sources.get(id);
 assert.equal(source.full, 0, "addSource already supplied the initial data");
 submit(fleet(1000, 10, 30.331, 10));
 assert.equal(source.full, 1);
-step(250);
+const originalSlice = Array.prototype.slice;
+let frameCopies = 0;
+try {
+  Array.prototype.slice = function (...args) {
+    if (this.length === 1000 && this[0]?.type === "Feature") frameCopies++;
+    return originalSlice.apply(this, args);
+  };
+  step(250);
+} finally { Array.prototype.slice = originalSlice; }
+assert.equal(frameCopies, 0, "Intermediate patches must not copy the entire fleet");
 assert.deepEqual(source.patches[0].update.map(change => change.id), ["bus:0","bus:1"]);
 assert.deepEqual(source.patches[0].update[0].newGeometry, watched.geometry);
 assert.ok(Math.abs(watched.geometry.coordinates[0]-30.33025)<1e-9);
@@ -144,6 +153,55 @@ assert.ok(Math.abs(rejects.data.features[0].geometry.coordinates[0] - 30.33025) 
 step(4250);
 assert.equal(rejects.data.features[1].properties.__moduleVehicleHeading, 10);
 assert.equal(attempts, 1, "Fall back to snapshots after a synchronous rejection");
+
+// One vehicle keeps its original clock, another begins turning midway.
+// Switching the watch needs the current, interpolated feature, and must
+// not reuse either the old watched index or the last full snapshot.
+await host.disable("spb-live");
+await host.enable("spb-live");
+submit(fleet(10, 350, 30.33, 0));
+const overlap = sources.get(id);
+submit(fleet(10, 350, 30.331, 10));
+step(4750);
+const retained = watched;
+assert.ok(Math.abs(retained.geometry.coordinates[0] - 30.3305) < 1e-9);
+submit(fleet(10, 10, 30.331, 20));
+watch = { ...watch, vehicleId: "1" };
+step(5000);
+assert.equal(watched.id, "bus:1");
+assert.equal(watched.properties.__moduleVehicleHeading, 355);
+assert.equal(watched.properties.heading, 10);
+step(5250);
+assert.equal(watched.properties.__moduleVehicleHeading, 0);
+const completed = overlap.patches.at(-1).update.find(change => change.id === "bus:0");
+assert.equal(completed.newGeometry.coordinates[0], 30.331, "A finished move publishes its endpoint");
+step(5500);
+assert.deepEqual(overlap.patches.at(-1).update.map(change => change.id), ["bus:1"]);
+fire("error");
+assert.equal(overlap.data.features[0].geometry.coordinates[0], 30.331);
+assert.equal(overlap.data.features[1].properties.__moduleVehicleHeading, 5);
+assert.ok(Math.abs(retained.geometry.coordinates[0] - 30.3305) < 1e-9);
+step(5750);
+assert.equal(watched.properties.__moduleVehicleHeading, 10);
+assert.equal(tick, null);
+
+// An extension may fill all available properties before host decoration.
+// The fallback snapshot can turn the raw heading without adding a 65th key.
+await host.disable("spb-live");
+await host.enable("spb-live");
+const crowded = (heading, second) => {
+  const frame = fleet(10, heading, 30.33, second);
+  const props = frame.features[1].properties;
+  for (let i = Object.keys(props).length; i < 64; i++) props["field" + i] = i;
+  return frame;
+};
+submit(crowded(0, 0));
+submit(crowded(90, 10));
+step(6250);
+assert.equal(sources.get(id).patches.length, 0);
+assert.equal(Object.keys(watched.properties).length, 64);
+assert.equal(watched.properties.heading, 45);
+assert.ok(!Object.hasOwn(watched.properties, "__moduleVehicleHeading"));
 host.dispose();
 assert.equal(tick, null);
 assert.equal(events.size, 0);

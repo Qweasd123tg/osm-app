@@ -52,5 +52,28 @@
     return cue ? { ...cue, distance: cue.at - traveledMeters } : null;
   }
 
-  root.SloiRoadCues = Object.freeze({ fromOSRM, next });
+  function createLookup(cues) {
+    // Planned route cues are fixed. Validate the order once when navigation
+    // starts, allowing old cached routes with missing or unordered cues.
+    const linear = traveledMeters => next(cues, traveledMeters);
+    if (!Array.isArray(cues) || cues.length < 32) return linear;
+    let previous = -Infinity;
+    for (const cue of cues) {
+      if (!Number.isFinite(cue?.at) || cue.at < previous) return linear;
+      previous = cue.at;
+    }
+    return traveledMeters => {
+      if (!Number.isFinite(traveledMeters) || traveledMeters < 0) return null;
+      let left = 0, right = cues.length;
+      while (left < right) {
+        const middle = Math.floor((left + right) / 2);
+        if (cues[middle].at < traveledMeters) left = middle + 1;
+        else right = middle;
+      }
+      const cue = cues[left];
+      return cue ? { ...cue, distance: cue.at - traveledMeters } : null;
+    };
+  }
+
+  root.SloiRoadCues = Object.freeze({ fromOSRM, next, createLookup });
 })(typeof window !== "undefined" ? window : globalThis);

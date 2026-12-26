@@ -1,11 +1,14 @@
 // Run with Node, optionally passing a second checkout's app/src/main/assets.
+// Add --motion to measure 300 intermediate frames after a fresh fix.
 // This measures CPU work between the normalized feed and MapLibre's setData.
 // Canvas drawing and worker/GPU time are deliberately outside the measurement.
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const assets = process.argv[2] ? pathToFileURL(resolve(process.argv[2]) + "/")
+const motion = process.argv.includes("--motion");
+const other = process.argv.slice(2).find(arg => arg !== "--motion");
+const assets = other ? pathToFileURL(resolve(other) + "/")
   : new URL("../app/src/main/assets/", import.meta.url);
 const noop = () => {};
 const paint = new Proxy({
@@ -18,11 +21,14 @@ for (const file of ["layer-runtime", "transport-symbols", "vehicle-markers", "ge
   "module-host", "modules/live-transport"]) await import(new URL(file + ".js", assets));
 
 const sources = new Map(), layers = new Map(), images = new Map();
-let paintWrites = 0, uploads = 0, context;
+let paintWrites = 0, uploads = 0, context, changes, patches = 0;
 const map = {
   on: noop, off: noop,
   getSource: id => sources.get(id), removeSource: id => sources.delete(id),
-  addSource(id, spec) { sources.set(id, { ...spec, setData(frame) { this.data = frame; uploads++; } }); },
+  addSource(id, spec) { sources.set(id, { ...spec,
+    setData(frame) { this.data = frame; uploads++; },
+    updateData(diff) { changes = diff.update; patches++; },
+  }); },
   getLayer: id => layers.get(id), removeLayer: id => layers.delete(id),
   addLayer(spec) { layers.set(spec.id, spec); },
   setPaintProperty(id, key, value) { layers.get(id).paint[key] = value; paintWrites++; },
@@ -40,6 +46,7 @@ const options = {
 };
 const count = 1000;
 const times = [], cpuTimes = [];
+const fixes = [];
 for (let tick = 0; tick < 30; tick++) {
   const receivedAt = Date.UTC(2026, 9, 1) + tick * 16000;
   const stamp = new Date(receivedAt).toISOString();
@@ -50,6 +57,7 @@ for (let tick = 0; tick < 30; tick++) {
     Location: { Longitude: 30.31 + i / 10000 + tick / 100000, Latitude: 59.88 + i / 20000 },
   }));
   const data = SloiLiveTransport.normalizeVehicles(rows, { receivedAt, types: ["bus"], bounds: [[30, 59], [31, 60]] }).bus;
+  if (motion && tick >= 28) fixes.push(data);
   const cpu = process.threadCpuUsage?.();
   const start = performance.now();
   context.setGeoJson("bus", data, options);
@@ -70,9 +78,38 @@ for (let tick = 0; tick < 30; tick++) {
   assert.ok(images.has(output.at(-1).properties.__moduleLabelImage));
   assert.ok(!Object.hasOwn(data.features[0].properties, "__moduleColor"));
 }
-host.dispose();
 times.sort((a, b) => a - b);
 cpuTimes.sort((a, b) => a - b);
 const ms = quantile => +times[Math.ceil(times.length * quantile) - 1].toFixed(2);
 const medianThreadCpuMs = cpuTimes.length ? +cpuTimes[Math.floor(cpuTimes.length / 2)].toFixed(2) : null;
 console.log({ count, samples: times.length, medianMs: ms(.5), p90Ms: ms(.9), medianThreadCpuMs, uploads, paintWrites });
+if (motion) {
+  const original = globalThis.SloiGeoJsonMotion;
+  let now = 0, tick;
+  // Only the new instance receives the deterministic clock.
+  globalThis.SloiGeoJsonMotion = { create(opts) {
+    return original.create({ ...opts, now: () => now, cancelFrame: noop,
+      requestFrame(callback) { tick = callback; return 1; } });
+  } };
+  for (const data of fixes) context.setGeoJson("moving", data, options);
+  globalThis.SloiGeoJsonMotion = original;
+  const step = () => { now += 40; const callback = tick; tick = null; callback(); };
+  for (let i = 0; i < 60; i++) step();
+  patches = uploads = 0;
+  const cpu = process.threadCpuUsage?.();
+  const start = performance.now();
+  for (let i = 0; i < 300; i++) step();
+  const elapsedMs = performance.now() - start;
+  const used = cpu && process.threadCpuUsage(cpu);
+  assert.equal(patches, 300);
+  assert.equal(uploads, 0);
+  assert.equal(changes.length, count);
+  assert.ok(Math.abs(changes[0].addOrUpdateProperties[0].value - 28.9) < 1e-9);
+  assert.ok(Math.abs(changes[0].newGeometry.coordinates[0] - 30.310289) < 1e-9);
+  now = 15960; step();
+  assert.equal(uploads, 1);
+  assert.equal(tick, null);
+  console.log({ count, patches, elapsedMs: +elapsedMs.toFixed(2),
+    motionThreadCpuMs: used ? (used.user + used.system) / 1000 : null });
+}
+host.dispose();

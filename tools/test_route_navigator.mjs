@@ -136,6 +136,7 @@ const context = vm.createContext({
   ResizeObserver: class { observe() {} disconnect() {} },
 });
 vm.runInContext(fs.readFileSync(new URL("../app/src/main/assets/route-progress.js", import.meta.url), "utf8"), context);
+vm.runInContext(fs.readFileSync(new URL("../app/src/main/assets/road-cues.js", import.meta.url), "utf8"), context);
 const progress = window.SloiRouteProgress;
 window.SloiRouteProgress = { create(route) {
   const tracker = progress.create(route);
@@ -234,5 +235,20 @@ assert.equal(watches.size, 1);
 navigator.stop();
 assert.equal(timers.size, 0);
 assert.equal(watches.size, 0);
+const road = {
+  mode: "walk", legs: [walk(0, 1000)], distance: 1000, duration: 60,
+  cues: Array.from({ length: 100 }, (_, i) => ({ at: i * 10, text: "Поворот " + i, icon: "left" })),
+};
+navigator.start([road], road, "Цель", () => {});
+fix(645);
+assert.equal(find("guide-title").textContent, "Поворот 65");
+fix(415);
+assert.equal(find("guide-title").textContent, "Поворот 42");
+navigator.stop();
+const roadWithoutCues = { ...road, cues: [] };
+navigator.start([roadWithoutCues], roadWithoutCues, "Другая цель", () => {});
+fix(645);
+assert.equal(find("guide-title").textContent, "Другая цель");
+navigator.stop();
 navigator.dispose();
 console.log("Route navigator, 100 stationary GPS fixes", stationary);

@@ -104,7 +104,7 @@
           secondary: distance(remainingWalk) + (next ? " · " + next.label : " до цели")
             + (Number.isFinite(next?.boardingTime) ? " в " + clock.format(next.boardingTime) : "") };
       }
-      const instruction = root.SloiRoadCues.next(route.cues, (state?.progress || 0) * tracker.total);
+      const instruction = session.nextCue((state?.progress || 0) * tracker.total);
       if (instruction && instruction.icon !== "arrive") {
         return { kind: instruction.icon, primary: instruction.text,
           secondary: instruction.distance < 8 ? "Сейчас" : "Через " + distance(instruction.distance) };
@@ -307,6 +307,7 @@
     function showRun(route, tracker) {
       const current = session;
       current.route = route; current.tracker = tracker; current.state = null; current.finished = false;
+      current.nextCue = route.mode === "transit" ? null : root.SloiRoadCues.createLookup(route.cues);
       current.fixAt = 0; current.timingUncertain = false;
       current.liveWait = null; current.currentStep = null;
       current.centered = false;

@@ -5,7 +5,11 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.Test;
 
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.function.Function;
 
 import static org.junit.Assert.*;
 
@@ -59,6 +63,74 @@ public final class VehicleWatchFeedTest {
         assertFalse(latest.near(Long.MIN_VALUE));
         rows.put(row("123", "1278", "bus", "49", NOW, 30.33));
         assertFalse(VehicleWatchFeed.latest(watch, rows, NOW).near(Long.MIN_VALUE));
+    }
+
+    @Test public void reusesRawTimestampsWithoutSharingPageClockCorrection() throws Exception {
+        var watch = VehicleWatchFeed.Request.parse(input());
+        String utc = Instant.ofEpochMilli(NOW).toString();
+        String local = Instant.ofEpochMilli(NOW + 3 * 3_600_000L).toString();
+        JSONArray rows = new JSONArray();
+        for (int i = 0; i < 1000; i++) {
+            JSONObject fix = row(String.valueOf(i), "1278", "bus", "49", NOW, 30.33);
+            fix.put("DateTime", i < 800 ? local : i < 900 ? utc : "invalid time");
+            rows.put(fix);
+        }
+        class TimestampCache extends HashMap<String, Long> {
+            int parses;
+            @Override public Long computeIfAbsent(String key, Function<? super String, ? extends Long> mapping) {
+                return super.computeIfAbsent(key, timestamp -> { parses++; return mapping.apply(timestamp); });
+            }
+        }
+        TimestampCache cache = new TimestampCache();
+        var position = VehicleWatchFeed.latest(watch, rows, NOW, cache);
+        assertTrue(position.near(Long.MIN_VALUE));
+        assertEquals(NOW, position.observedAt());
+        assertEquals(3, cache.parses);
+
+        // A smaller refinement with UTC votes must choose its own offset.
+        JSONArray refined = new JSONArray().put(row("1", "1278", "bus", "49", NOW, 30.33))
+            .put(row("2", "1278", "bus", "49", NOW, 30.33))
+            .put(row("123", "1278", "bus", "49", NOW, 30.338))
+            .put(row("123", "1278", "bus", "49", NOW, 30.33).put("DateTime", local));
+        var refinedPosition = VehicleWatchFeed.latest(watch, refined, NOW, cache);
+        assertEquals(NOW, refinedPosition.observedAt());
+        assertFalse(refinedPosition.near(Long.MIN_VALUE));
+        assertEquals(3, cache.parses);
+        assertEquals(refinedPosition, VehicleWatchFeed.latest(watch, refined, NOW));
+    }
+
+    @Test public void keepsIdentityNormalizationAndNumberValidation() throws Exception {
+        var watch = VehicleWatchFeed.Request.parse(input().put("type", "tram")
+            .put("vehicleId", "  A\u202f\u2003 123  ").put("number", "45 А"));
+        JSONArray rows = new JSONArray().put(row("\tA\u00a0123  ", " 1278 ", "tram", "45\u2009а", NOW, 30.33)
+            .put("VehicleLabel", " \u2002 1234").put("LicencePlate", "А001\u00a0\u2002ВВ178"));
+        var fix = VehicleWatchFeed.latest(watch, rows, NOW);
+        assertTrue(fix.near(Long.MIN_VALUE));
+        // trim() runs before whitespace normalization, including for Unicode
+        // spaces at the boundaries. Keep the same normalized result.
+        assertEquals(" 1234", fix.fleetNumber());
+        assertEquals("А001 ВВ178", fix.plateNumber());
+        rows.getJSONObject(0).put("VehicleLabel", "AB\u0001CD").put("LicencePlate", "X\u007fZ");
+        fix = VehicleWatchFeed.latest(watch, rows, NOW);
+        assertEquals("", fix.fleetNumber());
+        assertEquals("", fix.plateNumber());
+    }
+
+    @Test public void decodesOnlyUsedBytesAndRejectsMalformedUtf8() throws Exception {
+        var page = new VehicleWatchFeed.PageBuffer();
+        byte[] valid = "[\"Трамвай 🚋\",123]".getBytes(StandardCharsets.UTF_8);
+        for (byte value : valid) page.write(value);
+        assertEquals("Трамвай 🚋", page.decode().getString(0));
+        assertEquals(123, page.decode().getInt(1));
+        assertEquals(valid.length, page.size());
+        page.reset();
+        page.write('[');
+        page.write('"');
+        page.write(0xe0);
+        page.write('"');
+        page.write(']');
+        try { page.decode(); fail("Accepted malformed UTF-8"); }
+        catch (CharacterCodingException expected) {}
     }
 
     @Test public void preservesFleetAndRegistrationInWatchAndFreshMarker() throws Exception {

@@ -35,24 +35,6 @@
     return feature.properties = { ...props };
   }
 
-  // Within a motion transition the feed, labels and sprites stay fixed.
-  // Compare with the last frame actually submitted, not with a skipped tick.
-  function vehicleChanges(previous, frame, slots) {
-    const update = [];
-    for (const index of slots) {
-      const before = previous.features[index], after = frame.features[index];
-      if (before === after) continue;
-      const heading = after.properties.__moduleVehicleHeading;
-      const turned = heading !== before.properties.__moduleVehicleHeading;
-      if (!turned && before.geometry === after.geometry) continue;
-      const change = { id: after.id };
-      if (before.geometry !== after.geometry) change.newGeometry = after.geometry;
-      if (turned) change.addOrUpdateProperties = [{ key: "__moduleVehicleHeading", value: heading }];
-      update.push(change);
-    }
-    return update;
-  }
-
   function settingsObject(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Настройки должны быть объектом");
     const copy = json(value, "Настройки", limits.maxSettingsBytes);
@@ -782,7 +764,7 @@
             record.watchedFrameKey = null;
             if (!record.publishWatchedFrame) {
               const owned = record;
-              owned.publishWatchedFrame = frame => {
+              owned.publishWatchedFrame = (frame, featureAt) => {
                 const watch = this.getWatchedVehicle?.();
                 if (!watch || watch.type !== localId) { owned.watchedFrameKey = null; return; }
                 // The watch is an immutable native state snapshot. Use its
@@ -796,7 +778,8 @@
                 } else if (owned.watchedFrameIndex < 0) {
                   return;
                 }
-                this.onVehicleFrame(owned.source, frame.features[owned.watchedFrameIndex] || null);
+                const index = owned.watchedFrameIndex;
+                this.onVehicleFrame(owned.source, featureAt ? featureAt(index) : frame.features[index] || null);
               };
               session.cleanups.push(() => this.onVehicleFrame(owned.source, null));
             }
@@ -807,9 +790,10 @@
             const source = owned.ownedSource;
             let allowDiff = vehicleMarkers && typeof source.updateData === "function";
             let baseline = null, submitted = existingSource ? null : checked.data;
+            const ownsSource = () => entry.session === session && !session.controller.signal.aborted
+              && this.map.getSource(owned.source) === source;
             const publish = (frame, transition = null) => {
-              if (entry.session !== session || session.controller.signal.aborted
-                || this.map.getSource(owned.source) !== owned.ownedSource) {
+              if (!ownsSource()) {
                 owned.motion?.dispose(); queued = null;
                 return;
               }
@@ -824,22 +808,26 @@
               // addSource supplied the initial frame. Each new GPS snapshot
               // and the exact end of a transition use setData. If the
               // worker missed the first frame, its first queued one is full.
-              const batch = allowDiff && frame.features.length >= 8 ? transition : null;
-              const changes = batch && batch === baseline ? vehicleChanges(submitted, frame, batch) : null;
-              baseline = batch;
+              baseline = allowDiff && frame.features.length >= 8 ? transition : null;
               submitted = frame;
               try {
-                if (changes === null) source.setData(frame);
-                else if (changes.length) {
-                  try { source.updateData({ update: changes }); }
-                  catch (_) {
-                    allowDiff = false; baseline = null;
-                    source.setData(frame);
-                  }
-                }
+                source.setData(frame);
                 owned.publishWatchedFrame?.(frame);
               }
               catch (error) { this.fail(entry, session, error); }
+            };
+            const patch = update => {
+              try {
+                if (update.length) source.updateData({ update });
+              } catch (_) {
+                allowDiff = false; baseline = null;
+                return false; // Publish the current state in full.
+              }
+              // The feed and ordering are fixed for this transition. Use
+              // the baseline to find the watch, then read its current fix.
+              try { owned.publishWatchedFrame?.(submitted, owned.motion.featureAt); }
+              catch (error) { this.fail(entry, session, error); }
+              return true;
             };
             const flush = event => {
               if (event.sourceId !== owned.source) return;
@@ -849,7 +837,7 @@
                 // Restore the complete latest frame exactly once. Never
                 // continue applying diffs against an uncertain worker state.
                 if (event.type === "error") allowDiff = false;
-                queued ??= { frame: submitted, transition: null };
+                queued ??= { frame: owned.motion.snapshot(), transition: null };
                 baseline = submitted = null;
               }
               if (source.loaded?.() === false) return;
@@ -859,6 +847,7 @@
             record.motion = root.SloiGeoJsonMotion.create({
               document: root.document, headingProperty: pointHeading, typeProperty: pointType,
               matchMedia: root.matchMedia?.bind(root), onFrame: publish, ready: () => source.loaded?.() !== false,
+              canPatch: transition => baseline === transition && ownsSource(), onPatch: patch,
             });
             this.map.on("sourcedata", flush);
             this.map.on("dataabort", flush);

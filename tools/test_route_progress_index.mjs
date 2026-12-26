@@ -67,8 +67,7 @@ function run(code, fixture) {
   return { max, squareRoots, results: JSON.parse(JSON.stringify(results)) };
 }
 
-const reference = process.argv[2] ? fs.readFileSync(process.argv[2], "utf8")
-  : source.replace("if (blocks.length < 64)", "if (true)");
+const reference = source.replace("if (blocks.length < 64)", "if (true)");
 assert.notEqual(reference, source, "The reference must use the ungrouped projection scan");
 for (const fixture of fixtures) {
   const before = run(reference, fixture), after = run(source, fixture);
@@ -82,3 +81,31 @@ console.log("Long route Math.max calls", before.max, "→", after.max);
 const circle = run(source, fixtures[2]).results;
 assert.equal(circle.at(-1).state, "arrived");
 near(circle[3].nextStopMeters, 100);
+
+const stops = Array.from({ length: 500 }, (_, i) => xy(i * 160));
+const long = leg(Array.from({ length: 80000 }, (_, i) => xy(i)), 79999, 8000, stops);
+const taken = run(source, { legs: [long], fixes: [[0, 0]] });
+assert.equal(taken.results[0].nextStopIndex, 1);
+near(taken.results[0].nextStopMeters, 160);
+assert(taken.squareRoots < 350, "A first fix only projects the stops needed by the next-stop cue");
+const stationary = run(source, { legs: [long], fixes: Array.from({ length: 100 }, () => [0, 0]) });
+assert.equal(stationary.squareRoots, taken.squareRoots, "An identical spatial fix can reuse the projection");
+const jumped = run(source, { legs: [long], fixes: [[0, 0], [69999, 0], [800, 0], [640, 0]] });
+assert.deepEqual(jumped.results.map(result => result.nextStopIndex), [1, 438, 6, 5]);
+near(jumped.results[2].nextStopMeters, 160);
+const missed = leg(dense([[0, 0], [1000, 0]]), 1000, 100,
+  [xy(0), xy(100, 500), xy(200), xy(200), xy(360), xy(1000)]);
+const revisited = run(source, { legs: [missed], fixes: [[0, 0], [201, 0], [350, 0], [40, 0]] });
+assert.deepEqual(revisited.results.map(result => result.nextStopIndex), [2, 4, 4, 2]);
+console.log("Next-stop projection OK: partial scan, missing/duplicate stops, backwards movement, stationary reuse");
+
+if (process.argv[2]) {
+  const previous = fs.readFileSync(process.argv[2], "utf8");
+  for (const fixture of [...fixtures,
+    { legs: [long], fixes: [[0, 0], [0, 0], [69999, 0], [800, 0], [640, 0]] },
+    { legs: [missed], fixes: [[0, 0], [201, 0], [350, 0], [40, 0]] },
+  ]) {
+    assert.deepEqual(run(source, fixture).results, run(previous, fixture).results);
+  }
+  console.log("Route progress matches the supplied baseline");
+}

@@ -232,14 +232,36 @@
     throw Object.assign(new Error(message), { name: "NoJourneyError" });
   }
 
-  async function detailMetroGeometry(route, signal) {
+  function metroGeometryForResponse(signal) {
+    // Departures in one batch often use the same section of rail. Share
+    // that exact calculation within the response, keeping route geometries
+    // independent and allowing subsequent responses to retry a failed read.
+    const paths = new Map();
+    return async leg => {
+      check(signal);
+      const coordinates = leg.geometry.coordinates;
+      const stops = leg.stops.map(stop => stop.coordinates);
+      const key = JSON.stringify([leg.routeId, leg.distance, coordinates, stops]);
+      const previous = paths.get(key);
+      if (previous) {
+        const geometry = await previous;
+        check(signal);
+        return geometry && { ...geometry, coordinates: geometry.coordinates.map(point => [...point]) };
+      }
+      const calculation = root.SloiMetro.journeyGeometry({ lineId: leg.routeId, coordinates,
+        stops, distance: leg.distance, signal });
+      paths.set(key, calculation);
+      return calculation;
+    };
+  }
+
+  async function detailMetroGeometry(route, signal, geometryForLeg) {
     if (typeof root.SloiMetro?.journeyGeometry !== "function") return route;
     const metroLegs = route.legs.filter(leg => leg.type === "subway" && /^[1-6]$/.test(leg.routeId) && leg.stops.length >= 2);
     if (!metroLegs.length || metroLegs.length > 12) return route;
     const details = await Promise.all(metroLegs.map(async leg => {
       try {
-        return await root.SloiMetro.journeyGeometry({ lineId: leg.routeId, coordinates: leg.geometry.coordinates,
-          stops: leg.stops.map(stop => stop.coordinates), distance: leg.distance, signal });
+        return await geometryForLeg(leg);
       } catch (error) {
         check(signal);
         if (error?.name === "AbortError") throw error;
@@ -387,7 +409,8 @@
         transports: types.join(","), startTime }).toString();
       const payload = await readJson(url.href, signal, timeout);
       const routes = normalizeTransit(payload, { ...preferences, transportTypes: types });
-      return Promise.all(routes.map(route => detailMetroGeometry(route, signal)));
+      const geometryForLeg = metroGeometryForResponse(signal);
+      return Promise.all(routes.map(route => detailMetroGeometry(route, signal, geometryForLeg)));
     }
 
     const basic = ["tram", "trolley", "bus", "subway"].filter(type => allowed.includes(type)).map(type => [type]);

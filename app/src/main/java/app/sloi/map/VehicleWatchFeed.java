@@ -15,7 +15,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Pattern;
 
 /** The municipal feed's identity, clock and proximity rules, shared by the background poller. */
 final class VehicleWatchFeed {
@@ -29,6 +32,8 @@ final class VehicleWatchFeed {
     private static final long MOSCOW_OFFSET_MS = 3 * 3_600_000L;
     private static final double WEST = 29.3, EAST = 31.4, SOUTH = 59.45, NORTH = 60.45;
     private static final String ENDPOINT = "https://transport.orgp.spb.ru/api/visary/geometry/vehicle";
+    private static final Pattern WHITESPACE = Pattern.compile("[\\s\\p{Z}]+");
+    private static final Pattern CONTROL = Pattern.compile("[\\x00-\\x1f\\x7f]");
 
     record Request(String vehicleId, String routeId, String type, String number, String name,
                    double longitude, double latitude, String fleetNumber, String plateNumber) {
@@ -122,6 +127,14 @@ final class VehicleWatchFeed {
 
     private record Page(JSONArray data, long referenceTime, int bytes) {}
 
+    static final class PageBuffer extends ByteArrayOutputStream {
+        JSONArray decode() throws IOException, JSONException {
+            // The decoder still rejects malformed UTF-8. Decode only the used
+            // portion of the backing array, avoiding a full copy per page.
+            return new JSONArray(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(buf, 0, count)).toString());
+        }
+    }
+
     static Position poll(Request watch) throws IOException, JSONException {
         // A small target-centric area, independent of the map viewport. A margin
         // beyond the alert radius accounts for coordinate rounding.
@@ -130,7 +143,10 @@ final class VehicleWatchFeed {
             Math.min(EAST, watch.longitude + dx), Math.min(NORTH, watch.latitude + dy));
         long deadline = System.nanoTime() + 8_000_000_000L;
         Page page = fetch(watch.type, box, deadline, MAX_BYTES);
-        Position newest = latest(watch, page.data, page.referenceTime);
+        // Refined pages can repeat the same reports. Cache raw timestamps for
+        // this poll, keeping the clock inference independent for each page.
+        Map<String, Long> timestamps = new HashMap<>();
+        Position newest = latest(watch, page.data, page.referenceTime, timestamps);
         if (page.data.length() < PAGE_LIMIT) return newest;
 
         // A saturated response can exclude the selected machine. Refine the
@@ -140,7 +156,7 @@ final class VehicleWatchFeed {
             Page part = fetch(watch.type, quarter, deadline, remaining);
             if (part.data.length() >= PAGE_LIMIT) throw new IOException("Неполные данные транспорта");
             remaining -= part.bytes;
-            newest = merge(newest, latest(watch, part.data, part.referenceTime));
+            newest = merge(newest, latest(watch, part.data, part.referenceTime, timestamps));
         }
         return newest;
     }
@@ -157,7 +173,7 @@ final class VehicleWatchFeed {
             connection.setRequestProperty("Accept-Encoding", "identity");
             if (connection.getResponseCode() != HttpURLConnection.HTTP_OK) throw new IOException("Источник транспорта недоступен");
             if (connection.getContentLengthLong() > byteLimit) throw new IOException("Ответ транспорта превышает 2 МиБ");
-            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            PageBuffer output = new PageBuffer();
             try (InputStream input = connection.getInputStream()) {
                 byte[] buffer = new byte[8192];
                 while (true) {
@@ -171,7 +187,7 @@ final class VehicleWatchFeed {
             long receivedAt = System.currentTimeMillis();
             long serverDate = connection.getHeaderFieldDate("Date", 0);
             long referenceTime = Math.abs(serverDate - receivedAt) < 10 * 60_000L ? serverDate : receivedAt;
-            JSONArray data = new JSONArray(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(output.toByteArray())).toString());
+            JSONArray data = output.decode();
             if (data.length() > MAX_ROWS) throw new IOException("Несовместимый список транспорта");
             return new Page(data, referenceTime, output.size());
         } finally {
@@ -186,11 +202,15 @@ final class VehicleWatchFeed {
     }
 
     static Position latest(Request watch, JSONArray data, long referenceTime) {
+        return latest(watch, data, referenceTime, new HashMap<>());
+    }
+
+    static Position latest(Request watch, JSONArray data, long referenceTime, Map<String, Long> timestamps) {
         int utc = 0, local = 0;
         for (int i = 0; i < data.length(); i++) {
             JSONObject row = data.optJSONObject(i);
             if (row == null) continue;
-            long time = timestamp(row.opt("DateTime"));
+            long time = timestamp(row.opt("DateTime"), timestamps);
             if (time == Long.MIN_VALUE) continue;
             if (fresh(referenceTime - time)) utc++;
             else if (fresh(referenceTime - time + MOSCOW_OFFSET_MS)) local++;
@@ -201,7 +221,7 @@ final class VehicleWatchFeed {
             JSONObject row = data.optJSONObject(i);
             if (row == null || !watch.type.equals(row.optString("TransportType"))
                 || !watch.vehicleId.equals(text(row.opt("VehicleId")))) continue;
-            long time = timestamp(row.opt("DateTime"));
+            long time = timestamp(row.opt("DateTime"), timestamps);
             if (time == Long.MIN_VALUE) continue;
             long observed = time - offset, age = referenceTime - observed;
             if (!fresh(age)) continue;
@@ -236,8 +256,12 @@ final class VehicleWatchFeed {
 
     private static boolean fresh(long age) { return age >= -60_000L && age <= MAX_AGE_MS; }
 
-    private static long timestamp(Object value) {
+    private static long timestamp(Object value, Map<String, Long> timestamps) {
         if (!(value instanceof String string) || string.length() > 40) return Long.MIN_VALUE;
+        return timestamps.computeIfAbsent(string, VehicleWatchFeed::parseTimestamp);
+    }
+
+    private static long parseTimestamp(String string) {
         try { return OffsetDateTime.parse(string).toInstant().toEpochMilli(); }
         catch (RuntimeException ignored) {
             try { return LocalDateTime.parse(string).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli(); }
@@ -246,16 +270,24 @@ final class VehicleWatchFeed {
     }
 
     private static String text(Object value) {
-        return value instanceof String || value instanceof Number ? value.toString().trim().replaceAll("[\\s\\p{Z}]+", " ") : "";
+        if (!(value instanceof String || value instanceof Number)) return "";
+        String string = value.toString().trim();
+        // Vehicle IDs and route numbers are usually printable ASCII without
+        // spaces. The common case needs neither regex matching nor a new string.
+        for (int i = 0; i < string.length(); i++) {
+            char ch = string.charAt(i);
+            if (ch <= ' ' || ch > '~') return WHITESPACE.matcher(string).replaceAll(" ");
+        }
+        return string;
     }
 
     private static String optionalText(Object value) {
         String string = text(value);
-        return string.length() <= 32 && !string.matches("(?s).*[\\x00-\\x1f\\x7f].*") ? string : "";
+        return string.length() <= 32 && !CONTROL.matcher(string).find() ? string : "";
     }
 
     private static String requiredText(Object value, int max) throws JSONException {
-        if (!(value instanceof String string) || string.matches("(?s).*[\\x00-\\x1f\\x7f].*"))
+        if (!(value instanceof String string) || CONTROL.matcher(string).find())
             throw new JSONException("Неверные данные наблюдения");
         String normalized = text(value);
         if (normalized.isEmpty() || normalized.length() > max) throw new JSONException("Неверные данные наблюдения");
