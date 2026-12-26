@@ -97,6 +97,52 @@ public final class CityTileEncoderTest {
         assertArrayEquals(clean.finish(), preview.finish());
     }
 
+    @Test public void detailedIndexedLinesMatchTheGeometryReaderAtEveryZoom() {
+        LineString[] lines = {
+            line(-100, 500, 100, 500, 100, 500, 4500, 500, 4500, 1000, 3000, 1000),
+            line(200, 200, 2200, 3300, 100, 100, 5000, 600),
+            line(1000, -800, 1000, 4300),
+            line(250, 250, 250, 250)
+        };
+        String[] kinds = {"primary", "motorway", "tertiary_link", "residential", "cycleway",
+                "river", "canal", "stream", "ditch", "construction"};
+        WKBWriter little = new WKBWriter(2, ByteOrderValues.LITTLE_ENDIAN);
+        WKBWriter big = new WKBWriter(2, ByteOrderValues.BIG_ENDIAN);
+        for (int z = 8; z <= 14; z++) {
+            CityTileEncoder expected = new CityTileEncoder(z, X >> (14 - z), Y >> (14 - z));
+            CityTileEncoder indexed = new CityTileEncoder(z, X >> (14 - z), Y >> (14 - z));
+            long id = 0;
+            for (String kind : kinds) {
+                for (LineString geometry : lines) {
+                    String name = id % 3 == 0 ? null : id % 3 == 1 ? "  Улица  " : "";
+                    byte[] bytes = (id++ % 2 == 0 ? little : big).write(geometry);
+                    if (CityTileEncoder.roadMinZoom(kind) <= z) expected.addRoad(id, kind, name, geometry);
+                    else expected.addWaterway(id, kind, name, geometry);
+                    assertTrue(indexed.addIndexedLine(id, kind, name, bytes));
+                }
+            }
+            assertArrayEquals("zoom " + z, expected.finish(), indexed.finish());
+        }
+    }
+
+    @Test public void invalidIndexedLineUsesTheExistingReaderAndDoesNotEmitPartialCommands() {
+        CityTileEncoder indexed = new CityTileEncoder(14, X, Y);
+        CityTileEncoder expected = new CityTileEncoder(14, X, Y);
+        WKBWriter writer = new WKBWriter(2, ByteOrderValues.BIG_ENDIAN);
+        LineString geometry = line(200, 200, 600, 300, 1200, 400);
+        byte[] valid = writer.write(geometry);
+        byte[] nan = valid.clone();
+        ByteBuffer.wrap(nan).putDouble(nan.length - 8, Double.NaN);
+        for (byte[] malformed : new byte[][]{null, new byte[8], nan,
+                Arrays.copyOf(valid, valid.length - 1), writer.write(GF.createPolygon(rect(10, 10, 1000, 1000)))}) {
+            assertFalse(indexed.addIndexedLine(1, "primary", "Улица", malformed));
+        }
+        assertEquals(0, indexed.finish().length);
+        assertTrue(indexed.addIndexedLine(2, "primary", "Улица", valid));
+        expected.addRoad(2, "primary", "Улица", geometry);
+        assertArrayEquals(expected.finish(), indexed.finish());
+    }
+
     @Test public void placesUseNamedPointsAndNumericCityAttributes() {
         CityTileEncoder encoder = new CityTileEncoder(14, X, Y);
         Point point = line(800, 900, 1000, 1200).getStartPoint();
@@ -194,14 +240,20 @@ public final class CityTileEncoderTest {
 
     @Test public void dropsWholeFeaturesAtTheVertexBudget() {
         CityTileEncoder encoder = new CityTileEncoder(14, X, Y);
+        CityTileEncoder indexed = new CityTileEncoder(14, X, Y);
         int[] xy = new int[6000];
         for (int i = 0; i < xy.length; i += 2) {
             xy[i] = i / 2;
             xy[i + 1] = i % 4;
         }
         LineString dense = line(xy);
-        for (int i = 1; i <= 65; i++) encoder.addRoad(i, "primary", null, dense);
+        byte[] wkb = new WKBWriter(2).write(dense);
+        for (int i = 1; i <= 65; i++) {
+            encoder.addRoad(i, "primary", null, dense);
+            assertTrue(indexed.addIndexedLine(i, "primary", null, wkb));
+        }
         byte[] bytes = encoder.finish();
+        assertArrayEquals(bytes, indexed.finish());
         assertTrue(bytes.length < 4 * 1024 * 1024);
         List<Feature> roads = decode(bytes).get("transportation");
         assertEquals(60, roads.size());

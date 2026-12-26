@@ -3,6 +3,7 @@ package app.sloi.map;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteStatement;
+import android.os.CancellationSignal;
 
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
@@ -393,10 +394,46 @@ final class CityPackStore {
         }
     }
 
+    /**
+     * Cancellation belongs to one viewport batch. Native cancellation must
+     * be callable even while the worker holds ioLock inside SQLite.
+     */
+    static final class ViewportCancellation {
+        private volatile boolean cancelled;
+        private CancellationSignal sqlSignal;
+
+        void check() throws IOException {
+            checkCancelled();
+            if (cancelled) throw new IOException("Cancelled");
+        }
+
+        synchronized CancellationSignal sqlSignal() throws IOException {
+            check();
+            if (sqlSignal == null) sqlSignal = new CancellationSignal();
+            return sqlSignal;
+        }
+
+        void cancel() {
+            final CancellationSignal signal;
+            synchronized (this) {
+                if (cancelled) return;
+                cancelled = true;
+                signal = sqlSignal;
+            }
+            // SQLite's cancellation listener interrupts the native query.
+            // Neither the installed-pack lock nor a bridge lock is held.
+            if (signal != null) signal.cancel();
+        }
+    }
+
     /** One lazy read-only SQLite connection per viewport request. */
     ViewportReader openViewportReader() {
+        return openViewportReader(new ViewportCancellation());
+    }
+
+    ViewportReader openViewportReader(ViewportCancellation cancellation) {
         synchronized (ioLock) {
-            ViewportReader reader = new ViewportReader();
+            ViewportReader reader = new ViewportReader(cancellation);
             if (closed) reader.closed = true;
             else viewportReaders.add(reader);
             return reader;
@@ -412,16 +449,21 @@ final class CityPackStore {
 
     /** Owns a lazily opened database and its SQL for one viewport batch. */
     final class ViewportReader implements AutoCloseable {
+        private final ViewportCancellation cancellation;
         private SQLiteDatabase db;
         private String query, batchRevision;
-        private boolean revisionSelected, closed;
+        private boolean revisionSelected;
+        private volatile boolean closed;
 
-        private ViewportReader() {}
+        private ViewportReader(ViewportCancellation cancellation) {
+            this.cancellation = cancellation;
+        }
 
         String currentRevision() throws IOException {
             synchronized (ioLock) {
                 checkActive();
                 String revision = installedViewportRevision();
+                checkActive();
                 if (revisionSelected && !java.util.Objects.equals(batchRevision, revision)) {
                     close();
                     throw new IOException("City pack changed during viewport request");
@@ -433,17 +475,16 @@ final class CityPackStore {
         }
 
         void checkActive() throws IOException {
-            synchronized (ioLock) {
-                checkCancelled();
-                if (closed) throw new IOException("City pack changed or viewport reader was closed");
-            }
+            cancellation.check();
+            if (closed) throw new IOException("City pack changed or viewport reader was closed");
         }
 
         private void openDatabase() throws IOException {
+            checkActive();
             if (db != null) return;
             SQLiteDatabase connection = SQLiteDatabase.openDatabase(installedFile(ID).getPath(), null, SQLiteDatabase.OPEN_READONLY);
             try {
-                Schema schema = schema(connection);
+                Schema schema = schema(connection, cancellation.sqlSignal());
                 String nameExpression = schema.nameColumn == null ? "NULL" : "m." + qi(schema.nameColumn);
                 String tagsExpression = schema.tagsColumn == null ? "NULL" : "m." + qi(schema.tagsColumn);
                 String buildingExpression = schema.buildingColumn == null ? "NULL" : "m." + qi(schema.buildingColumn);
@@ -477,13 +518,15 @@ final class CityPackStore {
                     openDatabase();
                     try (Cursor cursor = db.rawQuery(query, new String[] {
                         String.valueOf(west), String.valueOf(east), String.valueOf(south), String.valueOf(north)
-                    })) {
+                    }, cancellation.sqlSignal())) {
                         WKBReader reader = new WKBReader();
                         long bytes = 0;
                         int rows = 0;
                         int coordinates = 0;
-                        while (cursor.moveToNext()) {
-                            checkCancelled();
+                        for (;;) {
+                            checkActive();
+                            if (!cursor.moveToNext()) break;
+                            checkActive();
                             if (++rows > MAX_VIEWPORT_QUERY_ROWS) throw new ViewportTooDenseException("Tile contains more than 1500 buildings");
                             byte[] gpkg = cursor.isNull(1) ? null : cursor.getBlob(1);
                             if (gpkg == null) continue;
@@ -491,9 +534,9 @@ final class CityPackStore {
                                 throw new ViewportTooDenseException("Tile geometry exceeds the 4 MiB safety limit");
                             }
                             bytes += gpkg.length;
-                            checkCancelled();
+                            checkActive();
                             Geometry geometry = readGeoPackageGeometry(gpkg, reader);
-                            checkCancelled();
+                            checkActive();
                             if (geometry == null || geometry.isEmpty()) continue;
                             int nextCoordinates = coordinates + geometry.getNumPoints();
                             if (nextCoordinates > MAX_VIEWPORT_COORDINATES) {
@@ -506,6 +549,7 @@ final class CityPackStore {
                             if (name == null || name.length() == 0) name = tags.get("name");
                             result.add(new PackedFeature(cursor.getLong(0), geometry, tags, name, SOURCE));
                         }
+                        checkActive();
                         return new ViewportSelection(ID, revision, result);
                     }
                 } catch (ViewportTooDenseException e) {
@@ -930,7 +974,27 @@ final class CityPackStore {
     private static boolean hasTable(SQLiteDatabase db,String name){Cursor c=db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",new String[]{name});try{return c.moveToFirst();}finally{c.close();}}
     private static String qi(String s){if(s==null)throw new IllegalArgumentException("Missing column");return "\""+s.replace("\"","\"\"")+"\"";}
     private static final class Schema { String table="multipolygons",idColumn,geometryColumn,nameColumn,tagsColumn,buildingColumn; }
-    private static Schema schema(SQLiteDatabase db)throws IOException {Schema s=new Schema();Cursor c=db.rawQuery("PRAGMA table_info(multipolygons)",null);try{while(c.moveToNext()){String n=c.getString(1);String l=n.toLowerCase(Locale.US);if(s.idColumn==null&&(l.equals("ogc_fid")||l.equals("id")||l.equals("fid")))s.idColumn=n;if(s.geometryColumn==null&&(l.equals("geom")||l.equals("geometry")))s.geometryColumn=n;if(s.nameColumn==null&&l.equals("name"))s.nameColumn=n;if(s.tagsColumn==null&&l.equals("other_tags"))s.tagsColumn=n;if(s.buildingColumn==null&&l.equals("building"))s.buildingColumn=n;}}finally{c.close();}if(s.idColumn==null)s.idColumn="rowid";if(s.geometryColumn==null)throw new IOException("multipolygons geometry column not found");return s;}
+    private static Schema schema(SQLiteDatabase db) throws IOException {
+        return schema(db, null);
+    }
+
+    private static Schema schema(SQLiteDatabase db, CancellationSignal signal) throws IOException {
+        Schema schema = new Schema();
+        try (Cursor cursor = db.rawQuery("PRAGMA table_info(multipolygons)", null, signal)) {
+            while (cursor.moveToNext()) {
+                String name = cursor.getString(1);
+                String key = name.toLowerCase(Locale.US);
+                if (schema.idColumn == null && (key.equals("ogc_fid") || key.equals("id") || key.equals("fid"))) schema.idColumn = name;
+                if (schema.geometryColumn == null && (key.equals("geom") || key.equals("geometry"))) schema.geometryColumn = name;
+                if (schema.nameColumn == null && key.equals("name")) schema.nameColumn = name;
+                if (schema.tagsColumn == null && key.equals("other_tags")) schema.tagsColumn = name;
+                if (schema.buildingColumn == null && key.equals("building")) schema.buildingColumn = name;
+            }
+        }
+        if (schema.idColumn == null) schema.idColumn = "rowid";
+        if (schema.geometryColumn == null) throw new IOException("multipolygons geometry column not found");
+        return schema;
+    }
     private static String jsonString(String s){return s==null?"null":"\""+s.replace("\\","\\\\").replace("\"","\\\"")+"\"";}
     static void writeMeta(File f,PackMeta m)throws IOException {File t=new File(f.getParentFile(),f.getName()+".tmp");try(FileOutputStream o=new FileOutputStream(t)){o.write((m.installedBytes+"\n"+(m.date==null?"":m.date)+"\n"+m.validation).getBytes(java.nio.charset.StandardCharsets.UTF_8));}atomicReplace(t,f);}
     static PackMeta readMeta(File f){if(!f.isFile())return null;try{String content=readSmall(new FileInputStream(f),4096);String[]p=content.split("\n",-1);if(p.length!=3&&content.indexOf('\n')<0&&content.indexOf('\r')<0)p=content.split("\\\\n",-1);if(p.length!=3)return null;return new PackMeta(Long.parseLong(p[0].trim()),p[1].length()>0?p[1]:null,p[2]);}catch(Exception e){return null;}}

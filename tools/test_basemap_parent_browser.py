@@ -19,7 +19,7 @@ def tile(feature_id):
     return field(3, layer)
 
 
-def check_source(browser, origin, source):
+def check_source(browser, origin, source, missing=False):
     context = browser.new_context(viewport={"width": 256, "height": 256})
     parent = "/tiles/11/1196/595.pbf"
     away = "/tiles/11/1200/595.pbf"
@@ -79,9 +79,15 @@ def check_source(browser, origin, source):
     expected = [1] if source in ("openmaptiles", "city-street-preview") else []
     during = page.evaluate("visibleIds()")
     assert during == expected, (source, "while child is loading", during, requests)
-    pending.pop().fulfill(body=tile(3), content_type="application/x-protobuf")
-    page.wait_for_function("map.loaded() && visibleIds().includes(3)")
-    assert page.evaluate("visibleIds()") == [3]
+    if missing:
+        pending.pop().fulfill(status=404, body=b"")
+        page.wait_for_function("""map.loaded() && Object.values(cache()._tiles)
+            .some(t => t.tileID.canonical.z===12 && t.state==='errored')""")
+        assert page.evaluate("visibleIds()") == [1]
+    else:
+        pending.pop().fulfill(body=tile(3), content_type="application/x-protobuf")
+        page.wait_for_function("map.loaded() && visibleIds().includes(3)")
+        assert page.evaluate("visibleIds()") == [3]
     assert requests == Counter({parent: 1, away: 1, child: 1}), requests
     assert not page.evaluate("mapErrors") and not errors, (page.evaluate("mapErrors"), errors)
     context.close()
@@ -100,6 +106,7 @@ def main():
                     args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
                 for source in ["openmaptiles", "city-street-preview", "control"]:
                     check_source(browser, f"http://127.0.0.1:{server.server_port}", source)
+                check_source(browser, f"http://127.0.0.1:{server.server_port}", "openmaptiles", missing=True)
                 browser.close()
         finally:
             server.shutdown()

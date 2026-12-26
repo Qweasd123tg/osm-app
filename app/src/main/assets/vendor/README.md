@@ -10,7 +10,7 @@ The files are vendored so the Android WebView can start without downloading its
 map engine from a CDN. They were downloaded from the published
 `maplibre-gl@4.7.1` npm package via unpkg.
 
-The engine bundle carries two version-locked patches.
+The engine bundle carries version-locked patches.
 
 When a moving vehicle badge bucket reloads, a symbol layer marked with metadata
 `sloi:place-on-reload: true` requests the engine's normal full collision
@@ -31,13 +31,26 @@ Normal retention releases the parent when detailed tiles cover the view.
 after the child arrives, the exact XYZ request counts and an unmodified control
 source. Areas never loaded at any zoom still require data.
 
+Vector sources accept TileJSON metadata and completion events only from the
+current request. Earlier cancellations cannot clear a newer controller or
+overwrite the active tile URLs. Bounds from the previous TileJSON are cleared
+when the replacement has no bounds. Explicit source options still take
+precedence through the upstream metadata merge.
+
+For `openmaptiles`, a missing tile (HTTP 404) retains its errored state so the
+cache can search for a parent and the city preview can cover the gap. A source
+data event after that search lets the map reach idle and report an unavailable
+viewport. An empty but successful vector tile still counts as valid coverage.
+`tools/test_tile_metadata_browser.py` exercises delayed and canceled requests,
+bounds, removal, and the distinction between a missing tile and an empty tile.
+
 Run `node tools/patch_maplibre_placement.mjs` on the original 4.7.1 npm bundle
-or the placement-only bundle from 0.7.5. Run
-`node tools/patch_maplibre_placement.mjs --check` to verify both changes
+or a complete prefix of the existing patches. Run
+`node tools/patch_maplibre_placement.mjs --check` to verify all changes
 without writing. The script reverses the changes in memory, checks the upstream
 SHA-256, and requires exactly one match for each replacement. The original
 license is unchanged. The patched bundle has SHA-256
-`73fc657005bc394711f35d7fef9a11834c4dc0ab3439d84e7d72664f544216fc`.
+`6836d7505d3aa6a87043f23edc8fb277e43119ec5f12be3dd09af4eca4a09268`.
 
 The application gesture adapter in
 `../map-gestures.js` uses the exported `TwoFingersTouchRotateHandler` for

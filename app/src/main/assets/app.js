@@ -95,6 +95,8 @@ const viewport = {
   blockedSignature: null,
   desired: new Map(),
   pending: new Set(),
+  reads: new Map(),
+  retry: [],
   failures: new Map(),
   loaded: new Map(),
   pack: null,
@@ -1444,11 +1446,12 @@ function cancelSceneLoad(message = data ? "Расчёт отменён. Пред
 }
 
 async function readJsonUrl(url, options = {}) {
-  const controller = new AbortController();
+  const controller = options.controller || new AbortController();
   const timeout = window.setTimeout(() => controller.abort(), 20000);
   try {
     const response = await fetch(url, { cache: "no-store", credentials: "same-origin", signal: controller.signal });
     const text = await response.text();
+    if (controller.signal.aborted) throw new DOMException("Чтение прервано", "AbortError");
     const maxBytes = options.maxBytes || 20 * 1024 * 1024;
     if (text.length > maxBytes) throw new Error("Результат слишком велик для отображения");
     let payload;
@@ -2763,10 +2766,10 @@ function updateBuildingVisibility(force = false, scale) {
   buildingViewAlpha = alpha;
   // The opacity changes over dozens of zoom steps. Visibility only
   // changes at a threshold or when a different data source takes over.
-  // Changing a layout property reloads every tile of the shared vector
-  // source. Keep both sets of buckets warm during a 3D handover and swap
-  // their paint in one render, with no fade or double translucent roofs.
-  if (visibilityChanged) setLayerVisibility("basemap-volumes", volume);
+  // Layout changes reload the shared vector source. Only an explicit
+  // layer toggle should do that. A camera move or handover just changes
+  // opacity. MapLibre skips the extrusion draw entirely at zero opacity.
+  if (visibilityChanged) setLayerVisibility("basemap-volumes", state.buildings);
   if (opacityChanged) setPaintIfChanged("basemap-volumes", "fill-extrusion-opacity", base ? alpha : 0);
   for (const ids of [sceneLayers, ...viewportLayers()]) {
     if (visibilityChanged) {
@@ -2932,7 +2935,16 @@ function removeViewportTile(tileId) {
   if (map.getSource(ids.source)) map.removeSource(ids.source);
 }
 
-function cancelViewportRequest() {
+function cancelViewportReads(keep) {
+  viewport.retry.length = 0;
+  for (const [id, controller] of viewport.reads) {
+    if (keep?.has(id)) continue;
+    viewport.reads.delete(id);
+    controller.abort();
+  }
+}
+
+function cancelViewportRequest(keep) {
   window.clearTimeout(viewport.timer);
   viewport.timer = null;
   const requestId = viewport.requestId;
@@ -2944,6 +2956,7 @@ function cancelViewportRequest() {
     }
   }
   viewport.pending.clear();
+  cancelViewportReads(keep);
   viewport.requestId = null;
 }
 
@@ -2953,6 +2966,7 @@ function discardViewportTiles(cancel = false) {
     window.clearTimeout(viewport.timer);
     viewport.timer = null;
     viewport.pending.clear();
+    cancelViewportReads();
     viewport.requestId = null;
   }
   for (const tileId of viewport.loaded.keys()) removeViewportTile(tileId);
@@ -3076,11 +3090,11 @@ function updateViewportStatus() {
       }
     }
   }
-  let count = 0;
+  let count = 0, loaded = 0;
   for (const [tileId, entry] of viewport.loaded) {
-    if (viewport.desired.has(tileId)) count += entry.featureCount;
+    if (viewport.desired.has(tileId)) { count += entry.featureCount; loaded++; }
   }
-  elements.dataStatus.textContent = `${count} зданий · офлайн-пакет · ${viewport.loaded.size}/${viewport.desired.size} тайлов`;
+  elements.dataStatus.textContent = `${count} зданий · офлайн-пакет · ${loaded}/${viewport.desired.size} тайлов`;
 }
 
 function disableViewportForCurrentSignature(message) {
@@ -3093,11 +3107,18 @@ function disableViewportForCurrentSignature(message) {
 
 function finishViewportTile(id, error = null) {
   if (!viewport.pending.delete(id)) return;
+  viewport.reads.delete(id);
   if (error) viewport.failures.set(id, error);
   // A failed or dense neighbour must not discard the rest of the batch.
   // Native completion can precede the last asynchronous file read.
   if (!viewport.pending.size) {
     viewport.requestId = null;
+    // A new native batch replaces the previous one. Finish the current
+    // batch first, then request only the files lost during a handover.
+    if (viewport.retry.length) {
+      requestBuildingCells(viewport.retry.splice(0));
+      return;
+    }
     windUI?.invalidate();
   }
   updateViewportStatus();
@@ -3129,17 +3150,62 @@ function validateViewportTile(payload, expectedTile, pack) {
     && Number.isFinite(feature.properties?.min_height ?? 0));
 }
 
+function releaseBuildingCell(id) {
+  if (viewport.loaded.get(id)?.layers) removeViewportTile(id);
+  viewport.loaded.delete(id);
+}
+
+// Keep a small strip of recently used sources for an immediate reverse
+// pan. Reserve space for every requested cell before retaining any extras.
+function retainBuildingCells(desired, capacity, priority) {
+  const spare = Math.min(economyMode ? 4 : 9, capacity - desired.size);
+  const previous = [];
+  for (const id of viewport.loaded.keys()) {
+    if (desired.has(id)) continue;
+    const tile = viewport.desired.get(id);
+    if (tile && spare > 0) previous.push(tile);
+    else releaseBuildingCell(id);
+  }
+  if (previous.length > spare) {
+    previous.sort(priority);
+    for (let i = spare; i < previous.length; i++) releaseBuildingCell(previous[i].id);
+  }
+}
+
 function addViewportTile(tileId, payload) {
   const ids = viewportLayerIds(tileId);
   if (!ids || !mapReady) return false;
   const budget = viewportBudget();
-  const byteSize = payload._byteSize || JSON.stringify(payload.buildings).length * 2;
+  const byteSize = payload.featureCount ? (payload._byteSize || JSON.stringify(payload.buildings).length * 2) : 0;
   let features = payload.featureCount;
   let bytes = byteSize;
   for (const [id, entry] of viewport.loaded) {
     if (id !== tileId) { features += entry.featureCount; bytes += entry.byteSize || 0; }
   }
-  if (features > budget.features || bytes > budget.bytes) {
+  const fits = () => features <= budget.features && bytes <= budget.bytes;
+  if (!fits() && payload.featureCount <= budget.features && byteSize <= budget.bytes) {
+    // File reads can finish out of order. A speculative neighbour may not
+    // take the last available bytes away from a visible building.
+    const bounds = viewportBounds();
+    const visible = boundsIntersect(viewport.desired.get(tileId)?.bounds, bounds);
+    const candidates = [];
+    for (const [id, entry] of viewport.loaded) {
+      if (id === tileId || !entry.featureCount || boundsIntersect(entry.bounds, bounds)) continue;
+      const cell = viewport.desired.get(id);
+      if (!cell || (visible && !boundsIntersect(cell.bounds, bounds))) candidates.push(id);
+    }
+    candidates.sort((a, b) => Number(viewport.desired.has(a)) - Number(viewport.desired.has(b)));
+    const evict = [];
+    for (const id of candidates) {
+      const entry = viewport.loaded.get(id);
+      features -= entry.featureCount;
+      bytes -= entry.byteSize || 0;
+      evict.push(id);
+      if (fits()) break;
+    }
+    if (fits()) for (const id of evict) releaseBuildingCell(id);
+  }
+  if (!fits()) {
     throw new Error("Слишком плотный район для текущего режима. Приблизьте карту.");
   }
   if (viewport.loaded.has(tileId)) {
@@ -3250,15 +3316,11 @@ function refreshViewportTiles() {
     discardViewportTiles(true);
     viewport.packRevision = null;
   } else {
-    cancelViewportRequest();
-    for (const tileId of viewport.loaded.keys()) {
-      if (!desired.has(tileId) && !boundsIntersect(parseViewportTileId(tileId)?.bounds, bounds)) {
-        removeViewportTile(tileId);
-        viewport.loaded.delete(tileId);
-      }
-    }
+    // The bridge may have already delivered URLs for cells shared by both
+    // views. Keep their reads only under a known, unchanged pack revision.
+    cancelViewportRequest(pack.revision && pack.revision === viewport.pack.revision ? desired : null);
+    retainBuildingCells(desired, capacity, priority);
   }
-  viewport.epoch += 1;
   viewport.signature = signature;
   viewport.blockedSignature = null;
   viewport.error = null;
@@ -3267,14 +3329,21 @@ function refreshViewportTiles() {
   viewport.desired = desired;
   const tiles = [...desired.values()]
     .filter((tile) => !viewport.loaded.has(tile.id))
+    .filter(tile => !viewport.reads.has(tile.id))
     .sort(priority);
+  for (const id of viewport.reads.keys()) viewport.pending.add(id);
   updateBuildingVisibility();
-  if (!tiles.length) {
+  if (!tiles.length && !viewport.pending.size) {
     updateViewportStatus();
     return;
   }
-  const requestId = `viewport-${viewport.epoch}`;
+  requestBuildingCells(tiles);
+}
+
+function requestBuildingCells(tiles) {
+  const requestId = `viewport-${++viewport.epoch}`;
   viewport.requestId = requestId;
+  if (!tiles.length) { updateViewportStatus(); return; }
   for (const tile of tiles) viewport.pending.add(tile.id);
   try {
     androidHost("requestViewportBuildings").requestViewportBuildings(JSON.stringify({
@@ -3298,8 +3367,8 @@ async function readGeneratedJson(url) {
   return readLocalJson(url, "/generated/", "результату");
 }
 
-async function readViewportJson(url) {
-  return readLocalJson(url, "/viewport/", "viewport-тайлу", { maxBytes: 4 * 1024 * 1024, measure: true });
+async function readViewportJson(url, controller) {
+  return readLocalJson(url, "/viewport/", "viewport-тайлу", { maxBytes: 4 * 1024 * 1024, measure: true, controller });
 }
 
 Object.assign(window.SloiApp, {
@@ -3491,11 +3560,16 @@ Object.assign(window.SloiApp, {
     if (String(requestId) !== viewport.requestId) return;
     const expectedTile = parseViewportTileId(tileId);
     if (!expectedTile || !viewport.desired.has(expectedTile.id) || !viewport.pending.has(expectedTile.id)) return;
-    const currentEpoch = viewport.epoch;
+    if (viewport.reads.has(expectedTile.id)) return;
+    const controller = new AbortController();
+    viewport.reads.set(expectedTile.id, controller);
     const pack = viewport.pack;
+    let payload;
     try {
-      const payload = await readViewportJson(url);
-      if (String(requestId) !== viewport.requestId || currentEpoch !== viewport.epoch
+      payload = await readViewportJson(url, controller);
+      // Identity protects a return to the same cell after a cancellation.
+      // The active request ID may have changed during an overlapping pan.
+      if (viewport.reads.get(expectedTile.id) !== controller
         || !viewport.desired.has(expectedTile.id) || !viewport.pending.has(expectedTile.id) || !pack) return;
       if (!validateViewportTile(payload, expectedTile, pack)) {
         throw new Error("Получен несовместимый viewport-тайл");
@@ -3504,7 +3578,13 @@ Object.assign(window.SloiApp, {
       if (!addViewportTile(expectedTile.id, payload)) throw new Error("Не удалось добавить viewport-тайл на карту");
       finishViewportTile(expectedTile.id);
     } catch (error) {
-      if (String(requestId) === viewport.requestId && currentEpoch === viewport.epoch) {
+      if (viewport.reads.get(expectedTile.id) !== controller) return;
+      // Native cache pruning at the start of the next batch can remove a
+      // previous URL before WebView opens it. Retry only transferred reads.
+      if (payload === undefined && String(requestId) !== viewport.requestId) {
+        viewport.retry.push(expectedTile);
+        finishViewportTile(expectedTile.id);
+      } else {
         finishViewportTile(expectedTile.id, `Часть зданий недоступна. ${error.message}`);
       }
     }
@@ -4779,13 +4859,13 @@ try {
         "fill-opacity": state.shadowOpacity,
       },
     });
-    // Vector tiles already carry display heights. Reuse that geometry where
-    // no local city/scene supplies more detailed buildings.
+    // Even at 85° latitude a 100px scale is over 250m below zoom 11.
+    // At street zoom prepare the vector fallback before the first tilt.
     map.addLayer({
-      id: "basemap-volumes", type: "fill-extrusion", source: "openmaptiles", "source-layer": "building",
+      id: "basemap-volumes", type: "fill-extrusion", source: "openmaptiles", "source-layer": "building", minzoom: 11,
       filter: ["all", [">", ["to-number", ["get", "render_height"], 0], 0], ["!=", ["get", "hide_3d"], true]],
-      layout: { visibility: "none" },
-      paint: extrusionPaint(true),
+      layout: { visibility: state.buildings ? "visible" : "none" },
+      paint: { ...extrusionPaint(true), "fill-extrusion-opacity": 0 },
     });
     map.addLayer({
       id: "buildings-flat",

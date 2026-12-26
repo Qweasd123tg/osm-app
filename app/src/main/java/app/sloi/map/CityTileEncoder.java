@@ -108,27 +108,53 @@ final class CityTileEncoder {
     // directly into the same clipping and MVT buffers as the detailed source.
     void addOverviewRoad(long id, String kind, byte[] wkb) {
         if (linesLeft <= 0 || pointsLeft < 2 || bytesLeft <= 0 || roadMinZoom(kind) > 11
-                || wkb == null || wkb.length < 9) return;
+                || !encodeIndexedLine(wkb)) return;
+        if (points <= MAX_FEATURE_POINTS && emit("transportation", id, 2, kind, null, null, null)) linesLeft--;
+    }
+
+    // The installed index validates the WKB of every road and waterway before
+    // storing it. Use its simple representation directly in detailed tiles
+    // too. Unexpected geometry or malformed bytes go through the general
+    // geometry reader, retaining the existing handling for those records.
+    boolean addIndexedLine(long id, String kind, String name, byte[] wkb) {
+        if (!encodeIndexedLine(wkb)) return false;
+        if (linesLeft <= 0 || pointsLeft < 2 || bytesLeft <= 0
+                || points == 0 || points > MAX_FEATURE_POINTS) return true;
+        if (zoom >= roadMinZoom(kind)) emitRoad(id, kind, name);
+        else if (zoom >= waterwayMinZoom(kind)) emitWaterway(id, kind, name);
+        return true;
+    }
+
+    private boolean encodeIndexedLine(byte[] wkb) {
+        if (wkb == null || wkb.length < 9) return false;
         ByteBuffer data = ByteBuffer.wrap(wkb);
-        if (CityStreetIndex.type(data) != 2) return;
+        if (CityStreetIndex.type(data) != 2) return false;
         int count = data.getInt();
-        if (count < 2 || count > MAX_FEATURE_POINTS || data.remaining() != count * 16) return;
+        if (count < 2 || count > MAX_FEATURE_POINTS || data.remaining() != count * 16) return false;
         resetPath();
+        // Respect the same limits as the geometry-based path. Validate the
+        // input even if this tile has exhausted its line or point allowance.
+        boolean project = linesLeft > 0 && pointsLeft >= 2 && bytesLeft > 0;
         double ax = 0, ay = 0;
         for (int i = 0; i < count; i++) {
             double lon = data.getDouble(), lat = data.getDouble();
-            if (!(Math.abs(lon) <= 180 && Math.abs(lat) <= 85.051129)) return;
+            if (!(Math.abs(lon) <= 180 && Math.abs(lat) <= 85.051129)) return false;
+            if (!project) continue;
             double bx = x(lon), by = y(lat);
             if (i > 0) segment(ax, ay, bx, by);
             ax = bx;
             ay = by;
         }
         flushLine();
-        if (points <= MAX_FEATURE_POINTS && emit("transportation", id, 2, kind, null, null, null)) linesLeft--;
+        return true;
     }
 
     void addRoad(long id, String highway, String name, Geometry g) {
         if (zoom < roadMinZoom(highway) || !encodeLines(g)) return;
+        emitRoad(id, highway, name);
+    }
+
+    private void emitRoad(long id, String highway, String name) {
         String road = switch (highway) {
             case "residential", "unclassified", "living_street", "road" -> "minor";
             case "footway", "path", "pedestrian", "cycleway", "steps", "bridleway" -> "path";
@@ -146,6 +172,10 @@ final class CityTileEncoder {
 
     void addWaterway(long id, String waterway, String name, Geometry g) {
         if (zoom < waterwayMinZoom(waterway) || !encodeLines(g)) return;
+        emitWaterway(id, waterway, name);
+    }
+
+    private void emitWaterway(long id, String waterway, String name) {
         if (emit("waterway", id, 2, waterway, label(name), null, null)) linesLeft--;
     }
 

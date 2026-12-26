@@ -23,6 +23,11 @@ import java.util.Collections;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 import org.junit.Test;
@@ -383,6 +388,58 @@ public final class CityPackStoreTest {
                 assertNull(fresh.currentRevision());
             }
         } finally { store.close(); }
+    }
+
+    @Test public void cancelledViewportBatchCannotReadAgainAndLatestBatchStillWorks() throws Exception {
+        File root = temporary.newFolder();
+        CityPackStore store = new CityPackStore(root);
+        File directory = new File(root, "city-packs");
+        Files.write(new File(directory, CityPackStore.ID + ".gpkg").toPath(), new byte[] {1, 2, 3});
+        CityPackStore.writeMeta(new File(directory, CityPackStore.ID + ".meta"),
+            new CityPackStore.PackMeta(3, "fixture", "fixture"));
+        CityPackStore.ViewportCancellation old = new CityPackStore.ViewportCancellation();
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        try {
+            String revision = store.installedViewportRevision();
+            Future<?> obsolete = worker.submit(() -> {
+                try (CityPackStore.ViewportReader reader = store.openViewportReader(old)) {
+                    // These out-of-coverage cells exercise batch ownership without
+                    // needing Android's native SQLite in the host JVM.
+                    assertEquals(revision, reader.load(0, 0, 1, 1).revision);
+                    reading.countDown();
+                    assertTrue(resume.await(2, TimeUnit.SECONDS));
+                    assertFalse(Thread.currentThread().isInterrupted());
+                    assertThrows(IOException.class, () -> reader.load(0, 1, 1, 2));
+                    assertThrows(IOException.class, reader::checkActive);
+                    return null;
+                }
+            });
+            assertTrue(reading.await(2, TimeUnit.SECONDS));
+            old.cancel();
+            old.cancel();
+            // Cancel before SQLite opens, so a racing worker cannot start
+            // the superseded SQL query after the map moved again.
+            assertThrows(IOException.class, old::sqlSignal);
+            CityPackStore.ViewportCancellation next = new CityPackStore.ViewportCancellation();
+            Future<String> latest = worker.submit(() -> {
+                try (CityPackStore.ViewportReader reader = store.openViewportReader(next)) {
+                    CityPackStore.ViewportSelection tile = reader.load(0, 2, 1, 3);
+                    assertTrue(tile.features.isEmpty());
+                    return tile.revision;
+                }
+            });
+            resume.countDown();
+            obsolete.get(2, TimeUnit.SECONDS);
+            assertEquals(revision, latest.get(2, TimeUnit.SECONDS));
+            old.cancel();
+            next.check();
+        } finally {
+            resume.countDown();
+            worker.shutdownNow();
+            store.close();
+        }
     }
 
     @Test public void metadataReaderAcceptsOnlyTheExactLegacyLiteralBackslashNFormat() throws Exception {

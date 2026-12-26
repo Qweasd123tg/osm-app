@@ -369,15 +369,25 @@ final class CityStreetIndex {
         int detail = overview ? CityTileEncoder.roadMinZoom("tertiary") : z;
         String columns = overview ? "id,kind,NULL,geom" : "id,kind,name,geom";
         String roads = overview ? " AND kind IN ('motorway','trunk','primary','secondary','tertiary')" : "";
+        int idLimit = (detail + 1) << ID_SHIFT;
+        String visible = roads + " AND west<=" + (long) Math.ceil(b.east * E7) + " AND east>=" + (long) Math.floor(b.west * E7)
+                + " AND south<=" + (long) Math.ceil(b.north * E7) + " AND north>=" + (long) Math.floor(b.south * E7)
+                + " AND length(geom)<=" + MAX_BLOB;
+        // At street detail the padded index already holds every link for
+        // this one cell, each exactly once. Stream its primary-key range
+        // directly in minZoom order instead of collecting IDs in an IN list.
+        if (b.left == b.right && b.top == b.bottom) {
+            return "SELECT features." + columns + " FROM cells CROSS JOIN features"
+                    + " WHERE cells.cell=" + (b.top * GRID + b.left) + " AND cells.id<" + idLimit
+                    + " AND features.id=cells.id" + visible + " ORDER BY cells.id LIMIT 20000";
+        }
         // Each cell is a bounded (cell,id) seek. IN eliminates duplicates and probes
         // features by primary key, in minZoom order without sorting geometry blobs.
         return "WITH RECURSIVE xs(x) AS (VALUES(" + b.left + ") UNION ALL SELECT x+1 FROM xs WHERE x<" + b.right
                 + "),ys(y) AS (VALUES(" + b.top + ") UNION ALL SELECT y+1 FROM ys WHERE y<" + b.bottom
                 + ") SELECT " + columns + " FROM features WHERE id IN (SELECT cells.id FROM xs CROSS JOIN ys"
-                + " CROSS JOIN cells WHERE cells.cell=y*" + GRID + "+x AND cells.id<" + ((detail + 1) << ID_SHIFT)
-                + ")" + roads + " AND west<=" + (long) Math.ceil(b.east * E7) + " AND east>=" + (long) Math.floor(b.west * E7)
-                + " AND south<=" + (long) Math.ceil(b.north * E7) + " AND north>=" + (long) Math.floor(b.south * E7)
-                + " AND length(geom)<=" + MAX_BLOB + " ORDER BY id LIMIT 20000";
+                + " CROSS JOIN cells WHERE cells.cell=y*" + GRID + "+x AND cells.id<" + idLimit
+                + ")" + visible + " ORDER BY id LIMIT 20000";
     }
 
     static byte[] tile(File index, int z, int x, int y, boolean overview) throws IOException {
@@ -399,6 +409,7 @@ final class CityStreetIndex {
                     continue;
                 }
                 String name = rows.getString(2);
+                if (encoder.addIndexedLine(id, kind, name, wkb)) continue;
                 Geometry geometry = reader.read(wkb);
                 if (geometry.getDimension() == 0) encoder.addPlace(id, kind, name, geometry);
                 else if (geometry.getDimension() == 2) encoder.addArea(id, kind, name, geometry);

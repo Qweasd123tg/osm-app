@@ -116,6 +116,15 @@ def check_cache(browser, origin):
         assert previous < alpha <= full, (scale, previous, alpha, full)
         previous = alpha
     assert abs(previous - full) < 1e-6
+    # Panning or changing the pitch used to invalidate the shared source at
+    # the 3D threshold, even when no building data had changed.
+    page.evaluate("window.stats = {reloads:0, resets:0, heights:0}")
+    opacity = "map.getLayer('basemap-volumes').paint.get('fill-extrusion-opacity')"
+    for zoom, pitch, shown in [(15, 0, False), (15, 40, True), (12, 40, False),
+                               (15, 40, True), (15, 0, False)]:
+        move(page, A, zoom, pitch)
+        assert (page.evaluate(opacity) > 0) == shown, (zoom, pitch, page.evaluate(opacity))
+    assert page.evaluate("stats") == NO_INVALIDATION, page.evaluate("stats")
     assert requests[PLANET] == 1
     assert not errors, errors
     context.close()

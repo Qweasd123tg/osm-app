@@ -51,6 +51,7 @@ import java.io.InputStream;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
 
 public final class MainActivity extends Activity {
     private static final String TAG = "SloiMap";
@@ -83,7 +84,7 @@ public final class MainActivity extends Activity {
     private String localRouteId;
     private ExecutorService engineExecutor;
     private ExecutorService packExecutor;
-    private ExecutorService viewportExecutor;
+    private ThreadPoolExecutor viewportExecutor;
     private ExecutorService importExecutor;
     private ExecutorService searchExecutor;
     private java.util.concurrent.ThreadPoolExecutor nearestPlaceExecutor;
@@ -101,6 +102,7 @@ public final class MainActivity extends Activity {
     private Future<?> packFuture;
     private Future<?> packCatalogFuture;
     private Future<?> viewportFuture;
+    private CityPackStore.ViewportCancellation viewportCancellation;
     private Future<?> importFuture;
     private Future<?> offlineBasemapFuture;
     private long sceneGeneration;
@@ -224,7 +226,9 @@ public final class MainActivity extends Activity {
             thread.setPriority(Thread.NORM_PRIORITY - 1);
             return thread;
         });
-        viewportExecutor = Executors.newSingleThreadExecutor(runnable -> {
+        // A moving map only needs the running group and its latest replacement.
+        viewportExecutor = new ThreadPoolExecutor(1, 1, 0,
+            java.util.concurrent.TimeUnit.SECONDS, new java.util.concurrent.ArrayBlockingQueue<>(1), runnable -> {
             Thread thread = new Thread(runnable, "sloi-viewport-buildings");
             thread.setPriority(Thread.NORM_PRIORITY - 1);
             return thread;
@@ -725,10 +729,7 @@ public final class MainActivity extends Activity {
         clearPendingLocationRequest(false);
         // Stop the reader before closing the city store. Its current query
         // can hold the installed-pack lock while decoding a dense cell.
-        synchronized (taskLock) {
-            viewportGeneration++;
-            cancel(viewportFuture);
-        }
+        stopViewport();
         sceneEngine.close();
         cityPackStore.close();
         transitPacks.close();
@@ -937,13 +938,34 @@ public final class MainActivity extends Activity {
         }
     }
 
+    // taskLock protects the current Java task. Native cancellation is invoked
+    // afterwards, so a cursor cannot deadlock with the bridge during delivery.
+    private CityPackStore.ViewportCancellation cancelViewportLocked() {
+        viewportGeneration++;
+        cancel(viewportFuture);
+        if (viewportFuture instanceof Runnable) viewportExecutor.remove((Runnable) viewportFuture);
+        viewportFuture = null;
+        CityPackStore.ViewportCancellation previous = viewportCancellation;
+        viewportCancellation = null;
+        return previous;
+    }
+
+    private void stopViewport() {
+        final CityPackStore.ViewportCancellation previous;
+        synchronized (taskLock) {
+            previous = cancelViewportLocked();
+        }
+        if (previous != null) previous.cancel();
+    }
+
     /** Cancels tile streaming only when the pack operation still owns delivery. */
     private boolean invalidateViewportForPack(long generation) {
+        final CityPackStore.ViewportCancellation previous;
         synchronized (taskLock) {
             if (destroyed || generation != packGeneration) return false;
-            viewportGeneration++;
-            cancel(viewportFuture);
+            previous = cancelViewportLocked();
         }
+        if (previous != null) previous.cancel();
         dispatchJavascript("window.SloiApp&&window.SloiApp.onViewportInvalidated()");
         return true;
     }
@@ -1564,14 +1586,18 @@ public final class MainActivity extends Activity {
                 return;
             }
             final long generation;
+            final CityPackStore.ViewportCancellation previous;
+            final CityPackStore.ViewportCancellation cancellation = new CityPackStore.ViewportCancellation();
             synchronized (taskLock) {
-                generation = ++viewportGeneration;
-                cancel(viewportFuture);
+                if (destroyed) return;
+                previous = cancelViewportLocked();
+                generation = viewportGeneration;
+                viewportCancellation = cancellation;
                 viewportFuture = viewportExecutor.submit(() -> {
                     if (!isViewportCurrent(generation)) return;
                     sceneEngine.prepareViewportBatch();
                     if (!isViewportCurrent(generation)) return;
-                    try (CityPackStore.ViewportReader reader = cityPackStore.openViewportReader()) {
+                    try (CityPackStore.ViewportReader reader = cityPackStore.openViewportReader(cancellation)) {
                         for (OnDeviceSceneEngine.ViewportTile tile : request.tiles) {
                             if (!isViewportCurrent(generation)) return;
                             try {
@@ -1601,14 +1627,12 @@ public final class MainActivity extends Activity {
                     }
                 });
             }
+            if (previous != null) previous.cancel();
         }
 
         @JavascriptInterface
         public void cancelViewportBuildings() {
-            synchronized (taskLock) {
-                viewportGeneration++;
-                cancel(viewportFuture);
-            }
+            stopViewport();
         }
 
         @JavascriptInterface

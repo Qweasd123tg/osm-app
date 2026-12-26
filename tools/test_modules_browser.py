@@ -298,19 +298,19 @@ def main():
             page.evaluate("map.jumpTo({center:[30.32,59.9],zoom:15})")
             page.wait_for_function("!map.isMoving()")
             assert page.evaluate("map.getPitch()") > 0
-            assert page.evaluate("map.getLayoutProperty('basemap-volumes','visibility')") != "none"
+            assert page.evaluate("map.getPaintProperty('basemap-volumes','fill-extrusion-opacity')") > 0
             page.evaluate("map.jumpTo({pitch:45,bearing:31})")
             assert abs(page.evaluate("map.getPitch()") - 45) < .01
             assert abs(page.evaluate("map.getBearing()") - 31) < .01
             page.evaluate("map.zoomTo(12,{duration:120})")
             page.wait_for_function("!map.isMoving()")
             assert abs(page.evaluate("map.getPitch()") - 45) < .01
-            assert page.evaluate("map.getLayoutProperty('basemap-volumes','visibility')") == "none"
+            assert page.evaluate("map.getPaintProperty('basemap-volumes','fill-extrusion-opacity')") == 0
             assert page.evaluate("state.mode") == "3d"
             page.evaluate("map.zoomTo(15,{duration:120})")
             page.wait_for_function("!map.isMoving()")
             assert abs(page.evaluate("map.getPitch()") - 45) < .01
-            assert page.evaluate("map.getLayoutProperty('basemap-volumes','visibility')") != "none"
+            assert page.evaluate("map.getPaintProperty('basemap-volumes','fill-extrusion-opacity')") > 0
             open_panel(page, "settings")
             page.locator("#mode-2d").click()
             page.locator("#settings-back").click()
@@ -319,7 +319,7 @@ def main():
             assert page.evaluate("map.getPitch()") == 0, page.evaluate("({pitch:map.getPitch(),intent:pitchController.intent,mode:state.mode})")
             assert page.evaluate("state.mode") == "2d"
             assert abs(page.evaluate("map.getBearing()") - 31) < .01
-            assert page.evaluate("map.getLayoutProperty('basemap-volumes','visibility')") == "none"
+            assert page.evaluate("map.getPaintProperty('basemap-volumes','fill-extrusion-opacity')") == 0
             assert page.locator(".map-scale").evaluate("node => getComputedStyle(node,'::after').width") == "100px"
             ground_distance = page.evaluate("""() => {
                 const width=map.getCanvas().clientWidth, height=map.getCanvas().clientHeight;

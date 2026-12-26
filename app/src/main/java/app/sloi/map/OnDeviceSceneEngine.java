@@ -356,6 +356,7 @@ public final class OnDeviceSceneEngine {
         int count = 0;
         for (CityPackStore.PackedFeature feature : pack.features) {
             checkInterrupted();
+            reader.checkActive();
             Geometry geometry = polygonal(feature.geometry);
             if (geometry.isEmpty() || !geometry.intersects(tileGeometry) || !ownsViewportFeature(tile, geometry)) continue;
             JSONObject tags = new JSONObject();
