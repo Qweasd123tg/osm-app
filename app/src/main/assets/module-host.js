@@ -7,6 +7,15 @@
   const forbidden = new Set(["__proto__", "constructor", "prototype"]);
   const pointIconTypes = new Set(["bus", "tram", "trolley", "metro", "metro-plain"]);
 
+  function checkSize(serialized, label, maxBytes) {
+    // One UTF-16 code unit costs at most three UTF-8 bytes. Only allocate an
+    // encoded buffer when the cheap length bounds aren't decisive.
+    if (typeof serialized !== "string" || serialized.length > maxBytes
+      || (serialized.length * 3 > maxBytes && new TextEncoder().encode(serialized).length > maxBytes)) {
+      throw new Error(`${label}: превышен лимит данных`);
+    }
+  }
+
   function json(value, label, maxBytes) {
     const serialized = JSON.stringify(value, (key, item) => {
       if (forbidden.has(key)) throw new Error(`${label}: запрещённое поле ${key}`);
@@ -14,8 +23,16 @@
       if (typeof item === "function" || typeof item === "undefined" || typeof item === "symbol" || typeof item === "bigint") throw new Error(`${label}: требуются JSON-данные`);
       return item;
     });
-    if (typeof serialized !== "string" || new TextEncoder().encode(serialized).length > maxBytes) throw new Error(`${label}: превышен лимит данных`);
+    checkSize(serialized, label, maxBytes);
     return JSON.parse(serialized);
+  }
+
+  // The host owns a deep copy from json(). Decorate that copy in place.
+  // Preserve object spread semantics for missing or non-object properties.
+  function styleProperties(feature) {
+    const props = feature.properties;
+    if (props && typeof props === "object" && !Array.isArray(props)) return props;
+    return feature.properties = { ...props };
   }
 
   function settingsObject(value) {
@@ -511,7 +528,7 @@
           // malformed feature value falls back to the module's literal color.
           const featureColor = feature => colorProperty !== null && typeof feature?.properties?.[colorProperty] === "string" && /^#[0-9a-fA-F]{6}$/.test(feature.properties[colorProperty]) ? feature.properties[colorProperty].toLowerCase() : color;
           if (colorProperty !== null && safe?.type === "FeatureCollection" && Array.isArray(safe.features)) {
-            for (const feature of safe.features) if (feature?.type === "Feature") feature.properties = { ...feature.properties, __moduleColor: featureColor(feature) };
+            for (const feature of safe.features) if (feature?.type === "Feature") styleProperties(feature).__moduleColor = featureColor(feature);
           }
           const paintColor = colorProperty === null ? color : ["coalesce", ["get", "__moduleColor"], color];
           // Lighten the night map's line paint only. Selection, interchange
@@ -521,7 +538,7 @@
           const featureLabelColor = feature => pointLabelColorProperty !== null && typeof feature?.properties?.[pointLabelColorProperty] === "string"
             && /^#[0-9a-fA-F]{6}$/.test(feature.properties[pointLabelColorProperty]) ? feature.properties[pointLabelColorProperty].toLowerCase() : featureColor(feature);
           if (pointLabelColorProperty !== null) for (const feature of safe.features || []) {
-            if (feature?.type === "Feature") feature.properties = { ...feature.properties, __moduleLabelColor: featureLabelColor(feature) };
+            if (feature?.type === "Feature") styleProperties(feature).__moduleLabelColor = featureLabelColor(feature);
           }
           const paintLabelColor = pointLabelColorProperty === null ? paintColor : ["coalesce", ["get", "__moduleLabelColor"], paintColor];
           const markerSprites = root.SloiVehicleMarkers;
@@ -559,7 +576,11 @@
               const actualTint = customBody ? tint : fallback === common[String(directed)] ? neutralColor : color;
               const foreground = markerSprites.foreground(actualTint);
               const icon = markerSprites.types.includes(type) ? iconImage(type, foreground) : "";
-              feature.properties = { ...feature.properties, __moduleVehicleBodyImage: body, __moduleVehicleIconImage: icon, __moduleVehicleHeading: course ?? 0, __moduleVehicleHeadingKnown: course !== null };
+              const props = styleProperties(feature);
+              props.__moduleVehicleBodyImage = body;
+              props.__moduleVehicleIconImage = icon;
+              props.__moduleVehicleHeading = course ?? 0;
+              props.__moduleVehicleHeadingKnown = course !== null;
             }
           }
           // Locally rasterized badges avoid a dependency on the basemap's font
@@ -569,9 +590,11 @@
             labels.updateKeys(localId, new Set(safe.features.filter(feature => feature?.geometry?.type === "Point")
               .filter(feature => labelText(feature.properties?.[pointLabel])).map(feature => labelKey(labelText(feature.properties?.[pointLabel]), featureLabelColor(feature), pointLabelStyle))));
             for (const feature of safe.features) if (feature?.geometry?.type === "Point") {
-              feature.properties = { ...feature.properties, __moduleLabelImage: labelImage(feature.properties?.[pointLabel], featureLabelColor(feature), pointLabelStyle) };
+              styleProperties(feature).__moduleLabelImage = labelImage(feature.properties?.[pointLabel], featureLabelColor(feature), pointLabelStyle);
             }
-            safe = json(safe, "GeoJSON", limits.maxGeoJsonBytes);
+            // Only bounded, host-generated sprite ids and paint values were
+            // added. Enforce the extended size without a second deep copy.
+            checkSize(JSON.stringify(safe), "GeoJSON", limits.maxGeoJsonBytes);
           }
           // A viewport can legitimately contain no features. Imports still use
           // their stricter validator, while modules can clear an owned source.
@@ -588,7 +611,7 @@
               if (colorProperty !== null) feature.properties.__moduleColor = colors[index];
               feature.properties.__modulePointIconImage = iconImage(pointIcon, tints[index], pointIconBackground);
             }
-            checked.data = json(checked.data, "GeoJSON", limits.maxGeoJsonBytes);
+            checkSize(JSON.stringify(checked.data), "GeoJSON", limits.maxGeoJsonBytes);
           }
           const pointAlpha = pointOpacity === null ? opacity : ["*", opacity, ["min", 1, ["max", 0, ["to-number", ["get", pointOpacity], 1]]]];
           const pointIconImage = ["get", "__modulePointIconImage"];
@@ -602,6 +625,7 @@
             ? ["step", ["zoom"], pointAlpha, pointIconMinZoom, ["case", ["==", pointIconImage, ""], pointAlpha, 0]]
             : pointAlpha;
           const id = `module-${entry.manifest.id}:${localId}`;
+          const paintKey = JSON.stringify([paintColor, lineColor, opacity, pointAlpha, circleAlpha, pointRadius, paintLabelColor]);
           let record = session.sources.get(localId);
           const existingSource = Boolean(record);
           if (!record) {
@@ -609,7 +633,7 @@
             const source = `${id}-source`;
             const iconLayer = vehicleMarkers ? `${id}-vehicle-icon` : pointIcons ? `${id}-point-icon` : null;
             record = {
-              source, layers: [`${id}-fill`, `${id}-line`, `${id}-point`], pointLabel, pointMarker, vehicleMarkers, geometryTolerance, pointMaxZoom, pointLabelMaxZoom,
+              source, layers: [`${id}-fill`, `${id}-line`, `${id}-point`], paintKey, pointLabel, pointMarker, vehicleMarkers, geometryTolerance, pointMaxZoom, pointLabelMaxZoom,
               pointIcon, pointIcons, pointIconBackground, pointIconMinZoom, pointIconSize, iconLayer, ownedSource: null, ownedLayers: [], motion: null, pointLabelColorProperty, pointLabelStyle, pointLabelPlacement,
             };
             if (pointLabel !== null) record.layers.push(`${id}-label`);
@@ -688,25 +712,30 @@
                 throw new Error("Пиктограмму источника нельзя менять без перезапуска модуля");
               }
 
-              for (const [index, property] of ["fill", "line"].entries()) {
-                this.map.setPaintProperty(record.layers[index], `${property}-color`, property === "line" ? lineColor : paintColor);
-                this.map.setPaintProperty(record.layers[index], `${property}-opacity`, index === 0 ? opacity * 0.4 : opacity);
-              }
-              if (vehicleMarkers) {
-                this.map.setPaintProperty(record.layers[2], "icon-opacity", pointAlpha);
-              } else {
-                this.map.setPaintProperty(record.layers[2], "circle-color", paintColor);
-                this.map.setPaintProperty(record.layers[2], "circle-opacity", circleAlpha);
-                this.map.setPaintProperty(record.layers[2], "circle-stroke-opacity", circleAlpha);
-                this.map.setPaintProperty(record.layers[2], "circle-radius", pointRadius);
-              }
-              if (record.iconLayer) this.map.setPaintProperty(record.iconLayer, "icon-opacity", pointAlpha);
-              if (pointLabel !== null) {
-                if (record.rasterLabels) this.map.setPaintProperty(record.layers[3], "icon-opacity", pointAlpha);
-                else {
-                  this.map.setPaintProperty(record.layers[3], "text-color", paintLabelColor);
-                  this.map.setPaintProperty(record.layers[3], "text-opacity", pointAlpha);
+              // Data updates are frequent. MapLibre only needs paint writes
+              // when the module's styling or the theme has changed.
+              if (record.paintKey !== paintKey) {
+                for (const [index, property] of ["fill", "line"].entries()) {
+                  this.map.setPaintProperty(record.layers[index], `${property}-color`, property === "line" ? lineColor : paintColor);
+                  this.map.setPaintProperty(record.layers[index], `${property}-opacity`, index === 0 ? opacity * 0.4 : opacity);
                 }
+                if (vehicleMarkers) {
+                  this.map.setPaintProperty(record.layers[2], "icon-opacity", pointAlpha);
+                } else {
+                  this.map.setPaintProperty(record.layers[2], "circle-color", paintColor);
+                  this.map.setPaintProperty(record.layers[2], "circle-opacity", circleAlpha);
+                  this.map.setPaintProperty(record.layers[2], "circle-stroke-opacity", circleAlpha);
+                  this.map.setPaintProperty(record.layers[2], "circle-radius", pointRadius);
+                }
+                if (record.iconLayer) this.map.setPaintProperty(record.iconLayer, "icon-opacity", pointAlpha);
+                if (pointLabel !== null) {
+                  if (record.rasterLabels) this.map.setPaintProperty(record.layers[3], "icon-opacity", pointAlpha);
+                  else {
+                    this.map.setPaintProperty(record.layers[3], "text-color", paintLabelColor);
+                    this.map.setPaintProperty(record.layers[3], "text-opacity", pointAlpha);
+                  }
+                }
+                record.paintKey = paintKey;
               }
             } catch (error) { this.fail(entry, session, error); throw error; }
           }

@@ -256,4 +256,37 @@ function harness(onFrame = () => {}, options = {}) {
   motion.dispose();
 }
 
+// A sparse transition must keep submitted frames independent of later
+// interpolation, while static and duplicate-ID entries retain their identity.
+{
+  const h = harness();
+  const stationary = Array.from({ length: 400 }, (_, index) => fix(index * .000001, 0, { id: `parked:${index}` }));
+  const first = collection(...stationary, fix(0, 0));
+  const target = fix(.002, 16000), duplicate = fix(.003, 16000);
+  const second = collection(...stationary, target, duplicate);
+  h.update(0, first);
+  h.update(16000, second);
+  const startFrame = h.latest();
+  h.step(20000);
+  const middleFrame = h.latest();
+  near(startFrame.features[400].geometry.coordinates[0], base);
+  near(middleFrame.features[400].geometry.coordinates[0], base + .0005);
+  assert.equal(middleFrame.features[399], stationary[399]);
+  assert.equal(middleFrame.features[401], duplicate);
+  h.step(24000);
+  near(middleFrame.features[400].geometry.coordinates[0], base + .0005);
+  h.step(32000);
+  assert.equal(h.latest(), second);
+
+  // Retaining the newest accepted GPS fix can leave a permanent difference
+  // from the incoming collection even after interpolation has finished.
+  const older = collection(...stationary, fix(0, 0, { sprite: "restyled" }), duplicate);
+  h.update(34000, older);
+  near(h.latest().features[400].geometry.coordinates[0], base + .002);
+  assert.equal(h.latest().features[400].properties.__moduleVehicleBodyImage, "restyled");
+  assert.notEqual(h.latest(), older);
+  assert.equal(h.pending.size, 0);
+  h.motion.dispose();
+}
+
 console.log('GeoJSON motion OK: bounded interpolation, custom and unknown heading, stale fix preparation, corrected timestamps, sprite IDs, jump limits, pause and cleanup');

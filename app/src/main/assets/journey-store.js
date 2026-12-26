@@ -92,7 +92,11 @@
     if (action === "put") {
       const { routes, savedAt, expiresAt } = value;
       if (!validRoutes(routes)) return false;
-      bytes = new TextEncoder().encode(JSON.stringify({ routes, savedAt, expiresAt }));
+      const serialized = JSON.stringify({ routes, savedAt, expiresAt });
+      // The UTF-8 byte length cannot be smaller than the UTF-16 length.
+      // Reject oversized entries before allocating their encoded buffer.
+      if (serialized.length > MAX_ENTRY) return false;
+      bytes = new TextEncoder().encode(serialized);
       if (bytes.length > MAX_ENTRY || !fresh(value, Date.now())) return false;
     }
     const db = await open();

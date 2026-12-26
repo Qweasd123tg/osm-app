@@ -40,6 +40,18 @@ map.move();map.move();map.move();
 await new Promise(r=>setTimeout(r,limits.moveDebounceMs+20));assert.equal(moved,1);
 contexts[0].setGeoJson('points',data,{color:'#abcdef',opacity:.3});
 assert.equal(map.layers.get('module-places:points-point').paint['circle-color'],'#abcdef');
+const originalPaint = map.setPaintProperty;
+let paintWrites = 0;
+map.setPaintProperty = (...args) => { paintWrites++; originalPaint(...args); };
+const movedData = structuredClone(data);
+movedData.features[0].geometry.coordinates = [30.4, 60];
+contexts[0].setGeoJson('points', movedData, {color:'#abcdef',opacity:.3});
+assert.equal(paintWrites, 0, 'Movement must not invalidate unchanged layer paint');
+assert.deepEqual(plain(map.sources.get('module-places:points-source').data.features[0].geometry.coordinates), [30.4, 60]);
+contexts[0].setGeoJson('points', data, {color:'#abcdef',opacity:.3,pointRadius:6});
+assert.equal(map.layers.get('module-places:points-point').paint['circle-radius'],6);
+assert.ok(paintWrites>0);
+map.setPaintProperty = originalPaint;
 const multicolor = {type:'FeatureCollection',features:[
   {...data.features[0],properties:{color:'#BB2200'}},
   {...data.features[0],properties:{color:'invalid'}},
@@ -48,6 +60,7 @@ contexts[0].setGeoJson('points',multicolor,{color:'#123456',colorProperty:'color
 assert.deepEqual(plain(map.layers.get('module-places:points-point').paint['circle-color']),['coalesce',['get','__moduleColor'],'#123456']);
 assert.deepEqual(plain(map.sources.get('module-places:points-source').data.features.map(f=>f.properties.__moduleColor)),['#bb2200','#123456']);
 assert.equal(multicolor.features[0].properties.__moduleColor,undefined,'Renderer annotations cannot mutate module data');
+assert.throws(()=>contexts[0].setGeoJson('points',{...data, note:'я'.repeat(1048576)}), /лимит/);
 assert.throws(()=>contexts[0].setGeoJson('points',data,{colorProperty:'color;bad'}),/поле/);
 assert.throws(()=>contexts[0].setGeoJson('points',data,{pointLabelStyle:'unknown'}),/стиль/);
 contexts[0].setGeoJson('points',data,{color:'#abcdef'});

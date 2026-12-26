@@ -143,21 +143,76 @@
     }
     const epoch = generation;
     check(input.signal);
-    const answers = await Promise.all([...queries.values()].map(transportTypes =>
-      lookup("schedule", { ...input, preferences: { ...input.preferences, transportTypes } }, true)));
+    const accepted = [], seen = new Map();
+    // Hash coordinates without building potentially megabyte-long JSON keys.
+    // Compare the actual coordinates within each bucket because a hash
+    // collision must never suppress a distinct route.
+    const coordinate = new Float64Array(1), words = new Uint32Array(coordinate.buffer);
+    function pathHash(path) {
+      let hash = 2166136261;
+      for (const p of path) {
+        if (!p) {
+          hash = Math.imul(hash ^ 0xffffffff, 16777619);
+          continue;
+        }
+        // JSON encodes both signed zeroes as 0.
+        coordinate[0] = p[0] || 0;
+        hash = Math.imul(hash ^ words[0], 16777619);
+        hash = Math.imul(hash ^ words[1], 16777619);
+        coordinate[0] = p[1] || 0;
+        hash = Math.imul(hash ^ words[0], 16777619);
+        hash = Math.imul(hash ^ words[1], 16777619);
+      }
+      return hash;
+    }
+    function samePaths(a, b) {
+      return a.legs.every((leg, i) => {
+        const path = leg.geometry.coordinates, other = b.legs[i].geometry.coordinates;
+        if (path === other) return true;
+        if (path.length !== other.length) return false;
+        for (let j = 0; j < path.length; ++j) {
+          const point = path[j], peer = other[j];
+          if (point !== peer && (!point || !peer || point[0] !== peer[0] || point[1] !== peer[1])) return false;
+        }
+        return true;
+      });
+    }
+    function collect(answer, subset) {
+      check(input.signal);
+      if (epoch !== generation) return;
+      for (const [index, route] of (answer || []).entries()) {
+        // Different requests and departure times can describe the same
+        // physical journey. With the timetable removed, retain one path
+        // while preserving distinct numbers, stops and geometries.
+        const key = JSON.stringify(route.legs.map(leg => {
+          const path = leg.geometry.coordinates;
+          return [leg.mode, leg.type, leg.routeId, leg.routeNumber, leg.stops, path.length, pathHash(path)];
+        }));
+        let candidates = seen.get(key);
+        if (!candidates) seen.set(key, candidates = []);
+        const previous = candidates.find(item => samePaths(item.route, route));
+        if (previous) {
+          if (subset < previous.subset || (subset === previous.subset && index < previous.index)) {
+            Object.assign(previous, { route, subset, index });
+          }
+        } else {
+          const item = { route, subset, index };
+          candidates.push(item);
+          accepted.push(item);
+        }
+      }
+    }
+    // Dispatch all reads as before, but consume each reply immediately.
+    // The retained collection contains only unique paths. Results remain in
+    // the original subset order even if a later cache read completes first.
+    await Promise.all([...queries.values()].map(async (transportTypes, subset) => {
+      const answer = await lookup("schedule", { ...input, preferences: { ...input.preferences, transportTypes } }, true);
+      collect(answer, subset);
+    }));
     check(input.signal);
     if (epoch !== generation) return null;
-    const routes = [], seen = new Set();
-    for (const answer of answers) for (const route of answer || []) {
-      // Different requests and departure times can describe the same
-      // physical journey. With the timetable removed, retain one path
-      // while preserving distinct numbers, stops and geometries.
-      const key = JSON.stringify(route.legs.map(leg =>
-        [leg.mode, leg.type, leg.routeId, leg.routeNumber, leg.stops, leg.geometry.coordinates]));
-      if (seen.has(key)) continue;
-      seen.add(key); routes.push(route);
-    }
-    return routes.length ? routes : null;
+    return accepted.length ? accepted.sort((a, b) => a.subset - b.subset || a.index - b.index)
+      .map(item => item.route) : null;
   }
 
   function clear() {

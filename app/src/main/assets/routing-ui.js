@@ -189,6 +189,7 @@
     let fromPlace = null, toPlace = null, useLocation = true, opener = null, fitOnReady = true, externalDestinationKey = null, picking = null;
     let routePoints = null, fitCamera = null, stopMarker = null, focusedStop = null;
     let alternatives = [], extraRequest = null, selectedGroup = null;
+    let tripIndex = null, sortedTrips = null;
     let returnToPlace = null;
     let planTimer = null, pausedForInput = false;
     let positionRequest = null, lastFix = null, locationProblem = "";
@@ -369,10 +370,18 @@
         renderRoutes(alternatives, ...routePoints, { additional: true });
       }
     }
+    // The rail and "All trips" use the same ordering. Each accepted batch
+    // replaces the input array. A busy/status change only needs new labels.
+    function orderedTrips() {
+      if (sortedTrips?.source !== alternatives || sortedTrips.sort !== sort.value) {
+        sortedTrips = { source: alternatives, sort: sort.value, values: root.SloiRouting.ordered(alternatives, sort.value) };
+      }
+      return sortedTrips.values;
+    }
     function updateTrips() {
-      tripCount.textContent = alternatives.length;
+      if (tripCount.textContent !== String(alternatives.length)) tripCount.textContent = alternatives.length;
       if (!tripList?.isOpen()) return;
-      tripList.update(root.SloiRouting.ordered(alternatives, sort.value), {
+      tripList.update(orderedTrips(), {
         busy: !!extraRequest, partial: partialTrips,
       });
     }
@@ -1129,6 +1138,16 @@
       options.onJourneyChange?.(active ? (guiding ? [selectedRoute] : selectedGroup) : []);
     }
     function showRoute(route, from, to, group, guiding = false) {
+      // Starting the displayed route changes the live vehicle filter, but
+      // does not change the geometry or invalidate an in-flight timetable.
+      if (guiding && route === selectedRoute && from === routePoints?.[0] && to === routePoints?.[1]
+          && source && map.getSource(SOURCE) === source) {
+        selectedGroup = group;
+        clearFocusedStop();
+        if (timetableRequest?.signal.aborted || route.legs.some(leg => intervalUnavailable.has(leg))) renderSteps(route);
+        syncVehicles(true);
+        return;
+      }
       const hadRoute = Boolean(selectedRoute);
       selectedGroup = group;
       ensureSource();
@@ -1212,7 +1231,7 @@
       allTrips.hidden = !tripList || routes[0]?.mode !== "transit";
       updateTrips();
       const groups = routes[0]?.mode === "transit"
-        ? root.SloiTransitGroups.group(root.SloiRouting.ordered(routes, sort.value)) : routes.map(route => [route]);
+        ? root.SloiTransitGroups.groupDistinct(orderedTrips()) : routes.map(route => [route]);
       const hadFocus = results.contains(document.activeElement);
       const buttons = groups.map(group => {
         // A supplemental response often only appends a card. Preserve the
@@ -1525,6 +1544,7 @@
       }
       cancelPreview(); pageNumber.hidden = true; allTrips.hidden = true; cameraTarget = null;
       guide.stop(); alternatives = []; selectedGroup = null;
+      tripIndex = sortedTrips = null;
       railDirty = false; expandTrips = null;
       tripList?.update([]);
       clearFocusedStop();
@@ -1598,9 +1618,9 @@
       const merge = async more => {
         if (picking) await waitForPicker();
         if (!valid()) return;
-        const combined = root.SloiTransitGroups.distinct([...alternatives, ...more]);
-        if (combined.length === alternatives.length) return;
-        alternatives = combined;
+        const added = tripIndex.add(more);
+        if (!added.length) return;
+        alternatives = alternatives.concat(added);
         railDirty = true;
         // Keep the carousel intact under a finger or modal and render once
         // on return, preserving the chosen departure and camera.
@@ -1649,7 +1669,8 @@
         if (!canApplyPlan(request, current)) return;
         active = null;
         partialTrips = false;
-        const initial = requestMode === "transit" ? root.SloiTransitGroups.distinct(routes) : routes;
+        tripIndex = requestMode === "transit" ? root.SloiTransitGroups.createTripIndex() : null;
+        const initial = tripIndex ? tripIndex.add(routes) : routes;
         renderRoutes(initial, origin, destination);
         expandTrips = expand;
         fullRequested = false;

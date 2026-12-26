@@ -39,8 +39,10 @@
     const reduced = () => root.matchMedia("(prefers-reduced-motion: reduce)").matches;
     function resize() {
       if (!session) return;
-      const inset = Math.max(0, root.innerHeight - panel.offsetTop) + 12;
-      document.body.style.setProperty("--guide-inset", inset + "px");
+      const inset = (Math.max(0, root.innerHeight - panel.offsetTop) + 12) + "px";
+      if (inset !== document.body.style.getPropertyValue("--guide-inset")) {
+        document.body.style.setProperty("--guide-inset", inset);
+      }
       if (session.follow && session.state?.state === "on-route" && session.centered) {
         showPosition(session.state);
       }
@@ -49,19 +51,21 @@
     function setFollowing(value) {
       if (!session) return;
       session.follow = value;
-      locate.setAttribute("aria-pressed", String(value));
+      if (locate.getAttribute("aria-pressed") !== String(value)) locate.setAttribute("aria-pressed", String(value));
     }
     function untether() { setFollowing(false); }
     function setMessage(text = "", action = "", label = "") {
-      if (hint.textContent !== text) hint.textContent = text;
-      notice.hidden = !text; recovery.hidden = !action;
-      recovery.dataset.action = action; recovery.textContent = label;
+      setText(hint, text);
+      if (notice.hidden !== !text) notice.hidden = !text;
+      if (recovery.hidden !== !action) recovery.hidden = !action;
+      if (recovery.dataset.action !== action) recovery.dataset.action = action;
+      setText(recovery, label);
     }
 
     function cue(state, timing) {
       const { route, destination, tracker } = session;
       const index = state?.legIndex ?? 0;
-      const leg = route.legs[index], next = route.legs.slice(index + 1).find(item => item.mode === "transit");
+      const leg = route.legs[index];
       const meters = state?.legRemaining ?? leg.distance;
       if (state?.state === "arrived") {
         return { kind: "check", primary: route.endGap >= 10 ? "Конец пути" : "Вы на месте",
@@ -89,9 +93,13 @@
         return { kind: legIcon(leg), primary: leg.label + (last ? " → " + label(last) : ""), secondary };
       }
       if (route.mode === "transit") {
+        let next = null, remainingWalk = meters;
+        for (let i = index + 1; i < route.legs.length; i++) {
+          const item = route.legs[i];
+          if (item.mode === "transit") { next = item; break; }
+          remainingWalk += item.distance;
+        }
         const toward = next?.stops?.length ? label(next.stops[0]) : next ? next.label : destination;
-        const remainingWalk = route.legs.slice(index + 1, next ? route.legs.indexOf(next) : undefined)
-          .reduce((sum, item) => sum + item.distance, meters);
         return { kind: "walk", primary: "Пешком → " + toward,
           secondary: distance(remainingWalk) + (next ? " · " + next.label : " до цели")
             + (Number.isFinite(next?.boardingTime) ? " в " + clock.format(next.boardingTime) : "") };
@@ -110,13 +118,16 @@
 
     function updateCurrentWait(next) {
       if (list.hidden) return;
-      const step = next && list.firstElementChild?.children[next.legIndex];
-      const waitRow = step?.querySelector(".routing-boarding-summary .routing-step-wait");
+      const step = next ? list.firstElementChild?.children[next.legIndex] : null;
       const old = session.liveWait;
-      if (old?.element !== waitRow) {
-        if (old?.element.isConnected) setText(old.element, old.planned);
-        session.liveWait = waitRow ? { element: waitRow, planned: waitRow.textContent } : null;
+      if (!old || old.step !== step) {
+        if (old?.element?.isConnected) setText(old.element, old.planned);
+        const element = step?.querySelector(".routing-boarding-summary .routing-step-wait");
+        // Only the live wait text changes once a step has been built.
+        // The active row remains the same until the next boarding changes.
+        session.liveWait = { step, element, planned: element?.textContent };
       }
+      const waitRow = session.liveWait.element;
       if (!waitRow || !Number.isFinite(next.boardingTime)) return;
       const prefix = session.liveWait.planned.startsWith(" · ") ? " · " : "";
       const label = next.status === "check" ? "проверьте отправление"
@@ -148,15 +159,17 @@
 
     // The clock only updates text. GPS projections, the map marker and
     // camera updates stay in the location-fix handler.
-    function renderTiming() {
+    function renderTiming(timing) {
       if (!session) return;
       const { state, route } = session, done = state?.state === "arrived";
-      const now = Date.now();
-      // A long pause without an accurate walking fix cannot establish how
-      // much of the approach was covered. At the last known platform the
-      // schedule remains useful even when the phone is stationary.
-      const stale = state && !state.atPlatform && (session.timingUncertain || now - session.fixAt > 45000);
-      const timing = session.tracker.estimate(stale ? { ...state, state: "uncertain" } : state, now);
+      if (!timing) {
+        const now = Date.now();
+        // A long pause without an accurate walking fix cannot establish how
+        // much of the approach was covered. At the last known platform the
+        // schedule remains useful even when the phone is stationary.
+        const stale = state && !state.atPlatform && (session.timingUncertain || now - session.fixAt > 45000);
+        timing = session.tracker.estimate(stale ? { ...state, state: "uncertain" } : state, now);
+      }
       const { kind, primary, secondary } = cue(state, timing);
       if (symbol.dataset.kind !== kind) {
         symbol.replaceChildren(icon(kind)); symbol.dataset.kind = kind;
@@ -177,15 +190,21 @@
       setText(total, done ? "" : distance(state?.remaining ?? route.distance) + arrival);
     }
 
-    function render() {
-      renderTiming();
+    function render(timing) {
+      renderTiming(timing);
       const { state, route } = session;
-      const segment = route.legs[state?.legIndex ?? 0];
-      guide.style.setProperty("--guide-color", legColor(segment));
-      progress.value = state?.progress ?? 0;
-      guide.dataset.status = state?.state || "waiting";
-      for (const [index, row] of [...list.querySelectorAll(".routing-steps > li")].entries()) {
-        row.classList.toggle("is-current", index === (state?.legIndex ?? 0));
+      const index = state?.legIndex ?? 0;
+      const color = legColor(route.legs[index]);
+      if (guide.style.getPropertyValue("--guide-color") !== color) guide.style.setProperty("--guide-color", color);
+      const value = state?.progress ?? 0;
+      if (progress.value !== value) progress.value = value;
+      const status = state?.state || "waiting";
+      if (guide.dataset.status !== status) guide.dataset.status = status;
+      const row = list.firstElementChild?.children[index];
+      if (session.currentStep !== row) {
+        session.currentStep?.classList.remove("is-current");
+        row?.classList.add("is-current");
+        session.currentStep = row;
       }
     }
 
@@ -193,10 +212,10 @@
       if (scheduleTimer !== null) root.clearInterval(scheduleTimer);
       scheduleTimer = null;
     }
-    function startClock() {
+    function startClock(next) {
       stopClock();
       if (!session || session.finished || document.hidden) return;
-      const next = session.tracker.estimate(session.state).nextBoarding;
+      if (next === undefined) next = session.tracker.estimate(session.state).nextBoarding;
       if (!Number.isFinite(next?.boardingTime)) return;
       scheduleTimer = root.setInterval(renderTiming, 5000);
     }
@@ -206,7 +225,11 @@
         const element = node("div", "guide-position");
         element.setAttribute("aria-label", "Текущее местоположение");
         marker = new root.maplibregl.Marker({ element, anchor: "center" }).setLngLat(state.position).addTo(map);
-      } else marker.setLngLat(state.position);
+        session.markerPosition = state.position;
+      } else if (session.markerPosition[0] !== state.position[0] || session.markerPosition[1] !== state.position[1]) {
+        marker.setLngLat(state.position);
+        session.markerPosition = state.position;
+      }
       if (!focus && (!session.follow || state.state === "off-route")) return;
       const canvas = root.SloiMapCamera.syncCanvas(map);
       const area = mapArea(canvas);
@@ -243,17 +266,18 @@
       try {
         const id = geo.watchPosition(fix => {
           if (!current() || !fix?.coords) return;
-          if (Number.isFinite(fix.timestamp) && Date.now() - fix.timestamp > 30000) return;
-          const result = session.tracker.update(fix.coords);
+          const now = Date.now();
+          if (Number.isFinite(fix.timestamp) && now - fix.timestamp > 30000) return;
+          const result = session.tracker.update(fix.coords, now);
           if (result.state === "uncertain") {
             session.timingUncertain = true; renderTiming(); setMessage("Низкая точность GPS"); return;
           }
           session.state = result;
-          session.fixAt = Number.isFinite(fix.timestamp) ? Math.min(fix.timestamp, Date.now()) : Date.now();
+          session.fixAt = Number.isFinite(fix.timestamp) ? Math.min(fix.timestamp, now) : now;
           session.timingUncertain = false;
-          render(); showPosition(result);
+          render(result); showPosition(result);
           if (!result.nextBoarding || result.nextBoarding.boardingTime === null) stopClock();
-          else if (scheduleTimer === null) startClock();
+          else if (scheduleTimer === null) startClock(result.nextBoarding);
           if (result.state === "off-route") {
             setMessage("Вы вне маршрута", "replan", "От меня");
           } else if (result.state === "arrived") {
@@ -284,7 +308,7 @@
       const current = session;
       current.route = route; current.tracker = tracker; current.state = null; current.finished = false;
       current.fixAt = 0; current.timingUncertain = false;
-      current.liveWait = null;
+      current.liveWait = null; current.currentStep = null;
       current.centered = false;
       marker?.remove(); marker = null;
       list.replaceChildren(); collapse();

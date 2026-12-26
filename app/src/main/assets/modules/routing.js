@@ -22,11 +22,11 @@
     && value.every(n => typeof n === "number" && Number.isFinite(n))
     && Math.abs(value[0]) <= 180 && Math.abs(value[1]) <= 85;
 
-  function line(points) {
+  function line(points, copy = true) {
     if (!Array.isArray(points) || points.length < 2 || points.length > MAX_POINTS || !points.every(coordinate)) {
       throw new Error("Сервис вернул некорректную геометрию маршрута");
     }
-    return { type: "LineString", coordinates: points.map(p => [...p]) };
+    return { type: "LineString", coordinates: copy ? points.map(p => [...p]) : points };
   }
 
   function registerProvider(provider) {
@@ -132,10 +132,11 @@
     let points = 0;
     const legs = route.stages.map(stage => {
       if (!number(stage?.time) || !number(stage.distance) || !Array.isArray(stage.path)) throw new Error("Сервис вернул некорректный участок поездки");
-      const coordinates = stage.path.map(point => [point?.longitude, point?.latitude]);
-      points += coordinates.length;
+      points += stage.path.length;
       if (points > MAX_POINTS) throw new Error("Маршрут слишком большой");
-      let geometry = line(coordinates);
+      // These coordinates are already owned by the normalized trip.
+      // StopSpurs only removes points from the validated path.
+      const geometry = line(stage.path.map(point => [point?.longitude, point?.latitude]), false);
       const stops = (Array.isArray(stage.stops) ? stage.stops : []).slice(0, 500).filter(Boolean).map(stop => ({
         id: stop.stopID == null ? "" : String(stop.stopID).slice(0, 64),
         name: String(stop.stopName || "Остановка").slice(0, 200), coordinates: [stop.stopLongitude, stop.stopLatitude],
@@ -143,7 +144,7 @@
       const mode = ["walk", "pathwaytransfer", "transfer", "subwaytransfer"].includes(stage.type) ? "walk" : "transit";
       const type = canonicalTransport(String(stage.type || "transit"));
       if (mode === "transit" && ["bus", "tram", "trolley"].includes(type)) {
-        geometry = line(root.SloiStopSpurs.clean(geometry.coordinates, stops.slice(1, -1).map(stop => stop.coordinates)));
+        geometry.coordinates = root.SloiStopSpurs.clean(geometry.coordinates, stops.slice(1, -1).map(stop => stop.coordinates));
       }
       const routeNumber = stage.routeNumber == null ? "" : String(stage.routeNumber).slice(0, 40);
       const routeId = ["string", "number"].includes(typeof stage.routeID) ? String(stage.routeID).slice(0, 64) : "";
@@ -355,6 +356,7 @@
   async function scheduledPlan(input) {
     const { from, to, signal, preferences, offerAlternatives } = input;
     const startTime = departureInfo(preferences?.departureTime).startTime;
+    const requestedAt = Date.parse(startTime);
     const allowed = transportTypes(preferences?.transportTypes);
     const surface = allowed.filter(type => type !== "subway");
     const mixed = surface.length > 0 && allowed.includes("subway");
@@ -372,7 +374,7 @@
           departureSlot: preferences.departureTime ? startTime.slice(0, 16) : "" },
           () => fetchTrips(types, taskSignal, timeout));
         // Never write the relative wait back to the cached timetable.
-        return trips.map(trip => boardingSchedule(trip, Date.parse(startTime)));
+        return trips.map(trip => boardingSchedule(trip, requestedAt));
       } catch (error) {
         if (taskSignal?.aborted) asked.delete(key);
         throw error;

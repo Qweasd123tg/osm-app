@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import "../app/src/main/assets/transit-groups.js";
 
-const { distinct, group } = globalThis.SloiTransitGroups;
+const { distinct, group, groupDistinct, createTripIndex } = globalThis.SloiTransitGroups;
 const point = (x, y = 0) => [30 + x / 55600, 60 + y / 111195];
 const line = (...coordinates) => ({ type: "LineString", coordinates });
 const stops = ["A", "B", "C"].map((name, i) => ({ name, id: String(i + 1), coordinates: point(i * 500) }));
@@ -32,6 +32,17 @@ assert.equal(distinct([board, duplicate])[0], board, "Prefer the first trip afte
 const otherGeometry = structuredClone(board);
 otherGeometry.legs[1].geometry.coordinates[1] = point(500, 1);
 assert.deepEqual(distinct([board, otherGeometry]), [board, otherGeometry]);
+const index = createTripIndex();
+const batches = [[a, board, structuredClone(a)], [duplicate, lateBoard, otherGeometry], [later, structuredClone(a), b]];
+const incremental = batches.flatMap(batch => index.add(batch));
+assert.deepEqual(incremental, distinct(batches));
+assert.equal(incremental[1], board);
+let keyReads = 0;
+const accepted = { ...a, get departureTime() { keyReads++; return 123; } };
+const incrementalIndex = createTripIndex();
+assert.equal(incrementalIndex.add([accepted])[0], accepted);
+assert.equal(incrementalIndex.add([later])[0], later);
+assert.equal(keyReads, 1, "An earlier departure is keyed once per calculation");
 const grouped = group([a, other, b, structuredClone(a), later, slower, c]);
 assert.deepEqual(grouped, [[a, b, later, slower, c], [other]]);
 assert.equal(grouped[0][0], a);
@@ -80,6 +91,33 @@ const shifted = offset => trip(bus("24", { geometry: line(point(0), point(500, o
 const middle = shifted(10), high = shifted(20);
 assert.deepEqual(group([a, middle, high]), [[a, middle], [high]]);
 assert.deepEqual(group([high, middle, a]), [[high, middle], [a]]);
+const manyDepartures = base => Array.from({ length: 40 }, (_, i) => ({
+  ...structuredClone(base), departureTime: 10000 + i * 1000,
+}));
+const repeated = manyDepartures(a);
+const near = [...repeated, middle, high];
+assert.deepEqual(groupDistinct(distinct(near)), [[...repeated, middle], [high]]);
+const repeatedHigh = manyDepartures(high);
+assert.deepEqual(group([...repeatedHigh, middle, a]), [[...repeatedHigh, middle], [a]]);
+// Verify the small set of unique shapes bounds the expensive path checks.
+// The forty departures intentionally own independent coordinate arrays.
+const originalHypot = Math.hypot;
+let measurements = 0;
+try {
+  Math.hypot = (...args) => {
+    measurements++;
+    return originalHypot(...args);
+  };
+  assert.deepEqual(group(repeated), [repeated]);
+} finally {
+  Math.hypot = originalHypot;
+}
+assert.ok(measurements < repeated.length * 24, "Identical shapes should not be checked pairwise");
+const editedPath = repeated.at(-1).legs[1].geometry.coordinates;
+editedPath[1][1] += 30 / 111195;
+assert.deepEqual(group(repeated), [repeated.slice(0, -1), [repeated.at(-1)]]);
+editedPath[1] = point(500);
+assert.deepEqual(group(repeated), [repeated]);
 separate(first, connection("24", "100", { ...walk, type: "subwaytransfer" }));
 separate(first, connection("27", "101", { ...transfer, geometry: line(point(-100), point(-60, 30), point(0)) }));
 console.log("Transit grouping tests passed");

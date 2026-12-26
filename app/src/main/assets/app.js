@@ -1496,9 +1496,12 @@ function destinationPoint(center, bearingDegrees, distanceMeters) {
   return [longitude2 * 180 / Math.PI, latitude2 * 180 / Math.PI];
 }
 
+let sunDirection = null;
 function updateSunDirection(frame) {
-  if (!frame || !data) {
-    if (mapReady) map.getSource("sun-direction")?.setData({ type: "FeatureCollection", features: [] });
+  const source = mapReady && map.getSource("sun-direction");
+  if (!frame || !data || !state.sun) {
+    if (source && sunDirection?.source === source) source.setData({ type: "FeatureCollection", features: [] });
+    sunDirection = null;
     return;
   }
   const azimuth = Number.isFinite(frame.azimuth) ? frame.azimuth : (frame.shadow_bearing + 180) % 360;
@@ -1507,13 +1510,21 @@ function updateSunDirection(frame) {
   if (sourceLabel) sourceLabel.textContent = daylight
     ? `На солнце: ${compassPoint(azimuth)} · азимут ${Math.round(azimuth)}°`
     : "Солнце ниже горизонта";
-  if (!mapReady) return;
+  if (!source) return;
   const center = data.region.center;
+  if (!daylight) {
+    if (sunDirection?.source === source) source.setData({ type: "FeatureCollection", features: [] });
+    sunDirection = null;
+    return;
+  }
+  if (sunDirection?.source === source && sunDirection.azimuth === azimuth
+      && sunDirection.lon === center[0] && sunDirection.lat === center[1]) return;
   const target = destinationPoint(center, azimuth, 400);
-  map.getSource("sun-direction")?.setData({ type: "FeatureCollection", features: daylight ? [
+  source.setData({ type: "FeatureCollection", features: [
     { type: "Feature", properties: { kind: "line" }, geometry: { type: "LineString", coordinates: [center, target] } },
     { type: "Feature", properties: { kind: "head" }, geometry: { type: "Point", coordinates: target } },
-  ] : [] });
+  ] });
+  sunDirection = { source, azimuth, lon: center[0], lat: center[1] };
 }
 
 function setSelectedLocation(latitude, longitude) {
@@ -2716,8 +2727,7 @@ function needsLocalBuildings() {
     || (offlineBasemap.isUsingStreets() && buildingScale() < buildingDetail.flatScaleMeters));
 }
 
-function buildingView() {
-  const scale = buildingScale();
+function buildingView(scale = buildingScale()) {
   const near = state.buildings && scale < buildingDetail.flatScaleMeters;
   const volume = near && state.mode === "3d" && scale < volumeLimit();
   const flat = near && !volume;
@@ -2733,23 +2743,30 @@ function buildingView() {
     base: volume && !sceneCoversView && !fromViewport };
 }
 
-let buildingViewKey = "";
-function updateBuildingVisibility(force = false) {
+let buildingViewKey = "", buildingViewAlpha;
+function updateBuildingVisibility(force = false, scale) {
   if (!mapReady) return;
-  const { volume, flat, localFlat, fromViewport, alpha, base } = buildingView();
-  const key = [volume, flat, localFlat, Boolean(fromViewport), base, alpha].join("/");
-  if (!force && key === buildingViewKey) return;
+  const { volume, flat, localFlat, fromViewport, alpha, base } = buildingView(scale);
+  const key = [volume, flat, localFlat, Boolean(fromViewport), base].join("/");
+  const visibilityChanged = force || key !== buildingViewKey;
+  const opacityChanged = force || alpha !== buildingViewAlpha;
+  if (!visibilityChanged && !opacityChanged) return;
   buildingViewKey = key;
-  setLayerVisibility("basemap-volumes", base);
-  setPaintIfChanged("basemap-volumes", "fill-extrusion-opacity", alpha);
+  buildingViewAlpha = alpha;
+  // The opacity changes over dozens of zoom steps. Visibility only
+  // changes at a threshold or when a different data source takes over.
+  if (visibilityChanged) setLayerVisibility("basemap-volumes", base);
+  if (opacityChanged) setPaintIfChanged("basemap-volumes", "fill-extrusion-opacity", alpha);
   for (const ids of [sceneLayers, ...viewportLayers()]) {
-    const scene = ids === sceneLayers;
-    const available = !scene || !fromViewport;
-    const footprint = scene ? flat : localFlat;
-    setLayerVisibility(ids.flat, footprint && available);
-    setLayerVisibility(ids.extrusion, volume && available);
-    setLayerVisibility(ids.numbers, (footprint || volume) && available);
-    setPaintIfChanged(ids.extrusion, "fill-extrusion-opacity", alpha);
+    if (visibilityChanged) {
+      const scene = ids === sceneLayers;
+      const available = !scene || !fromViewport;
+      const footprint = scene ? flat : localFlat;
+      setLayerVisibility(ids.flat, footprint && available);
+      setLayerVisibility(ids.extrusion, volume && available);
+      setLayerVisibility(ids.numbers, (footprint || volume) && available);
+    }
+    if (opacityChanged) setPaintIfChanged(ids.extrusion, "fill-extrusion-opacity", alpha);
   }
   if (!volume && !localFlat && viewport.requestId) {
     cancelViewportRequest();
@@ -3548,8 +3565,7 @@ function shadowWorkAllowed() {
     && boundsIntersect(viewportBounds(), { west: data.region.bounds[0][0], south: data.region.bounds[0][1], east: data.region.bounds[1][0], north: data.region.bounds[1][1] });
 }
 
-function updateScale() {
-  const meters = window.SloiMapCamera.scaleMeters(map.getCenter().lat, map.getZoom());
+function updateScale(meters = buildingScale()) {
   distances.update(meters);
   const label = meters >= 1000 ? `${(meters / 1000).toFixed(meters >= 10000 ? 0 : 1)} км` : `${Math.round(meters)} м`;
   const node = $("map-scale-label");
@@ -3557,9 +3573,9 @@ function updateScale() {
 }
 
 function updateMapDetail() {
-  if (!mapReady) return;
-  updateScale();
-  updateBuildingVisibility();
+  const meters = buildingScale();
+  updateScale(meters);
+  updateBuildingVisibility(false, meters);
 }
 
 function applyControls() {
@@ -3696,8 +3712,9 @@ function applyMapState() {
     }
   }
   layerRuntime.apply(state, currentLayerOrder(), { anchor: "module-anchor" });
-  updateScale();
-  updateBuildingVisibility(true);
+  const meters = buildingScale();
+  updateScale(meters);
+  updateBuildingVisibility(true, meters);
 }
 
 function applyCameraMode(animate) {
@@ -4778,10 +4795,7 @@ try {
   map.on("error", (event) => {
     console.warn("MapLibre error", event.error);
   });
-  map.on("move", () => {
-    updateScale();
-    updateBuildingVisibility();
-  });
+  map.on("move", updateMapDetail);
   map.on("movestart", event => {
     distances.beginMove(event.sloiRouteFit ? "journey" : event.sloiOverview);
     if (mapTouchActive && touchMoved) return;

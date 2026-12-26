@@ -5,6 +5,25 @@
   const clamp = value => Math.max(0, Math.min(1, value));
   const valid = (lon, lat) => Number.isFinite(lon) && Number.isFinite(lat) && Math.abs(lon) <= 180 && Math.abs(lat) <= 90;
 
+  function groupBlocks(blocks) {
+    // Short routes already have few bounding boxes to check. On longer
+    // routes, each group covers up to 1024 consecutive segments.
+    if (blocks.length < 64) return [{ blocks }];
+    const groups = [];
+    for (let i = 0; i < blocks.length; i += 32) {
+      const batch = blocks.slice(i, i + 32);
+      const bounds = { ...batch[0], end: batch.at(-1).end };
+      for (const block of batch) {
+        bounds.left = Math.min(bounds.left, block.left);
+        bounds.right = Math.max(bounds.right, block.right);
+        bounds.bottom = Math.min(bounds.bottom, block.bottom);
+        bounds.top = Math.max(bounds.top, block.top);
+      }
+      groups.push({ blocks: batch, bounds });
+    }
+    return groups;
+  }
+
   function create(route) {
     const [lon, lat] = route.legs[0].geometry.coordinates[0];
     // City-scale local metres. Store one cumulative length per vertex and a
@@ -36,7 +55,7 @@
       const duration = leg.duration || 0;
       const wait = leg.waitSeconds || 0;
       seconds += wait;
-      legs.push({ points, along, blocks, index, span, distance, duration, start: length, wait,
+      legs.push({ points, along, groups: groupBlocks(blocks), index, span, distance, duration, start: length, wait,
         before: total, elapsed: seconds, stops: leg.stops || [] });
       legByIndex.set(index, legs.at(-1));
       total += distance; length += span; seconds += duration;
@@ -50,30 +69,38 @@
     // this bias so the first fix after a metro tunnel can skip the entire leg.
     function project(leg, x, y, best, previous, radius, minimum = 0) {
       const { points, along } = leg;
-      for (const block of leg.blocks) {
-        if (along[block.end] < minimum) continue;
-        const gapX = Math.max(0, block.left - x, x - block.right) * LON;
-        const gapY = Math.max(0, block.bottom - y, y - block.top) * LAT;
+      function canReach(area) {
+        if (along[area.end] < minimum) return false;
+        const gapX = Math.max(0, area.left - x, x - area.right) * LON;
+        const gapY = Math.max(0, area.bottom - y, y - area.top) * LAT;
         const limit = Math.min(radius, best.score);
-        if (gapX * gapX + gapY * gapY > limit * limit) continue;
-        for (let i = block.start + 1; i <= block.end; i++) {
-          const size = along[i] - along[i - 1];
-          if (!size || along[i] < minimum) continue;
-          const a = points[i - 1], b = points[i];
-          const dx = (b[0] - a[0]) * LON, dy = (b[1] - a[1]) * LAT;
-          const px = (x - a[0]) * LON, py = (y - a[1]) * LAT;
-          const t = clamp((px * dx + py * dy) / (size * size));
-          const offset = along[i - 1] + size * t;
-          if (offset < minimum) continue;
-          const gap = Math.sqrt((px - t * dx) ** 2 + (py - t * dy) ** 2);
-          if (gap > radius) continue;
-          const at = leg.start + offset;
-          const jump = previous == null ? 0 : Math.abs(at - previous);
-          const score = gap + (jump <= 100 ? jump * .12 : 16 - 400 / jump);
-          // An exact joint belongs to the outgoing leg.
-          if (score > best.score || (score === best.score && at !== best.at)) continue;
-          best.leg = leg; best.score = score; best.at = at; best.offset = offset;
-          best.x = a[0] + (b[0] - a[0]) * t; best.y = a[1] + (b[1] - a[1]) * t;
+        return !(gapX * gapX + gapY * gapY > limit * limit);
+      }
+      // A group can be skipped only when every enclosed block is outside
+      // the search threshold. Preserve the original segment order and ties.
+      for (const group of leg.groups) {
+        if (group.bounds && !canReach(group.bounds)) continue;
+        for (const block of group.blocks) {
+          if (!canReach(block)) continue;
+          for (let i = block.start + 1; i <= block.end; i++) {
+            const size = along[i] - along[i - 1];
+            if (!size || along[i] < minimum) continue;
+            const a = points[i - 1], b = points[i];
+            const dx = (b[0] - a[0]) * LON, dy = (b[1] - a[1]) * LAT;
+            const px = (x - a[0]) * LON, py = (y - a[1]) * LAT;
+            const t = clamp((px * dx + py * dy) / (size * size));
+            const offset = along[i - 1] + size * t;
+            if (offset < minimum) continue;
+            const gap = Math.sqrt((px - t * dx) ** 2 + (py - t * dy) ** 2);
+            if (gap > radius) continue;
+            const at = leg.start + offset;
+            const jump = previous == null ? 0 : Math.abs(at - previous);
+            const score = gap + (jump <= 100 ? jump * .12 : 16 - 400 / jump);
+            // An exact joint belongs to the outgoing leg.
+            if (score > best.score || (score === best.score && at !== best.at)) continue;
+            best.leg = leg; best.score = score; best.at = at; best.offset = offset;
+            best.x = a[0] + (b[0] - a[0]) * t; best.y = a[1] + (b[1] - a[1]) * t;
+          }
         }
       }
     }

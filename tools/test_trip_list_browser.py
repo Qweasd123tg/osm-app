@@ -130,11 +130,20 @@ def verify_large_list(page):
             focused: document.activeElement === anchor.firstElementChild,
         };
         window.listPerfRows = [...list.children];
+        // A supplemental batch should enter the live list together while
+        // keeping all previously rendered rows in place.
+        mutations.observe(list, { childList: true });
+        const extra = Array.from({ length: 12 }, (_, i) => makeRoute(i + 20000));
+        largeTripList.update([...sample, ...extra], { busy: false });
+        window.listPerfBatch = mutations.takeRecords().map(record => record.addedNodes.length);
+        mutations.disconnect();
+        largeTripList.update(sample, { busy: false });
     }""")
     modal = page.locator("#large-trip-list")
     rows = modal.locator(".trip-list-route")
     expect(rows).to_have_count(151)
     assert page.evaluate("listPerfStatus") == {"reads": 0, "mutations": 0, "focused": True}
+    assert page.evaluate("listPerfBatch") == [12]
     inserted = page.evaluate("listPerfInsert")
     assert inserted["same"] and inserted["focused"] and inserted["offset"] < 1, inserted
     search = modal.get_by_role("searchbox")

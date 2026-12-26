@@ -12,7 +12,20 @@ const flush=async()=>{for(let i=0;i<20;i++)await tick();};
 function harness(fetch, canvasLabels=false, onJourneyPositions, overrideView, watchCallbacks = {}) {
   let now=AT,nextId=0;
   const timers=new Map(),visibility=new Set(),requests=[];
-  class Clock extends Date { static now(){return now;} }
+  const work={parses:0,clocks:0,featureEncodes:0,publishes:[]};
+  class Clock extends Date {
+    static now(){return now;}
+    static parse(value){work.parses++;return Date.parse(value);}
+  }
+  class CountedDateTimeFormat extends Intl.DateTimeFormat {
+    format(value){work.clocks++;return super.format(value);}
+  }
+  class CountedEncoder extends TextEncoder {
+    encode(value){
+      if(typeof value==='string'&&value.startsWith('{"type":"Feature",'))work.featureEncodes++;
+      return super.encode(value);
+    }
+  }
   const document={hidden:false,addEventListener(type,fn){assert.equal(type,'visibilitychange');visibility.add(fn);},removeEventListener(type,fn){visibility.delete(fn);}};
   if(canvasLabels)document.createElement=type=>{
     assert.equal(type,'canvas');const context={measureText:text=>({width:text.length*7}),scale(){},beginPath(){},moveTo(){},lineTo(){},quadraticCurveTo(){},fill(){},fillText(){},getImageData:()=>({data:new Uint8Array(4),width:1,height:1})};
@@ -21,7 +34,7 @@ function harness(fetch, canvasLabels=false, onJourneyPositions, overrideView, wa
   const network=new Map();
   const window={document,navigator:{onLine:true},addEventListener:(type,fn)=>network.set(type,fn),
     removeEventListener:(type,fn)=>{if(network.get(type)===fn)network.delete(type);},fetch:async(url,options)=>{requests.push({url,options});return fetch(url,options,requests.length);}};
-  const sandbox={window,Date:Clock,AbortController,URL,URLSearchParams,TextDecoder,TextEncoder,console,
+  const sandbox={window,Date:Clock,Intl:{DateTimeFormat:CountedDateTimeFormat},AbortController,URL,URLSearchParams,TextDecoder,TextEncoder:CountedEncoder,console,
     setTimeout(fn,delay){const id=++nextId;timers.set(id,{fn,time:now+delay,delay});return id;},clearTimeout(id){timers.delete(id);}};
   vm.createContext(sandbox);
   for(const file of ['layer-runtime.js','module-host.js','modules/live-transport.js'])vm.runInContext(source(file),sandbox);
@@ -35,14 +48,18 @@ function harness(fetch, canvasLabels=false, onJourneyPositions, overrideView, wa
     setPaintProperty(id,key,value){writes.paint++;layers.get(id).paint[key]=value;},on(type,fn){assert.equal(type,'moveend');moves.add(fn);},off(_type,fn){moves.delete(fn);},move(){for(const fn of moves)fn();}};
   if(canvasLabels)Object.assign(map,{hasImage:id=>images.has(id),addImage(id,image){assert(!images.has(id));images.set(id,image);},removeImage:id=>images.delete(id)});
   const host=new window.SloiModules.Host({map});
-  const registration = overrideView ? { register(manifest, activate) {
+  const registration = { register(manifest, activate) {
     host.register(manifest, ctx => activate({ ...ctx,
-      getView: () => overrideView(ctx.getView()),
-      onMove: callback => ctx.onMove(view => callback(overrideView(view))),
+      getView: () => overrideView ? overrideView(ctx.getView()) : ctx.getView(),
+      onMove: callback => ctx.onMove(view => callback(overrideView ? overrideView(view) : view)),
+      setGeoJson: (type, data, options) => {
+        work.publishes.push(type);
+        return ctx.setGeoJson(type, data, options);
+      },
     }));
-  } } : host;
+  } };
   window.SloiLiveTransport.register(registration,{onJourneyPositions, ...watchCallbacks});
-  return {api:window.SloiLiveTransport,host,map,sources,layers,images,requests,timers,visibility,document,writes,
+  return {api:window.SloiLiveTransport,host,map,sources,layers,images,requests,timers,visibility,document,writes,work,
     async advance(ms){const target=now+ms;for(let attempts=0;attempts<100;attempts++){const due=[...timers].filter(([,t])=>t.time<=target).sort((a,b)=>a[1].time-b[1].time)[0];if(!due)break;now=due[1].time;timers.delete(due[0]);due[1].fn();await flush();}now=target;await flush();},
     async online(value){window.navigator.onLine=value;network.get(value?'online':'offline')?.();await flush();},
     async hide(value){document.hidden=value;for(const fn of [...visibility])fn();await flush();},
@@ -112,6 +129,61 @@ assert.equal(watchFixes.at(-1).vehicleId, '730', 'The same poll locates the sele
 assert.match(new URL(h.requests.at(-1).url).searchParams.get('transport'), /bus/);
 h.host.dispose();
 assert.equal(watchFixes.at(-1), null);
+
+// A city-wide response has many shared timestamps, even when every vehicle
+// has a separate millisecond fix. Keep the observation time precise while
+// reusing parsed values and the displayed Moscow-time label.
+const busyFeed = Array.from({length:1000}, (_, index) => vehicle(index + 1,
+  ['bus','tram','trolley'][index % 3], String(index % 90 + 1),
+  new Date(AT - 1000 - index % 20 * 1000).toISOString()));
+const busyOptions = {bounds:[[30.31,59.92],[30.345,59.94]],
+  types:['bus','tram','trolley'],receivedAt:AT};
+h=harness(async()=>response([]));
+let busyData=h.api.normalizeVehicles(busyFeed,busyOptions);
+assert.equal(Object.values(busyData).reduce((count, collection)=>count+collection.features.length,0),1000);
+assert.equal(h.work.parses,20,'Parse each shared timestamp once, including the clock-inference pass');
+assert.equal(h.work.clocks,21,'Format twenty distinct seconds plus the common arrival time');
+const millisecondFeed=busyFeed.map((row,index)=>({
+  ...row,DateTime:new Date(Date.parse(row.DateTime)-index-1).toISOString(),
+}));
+h.work.parses=0;h.work.clocks=0;
+busyData=h.api.normalizeVehicles(millisecondFeed,busyOptions);
+assert.equal(h.work.parses,1000);
+assert.equal(h.work.clocks,21);
+for(const feature of Object.values(busyData).flatMap(collection=>collection.features)){
+  assert.equal(feature.properties.observationTime,millisecondFeed[Number(feature.properties.vehicleId)-1].DateTime);
+  assert.equal(feature.properties.receivedAt,String(AT));
+}
+h.host.dispose();
+
+// Each refinement page can contain fixes already accepted from the parent.
+// Their feature sizes and unchanged source snapshots are reused. A later
+// update to a single bus only submits the bus layer to the host.
+const newerFeed=[{...busyFeed[0],DateTime:new Date(AT+8000).toISOString(),
+  Location:{Longitude:30.331,Latitude:59.93}},...busyFeed.slice(1)];
+h=harness(async(_url,_options,n)=>{
+  const payload=n<=5?busyFeed:newerFeed;
+  const page=(n-1)%5;
+  return response(page===0?payload:payload.slice((page-1)*250,page*250));
+});
+await h.host.enable('spb-live');
+assert.equal(h.requests.length,5);
+assert.deepEqual(h.work.publishes,['bus','tram','trolley','bus','tram','trolley']);
+assert.equal(h.work.featureEncodes,1000,'Refined pages reuse the retained feature sizes');
+assert.equal(h.work.clocks,21,'Refined pages reuse already accepted observation labels');
+const acceptedTram=h.data('tram'), acceptedTrolley=h.data('trolley');
+const otherBusReceipt=h.data().features.find(feature=>feature.id==='bus:4').properties.receivedAt;
+await h.advance(16000);
+assert.equal(h.requests.length,10);
+assert.deepEqual(h.work.publishes.slice(6),['bus']);
+assert.equal(h.work.featureEncodes,1001);
+assert.equal(h.work.clocks,23,'Only the new bus needs its Moscow-time label formatted');
+assert.equal(h.data('tram'),acceptedTram);
+assert.equal(h.data('trolley'),acceptedTrolley);
+assert.equal(h.data().features.find(feature=>feature.id==='bus:1').geometry.coordinates[0],30.331);
+assert.equal(h.data().features.find(feature=>feature.id==='bus:4').properties.receivedAt,otherBusReceipt);
+assert.equal(['bus','tram','trolley'].reduce((count,type)=>count+h.data(type).features.length,0),1000);
+h.host.dispose();
 
 // Clock-anomalous data remains unconfirmed, and a stale record is not revived
 // merely because it arrived in the same successful HTTP response as fresh ones.
@@ -362,7 +434,7 @@ distanceVisible = false;
 const beforeClear={...h.writes};
 h.map.move(); await h.advance(120);
 assert.equal(h.requests[1].options.signal.aborted, true);
-assert.equal(h.writes.source-beforeClear.source,3);
+assert.equal(h.writes.source-beforeClear.source,1,'Clear only the previously populated bus source');
 const afterClear={...h.writes};
 answerHiddenRequest(response([vehicle(999)]));
 for(let i=0;i<3;i++) {

@@ -135,11 +135,19 @@ def verify_alternatives(page, requests):
     page.locator(".routing-parameters > summary").click()
     expect(page.locator(".routing-parameters")).to_have_js_property("open", False)
     assert len(requests) == count
+    page.evaluate("""() => {
+        const source = map.getSource('route-plan-source');
+        const upload = source.setData.bind(source);
+        window.guideUploads = 0;
+        source.setData = data => { window.guideUploads++; return upload(data); };
+    }""")
     cards.first.tap()
     expect(page.locator(".guide-run")).to_have_count(3)
+    assert page.evaluate("guideUploads") == 0, "Starting the previewed trip must not rebuild the route source"
     expect(page.locator(".guide-run span")).to_have_count(3)
     page.locator(".guide-run").last.tap()
     expect(page.locator(".guide-run").last).to_have_attribute("aria-pressed", "true")
+    assert page.evaluate("guideUploads") == 1, "Switching to another trip must still update the route"
     expect(page.locator(".guide-total")).to_contain_text("09:22")
     expect(page.locator(".guide-detail")).to_contain_text("Автобус 191")
     page.evaluate("position(30.3255,59.8555)")

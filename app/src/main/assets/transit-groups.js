@@ -11,7 +11,8 @@
   function sameStop(a, b) {
     if (a.id && b.id) return a.id === b.id;
     const name = stop => stop.name?.trim().replace(/\s+/g, " ").toLowerCase();
-    return !!name(a) && name(a) !== "остановка" && name(a) === name(b)
+    const first = name(a);
+    return !!first && first !== "остановка" && first === name(b)
       && meters(a.coordinates, b.coordinates, longitudeScale(a.coordinates[1])) <= 10;
   }
 
@@ -44,6 +45,23 @@
       lengths[i] = lengths[i - 1] + meters(points[i - 1], points[i], scale);
     }
     return state.lengths = lengths;
+  }
+
+  function geometryHash(state) {
+    if (state.hash !== undefined) return state.hash;
+    // Reuse the existing coordinate snapshot. A changed point produces a
+    // new state, so the exact-shape hash cannot outlive an in-place edit.
+    const words = new Uint32Array(state.values.buffer);
+    let hash = 2166136261;
+    for (let i = 0; i < words.length; ++i) hash = Math.imul(hash ^ words[i], 16777619);
+    return state.hash = hash;
+  }
+
+  function equalCoordinates(a, b) {
+    if (a === b) return true;
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; ++i) if (a[i] !== b[i]) return false;
+    return true;
   }
 
   // At equal fractions of distance along each line, the difference vector is
@@ -120,41 +138,108 @@
 
   // Preserve the first concrete trip and its object identity. Only compare
   // stop and path data when all the smaller trip fields already match.
-  function distinct(routes) {
-    const unique = [], buckets = new Map(), cache = new WeakMap();
-    for (const route of routes.flat()) {
-      const key = journeyKey(route);
-      let candidates = buckets.get(key);
-      if (!candidates) buckets.set(key, candidates = []);
-      if (candidates.some(previous => previous === route || previous.legs.every((leg, i) => {
-        const other = route.legs[i];
-        return equalData(leg.stops, other.stops, cache)
-          && equalData(leg.geometry?.coordinates, other.geometry?.coordinates, cache);
-      }))) continue;
-      candidates.push(route);
-      unique.push(route);
+  function createTripIndex() {
+    const buckets = new Map(), cache = new WeakMap();
+    // An index belongs to one calculation. Timings, stops and paths are
+    // fixed once accepted; attaching a headway does not change identity.
+    function add(routes) {
+      const unique = [];
+      for (const route of routes.flat()) {
+        const key = journeyKey(route);
+        let candidates = buckets.get(key);
+        if (!candidates) buckets.set(key, candidates = []);
+        if (candidates.some(previous => previous === route || previous.legs.every((leg, i) => {
+          const other = route.legs[i];
+          return equalData(leg.stops, other.stops, cache)
+            && equalData(leg.geometry?.coordinates, other.geometry?.coordinates, cache);
+        }))) continue;
+        candidates.push(route);
+        unique.push(route);
+      }
+      return unique;
     }
-    return unique;
+    return Object.freeze({ add });
   }
+
+  const distinct = routes => createTripIndex().add(routes);
 
   // Keep groups in the order of their first trip, and compare only groups
   // whose leg types, stop counts and transfers could possibly match.
-  function group(routes) {
+  function groupDistinct(routes) {
     const groups = [], buckets = new Map(), cache = new WeakMap();
-    for (const route of distinct(routes)) {
+    const ids = new Map(), dataIds = new WeakMap();
+    const pathBuckets = new Map(), pathIds = new WeakMap();
+    let nextPathId = 0;
+    function exactStopId(value) {
+      const object = value && typeof value === "object";
+      if (object && dataIds.has(value)) return dataIds.get(value);
+      const encoded = JSON.stringify(value);
+      let id = ids.get(encoded);
+      if (id === undefined) {
+        id = ids.size;
+        ids.set(encoded, id);
+      }
+      if (object) dataIds.set(value, id);
+      return id;
+    }
+    function exactPathId(points) {
+      // A path without two points could not have matched any other member.
+      const state = geometryState(points, cache);
+      if (pathIds.has(state)) return pathIds.get(state);
+      const hash = geometryHash(state);
+      let candidates = pathBuckets.get(hash);
+      if (!candidates) pathBuckets.set(hash, candidates = []);
+      // The hash only narrows candidates. Confirm every coordinate.
+      const match = candidates.find(candidate => equalCoordinates(state.values, candidate.state.values));
+      const id = match ? match.id : nextPathId++;
+      if (!match) candidates.push({ state, id });
+      pathIds.set(state, id);
+      return id;
+    }
+    const shape = route => JSON.stringify(route.legs.map(leg => [
+      exactStopId(leg.stops), exactPathId(leg.geometry.coordinates),
+    ]));
+    for (const route of routes) {
       const key = JSON.stringify([route.transfers, route.legs.map(leg => [leg.mode, leg.type, leg.stops?.length || 0])]);
       let candidates = buckets.get(key);
       if (!candidates) buckets.set(key, candidates = []);
-      const match = candidates.find(group => group.every(previous => sameJourney(previous, route, cache)));
-      if (match) match.push(route);
-      else {
-        const newGroup = [route];
-        candidates.push(newGroup);
-        groups.push(newGroup);
+      // Stop and path proximity is not transitive. Keep a representative of
+      // every distinct shape in a group, including near-parallel paths.
+      // Departures with identical stops and coordinates need only one check
+      // against that shape, but their individual trips remain in the group.
+      const match = candidates.find(candidate => candidate.shapes.every(previous => sameJourney(previous, route, cache)));
+      if (!match) {
+        const trips = [route];
+        candidates.push({ trips, shapes: [route], keys: null });
+        groups.push(trips);
+        continue;
+      }
+      match.trips.push(route);
+      // Small groups are cheap to compare directly. Only start encoding
+      // geometry when the number of pairwise comparisons begins to grow.
+      if (!match.keys && match.shapes.length < 8) {
+        match.shapes.push(route);
+        continue;
+      }
+      if (!match.keys) {
+        match.keys = new Set();
+        match.shapes = match.shapes.filter(previous => {
+          const key = shape(previous);
+          if (match.keys.has(key)) return false;
+          match.keys.add(key);
+          return true;
+        });
+      }
+      const routeShape = shape(route);
+      if (!match.keys.has(routeShape)) {
+        match.keys.add(routeShape);
+        match.shapes.push(route);
       }
     }
     return groups;
   }
 
-  root.SloiTransitGroups = Object.freeze({ distinct, group });
+  const group = routes => groupDistinct(distinct(routes));
+
+  root.SloiTransitGroups = Object.freeze({ distinct, group, groupDistinct, createTripIndex });
 })(typeof window !== "undefined" ? window : globalThis);

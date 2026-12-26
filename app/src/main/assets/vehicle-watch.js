@@ -29,6 +29,10 @@
     .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
   const sameVehicle = (a, b) => a && b && a.type === b.type && a.vehicleId === b.vehicleId
     && (!a.routeId || a.routeId === b.routeId) && String(a.number).toLowerCase() === String(b.number).toLowerCase();
+  const positionFields = ["statusText", "observationTime", "receivedAt", "vehicleId", "vehicleType",
+    "routeId", "route", "fleetNumber", "plateNumber", "color"];
+  const validCoordinates = coordinates => Array.isArray(coordinates) && coordinates.length === 2
+    && coordinates.every(Number.isFinite) && root.SloiLiveTransport.inCoverage(coordinates);
   // The map feed retains a position for at most 40 seconds between replies;
   // neither motion interpolation nor camera movement can renew that deadline.
   function featurePosition(properties, coordinates) {
@@ -74,6 +78,7 @@
     let trigger, visibleWatch;
     let pickedPosition = null, livePosition = null, nativePosition = null, renderedPosition = null;
     let liveAuthoritative = false, lastPosition = null;
+    let renderedProperties = null, lastPointFollowsFrame = false;
     let currentPosition = null, positionTimer = null, positionDeadline = 0, marker = null, markerKey = "", markerPoint = null;
     let locate = null, locateLabel = null;
     const status = button("watch-status", "", () => showActive(true));
@@ -99,28 +104,58 @@
     const markerId = element("span", "watch-marker-id");
     markerText.append(markerTitle, markerId);
     markerBadge.append(symbol("target"), markerText);
-    for (const type of ["touchstart", "touchend", "mousedown", "click"]) {
+    // The marker can move before Chromium synthesizes its click. A short
+    // single-finger tap still belongs to this vehicle, not the map beneath it.
+    let press = null;
+    markerBadge.addEventListener("touchstart", event => {
+      event.stopPropagation();
+      press = event.touches.length === 1 ? event.touches[0] : null;
+    }, { passive: true });
+    const onBadge = touch => press && touch?.identifier === press.identifier
+      && Math.hypot(touch.clientX - press.clientX, touch.clientY - press.clientY) < 10;
+    markerBadge.addEventListener("touchmove", event => {
+      if (event.touches.length !== 1 || !onBadge(event.touches[0])) press = null;
+    }, { passive: true });
+    markerBadge.addEventListener("touchcancel", () => { press = null; });
+    markerBadge.addEventListener("touchend", event => {
+      event.stopPropagation();
+      const tapped = !event.touches.length && onBadge(event.changedTouches[0]);
+      press = null;
+      if (event.cancelable) event.preventDefault();
+      if (tapped && marker && markerElement.isConnected) showActive(true);
+    }, { passive: false });
+    for (const type of ["mousedown", "click"]) {
       markerBadge.addEventListener(type, event => event.stopPropagation());
     }
     markerElement.append(markerRing, markerBadge);
 
     const watchedVehicle = () => state.active && state.watch ? state.watch : null;
-    const validPosition = position => sameVehicle(watchedVehicle(), position) && Number.isFinite(position.observedAt)
-      && Number.isFinite(position.expiresAt) && position.expiresAt > Date.now()
-      && Array.isArray(position.coordinates) && position.coordinates.length === 2
-      && position.coordinates.every(Number.isFinite) && root.SloiLiveTransport.inCoverage(position.coordinates);
+    const validPosition = (position, now = Date.now()) => sameVehicle(watchedVehicle(), position) && Number.isFinite(position.observedAt)
+      && Number.isFinite(position.expiresAt) && position.expiresAt > now && validCoordinates(position.coordinates);
     function identityDetails(watch) {
       const fix = sameVehicle(watch, currentPosition) ? currentPosition : null;
       return { ...watch, fleetNumber: fix?.fleetNumber || watch.fleetNumber, plateNumber: fix?.plateNumber || watch.plateNumber };
     }
     function removeMarker() {
+      press = null;
       marker?.remove(); marker = null; markerPoint = null;
     }
-    function rememberPoint(fix) {
-      if (!validPosition(fix)) return;
+    function moveMarker(coordinates) {
+      if (!marker) {
+        marker = new root.maplibregl.Marker({ element: markerElement, anchor: "center", subpixelPositioning: true })
+          .setLngLat(coordinates).addTo(map);
+      } else if (!samePoint(markerPoint, coordinates)) {
+        marker.setLngLat(coordinates);
+      }
+      markerPoint = coordinates;
+    }
+    function samePoint(a, b) {
+      return a?.[0] === b[0] && a?.[1] === b[1];
+    }
+    function rememberPoint(fix, now) {
       if (!lastPosition || fix.observedAt > lastPosition.observedAt) {
-        lastPosition = { observedAt: fix.observedAt, coordinates: fix.coordinates.slice(), expiresAt: Date.now() + 300000 };
-      } else if (fix.observedAt === lastPosition.observedAt) {
+        lastPosition = { observedAt: fix.observedAt, coordinates: fix.coordinates.slice(), expiresAt: now + 300000 };
+      } else if (fix.observedAt === lastPosition.observedAt && !samePoint(lastPosition.coordinates, fix.coordinates)) {
         // Prefer the raw GPS point as it arrives, without renewing retention
         // for repeated or interpolated observations of the same timestamp.
         lastPosition.coordinates = fix.coordinates.slice();
@@ -144,10 +179,12 @@
         ? ". Сейчас координат нет. Можно вернуться к последней позиции."
         : ". Позиция машины на карте пока недоступна.";
       if (feedback.textContent !== message) feedback.textContent = message;
-      feedback.dataset.tone = unavailable ? "warning" : "active";
+      const tone = unavailable ? "warning" : "active";
+      if (feedback.dataset.tone !== tone) feedback.dataset.tone = tone;
     }
     function updateMarker() {
       const watch = watchedVehicle();
+      const now = Date.now();
       // An accepted interpolated frame is preferable while the vehicle is
       // rendered. The unfiltered live and native proximity feeds supply the
       // fallback when no matching vehicle is being drawn by the map.
@@ -159,37 +196,39 @@
         if (!frame || !livePosition || frame.observedAt !== livePosition.observedAt) frame = null;
         else frame.expiresAt = livePosition.expiresAt;
       }
-      const candidates = [frame, livePosition, nativePosition, pickedPosition].filter(validPosition);
-      const newest = candidates.reduce((best, fix) => !best || fix.observedAt > best.observedAt ? fix : best, null);
-      currentPosition = validPosition(frame) && frame.observedAt >= (newest?.observedAt ?? 0) ? frame : newest;
-      if (lastPosition && lastPosition.expiresAt <= Date.now()) lastPosition = null;
+      const candidates = [frame, livePosition, nativePosition, pickedPosition].filter(fix => validPosition(fix, now));
+      // Equal timestamps retain the first candidate, including the map
+      // frame when it represents the most recent accepted observation.
+      currentPosition = candidates.reduce((best, fix) => !best || fix.observedAt > best.observedAt ? fix : best, null);
+      if (lastPosition && lastPosition.expiresAt <= now) lastPosition = null;
+      lastPointFollowsFrame = false;
+      const newest = currentPosition;
       if (newest) {
         // Use the actual GPS location for reacquisition, even when the
         // displayed ring follows the vehicle's interpolated movement.
-        const raw = [livePosition, nativePosition, pickedPosition].find(fix => validPosition(fix) && fix.observedAt === newest.observedAt);
-        rememberPoint(raw || newest);
+        const raw = candidates.find(fix => fix !== frame && fix.observedAt === newest.observedAt);
+        rememberPoint(raw || newest, now);
+        lastPointFollowsFrame = !raw && newest === renderedPosition && lastPosition.observedAt === newest.observedAt;
       }
       updateLocate();
       updateActiveFeedback();
+      const identified = watch && identityDetails(watch);
+      const vehicleTitle = watch && title(watch);
+      const vehicleId = identified && identifier(identified);
       if (watch && currentPosition) {
-        if (!marker) marker = new root.maplibregl.Marker({ element: markerElement, anchor: "center", subpixelPositioning: true })
-          .setLngLat(currentPosition.coordinates).addTo(map);
-        if (!markerPoint || markerPoint[0] !== currentPosition.coordinates[0] || markerPoint[1] !== currentPosition.coordinates[1]) {
-          markerPoint = currentPosition.coordinates;
-          marker.setLngLat(markerPoint);
-        }
-        const identified = identityDetails(watch), key = title(watch) + " · " + identifier(identified);
+        moveMarker(currentPosition.coordinates);
+        const key = vehicleTitle + " · " + vehicleId;
         if (key !== markerKey) {
           markerKey = key;
-          markerTitle.textContent = title(watch);
+          markerTitle.textContent = vehicleTitle;
           markerId.replaceChildren(...identifiers(identified, true).map(value => element("span", "", value)));
           markerBadge.setAttribute("aria-label", "Наблюдение · " + key);
           markerSymbol.replaceChildren(transportSymbol(watch.type));
         }
       } else removeMarker();
-      const deadlines = candidates.map(fix => fix.expiresAt);
-      if (lastPosition) deadlines.push(lastPosition.expiresAt);
-      const deadline = deadlines.length ? Math.min(...deadlines) : 0;
+      let expiry = lastPosition?.expiresAt ?? Infinity;
+      for (const fix of candidates) expiry = Math.min(expiry, fix.expiresAt);
+      const deadline = Number.isFinite(expiry) ? expiry : 0;
       if (deadline !== positionDeadline) {
         positionDeadline = deadline;
         clearTimeout(positionTimer);
@@ -199,11 +238,10 @@
         }, Math.max(0, deadline - Date.now())) : null;
       }
       if (watch) {
-        const identified = identityDetails(watch);
-        const subtitle = identifier(identified) + " · " + watch.name;
+        const subtitle = vehicleId + " · " + watch.name;
         if (statusDestination.textContent !== subtitle) statusDestination.textContent = subtitle;
         if (stage === "active" && dialog.open) {
-          const label = title(watch) + " · " + identifier(identified);
+          const label = vehicleTitle + " · " + vehicleId;
           if (description.textContent !== label) description.textContent = label;
         }
       }
@@ -218,7 +256,24 @@
     function updateVehicleFrame(source, feature) {
       const watch = watchedVehicle();
       if (!watch || source !== `module-spb-live:${watch.type}-source`) return;
-      renderedPosition = feature ? featurePosition(feature.properties, feature.geometry.coordinates) : null;
+      const properties = feature?.properties;
+      const coordinates = feature?.geometry.coordinates;
+      // Between GPS fixes the animation only changes coordinates and course.
+      // Keep the accepted identity, fallback selection and expiry timer until
+      // an input changes or the earliest known position expires.
+      if (properties && renderedProperties && renderedPosition && currentPosition === renderedPosition
+        && !pickedPosition && positionDeadline > Date.now()
+        && positionFields.every(field => properties[field] === renderedProperties[field])
+        && validCoordinates(coordinates)) {
+        renderedPosition.coordinates = coordinates;
+        if (lastPointFollowsFrame && !samePoint(lastPosition.coordinates, coordinates)) {
+          lastPosition.coordinates = coordinates.slice();
+        }
+        moveMarker(coordinates);
+        return;
+      }
+      renderedProperties = properties ? { ...properties } : null;
+      renderedPosition = properties ? featurePosition(properties, coordinates) : null;
       if (renderedPosition && renderedPosition.observedAt === livePosition?.observedAt) {
         renderedPosition.expiresAt = livePosition.expiresAt;
       }
@@ -382,6 +437,7 @@
         || previous?.name !== active?.name || previous?.coordinates?.some((value, index) => value !== active?.coordinates?.[index]);
       if (!active || changed) {
         nativePosition = livePosition = renderedPosition = null;
+        renderedProperties = null;
         liveAuthoritative = false;
         lastPosition = null;
         pickedPosition = null;
@@ -622,6 +678,7 @@
       dismiss();
       state = {};
       lastPosition = pickedPosition = livePosition = nativePosition = renderedPosition = currentPosition = null;
+      renderedProperties = null;
       clearTimeout(positionTimer);
       removeMarker();
       picker.remove();

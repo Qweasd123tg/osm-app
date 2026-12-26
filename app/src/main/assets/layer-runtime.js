@@ -46,7 +46,9 @@
     return result;
   }
 
-  function utf8Bytes(value) {
+  function exceedsJsonLimit(value) {
+    if (value.length * 3 <= MAX_JSON_BYTES) return false;
+    if (value.length > MAX_JSON_BYTES) return true;
     let bytes = 0;
     for (let index = 0; index < value.length; index += 1) {
       const code = value.charCodeAt(index);
@@ -58,30 +60,31 @@
         index += 1;
       } else bytes += 3;
     }
-    return bytes;
+    return bytes > MAX_JSON_BYTES;
   }
 
   function safeProperties(value, featureIndex) {
     if (value == null) return {};
-    const source = plainObject(value, `Объект ${featureIndex + 1}, properties`);
+    const label = `Объект ${featureIndex + 1}, properties`;
+    const source = plainObject(value, label);
     const result = {};
     let copied = 0;
     for (const key of Object.keys(source)) {
       if (copied >= 64) break;
       if (!key || key.length > 64 || /[\u0000-\u001f\u007f]/.test(key)
         || unsafePropertyNames.has(key)) continue;
-      const item = ownValue(source, key, `Объект ${featureIndex + 1}, properties`);
+      const item = ownValue(source, key, label);
       let safe;
       if (typeof item === "string") safe = item.slice(0, key === "name" ? 200 : 512);
       else if (typeof item === "boolean") safe = item;
       else if (typeof item === "number" && Number.isFinite(item) && Math.abs(item) <= 1e12) safe = item;
       else continue;
-      Object.defineProperty(result, key, {
-        value: safe,
-        enumerable: true,
-        configurable: true,
-        writable: true,
+      // Normal fields can be assigned directly. Never invoke an inherited
+      // setter, even for a layer with a custom property name.
+      if (key in result) Object.defineProperty(result, key, {
+        value: safe, enumerable: true, configurable: true, writable: true,
       });
+      else result[key] = safe;
       copied += 1;
     }
     return result;
@@ -187,7 +190,7 @@
   function validateGeoJson(input) {
     let value = input;
     if (typeof input === "string") {
-      if (utf8Bytes(input) > MAX_JSON_BYTES) throw new Error("GeoJSON больше 2 МиБ");
+      if (exceedsJsonLimit(input)) throw new Error("GeoJSON больше 2 МиБ");
       try {
         value = JSON.parse(input);
       } catch (_error) {
@@ -216,7 +219,7 @@
     const features = safeArrayMap(rawFeatures, "GeoJSON.features", (feature, index) =>
       normalizeFeature(feature, index, counters, bounds));
     const data = { type: "FeatureCollection", features };
-    if (utf8Bytes(JSON.stringify(data)) > MAX_JSON_BYTES) throw new Error("GeoJSON больше 2 МиБ");
+    if (exceedsJsonLimit(JSON.stringify(data))) throw new Error("GeoJSON больше 2 МиБ");
     return {
       data,
       bounds: [[bounds[0], bounds[1]], [bounds[2], bounds[3]]],

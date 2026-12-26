@@ -105,7 +105,15 @@ def verify(page):
       const point = map.project([30.33,59.93]);
       return Math.hypot(x+width/2-point.x,y+height/2-point.y) < 2;
     }""")
+    # Verify the dialog really reopened. It retains its previous text and
+    # button state even when the click has fallen through to the canvas.
+    for _ in range(2):
+        marker.locator(".watch-marker-badge").tap()
+        expect(dialog).to_be_visible()
+        dialog.locator(".watch-close").tap()
+        expect(dialog).to_be_hidden()
     marker.locator(".watch-marker-badge").tap()
+    expect(dialog).to_be_visible()
     expect(dialog).to_contain_text("Наблюдение включено")
     expect(dialog.locator(".watch-locate")).to_be_enabled()
     dialog.locator(".watch-locate").tap()

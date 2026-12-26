@@ -183,13 +183,13 @@
 
     function renderRows(visible, reset) {
       const focused = list.contains(document.activeElement) ? document.activeElement : null;
-      const scrollTop = scroll.scrollTop;
-      const top = scroll.getBoundingClientRect().top;
+      const scrollTop = reset ? 0 : scroll.scrollTop;
       // Preserve the first visible row and its position when faster trips
       // arrive above it. A binary search avoids measuring every row above it.
-      let anchor;
+      let anchor, anchorOffset = 0;
       const visibleSet = new Set(visible);
       if (!reset && scrollTop > 0) {
+        const top = scroll.getBoundingClientRect().top;
         let low = 0, high = displayed.length;
         while (low < high) {
           const middle = Math.floor((low + high) / 2);
@@ -199,16 +199,19 @@
         for (; low < displayed.length; low++) {
           if (!visibleSet.has(displayed[low])) continue;
           anchor = rows.get(displayed[low]);
+          anchorOffset = anchor.getBoundingClientRect().top - top;
           break;
         }
       }
-      const anchorOffset = anchor ? anchor.getBoundingClientRect().top - top : 0;
       // Remove excluded routes before reconciling order. Filtering out a
       // row must not detach and reinsert all the rows that followed it.
       for (const route of displayed) {
         if (!visibleSet.has(route)) rows.get(route).remove();
       }
       let cursor = list.firstElementChild;
+      // Build consecutive new or filtered-out rows off the live list and
+      // insert them together. Existing rows stay attached whenever possible.
+      const detached = document.createDocumentFragment();
       for (const route of visible) {
         let row = rows.get(route);
         if (!row) {
@@ -217,9 +220,15 @@
           });
           rows.set(route, row);
         }
+        if (row.parentNode !== list) {
+          detached.append(row);
+          continue;
+        }
+        if (detached.childElementCount) list.insertBefore(detached, cursor);
         if (row !== cursor) list.insertBefore(row, cursor);
         cursor = row.nextElementSibling;
       }
+      if (detached.childElementCount) list.append(detached);
       displayed = visible;
 
       if (focused && focused.isConnected) {

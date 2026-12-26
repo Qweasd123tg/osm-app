@@ -124,6 +124,24 @@ def main():
             }""")
             assert streamed["count"] == 5 and streamed["visible"] and not streamed["error"], streamed
             assert streamed["passes"] == streamed["moves"] == streamed["serializations"] == 0, streamed
+            # Fade changes without a visibility threshold crossing should
+            # only touch opacity, even with several loaded building cells.
+            fade = page.evaluate("""() => {
+                const visibility = setLayerVisibility;
+                let checks = 0;
+                updateBuildingVisibility(true, 210);
+                const before = map.getPaintProperty(fixtureIds.extrusion, 'fill-extrusion-opacity');
+                try {
+                    setLayerVisibility = (...args) => { checks++; return visibility(...args); };
+                    updateBuildingVisibility(false, 225);
+                    const after = map.getPaintProperty(fixtureIds.extrusion, 'fill-extrusion-opacity');
+                    return { checks, before, after };
+                } finally {
+                    setLayerVisibility = visibility;
+                    updateBuildingVisibility(true);
+                }
+            }""")
+            assert fade["checks"] == 0 and 0 < fade["after"] < fade["before"], fade
             assert_meter_heights(page)
             opacity = {}
             # Animated centre round-trips can change latitude by ~1e-12°.

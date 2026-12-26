@@ -37,9 +37,9 @@
     return distance <= MAX_DISTANCE_METERS && distance <= MAX_SPEED_METERS_PER_SECOND * elapsed / 1000;
   }
 
-  function atPosition(feature, coordinates, heading) {
+  function atPosition(feature, coordinates, heading, targetHeading) {
     const samePosition = samePoint(feature.geometry.coordinates, coordinates);
-    const sameHeading = heading === headingOf(feature);
+    const sameHeading = heading === targetHeading;
     if (samePosition && sameHeading) return feature;
     const updated = { ...feature };
     if (!samePosition) updated.geometry = { ...feature.geometry, coordinates };
@@ -70,11 +70,14 @@
   function nextPoint(feature, previous, time, duration, headingProperty, typeProperty) {
     const observed = timeOf(feature);
     const point = { target: feature, displayed: feature, acceptedAt: time,
-      observed, latestObserved: observed, positionMove: null, headingMove: null };
+      observed, latestObserved: observed, targetHeading: headingOf(feature), positionMove: null, headingMove: null };
     if (!compatiblePoint(feature, previous, typeProperty)) return point;
 
     const older = observed < previous.latestObserved;
-    if (older) point.target = keepNewerFix(feature, previous.target, headingProperty);
+    if (older) {
+      point.target = keepNewerFix(feature, previous.target, headingProperty);
+      point.targetHeading = headingOf(point.target);
+    }
     if (!Number.isFinite(observed) || older) point.latestObserved = previous.latestObserved;
 
     const previousTarget = previous.target.geometry.coordinates, nextTarget = point.target.geometry.coordinates;
@@ -92,28 +95,30 @@
 
     const from = previous.displayed.geometry.coordinates;
     if (sameTarget) point.positionMove = previous.positionMove;
-    else if (!samePoint(from, nextTarget)) point.positionMove = { from, start: time, end: time + duration };
+    else if (!samePoint(from, nextTarget)) point.positionMove = {
+      from, longitudeDelta: angularDelta(from[0], nextTarget[0]), start: time, end: time + duration,
+    };
 
-    const heading = headingOf(point.target), fromHeading = headingOf(previous.displayed);
-    if (heading === headingOf(previous.target)) point.headingMove = previous.headingMove;
+    const heading = point.targetHeading, fromHeading = headingOf(previous.displayed);
+    if (heading === previous.targetHeading) point.headingMove = previous.headingMove;
     else if (heading !== null && fromHeading !== null && heading !== fromHeading) {
       point.headingMove = { from: fromHeading, delta: angularDelta(fromHeading, heading), start: time, end: time + duration };
     }
     point.displayed = atPosition(point.target,
-      point.positionMove ? from : nextTarget, point.headingMove ? fromHeading : heading);
+      point.positionMove ? from : nextTarget, point.headingMove ? fromHeading : heading, heading);
     return point;
   }
 
   function advance(point, time) {
     const target = point.target.geometry.coordinates;
-    let coordinates = target, heading = headingOf(point.target);
+    let coordinates = target, heading = point.targetHeading;
     const position = point.positionMove;
     if (position) {
       if (time >= position.end) point.positionMove = null;
       else {
         const progress = Math.max(0, (time - position.start) / (position.end - position.start));
         const [longitude, latitude] = position.from;
-        const interpolated = longitude + angularDelta(longitude, target[0]) * progress;
+        const interpolated = longitude + position.longitudeDelta * progress;
         coordinates = [((interpolated + 540) % 360) - 180, latitude + (target[1] - latitude) * progress];
       }
     }
@@ -125,7 +130,7 @@
         heading = (rotation.from + rotation.delta * progress + 360) % 360;
       }
     }
-    point.displayed = atPosition(point.target, coordinates, heading);
+    point.displayed = atPosition(point.target, coordinates, heading, point.targetHeading);
   }
 
   function create({ onFrame, now = () => root.performance?.now() ?? Date.now(),
@@ -134,7 +139,8 @@
     headingProperty = "heading", typeProperty = "vehicleType" }) {
     if (typeof onFrame !== "function") throw new TypeError("An animation frame callback is required");
     const preference = matchMedia?.("(prefers-reduced-motion: reduce)");
-    let data = null, points = new Map(), slots = [], moving = [], pending = null, lastFrameAt = -Infinity, disposed = false;
+    let data = null, points = new Map(), displayedFeatures = [], differences = 0, moving = [];
+    let pending = null, lastFrameAt = -Infinity, disposed = false;
     const canAnimate = () => typeof requestFrame === "function" && typeof cancelFrame === "function"
       && document?.hidden !== true && preference?.matches !== true;
 
@@ -143,10 +149,21 @@
       pending = null;
     }
 
+    function syncDisplayed(point) {
+      const index = point.index, original = data.features[index];
+      if (displayedFeatures[index] === original) {
+        if (point.displayed !== original) differences++;
+      } else if (point.displayed === original) {
+        differences--;
+      }
+      displayedFeatures[index] = point.displayed;
+    }
+
     function finishMoves() {
       for (const point of moving) {
         point.positionMove = point.headingMove = null;
         point.displayed = point.target;
+        syncDisplayed(point);
       }
       moving = [];
       cancelPending();
@@ -154,8 +171,9 @@
 
     function publish(time) {
       lastFrameAt = time;
-      const features = slots.map((point, index) => point?.displayed ?? data.features[index]);
-      const collection = features.some((feature, index) => feature !== data.features[index]) ? { ...data, features } : data;
+      // Static features stay in place. Only moving points update the array
+      // between frames, and the published array belongs to that frame.
+      const collection = differences ? { ...data, features: displayedFeatures.slice() } : data;
       try { onFrame(collection); }
       catch (error) { finishMoves(); throw error; }
     }
@@ -174,8 +192,13 @@
         return;
       }
       if (time - lastFrameAt >= FRAME_MS) {
-        for (const point of moving) advance(point, time);
-        moving = moving.filter(point => point.positionMove || point.headingMove);
+        let active = 0;
+        for (const point of moving) {
+          advance(point, time);
+          syncDisplayed(point);
+          if (point.positionMove || point.headingMove) moving[active++] = point;
+        }
+        moving.length = active;
         publish(time);
       }
       schedule();
@@ -207,7 +230,8 @@
       const oldPoints = points;
       data = collection;
       points = new Map();
-      slots = [];
+      displayedFeatures = [];
+      differences = 0;
       moving = [];
       // A source larger than the motion budget still gets the full snapshot.
       if (data.features.length > MAX_FEATURES) {
@@ -216,13 +240,15 @@
         onFrame(data);
         return;
       }
-      for (const feature of data.features) {
+      displayedFeatures = data.features.slice();
+      for (const [index, feature] of data.features.entries()) {
         const id = identity(feature);
         const point = id === undefined || points.has(id) ? null
           : nextPoint(feature, oldPoints.get(id), time, duration, headingProperty, typeProperty);
-        slots.push(point);
         if (!point) continue;
+        point.index = index;
         points.set(id, point);
+        syncDisplayed(point);
         if (point.positionMove || point.headingMove) moving.push(point);
       }
       if (!moving.length) cancelPending();
@@ -246,7 +272,7 @@
       preference?.removeEventListener?.("change", visibilityChanged);
       data = null;
       points.clear();
-      slots = [];
+      displayedFeatures = [];
     }
 
     return Object.freeze({ prepare, update, dispose });

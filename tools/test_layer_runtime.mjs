@@ -237,6 +237,13 @@ const accessorGeometry = Object.assign(Object.create(null), { type: "Point" });
 accessorGeometry.coordinates = [30, 60];
 Object.defineProperty(accessorGeometry.coordinates, "0", { enumerable: true, get: () => 30 });
 assert.throws(() => validateGeoJson(accessorGeometry), /вычисляемые поля/);
+const shadowed = validateGeoJson(JSON.stringify({type:"Feature",geometry:{type:"Point",coordinates:[30,60]},
+  properties:{toString:"name",hasOwnProperty:true,constructor:"ignored",receivedAt:"1798233327549"}}));
+assert.equal(shadowed.data.features[0].properties.toString,"name");
+assert.equal(shadowed.data.features[0].properties.hasOwnProperty,true);
+assert(!Object.hasOwn(shadowed.data.features[0].properties,"constructor"));
+assert.equal(shadowed.data.features[0].properties.receivedAt,"1798233327549");
+assert.throws(() => validateGeoJson("🌲".repeat(524289)), /2 МиБ/);
 
 const denseCoordinates = Array.from({ length: 50001 }, (_, index) => [30, 59 + index / 1000000]);
 assert.throws(() => validateGeoJson(JSON.stringify({
