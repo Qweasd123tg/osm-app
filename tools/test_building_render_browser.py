@@ -80,6 +80,9 @@ def check_sources(page, colours):
     page.evaluate("""ring => {
         window.AndroidHost={requestViewportBuildings(){}, cancelViewportBuildings(){}};
         cityPacks.set('fixture',{id:'fixture',status:'installed',revision:'1',bounds:[[30,59],[31,60.5]]});
+        // Request local provenance explicitly. Ordinary browsing uses the
+        // existing vector roofs and no longer duplicates the city tiles.
+        state.confidence = true;
         refreshViewportTiles();
         window.baseVisible = () => map.getLayoutProperty('basemap-volumes','visibility') !== 'none'
             && map.getPaintProperty('basemap-volumes','fill-extrusion-opacity') > 0;
@@ -180,6 +183,7 @@ def check_sources(page, colours):
         && map.queryRenderedFeatures([195,422],{layers:[homeCell.extrusion]}).length > 0""")
     wait_for_idle(page)
     assert page.evaluate("baseReloads") == 0, "Switching roofs should not reload the whole vector basemap"
+    page.evaluate("() => {state.confidence = false; applyMapState()}")
     local = page.evaluate("homeCell.extrusion")
     # The north edge enters a new z15 row. The owner building remains on
     # screen and has a 12 m local roof and a 6 m roof in the base map.
@@ -238,7 +242,19 @@ def check_sources(page, colours):
     wait_for_idle(page)
     assert page.evaluate("""baseVisible() && map.queryRenderedFeatures([195,422],
         {layers:['basemap-volumes']}).some(f=>f.properties.render_height===6)"""), "Old roofs masked the new area"
-    page.evaluate("center => {map.jumpTo({center})}", point(2016, 2944))
+    page.wait_for_function("""viewport.loaded.size===0 && !map.getSource(homeCell.source) &&
+        !map.getLayer(homeCell.extrusion) && !map.getSource(farCell.source)""")
+    # Start a fresh local session to test failure recovery independently of
+    # the released sources.
+    page.evaluate("""({centre, ring}) => {
+        state.confidence = true;
+        map.jumpTo({center:centre});
+        refreshViewportTiles();
+        const bounds = viewportBounds();
+        for (const tile of viewport.desired.values()) {
+            if (boundsIntersect(tile.bounds, bounds)) addCell(tile.id, tile.id===owner ? ring : null);
+        }
+    }""", {"centre": point(2016, 2944), "ring": ring})
     page.wait_for_function("!baseVisible() && viewport.loaded.get(owner).ready")
     # A failed new cell must release the lock even with no further camera
     # or source events. A failure outside the screen must not.
@@ -262,7 +278,7 @@ def check_sources(page, colours):
         return baseVisible() && map.getPaintProperty(homeCell.extrusion,'fill-extrusion-opacity')===0;
     }"""), "A failed visible cell left an incomplete city pack over the base map"
     page.evaluate("center => {map.jumpTo({center})}", point(2016, 2944))
-    page.evaluate("discardViewportTiles(true); applyMapState()")
+    page.evaluate("state.confidence=false; discardViewportTiles(true); applyMapState()")
     page.wait_for_function("baseVisible() && !map.getSource(homeCell.source) && !map.getSource(farCell.source)")
     check_rgb(sample(page, "basemap-volumes"), colours["light"]["flat"], "restored vector roof")
 

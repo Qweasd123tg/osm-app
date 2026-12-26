@@ -150,6 +150,9 @@ def main():
                 // manifest or a native tile request running in the background.
                 map.off('moveend', scheduleViewportTiles);
                 clearTimeout(viewport.timer);
+                // Explicit local height provenance selects the local layer
+                // even when the vector basemap contains its own buildings.
+                state.confidence = true;
                 const buildings = map.getSource('buildings')._data;
                 addViewportTile('15/19147/9528', {buildings, featureCount:buildings.features.length});
                 // Finish the visible grid before the viewport can take

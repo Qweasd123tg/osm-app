@@ -94,6 +94,8 @@ const viewport = {
   signature: null,
   blockedSignature: null,
   desired: new Map(),
+  vectorOnly: false,
+  vectorBackup: false,
   pending: new Set(),
   reads: new Map(),
   retry: [],
@@ -1869,6 +1871,7 @@ function activateShadowExtension(options, signal) {
   shadowFailedView = null;
   shadowRetryAt = 0;
   applyMapState();
+  scheduleViewportTiles();
   scheduleShadowViewport();
   const timer = window.setInterval(scheduleShadowViewport, 60000);
   return () => {
@@ -1879,7 +1882,7 @@ function activateShadowExtension(options, signal) {
     if (pendingScene?.background) cancelSceneLoad();
     invalidateFrameRequest();
     window.AndroidHost?.cancelShadowFrame?.();
-    if (mapReady) applyMapState();
+    if (mapReady) { applyMapState(); scheduleViewportTiles(); }
   };
 }
 
@@ -2726,9 +2729,13 @@ function buildingAlpha(scale = buildingScale()) {
   return state.buildingOpacity * (Math.round(48 * t * t * (3 - 2 * t)) / 48);
 }
 
+function windNeedsLocalBuildings() {
+  return windUI?.needsBuildings() && (offlineBasemap.isUsingStreets() || !navigator.onLine);
+}
+
 function needsLocalBuildings() {
   // The local city street source has no footprints. The online map does.
-  return mapReady && ((windUI?.needsBuildings() && (offlineBasemap.isUsingStreets() || !navigator.onLine))
+  return mapReady && (windNeedsLocalBuildings()
     || (state.mode === "3d" && buildingScale() < volumeLimit())
     || (offlineBasemap.isUsingStreets() && buildingScale() < buildingDetail.flatScaleMeters));
 }
@@ -2737,6 +2744,23 @@ function needsLocalBuildings() {
 // local coverage requires the whole visible grid. Keeping it only requires
 // roofs already being drawn in the overlapping part of the next view.
 let activeRoofs = null;
+
+function preferVectorRoofs() {
+  // City features carry height provenance and geometry used to cast shadows.
+  // Ordinary browsing needs only one 3D source, including after moveend.
+  return !state.confidence && !shadowExtensionActive && !(data && !data.background);
+}
+
+function useVectorInsteadOfCity(bounds) {
+  if (!state.buildings || state.mode !== "3d" || offlineBasemap.isUsingStreets()
+    || !preferVectorRoofs() || windNeedsLocalBuildings()) return false;
+  if (!hasVectorRoofs(undefined, viewport.vectorOnly)) return false;
+  if (activeRoofs !== viewport || !canKeepLocalRoofs(bounds)) return true;
+  // A full alternative may have arrived during a gesture. Remember it
+  // here as well as on source events, before zooming out drops z14.
+  viewport.vectorBackup = true;
+  return false;
+}
 
 function canKeepLocalRoofs(bounds) {
   // A pending edge can fill in. A failed cell or the edge of the
@@ -2772,17 +2796,23 @@ function buildingView(scale = buildingScale()) {
   const bounds = (volume || localFlat) && (hasScene || viewport.loaded.size) ? viewportBounds() : null;
   const vectorAvailable = volume && (hasScene || viewport.desired.size > 0 || viewport.loaded.size > 0)
     && !offlineBasemap.isUsingStreets();
-  // A late worker reply must not swap sources halfway through a gesture.
-  // The final moveend / touch release evaluates full local coverage again.
-  const keepVector = vectorAvailable && activeRoofs === "vector" && (mapTouchActive || map.isMoving())
-    && hasVectorRoofs(undefined, true);
-  const fromViewport = !keepVector && bounds && (
-    (volume && activeRoofs === viewport && canKeepLocalRoofs(bounds)) || hasViewportBuildings(bounds));
+  // Keep an existing local roof until it leaves the view. Otherwise a
+  // usable vector roof must not be replaced by a late native batch just
+  // because the camera stopped moving.
+  const keepLocal = volume && bounds && activeRoofs === viewport && canKeepLocalRoofs(bounds);
+  const ordinary = preferVectorRoofs();
+  const vectorReady = vectorAvailable && !keepLocal && hasVectorRoofs(undefined, ordinary || activeRoofs === "vector");
+  const keepVector = vectorReady && (ordinary || (activeRoofs === "vector" && (mapTouchActive || map.isMoving())));
+  // On a slow network, a city roof can be the first one actually shown
+  // while other city cells still load. Do not overwrite it when MVT wins
+  // the race against those neighbours.
+  const fromViewport = !keepVector && bounds && (keepLocal || hasViewportBuildings(bounds)
+    || (volume && !vectorReady && !hasScene && canKeepLocalRoofs(bounds)));
   const sceneCoversView = !keepVector && !fromViewport && hasScene && bounds && sceneRoofCoverage(bounds);
   const base = volume && !sceneCoversView && !fromViewport;
   // A street-only city pack has no building fallback. Show each local cell
   // as it arrives there, or when the network has no usable roofs.
-  const vectorFallback = base && vectorAvailable && (keepVector || hasVectorRoofs(undefined, activeRoofs === "vector"));
+  const vectorFallback = base && vectorReady;
   const holdLocal = volume && !fromViewport && (sceneCoversView || vectorFallback);
   const owner = !volume ? null : fromViewport ? viewport : sceneCoversView ? data : vectorFallback ? "vector" : null;
   return { volume, flat, localFlat, fromViewport, alpha: buildingAlpha(scale), base, owner,
@@ -2997,6 +3027,8 @@ function cancelViewportRequest(keep) {
 }
 
 function discardViewportTiles(cancel = false) {
+  viewport.vectorOnly = false;
+  viewport.vectorBackup = false;
   if (activeRoofs === viewport) activeRoofs = null;
   if (cancel) cancelViewportRequest();
   else {
@@ -3054,12 +3086,13 @@ const changedBuildingSources = new Set();
 function viewportSourceReady(event) {
   const source = event.sourceId;
   if (!(source === "openmaptiles" || source?.startsWith("viewport-buildings-"))) return;
-  if (!viewport.loaded.size && !data?.buildings.features.length) return;
+  if (!viewport.loaded.size && !data?.buildings.features.length && !viewport.requestId && !viewport.vectorOnly) return;
   const scheduled = changedBuildingSources.size > 0;
   changedBuildingSources.add(source);
   if (scheduled) return;
   queueMicrotask(() => {
-    let changed = changedBuildingSources.has("openmaptiles");
+    const vectorChanged = changedBuildingSources.has("openmaptiles");
+    let changed = vectorChanged;
     for (const sourceId of changedBuildingSources) {
       if (sourceId === "openmaptiles") continue;
       const id = sourceId.slice("viewport-buildings-".length).replaceAll("-", "/");
@@ -3080,6 +3113,13 @@ function viewportSourceReady(event) {
     }
     changedBuildingSources.clear();
     if (changed && (viewport.loaded.size || data?.buildings.features.length)) updateBuildingVisibility();
+    // A vector tile may arrive after the city request started, or turn
+    // out to be empty after camera release. Reconcile only on a change
+    // of coverage, outside MapLibre's synchronous source updates.
+    if (vectorChanged && (viewport.pack || viewport.vectorOnly) && mapReady && !document.hidden
+      && !mapTouchActive && !map.isMoving() && needsLocalBuildings()) {
+      if (useVectorInsteadOfCity(viewportBounds()) !== viewport.vectorOnly) refreshViewportTiles();
+    }
   });
 }
 
@@ -3308,7 +3348,7 @@ function refreshViewportTiles() {
   const bounds = viewportBounds();
   const zoom = map.getZoom();
   if (!pack || !bounds || (!state.buildings && !windUI?.needsBuildings()) || !boundsIntersect(bounds, pack.bounds)) {
-    if (viewport.requestId || viewport.loaded.size) {
+    if (viewport.requestId || viewport.loaded.size || viewport.vectorOnly) {
       discardViewportTiles(true);
       viewport.signature = null;
       viewport.blockedSignature = null;
@@ -3316,14 +3356,27 @@ function refreshViewportTiles() {
     }
     return;
   }
-  if (!needsLocalBuildings()) {
+  const needed = needsLocalBuildings();
+  // A late vector response must not change a visible city roof. Once the
+  // camera goes flat we can free those cells, even if the distant tiles
+  // no longer contain any roofs. Keep the warm cache on street-only maps.
+  const releaseHidden = !needed && viewport.vectorBackup && preferVectorRoofs() && !offlineBasemap.isUsingStreets();
+  if (releaseHidden || (needed && useVectorInsteadOfCity(bounds))) {
+    if (viewport.pack || viewport.requestId || viewport.loaded.size) {
+      discardViewportTiles(true);
+      viewport.signature = viewport.blockedSignature = null;
+      updateBuildingVisibility();
+    }
+    viewport.vectorOnly = true;
+    return;
+  }
+  if (!needed) {
     cancelViewportRequest();
     viewport.signature = null;
-    // Stop native work and drawing, retaining only the bounded ready cache so
-    // returning to street detail does not delete/recreate unchanged sources.
     updateBuildingVisibility();
     return;
   }
+  viewport.vectorOnly = false;
   const z = viewportTileZoom(zoom);
   let desired = desiredViewportTiles(bounds, pack.bounds, z);
   const capacity = Math.min(viewportMaxTiles, viewportBudget().tiles);
@@ -3548,7 +3601,7 @@ Object.assign(window.SloiApp, {
       const previousKey = previous && `${previous.id}|${previous.catalogRevision}`;
       const nextKey = next && `${next.id}|${next.catalogRevision}`;
       if (previousKey !== nextKey) {
-        if (viewport.requestId || viewport.loaded.size) {
+        if (viewport.requestId || viewport.loaded.size || viewport.vectorOnly) {
           discardViewportTiles(true);
           applyMapState();
         }
@@ -4513,6 +4566,7 @@ elements.confidenceToggle.addEventListener("change", () => {
   state.confidence = elements.confidenceToggle.checked;
   haptic();
   applyMapState();
+  scheduleViewportTiles();
 });
 elements.timeRange.addEventListener("input", () => {
   stopPlayback();

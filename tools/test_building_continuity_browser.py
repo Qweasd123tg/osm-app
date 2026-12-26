@@ -180,8 +180,13 @@ def main():
             page.evaluate("distances.set('buildings',0)")
             assert page.evaluate("map.getLayoutProperty(fixtureIds.extrusion,'visibility')") == "visible"
             assert page.evaluate("map.getPitch()") == pitch
-            requests_before = page.evaluate("buildingRequests.length")
-            page.evaluate("state.mode='2d';applyMapState();refreshViewportTiles()")
+            # Take the count in the same task as the switch. A previously
+            # scheduled 3D refresh can otherwise fire between two RPCs.
+            requests_before = page.evaluate("""() => {
+                const before = buildingRequests.length;
+                state.mode='2d';applyMapState();refreshViewportTiles();
+                return before;
+            }""")
             page.wait_for_timeout(220)
             assert page.evaluate("buildingRequests.length") == requests_before
             assert page.evaluate("map.getLayoutProperty(fixtureIds.extrusion,'visibility')") == "none"
