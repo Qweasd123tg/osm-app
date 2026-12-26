@@ -136,11 +136,12 @@
   function create({ onFrame, now = () => root.performance?.now() ?? Date.now(),
     requestFrame = root.requestAnimationFrame?.bind(root), cancelFrame = root.cancelAnimationFrame?.bind(root),
     document = root.document, matchMedia = root.matchMedia?.bind(root),
-    headingProperty = "heading", typeProperty = "vehicleType" }) {
+    headingProperty = "heading", typeProperty = "vehicleType", ready = null }) {
     if (typeof onFrame !== "function") throw new TypeError("An animation frame callback is required");
     const preference = matchMedia?.("(prefers-reduced-motion: reduce)");
     let data = null, points = new Map(), displayedFeatures = [], differences = 0, moving = [];
-    let pending = null, lastFrameAt = -Infinity, disposed = false;
+    let transition = null;
+    let pending = null, lastFrameAt = -Infinity, disposed = false, deferred = false;
     const canAnimate = () => typeof requestFrame === "function" && typeof cancelFrame === "function"
       && document?.hidden !== true && preference?.matches !== true;
 
@@ -160,6 +161,7 @@
     }
 
     function finishMoves() {
+      deferred = false;
       for (const point of moving) {
         point.positionMove = point.headingMove = null;
         point.displayed = point.target;
@@ -174,7 +176,12 @@
       // Static features stay in place. Only moving points update the array
       // between frames, and the published array belongs to that frame.
       const collection = differences ? { ...data, features: displayedFeatures.slice() } : data;
-      try { onFrame(collection); }
+      // A new snapshot gets a fresh list, even if the moving slots coincide.
+      // Its identity tells the uploader whether the worker has the right
+      // baseline. Keep completed slots until all movement has stopped so
+      // coalescing frames cannot drop the last position of an early finisher.
+      if (!moving.length) transition = null;
+      try { onFrame(collection, transition); }
       catch (error) { finishMoves(); throw error; }
     }
 
@@ -192,6 +199,9 @@
         return;
       }
       if (time - lastFrameAt >= FRAME_MS) {
+        // A blocked map worker can take several ticks. Stop requesting
+        // frames rather than building snapshots which could never be drawn.
+        if (ready && !ready()) { deferred = true; return; }
         let active = 0;
         for (const point of moving) {
           advance(point, time);
@@ -202,6 +212,13 @@
         publish(time);
       }
       schedule();
+    }
+
+    function resumeDeferred() {
+      if (!deferred || disposed) return false;
+      deferred = false;
+      tick(); // Interpolate at the current time, never replay missed ticks.
+      return true;
     }
 
     function prepare(collection) {
@@ -225,6 +242,7 @@
 
     function update(collection, durationMs) {
       if (disposed) return;
+      deferred = false;
       const time = now();
       const duration = Number.isFinite(durationMs) && canAnimate() ? Math.min(MAX_DURATION_MS, Math.max(0, durationMs)) : 0;
       const oldPoints = points;
@@ -236,6 +254,7 @@
       // A source larger than the motion budget still gets the full snapshot.
       if (data.features.length > MAX_FEATURES) {
         cancelPending();
+        transition = null;
         lastFrameAt = time;
         onFrame(data);
         return;
@@ -251,6 +270,10 @@
         syncDisplayed(point);
         if (point.positionMove || point.headingMove) moving.push(point);
       }
+      // MapLibre diffs require a unique id on every feature. A collection
+      // with duplicate/missing ids or non-points uses full snapshots.
+      transition = moving.length && points.size === data.features.length
+        ? moving.map(point => point.index) : null;
       if (!moving.length) cancelPending();
       publish(time);
       schedule();
@@ -271,11 +294,12 @@
       document?.removeEventListener?.("visibilitychange", visibilityChanged);
       preference?.removeEventListener?.("change", visibilityChanged);
       data = null;
+      transition = null;
       points.clear();
       displayedFeatures = [];
     }
 
-    return Object.freeze({ prepare, update, dispose });
+    return Object.freeze({ prepare, update, resumeDeferred, dispose });
   }
 
   root.SloiGeoJsonMotion = Object.freeze({ create });

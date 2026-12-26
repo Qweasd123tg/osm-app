@@ -141,6 +141,42 @@ assert.equal(detour.drawbridge, true);
 assert.equal(detour.legs[1].stops[0].id, "5");
 assert.equal(detour.legs[2].stops.at(-1).id, "6");
 
+// Busy corridor with many operators sharing the same platforms. At
+// an equal cost, retain the original order of routes and same-stop
+// interchanges. Unrelated services across town do not need distances.
+const corridor = Array.from({ length: 14 }, (_, i) => {
+  const id = String(1000 + i);
+  stops[id] = ["Остановка " + id, ...xy(1400 + i * 85)];
+  return id;
+});
+const service = (id, type, path) => ({
+  id: String(id), number: String(id), type, directions: [
+    { id: 1, stops: path, seconds: path.map((_, i) => i * 60) },
+  ],
+});
+city.routes = [
+  ...Array.from({ length: 28 }, (_, i) => service(100 + i, "bus", ["1", ...corridor])),
+  ...Array.from({ length: 28 }, (_, i) => service(200 + i, "tram", [...corridor, "3"])),
+  ...Array.from({ length: 80 }, (_, i) => service(300 + i, "trolley", Array.from({ length: 12 }, (_, j) => {
+    const id = String(2000 + i * 12 + j);
+    stops[id] = ["Остановка " + id, ...xy(j * 100, 3200 + i * 100)];
+    return id;
+  }))),
+];
+local.walk = walk;
+let distanceChecks = 0;
+const hypot = Math.hypot;
+try {
+  Math.hypot = (...args) => { distanceChecks++; return hypot(...args); };
+  const busyCorridor = await plan(request);
+  assert.deepEqual(numbers(busyCorridor), Array.from({ length: 10 }, (_, i) => "100," + (200 + i)));
+  assert.ok(busyCorridor.every(trip => trip.duration === 900 && trip.transfers === 1 && !trip.walkingDistance));
+  assert.ok(busyCorridor.every(trip => trip.legs[0].stops.at(-1).id === trip.legs[1].stops[0].id));
+  assert.ok(distanceChecks < 3000, "Shared platforms need a bounded number of distance calculations: " + distanceChecks);
+} finally {
+  Math.hypot = hypot;
+}
+
 city.routes = [direct, parallel];
 const route = catalog.route;
 catalog.route = async id => {

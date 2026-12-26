@@ -35,6 +35,24 @@
     return feature.properties = { ...props };
   }
 
+  // Within a motion transition the feed, labels and sprites stay fixed.
+  // Compare with the last frame actually submitted, not with a skipped tick.
+  function vehicleChanges(previous, frame, slots) {
+    const update = [];
+    for (const index of slots) {
+      const before = previous.features[index], after = frame.features[index];
+      if (before === after) continue;
+      const heading = after.properties.__moduleVehicleHeading;
+      const turned = heading !== before.properties.__moduleVehicleHeading;
+      if (!turned && before.geometry === after.geometry) continue;
+      const change = { id: after.id };
+      if (before.geometry !== after.geometry) change.newGeometry = after.geometry;
+      if (turned) change.addOrUpdateProperties = [{ key: "__moduleVehicleHeading", value: heading }];
+      update.push(change);
+    }
+    return update;
+  }
+
   function settingsObject(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Настройки должны быть объектом");
     const copy = json(value, "Настройки", limits.maxSettingsBytes);
@@ -768,30 +786,62 @@
           }
           if (!record.motion && pointTransitionMs > 0 && typeof root.SloiGeoJsonMotion?.create === "function") {
             const owned = record;
-            let queued = null, submittedEmpty = checked.data.features.length === 0;
-            const publish = frame => {
+            let queued = null;
+            const source = owned.ownedSource;
+            let allowDiff = vehicleMarkers && typeof source.updateData === "function";
+            let baseline = null, submitted = existingSource ? null : checked.data;
+            const publish = (frame, transition = null) => {
               if (entry.session !== session || session.controller.signal.aborted
                 || this.map.getSource(owned.source) !== owned.ownedSource) {
                 owned.motion?.dispose(); queued = null;
                 return;
               }
               const empty = frame.features.length === 0;
-              if (empty && submittedEmpty) {
+              if (frame === submitted || (empty && submitted?.features.length === 0)) {
                 queued = null; owned.publishWatchedFrame?.(frame); return;
               }
               // A slow worker needs only the most recent animation frame.
               // Send clears once immediately so stale vehicles cannot linger.
-              if (!empty && owned.ownedSource.loaded?.() === false) { queued = frame; return; }
-              queued = null; submittedEmpty = empty;
-              try { owned.ownedSource.setData(frame); owned.publishWatchedFrame?.(frame); }
+              if (!empty && source.loaded?.() === false) { queued = { frame, transition }; return; }
+              queued = null;
+              // addSource supplied the initial frame. Each new GPS snapshot
+              // and the exact end of a transition use setData. If the
+              // worker missed the first frame, its first queued one is full.
+              const batch = allowDiff && frame.features.length >= 8 ? transition : null;
+              const changes = batch && batch === baseline ? vehicleChanges(submitted, frame, batch) : null;
+              baseline = batch;
+              submitted = frame;
+              try {
+                if (changes === null) source.setData(frame);
+                else if (changes.length) {
+                  try { source.updateData({ update: changes }); }
+                  catch (_) {
+                    allowDiff = false; baseline = null;
+                    source.setData(frame);
+                  }
+                }
+                owned.publishWatchedFrame?.(frame);
+              }
               catch (error) { this.fail(entry, session, error); }
             };
             const flush = event => {
-              if (event.sourceId === owned.source && queued && owned.ownedSource.loaded?.() !== false) publish(queued);
+              if (event.sourceId !== owned.source) return;
+              // A pan may abort a single tile without invalidating the
+              // worker's source data. Only recover a failed source update.
+              if (baseline && !event.tile && !event.coord && (event.type === "error" || event.type === "dataabort")) {
+                // Restore the complete latest frame exactly once. Never
+                // continue applying diffs against an uncertain worker state.
+                if (event.type === "error") allowDiff = false;
+                queued ??= { frame: submitted, transition: null };
+                baseline = submitted = null;
+              }
+              if (source.loaded?.() === false) return;
+              if (owned.motion?.resumeDeferred()) return;
+              if (queued) publish(queued.frame, queued.transition);
             };
             record.motion = root.SloiGeoJsonMotion.create({
               document: root.document, headingProperty: pointHeading, typeProperty: pointType,
-              matchMedia: root.matchMedia?.bind(root), onFrame: publish,
+              matchMedia: root.matchMedia?.bind(root), onFrame: publish, ready: () => source.loaded?.() !== false,
             });
             this.map.on("sourcedata", flush);
             this.map.on("dataabort", flush);

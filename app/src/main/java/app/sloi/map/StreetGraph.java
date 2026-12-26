@@ -87,6 +87,7 @@ final class StreetGraph implements AutoCloseable {
     }
 
     private final SnapArea[] areas = new SnapArea[8];
+    final LocalPathfinder.SnapCache snaps = new LocalPathfinder.SnapCache();
     private int nextArea;
 
     synchronized SnapArea area(double x, double y) {
@@ -102,7 +103,11 @@ final class StreetGraph implements AutoCloseable {
         nextArea = (nextArea + 1) % areas.length;
     }
 
-    @Override public synchronized void close() { data = null; Arrays.fill(areas, null); }
+    @Override public synchronized void close() {
+        data = null;
+        Arrays.fill(areas, null);
+        snaps.clear();
+    }
 
     private static void checkInterrupted() throws InterruptedIOException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Работа с графом прервана");

@@ -40,6 +40,27 @@ assert(platforms.every(item=>item.kind==='bus_stop' && item.subtitle.includes('�
 assert.equal((await search.search('Ост. Ул. Ленина'))[0].kind,'bus_stop');
 assert.equal((await search.search('Невский пр-т'))[0].kind,'metro_station');
 assert.equal(files.length,2, 'Load only local snapshots and reuse the validated indexes');
+// Repeated typing should only test candidates with the matching word prefix.
+// The actual city snapshot contains thousands of names.
+const prefixQueries = [
+  ['остановка Капитанская', 'остановка Капитанская улица'],
+  ['ост. Ул. Ленина', 'остановка Ленина у'],
+];
+for (const pair of prefixQueries) {
+  for (const text of pair) assert.ok((await search.search(text)).length > 0, text);
+}
+vm.runInContext(`
+  let starts = 0;
+  const originalStartsWith = String.prototype.startsWith;
+  String.prototype.startsWith = function (prefix) {
+    starts++;
+    return originalStartsWith.call(this, prefix);
+  };
+`, env);
+const indexed = await search.search('остановка Капитанская улица');
+assert.deepEqual(JSON.stringify(indexed), JSON.stringify(platforms));
+assert.ok(vm.runInContext('starts', env) < 250, 'A selective prefix must not scan the whole city');
+vm.runInContext('String.prototype.startsWith = originalStartsWith', env);
 const cancel = new AbortController(); cancel.abort();
 await assert.rejects(search.search('м Невский', {signal:cancel.signal}),{name:'AbortError'});
 center={lat:55.7558,lng:37.6173};
@@ -68,9 +89,26 @@ assert.equal(closeStops[0].transportType,'bus');
 assert.match(closeStops[0].subtitle,/24, 27, 191 → Литейный пр\./);
 assert.match(closeStops[1].subtitle,/24 → Большая Конюшенная/);
 assert.equal((await search.search('остановка Невский проспект'))[0].stopId,'1');
-local.routes.push({number:'5',type:'trolley',directions:[{stops:['1','4']}]});
+// Search enrichment is scoped to the index and revision. Even partial
+// queries for the same platforms must reuse its service summaries.
+let routeScans = 0;
+const localRoutes = local.routes;
+Object.defineProperty(local, 'routes', { get() { routeScans++; return localRoutes; } });
+env.SloiTransitCatalog.revision++;
+const first = await search.search('остановка Невский пр');
+assert.equal(routeScans,1);
+const repeated = await search.search('остановка Невский проспект');
+assert.equal(routeScans,1);
+assert.equal(repeated[0].subtitle,first[0].subtitle);
+center={lng:30.325,lat:59.935};
+const moved = await search.search('остановка Невский проспект');
+assert.equal(routeScans,1);
+assert.notEqual(moved[0].distanceLabel,repeated[0].distanceLabel);
+center={lng:30.326,lat:59.935};
+localRoutes.push({number:'5',type:'trolley',directions:[{stops:['1','4']}]});
 env.SloiTransitCatalog.revision++;
 const mixed=(await search.search('остановка Невский проспект'))[0];
+assert.equal(routeScans,2, 'Read the updated catalog after a revision change');
 assert.equal(mixed.transportType,undefined);
 assert.match(mixed.subtitle,/Тб 5, А 24, А 27, А 191/);
 assert.ok(!mixed.subtitle.includes('→'), 'No single direction when services diverge');

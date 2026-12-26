@@ -5,6 +5,7 @@ import java.io.InterruptedIOException;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Set;
 
 /** A* with virtual endpoints on directed street segments. All search state is per request. */
@@ -127,6 +128,23 @@ final class LocalPathfinder {
         boolean canRetry() { return gap > 2 && gap < RETRY_GAP && bidirectionalCost() > 100; }
     }
 
+    /** Completed projections onto one immutable graph. Exact endpoints recur
+     * across the separate walking approaches of an offline transit search. */
+    static final class SnapCache {
+        private static final int LIMIT = 64;
+        private record Key(double lon, double lat, boolean cycling, boolean avoidDrawbridges) {}
+        private final LinkedHashMap<Key, Snap> entries = new LinkedHashMap<>(LIMIT, .75f, true);
+
+        private synchronized Snap get(Key key) { return entries.get(key); }
+
+        private synchronized void put(Key key, Snap point) {
+            entries.put(key, point);
+            if (entries.size() > LIMIT) entries.remove(entries.keySet().iterator().next());
+        }
+
+        synchronized void clear() { entries.clear(); }
+    }
+
     private static boolean overlaps(StreetGraph graph, int u, double left, double right,
                                     double bottom, double top) throws IOException {
         int x = graph.lonE7(u), y = graph.latE7(u);
@@ -143,6 +161,13 @@ final class LocalPathfinder {
 
     private static Snap snap(StreetGraph graph, boolean cycling, double lon, double lat,
                              Set<Integer> excluded, boolean avoidDrawbridges) throws IOException {
+        // A retry excludes an isolated network and cannot reuse a regular snap.
+        SnapCache.Key key = excluded == null ? new SnapCache.Key(lon, lat, cycling, avoidDrawbridges) : null;
+        if (key != null) {
+            checkCancelled();
+            Snap hit = graph.snaps.get(key);
+            if (hit != null) return hit;
+        }
         double x = lon * E7, y = lat * E7;
         double scale = METRES * Math.cos(Math.toRadians(lat));
         // Avoid widening an already narrow search on small-segment graphs.
@@ -225,7 +250,9 @@ final class LocalPathfinder {
         checkCancelled();
         if (fresh != null) graph.remember(fresh);
         point.gap = Math.sqrt(nearest);
-        return point.a < 0 ? null : point;
+        if (point.a < 0) return null;
+        if (key != null) graph.snaps.put(key, point);
+        return point;
     }
 
     private Result search() throws IOException {
@@ -309,11 +336,12 @@ final class LocalPathfinder {
     }
 
     private Result result() throws IOException {
-        int[] path = new int[MAX_POINTS];
+        int[] path = new int[64];
         int size = 0;
         for (int v = last; v >= 0; v = ((int) state(v) & (BRIDGE - 1)) - 2) {
             if ((size & 255) == 0) checkCancelled();
             if (size == MAX_POINTS) throw new IOException("Слишком много точек маршрута");
+            if (size == path.length) path = Arrays.copyOf(path, Math.min(MAX_POINTS, size * 2));
             path[size++] = v;
         }
         boolean addStart = size == 0 || !at(from, path[size - 1]);

@@ -4,8 +4,38 @@ import vm from 'node:vm';
 
 const code = fs.readFileSync(new URL('../app/src/main/assets/stop-routes.js', import.meta.url), 'utf8');
 const display = {};
-vm.runInNewContext(code, { window: display });
+const displayContext = vm.createContext({ window: display });
+vm.runInContext(code, displayContext);
 const label = display.SloiStopRoutes.displayName;
+{
+  // A catalog can contain thousands of platforms. An official ID only
+  // requires measuring its candidate, while a name lookup can discard
+  // remote latitude bands before calculating spherical distances.
+  const api = display.SloiStopRoutes;
+  const query = [30.49, 60];
+  const remote = Array.from({ length: 4500 }, (_, i) => ({
+    id: String(i + 10), name: 'Товарищеский проспект', coordinates: [30.49, 59.4 + i / 100000],
+  }));
+  const near = { id: '1', name: 'Товарищеский проспект', coordinates: [30.49, 60 + 20 / 111320] };
+  const across = { id: '2', name: near.name, coordinates: [30.49, 60 + 55 / 111320] };
+  const candidates = [...remote, across, near];
+  const counted = vm.runInContext(`
+    let distanceCalls = 0;
+    const hypot = Math.hypot;
+    Math.hypot = (...args) => { distanceCalls++; return hypot(...args); };
+    () => { const calls = distanceCalls; distanceCalls = 0; return calls; }
+  `, displayContext);
+  assert.equal(api.matchPlatforms({ id: near.id, coordinates: query }, candidates).platform, near);
+  assert.equal(counted(), 1);
+  assert.equal(api.matchPlatforms({ id: remote[0].id, coordinates: query }, candidates).kind, 'missing');
+  assert.equal(counted(), 0);
+  assert.equal(api.matchPlatforms({ name: near.name, coordinates: query }, candidates).platform.id, near.id);
+  assert.equal(counted(), 2);
+  const ambiguous = api.matchPlatforms({ name: near.name, coordinates: query }, candidates, false);
+  assert.deepEqual(Array.from(ambiguous.platforms, p => p.id), ['1', '2']);
+  assert.equal(counted(), 2);
+  vm.runInContext('Math.hypot = hypot', displayContext);
+}
 assert.equal(label('Конечная станция "Ст. метро "Старая Деревня"'), 'Метро «Старая Деревня»');
 assert.equal(label('Конечная станция "Ул. Есенина" (посадки и высадки нет)'), 'Ул. Есенина (посадки и высадки нет)');
 assert.equal(display.SloiStopRoutes.terminalName('Конечная станция "Ул. Есенина" (посадки и высадки нет)'), 'Ул. Есенина');

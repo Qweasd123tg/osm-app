@@ -10,17 +10,38 @@
   const speed = 5; // 18 km/h, used only for old catalogues without relative GTFS times.
   const sortByCost = (a, b) => a.cost - b.cost;
 
-  // Do not board at depot/layover points explicitly marked as out of service.
-  function platform(id, [name, x, y], from, to) {
+  function distanceWithin(origin, maximum) {
+    const scale = Math.cos(origin[1] * Math.PI / 180);
+    // Reject stops outside a conservative bounding box before measuring
+    // the exact walking or transfer distance.
+    const bound = (maximum + 1) / 111195;
+    return ([x, y]) => {
+      const latitude = origin[1] - y;
+      if (Math.abs(latitude) > bound) return Infinity;
+      const longitude = (origin[0] - x) * scale;
+      return Math.abs(longitude) > bound ? Infinity : 111195 * Math.hypot(longitude, latitude);
+    };
+  }
+
+  function platform(id, [name, x, y], accessDistance, exitDistance) {
     const coordinates = [x, y];
+    return { id, name, coordinates, access: accessDistance(coordinates), egress: exitDistance(coordinates) };
+  }
+
+  // Do not board at depot/layover points explicitly marked as out of service.
+  // Only classify stops in reach of either endpoint or on itineraries that
+  // can actually connect to one of the endpoints.
+  function classifyPlatform(stop) {
+    if (stop.board !== undefined) return;
+    const { name } = stop;
     const both = /(?:посадки[\sи/–—-]+высадки|высадки[\sи/–—-]+посадки)\s+нет/iu.test(name);
     const combined = /(?:высадка\s*[-–/]\s*посадка|посадка\s*[-–/]\s*высадка)/iu.test(name);
-    const board = !both && !/посадки\s+нет|только высадка/iu.test(name)
+    stop.board = !both && !/посадки\s+нет|только высадка/iu.test(name)
       && (combined || !/[\s,(]высадка\)?\s*$/iu.test(name));
-    const exit = !both && !/высадки\s+нет|только посадка/iu.test(name)
+    stop.exit = !both && !/высадки\s+нет|только посадка/iu.test(name)
       && (combined || !/[\s,(]посадка\)?\s*$/iu.test(name));
-    return { id, name, coordinates, board, exit,
-      access: board ? metres(from, coordinates) : Infinity, egress: exit ? metres(to, coordinates) : Infinity };
+    if (!stop.board) stop.access = Infinity;
+    if (!stop.exit) stop.egress = Infinity;
   }
 
   async function candidates(index, types, from, to, directOnly, check, links) {
@@ -45,8 +66,9 @@
       if (link.first) first.push(link);
       else addOnward(link);
     }
+    const accessDistance = distanceWithin(from, ACCESS), exitDistance = distanceWithin(to, ACCESS);
     const get = id => {
-      if (!stops.has(id)) stops.set(id, platform(id, index.stops[id], from, to));
+      if (!stops.has(id)) stops.set(id, platform(id, index.stops[id], accessDistance, exitDistance));
       return stops.get(id);
     };
     for (const route of index.routes) {
@@ -56,8 +78,10 @@
         const path = direction.stops.map(get);
         const starts = [], ends = [];
         for (let i = 0; i < path.length; i++) {
-          if (path[i].access <= ACCESS && i + 1 < path.length) starts.push(i);
-          if (path[i].egress <= ACCESS && i > 0) ends.push(i);
+          const stop = path[i];
+          if (stop.access <= ACCESS || stop.egress <= ACCESS) classifyPlatform(stop);
+          if (stop.access <= ACCESS && i + 1 < path.length) starts.push(i);
+          if (stop.egress <= ACCESS && i > 0) ends.push(i);
         }
         if (!starts.length && !ends.length) continue;
         const times = direction.seconds;
@@ -80,51 +104,124 @@
           direct.push({ a, cost: a.cost + a.start.access + a.end.egress });
         }
         if (directOnly) continue;
+        function closestRide(near, k, boarding) {
+          let best;
+          for (const index of near) {
+            if ((boarding ? index >= k : index <= k) || path[k].id === path[index].id) continue;
+            const part = boarding ? ride(index, k) : ride(k, index);
+            if (best) { best.alternate = part; break; }
+            best = part;
+          }
+          return best;
+        }
         for (let k = 0; k < path.length; k++) {
+          if ((k & 255) === 0 && Date.now() >= nextYield) await yieldToUI();
           const stop = path[k];
+          classifyPlatform(stop);
           if (stop.exit && nearA.length) {
-            const [i, backup] = nearA.filter(i => i < k && stop.id !== path[i].id);
-            if (i != null) {
-              const part = ride(i, k);
-              if (backup != null) part.alternate = ride(backup, k);
-              first.push(part);
-            }
+            const part = closestRide(nearA, k, true);
+            if (part) first.push(part);
           }
           if (stop.board && nearB.length) {
-            const [j, backup] = nearB.filter(j => j > k && stop.id !== path[j].id);
-            if (j != null) {
-              const part = ride(k, j);
-              if (backup != null) part.alternate = ride(k, backup);
-              addOnward(part);
-            }
+            const part = closestRide(nearB, k, false);
+            if (part) addOnward(part);
           }
         }
       }
     }
-    const changes = new Map();
-    for (const a of first) {
-      if (Date.now() >= nextYield) await yieldToUI();
-      const x = col(a.end), y = row(a.end);
+    if (!first.length || !onward.size) return [direct.sort(sortByCost), []];
+    // Many services share the same arrival and boarding platforms. Reuse
+    // the geographically possible continuations for each shared arrival,
+    // preserving the original order of the grid cells and rides.
+    const arrivals = new Map();
+    for (const a of first) arrivals.set(a.end, (arrivals.get(a.end) || 0) + 1);
+    const nearby = new Map();
+    let retained = 0, scanned = 0;
+    const limit = 32768;
+    function* adjacent(stop) {
+      const x = col(stop), y = row(stop);
       for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
-        const options = onward.get((x + dx) + ":" + (y + dy));
-        if (!options) continue;
-        for (const b of options) {
-          if ((a.railKey && b.railKey) || a.route.id === b.route.id || a.start.id === b.end.id) continue;
-          const gap = metres(a.end.coordinates, b.start.coordinates);
-          if (gap > CHANGE) continue;
-          const cost = a.cost + b.cost + a.start.access + b.end.egress + gap;
-          // Keep a second interchange in case the shortest crossing is blocked.
-          const key = a.route.id + ":" + b.route.id + ":" + (a.end.id === b.start.id);
-          const pair = changes.get(key);
-          if (!pair) changes.set(key, [{ a, b, cost }]);
-          else if (cost < pair[0].cost) {
-            pair[1] = pair[0];
-            pair[0] = { a, b, cost };
-          } else if (!pair[1] || cost < pair[1].cost) pair[1] = { a, b, cost };
-        }
+        const cell = onward.get((x + dx) + ":" + (y + dy));
+        if (cell) yield cell;
       }
     }
-    return [direct.sort(sortByCost), Array.from(changes.values()).flat().sort(sortByCost)];
+    async function connections(stop) {
+      const options = [], gaps = new Map();
+      const measure = distanceWithin(stop.coordinates, CHANGE);
+      for (const cell of adjacent(stop)) for (const ride of cell) {
+        if ((++scanned & 255) === 0 && Date.now() >= nextYield) await yieldToUI();
+        let gap = gaps.get(ride.start);
+        if (gap === undefined) {
+          gap = measure(ride.start.coordinates);
+          gaps.set(ride.start, gap);
+        }
+        if (gap <= CHANGE) options.push({ b: ride, gap });
+      }
+      return options;
+    }
+    const compatible = (a, b) => !(a.railKey && b.railKey)
+      && a.route.id !== b.route.id && a.start.id !== b.end.id;
+    // The pair list retains insertion order, including ties across different
+    // routes. A map per first route avoids repeatedly building compound keys.
+    const changes = [], byRoute = new Map();
+    function offer(a, b, gap, onwardByRoute) {
+      const cost = a.cost + b.cost + a.start.access + b.end.egress + gap;
+      // Keep a second interchange in case the shortest crossing is blocked.
+      let interchanges = onwardByRoute.get(b.route.id);
+      if (!interchanges) onwardByRoute.set(b.route.id, interchanges = []);
+      const kind = a.end.id === b.start.id ? 0 : 1;
+      const pair = interchanges[kind];
+      if (!pair) {
+        interchanges[kind] = [{ a, b, cost }];
+        changes.push(interchanges[kind]);
+      } else if (cost < pair[0].cost) {
+        pair[1] = pair[0];
+        pair[0] = { a, b, cost };
+      } else if (!pair[1] || cost < pair[1].cost) pair[1] = { a, b, cost };
+    }
+    for (const a of first) {
+      if (Date.now() >= nextYield) await yieldToUI();
+      const remaining = (arrivals.get(a.end) || 1) - 1;
+      if (remaining) arrivals.set(a.end, remaining);
+      else arrivals.delete(a.end);
+      let onwardByRoute = byRoute.get(a.route.id);
+      if (!onwardByRoute) byRoute.set(a.route.id, onwardByRoute = new Map());
+      let options = nearby.get(a.end);
+      if (!options && !remaining) {
+        // A unique arrival need not allocate a list for one scan.
+        const measure = distanceWithin(a.end.coordinates, CHANGE);
+        for (const cell of adjacent(a.end)) for (const b of cell) {
+          if ((++scanned & 255) === 0 && Date.now() >= nextYield) await yieldToUI();
+          if (!compatible(a, b)) continue;
+          const gap = measure(b.start.coordinates);
+          if (gap <= CHANGE) offer(a, b, gap, onwardByRoute);
+        }
+        continue;
+      }
+      if (options) {
+        nearby.delete(a.end);
+        if (remaining) nearby.set(a.end, options);
+        else retained -= options.length + 1;
+      } else {
+        options = await connections(a.end);
+        const weight = options.length + 1;
+        if (weight <= limit) {
+          // Bound the retained ride references and lists on dense networks.
+          while (retained + weight > limit && nearby.size) {
+            const [oldest, cached] = nearby.entries().next().value;
+            nearby.delete(oldest);
+            retained -= cached.length + 1;
+          }
+          nearby.set(a.end, options);
+          retained += weight;
+        } else arrivals.delete(a.end);
+      }
+      for (const { b, gap } of options) {
+        if ((++scanned & 255) === 0 && Date.now() >= nextYield) await yieldToUI();
+        if (compatible(a, b)) offer(a, b, gap, onwardByRoute);
+      }
+    }
+    return [direct.sort(sortByCost), changes.flat().sort(sortByCost)];
   }
 
   function transitLeg({ route, direction, path, i, j, seconds }, data) {

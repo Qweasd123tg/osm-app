@@ -8,6 +8,70 @@ from playwright.sync_api import sync_playwright
 from test_browser import QuietHandler, wait_for_map
 
 
+def verify_partial_motion(page):
+    # Step the interpolator manually. MapLibre still processes each change in
+    # its real worker, so this never relies on hitting a specific frame rate.
+    page.evaluate("""() => {
+      const original = window.SloiGeoJsonMotion;
+      let time = 0, next;
+      window.stepMotion = ms => { time = ms; const tick = next; next = null; tick(); };
+      window.SloiGeoJsonMotion = { create(opts) {
+        return original.create({...opts, now: () => time,
+          requestFrame(tick) { next = tick; return 1; }, cancelFrame() { next = null; }});
+      }};
+      window.fleet = (name, lon, heading, second, reverse=false) => {
+        const frame = fix(lon, heading, '2026-11-24T12:00:0' + second + 'Z');
+        for (let i=2; i<=80; i++) {
+          const still=fix(30.35+i/10000, 0, '2026-11-24T12:00:00Z').features[0];
+          still.id = 'bus:' + i;
+          frame.features.push(still);
+        }
+        if (reverse) frame.features.reverse();
+        motionProof.setGeoJson(name, frame, motionOptions);
+      };
+      try { fleet('fleet', 30.3297, 359, 0); }
+      finally { window.SloiGeoJsonMotion = original; }
+      window.fleetSource=map.getSource('module-motion-proof:fleet-source');
+      window.patches=[]; window.snapshots=0;
+      const set=fleetSource.setData.bind(fleetSource), patch=fleetSource.updateData.bind(fleetSource);
+      fleetSource.setData=data=>{ snapshots++; return set(data); };
+      fleetSource.updateData=diff=>{ patches.push(diff); return patch(diff); };
+    }""")
+    page.wait_for_function("fleetSource.loaded()")
+    page.evaluate("fleet('fleet',30.3303,1,1)")
+    page.wait_for_function("fleetSource.loaded()")
+    page.evaluate("stepMotion(600)")
+    page.wait_for_function("fleetSource.loaded()")
+    middle = page.evaluate("""async () => {
+        const {features} = await fleetSource.getData();
+        const {geometry, properties} = features[0];
+        return {size:features.length, lon:geometry.coordinates[0], heading:properties.__moduleVehicleHeading,
+          label:properties.label, still:features[79].id, patches, snapshots};
+    }""")
+    assert middle["size"] == 80 and middle["still"] == "bus:80" and middle["label"] == "49"
+    assert abs(middle["lon"] - 30.33) < 1e-9 and middle["heading"] % 360 == 0, middle
+    assert middle["snapshots"] == 1 and len(middle["patches"]) == 1, middle
+    assert [row["id"] for row in middle["patches"][0]["update"]] == ["bus:1"]
+    # A busy worker can miss the start of a new, reordered snapshot.
+    # Its first accepted frame must include the new order before any patches.
+    page.evaluate("""() => {
+      const loaded = fleetSource.loaded.bind(fleetSource);
+      fleetSource.loaded=()=>false;
+      stepMotion(800); fleet('fleet',30.3306,5,2,true); stepMotion(1100);
+      fleetSource.loaded=loaded;
+      map.fire('sourcedata',{sourceId:fleetSource.id});
+    }""")
+    page.wait_for_function("fleetSource.loaded()")
+    assert page.evaluate("snapshots===2 && patches.length===1")
+    assert page.evaluate("async()=> (await fleetSource.getData()).features.at(-1).id") == "bus:1"
+    page.evaluate("stepMotion(1400)")
+    page.wait_for_function("fleetSource.loaded()")
+    assert page.evaluate("patches.length===2 && patches.at(-1).update[0].id==='bus:1'")
+    page.evaluate("stepMotion(2000)")
+    page.wait_for_function("fleetSource.loaded()")
+    assert page.evaluate("snapshots===3 && fleetSource._data.features.at(-1).geometry.coordinates[0]===30.3306")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--chromium')
@@ -117,10 +181,14 @@ def main():
               motionProof.setGeoJson('positions',fix(30.3309,10,'2026-11-24T12:00:03Z'),motionOptions);
             }""")
             page.wait_for_timeout(1400)
+            # The test runner's wall clock can advance while Chromium is
+            # waiting for the compositor. Let the final interpolation tick
+            # run while the simulated worker is still busy.
+            page.evaluate("new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))")
             assert page.evaluate('uploads.length===beforeBusy'), 'A busy tile worker must not queue old animation frames'
             page.evaluate("workerBusy=false;map.fire('sourcedata',{sourceId:'module-motion-proof:positions-source'})")
             page.wait_for_function("Math.abs(motionSource._data.features[0].geometry.coordinates[0]-30.3309)<1e-10")
-            assert page.evaluate('uploads.length===beforeBusy+1'), 'Flush only the final, most recent queued frame'
+            assert page.evaluate('uploads.length===beforeBusy+1'), page.evaluate('uploads.slice(beforeBusy)')
             page.evaluate("""() => {
               const data = fix(30.3294, 90, '2026-11-24T12:00:03Z');
               const second = fix(30.329405, 90, '2026-11-24T12:00:03Z').features[0];
@@ -132,6 +200,7 @@ def main():
             page.evaluate("() => new Promise(resolve => { map.once('idle', resolve); map.triggerRepaint(); })")
             assert page.evaluate("map.queryRenderedFeatures({layers:['module-motion-proof:crowded-label']}).length") == 1, \
                 'Neighboring vehicles keep their markers while only one overlapping number is placed'
+            verify_partial_motion(page)
             page.evaluate("motionProof.setGeoJson('positions',fix(30.3312,15,'2026-11-24T12:00:04Z'),motionOptions);window.oldUploads=uploads.length;moduleHost.disable('motion-proof')")
             page.wait_for_timeout(150)
             assert page.evaluate('uploads.length===oldUploads'), 'Disable must cancel all pending frames'

@@ -368,10 +368,14 @@
     const officialId = idOf(id);
     const platforms = new Map();
     for (const platform of candidates) {
-      if (!platform) continue;
+      if (!platform || (officialId && officialId !== platform.id)) continue;
+      // A latitude difference alone can rule out distant platforms, without
+      // computing a longitude scale or a hypotenuse for each catalog row.
+      const limit = officialId ? directMeters : nearbyMeters;
+      if (Math.abs(coordinates[1] - platform.coordinates[1]) * 111320 > limit) continue;
       const meters = distance(coordinates, platform.coordinates);
       if (officialId) {
-        if (officialId === platform.id && meters <= directMeters) return { kind: "matched", platform };
+        if (meters <= directMeters) return { kind: "matched", platform };
       } else if (meters <= nearbyMeters) platforms.set(platform.id, { ...platform, distance: meters });
     }
     const nearby = [...platforms.values()].sort((a, b) => a.distance - b.distance || collator.compare(a.id, b.id));
@@ -406,11 +410,12 @@
     for (const row of rows) {
       const nearby = bands.get(Math.floor(row[3] * 1000));
       if (!nearby) continue;
+      let rowKey;
       for (const match of nearby) {
         const { point, key, best } = match;
         if (Math.abs(row[3] - point[1]) > .00025 || Math.abs(row[2] - point[0]) > .0005) continue;
         const meters = distance(point, [row[2], row[3]]);
-        if (meters > 25 || nameKey(row[1]) !== key) continue;
+        if (meters > 25 || (rowKey ??= nameKey(row[1])) !== key) continue;
         if (meters < best) { match.second = best; match.best = meters; match.nearest = row[0]; }
         else match.second = Math.min(match.second, meters);
       }

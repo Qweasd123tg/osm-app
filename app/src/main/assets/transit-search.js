@@ -11,35 +11,70 @@
   const collator = new Intl.Collator("ru", { numeric: true });
   const shortType = { bus: "А", tram: "Т", trolley: "Тб" };
   const stopName = value => root.SloiStopRoutes?.displayName?.(value) || value;
+  const SERVICE_LIMIT = 128;
 
-  // Enrich only the handful of hits, without building a reverse index for
-  // every platform. Opposite sides of the street often share the same name.
-  function services(index, places) {
-    const hits = new Map(places.filter(p => p.stopId).map(p => [p.stopId, {
-      place: p, routes: new Map(), next: new Set(), types: new Set(),
-    }]));
-    if (!hits.size || !index) return;
-    for (const route of index.routes) for (const { stops } of route.directions) {
-      for (let i = 0; i < stops.length; i++) {
-        const hit = hits.get(stops[i]);
-        if (!hit) continue;
-        hit.routes.set(route.type + ":" + route.number, route);
-        hit.types.add(route.type);
-        if (i + 1 < stops.length) hit.next.add(stopName(index.stops[stops[i + 1]][0]));
+  // A partly typed name usually returns the same few platforms. Keep their
+  // summaries, with a small bound independent of the size of the catalog.
+  function services(index, places, summaries) {
+    const hits = new Map(places.filter(p => p.stopId).map(p => [p.stopId, p]));
+    const missing = new Map();
+    for (const id of hits.keys()) {
+      if (summaries.has(id)) {
+        const value = summaries.get(id);
+        summaries.delete(id);
+        summaries.set(id, value);
+      } else missing.set(id, { routes: new Map(), next: new Set(), types: new Set() });
+    }
+    if (missing.size) {
+      for (const route of index.routes) for (const { stops } of route.directions) {
+        for (let i = 0; i < stops.length; i++) {
+          const hit = missing.get(stops[i]);
+          if (!hit) continue;
+          hit.routes.set(route.type + ":" + route.number, route);
+          hit.types.add(route.type);
+          if (i + 1 < stops.length) hit.next.add(stopName(index.stops[stops[i + 1]][0]));
+        }
+      }
+      for (const [id, { routes, next, types }] of missing) {
+        if (!routes.size) {
+          summaries.set(id, null);
+          continue;
+        }
+        const oneMode = types.size === 1;
+        const sorted = [...routes.values()].sort((a, b) => collator.compare(a.number, b.number));
+        const labels = sorted.slice(0, 4).map(r => oneMode ? r.number : shortType[r.type] + " " + r.number);
+        const numbers = labels.join(", ") + (sorted.length > labels.length ? " +" + (sorted.length - labels.length) : "");
+        const toward = next.size === 1 ? next.values().next().value : "";
+        summaries.set(id, { type: oneMode ? types.values().next().value : "", numbers, toward });
       }
     }
-    for (const { place, routes, next, types } of hits.values()) {
-      if (!routes.size) continue;
-      const oneMode = types.size === 1;
-      if (oneMode) place.transportType = types.values().next().value;
-      const sorted = [...routes.values()].sort((a, b) => collator.compare(a.number, b.number));
-      const labels = sorted.slice(0, 4).map(r => oneMode ? r.number : shortType[r.type] + " " + r.number);
-      const numbers = labels.join(", ") + (sorted.length > labels.length ? " +" + (sorted.length - labels.length) : "");
-      const toward = next.size === 1 ? next.values().next().value : "";
+    for (const [id, place] of hits) {
+      const summary = summaries.get(id);
+      if (!summary) continue;
+      const { type, numbers, toward } = summary;
+      if (type) place.transportType = type;
       const info = numbers + (toward && toward !== place.name ? " → " + toward : "");
       place.subtitle = [info, place.distanceLabel].filter(Boolean).join(" · ");
       place.display_name = place.name + ", " + place.subtitle;
     }
+    while (summaries.size > SERVICE_LIMIT) summaries.delete(summaries.keys().next().value);
+  }
+
+  // Every name match (including a short form or alias) has the query's word
+  // prefixes in item.words. Scan the smallest applicable bucket, retaining
+  // source order, exact matching and the existing final ranking. Use at most
+  // three characters per word to bound the size of the index.
+  function searchBuckets(items) {
+    const buckets = new Map();
+    for (const item of items) for (const word of item.words) {
+      for (let length = 2; length <= Math.min(3, word.length); length++) {
+        const key = word.slice(0, length);
+        if (!buckets.has(key)) buckets.set(key, []);
+        const bucket = buckets.get(key);
+        if (bucket[bucket.length - 1] !== item) bucket.push(item);
+      }
+    }
+    return buckets;
   }
   function match(item, tokens, full) {
     if (item.normal === full || item.short === full) return 0;
@@ -50,10 +85,28 @@
 
   function create({ getCenter, getZoom, metro = root.SloiMetro, stops = root.SloiBusStops } = {}) {
     let metroIndex, stopIndex, stopRevision;
+    const nameBuckets = new WeakMap(), serviceCaches = new WeakMap();
+    function candidates(items, tokens) {
+      if (items.length < 128) return items;
+      let buckets = nameBuckets.get(items);
+      if (!buckets) {
+        buckets = searchBuckets(items);
+        nameBuckets.set(items, buckets);
+      }
+      let smallest = items;
+      for (const token of tokens) {
+        if (token.length < 2) continue;
+        const group = buckets.get(token.slice(0, 3));
+        if (!group) return [];
+        if (group.length < smallest.length) smallest = group;
+      }
+      return smallest;
+    }
     async function stations(signal) {
       if (!metroIndex) {
         const items = await metro.stationIndex({ signal });
         if (signal.aborted) throw abort();
+        if (metroIndex) return metroIndex;
         metroIndex = items.map(station => {
           const [longitude, latitude] = station.coordinates;
           const line = station.lines.length > 1 ? "Линии " + station.lines.map(l => l.id).join(", ")
@@ -71,15 +124,18 @@
       const revision = catalog?.revision;
       if (!stopIndex || stopRevision !== revision) {
         const index = catalog?.available() && await catalog.index(signal);
-        const items = index ? Object.entries(index.stops).map(([id, fields]) => [id, ...fields]) : await stops.catalog({ signal });
+        const items = index ? Object.entries(index.stops) : await stops.catalog({ signal });
         if (signal.aborted) throw abort();
         if (revision !== catalog?.revision) throw abort();
-        const updated = items.map(([id, name, longitude, latitude]) => {
+        if (stopIndex && stopRevision === revision) return stopIndex;
+        const make = (id, name, longitude, latitude) => {
           const normal = fold(name);
           const short = normal.replace(/^(?:конечная станция )?(?:ст|станция) метро /u, "").replace(/ (высадка|посадка)$/u, "");
           return { normal, short, words: normal.split(" "), place: { id, name, longitude, latitude, kind: "bus_stop", ...(index ? { stopId: id } : {}),
             subtitle: "Остановка · Санкт-Петербург", display_name: name + ", Остановка · Санкт-Петербург" } };
-        });
+        };
+        const updated = index ? items.map(([id, fields]) => make(id, ...fields))
+          : items.map(fields => make(...fields));
         if (catalog?.available() && !index) return updated;
         stopIndex = updated; stopRevision = revision;
       }
@@ -107,7 +163,7 @@
       const available = settled.filter(result => result.status === "fulfilled");
       if (!available.length && settled.length) throw settled[0].reason;
       const hits = [];
-      for (const { value } of available) for (const item of value) {
+      for (const { value } of available) for (const item of candidates(value, tokens)) {
         const rank = match(item, tokens, full);
         if (rank === Infinity) continue;
         hits.push({ ...item, rank, distance: distance(item.place, center) });
@@ -135,7 +191,14 @@
       if (result.some(place => place.stopId)) {
         const index = await root.SloiTransitCatalog.index(signal);
         if (signal.aborted || stopRevision !== root.SloiTransitCatalog.revision) throw abort();
-        services(index, result);
+        if (index) {
+          let cache = serviceCaches.get(index);
+          if (!cache || cache.revision !== stopRevision) {
+            cache = { revision: stopRevision, summaries: new Map() };
+            serviceCaches.set(index, cache);
+          }
+          services(index, result, cache.summaries);
+        }
       }
       return result;
     }

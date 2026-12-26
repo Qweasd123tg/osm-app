@@ -174,8 +174,42 @@ public final class LocalPathfinderTest {
         }
     }
 
+    @Test public void repeatedExactEndpointsKeepModePolicyAndGraphIsolation() throws Exception {
+        int[] road = {0, 0, 60000, 0, 100, 100, 200, 200, 1};
+        int[] parallel = {0, 1600, 60000, 1600, 160, 160, 100, 100};
+        try (StreetGraph g = graph(road, parallel)) {
+            for (int i = 0; i < 3; i++) {
+                LocalPathfinder.Result walk = LocalPathfinder.find(g, false, 30.001, 60, 30.005, 60);
+                assertNotNull(walk);
+                assertTrue(walk.drawbridge);
+                // The normal snap is still valid for cycling, but the
+                // no-drawbridge policy must project onto the other street.
+                LocalPathfinder.Result detour = LocalPathfinder.find(g, true, 30.001, 60, 30.005, 60, true);
+                assertNotNull(detour);
+                assertFalse(detour.drawbridge);
+                assertEquals(60.00016, detour.coordinates[0][1], 0);
+                assertTrue(LocalPathfinder.find(g, true, 30.001, 60, 30.005, 60).drawbridge);
+                // Nearby requests are not interchangeable with exact endpoints.
+                LocalPathfinder.Result nearby = LocalPathfinder.find(g, false, 30.00101, 60, 30.005, 60);
+                assertEquals(30.00101, nearby.coordinates[0][0], 1e-11);
+            }
+            // Exceed the cache limit and revisit the original endpoint.
+            for (int i = 0; i < 70; i++) {
+                assertNotNull(LocalPathfinder.find(g, false, 30.001 + i * .000001, 60, 30.005, 60));
+            }
+            assertTrue(LocalPathfinder.find(g, false, 30.001, 60, 30.005, 60).drawbridge);
+        }
+        try (StreetGraph replaced = graph(parallel)) {
+            LocalPathfinder.Result walk = LocalPathfinder.find(replaced, false, 30.001, 60, 30.005, 60);
+            assertNotNull(walk);
+            assertFalse(walk.drawbridge);
+            assertEquals(60.00016, walk.coordinates[0][1], 0);
+        }
+    }
+
     @Test public void interruptionIsDistinctFromNoPathAndPreservesFlag() throws Exception {
         try (StreetGraph g = graph(new int[]{0, 0, 20000, 0, 100, 100, 0, 0})) {
+            assertNotNull(LocalPathfinder.find(g, false, 30, 60, 30.002, 60));
             Thread.currentThread().interrupt();
             try {
                 assertThrows(IOException.class, () -> LocalPathfinder.find(g, false, 30, 60, 30.002, 60));
