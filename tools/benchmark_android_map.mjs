@@ -73,7 +73,12 @@ async function measureFrames() {
     pitch: map.getPitch(), bearing: map.getBearing()};
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const frames = [], results = [];
-  const onFrame = () => frames.push(performance.now());
+  const fullRatio = map.painter.pixelRatio;
+  let lowestRatio = fullRatio;
+  const onFrame = () => {
+    frames.push(performance.now());
+    lowestRatio = Math.min(lowestRatio, map.painter.pixelRatio);
+  };
   async function move(x, duration) {
     const done = new Promise(resolve => map.once("moveend", resolve));
     map.easeTo({center: [x, 59.8981019], duration, essential: true, easing: t => t});
@@ -91,6 +96,7 @@ async function measureFrames() {
       const buildings = map.queryRenderedFeatures({layers: ["base-light:building", "base-dark:building", "basemap-volumes"]}).length;
       if (!buildings || Math.abs(map.getPitch() - pitch) > 0.1) throw Error("Check map content and pitch");
       const intervals = [];
+      lowestRatio = fullRatio;
       for (let i = 0; i < 3; i++) {
         frames.length = 0;
         map.on("render", onFrame);
@@ -98,10 +104,11 @@ async function measureFrames() {
         map.off("render", onFrame);
         for (let j = 1; j < frames.length; j++) intervals.push(frames[j] - frames[j - 1]);
         await sleep(220);
+        if (map.painter.pixelRatio !== fullRatio) throw Error("Drawing buffer did not recover after pan");
       }
       if (!intervals.length) throw Error("No map frames");
       intervals.sort((a, b) => a - b);
-      results.push({pitch, buildings, intervals: intervals.length,
+      results.push({pitch, buildings, intervals: intervals.length, lowestRatio, fullRatio,
         fps: 1000 * intervals.length / intervals.reduce((a, b) => a + b, 0),
         medianMs: intervals[Math.floor(intervals.length / 2)],
         p95Ms: intervals[Math.ceil(intervals.length * .95) - 1]});

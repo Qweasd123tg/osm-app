@@ -235,6 +235,65 @@ function harness(onFrame = () => {}, options = {}) {
   assert.equal(h.frames.length, frameCount);
 }
 
+// Fully covered map: keep consuming fixes, settle transitions (including
+// a worker-deferred one) and resume at the newest accepted fix on reveal.
+{
+  let ready = true;
+  const h = harness(() => {}, { ready: () => ready });
+  const first = collection(fix(0, 0, { heading: 350 }));
+  const second = collection(fix(.004, 16000, { heading: 10 }));
+  h.update(0, first);
+  h.update(16000, second);
+  h.step(20000);
+  near(h.longitude(), base + .001);
+  assert.equal(h.feature().properties.__moduleVehicleHeading, 355);
+  ready = false;
+  h.step(22000);
+  assert.equal(h.pending.size, 0);
+  const framesBefore = h.frames.length;
+  h.motion.setOccluded(true);
+  assert.equal(h.latest(), second);
+  assert.equal(h.pending.size, 0);
+  assert.equal(h.motion.resumeDeferred(), false);
+  h.motion.setOccluded(true);
+  for (let t = 24000; t <= 31000; t += 100) h.step(t);
+  assert.equal(h.frames.length, framesBefore + 1);
+  const third = collection(fix(.006, 32000, { heading: 40 }));
+  h.update(32000, third);
+  assert.equal(h.latest(), third);
+  near(h.longitude(), base + .006);
+  assert.equal(h.feature().properties.__moduleVehicleHeading, 40);
+  assert.equal(h.pending.size, 0);
+  h.update(33000, second);
+  near(h.longitude(), base + .006);
+  assert.equal(h.feature().properties.__moduleVehicleHeading, 40);
+  ready = true;
+  h.motion.setOccluded(false);
+  assert.equal(h.pending.size, 0);
+  h.update(48000, collection(fix(.008, 48000, { heading: 80 })));
+  h.step(56000);
+  near(h.longitude(), base + .007);
+  assert.equal(h.feature().properties.__moduleVehicleHeading, 60);
+  h.motion.setOccluded(true);
+  const stopped = h.frames.length;
+  h.motion.dispose();
+  h.motion.setOccluded(false);
+  assert.equal(h.frames.length, stopped);
+}
+
+{
+  const h = harness(() => {}, { occluded: true });
+  h.update(0, collection(fix(0, 0)));
+  h.update(16000, collection(fix(.004, 16000)));
+  near(h.longitude(), base + .004);
+  assert.equal(h.pending.size, 0, "A source created under settings is occluded from the first fix");
+  h.motion.setOccluded(false);
+  h.document.hidden = true;
+  h.update(32000, collection(fix(.006, 32000)));
+  assert.equal(h.pending.size, 0, "Revealing settings does not override document visibility");
+  h.motion.dispose();
+}
+
 // A failing renderer stops the scheduled loop. The no-RAF build still draws
 // complete snapshots even with a nonzero transition duration.
 {

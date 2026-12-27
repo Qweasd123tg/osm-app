@@ -149,6 +149,7 @@
       this.deferred = new Set(options.deferred || []);
       this.waiting = new Map();
       this.suspended = false;
+      this.mapOccluded = false;
       this.disposed = false;
       this.storageWarning = null;
     }
@@ -852,6 +853,7 @@
               document: root.document, headingProperty: pointHeading, typeProperty: pointType,
               matchMedia: root.matchMedia?.bind(root), onFrame: publish, ready: () => source.loaded?.() !== false,
               canPatch: transition => baseline === transition && ownsSource(), onPatch: patch,
+              occluded: entry.manifest.id === "spb-live" && this.mapOccluded,
             });
             this.map.on("sourcedata", flush);
             this.map.on("dataabort", flush);
@@ -916,6 +918,14 @@
       }).catch((error) => { this.fail(entry, session, error); return this.get(entry.manifest.id); });
       this.notify();
       return session.promise;
+    }
+
+    setMapOccluded(value) {
+      const occluded = Boolean(value);
+      if (this.disposed || this.mapOccluded === occluded) return;
+      this.mapOccluded = occluded;
+      const entry = this.entries.get("spb-live");
+      for (const source of entry?.session?.sources.values() || []) source.motion?.setOccluded(occluded);
     }
 
     async setSuspended(value) {

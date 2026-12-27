@@ -149,14 +149,15 @@
   function create({ onFrame, now = () => root.performance?.now() ?? Date.now(),
     requestFrame = root.requestAnimationFrame?.bind(root), cancelFrame = root.cancelAnimationFrame?.bind(root),
     document = root.document, matchMedia = root.matchMedia?.bind(root),
-    headingProperty = "heading", typeProperty = "vehicleType", ready = null, canPatch = null, onPatch = null }) {
+    headingProperty = "heading", typeProperty = "vehicleType", ready = null, canPatch = null, onPatch = null,
+    occluded = false }) {
     if (typeof onFrame !== "function") throw new TypeError("An animation frame callback is required");
     const preference = matchMedia?.("(prefers-reduced-motion: reduce)");
     let data = null, points = new Map(), moving = [];
     let transition = null;
     let pending = null, lastFrameAt = -Infinity, disposed = false, deferred = false;
     const canAnimate = () => typeof requestFrame === "function" && typeof cancelFrame === "function"
-      && document?.hidden !== true && preference?.matches !== true;
+      && !occluded && document?.hidden !== true && preference?.matches !== true;
 
     function cancelPending() {
       if (pending !== null) cancelFrame(pending);
@@ -312,6 +313,15 @@
       publish(now());
     }
 
+    // A full-screen settings page covers the map while GPS polling continues.
+    // Settle the current transition and publish new fixes directly until the
+    // page closes. Document visibility and reduced motion still apply.
+    function setOccluded(value) {
+      if (disposed || occluded === Boolean(value)) return;
+      occluded = Boolean(value);
+      visibilityChanged();
+    }
+
     document?.addEventListener?.("visibilitychange", visibilityChanged);
     preference?.addEventListener?.("change", visibilityChanged);
     function dispose() {
@@ -325,7 +335,7 @@
       points.clear();
     }
 
-    return Object.freeze({ prepare, update, snapshot, featureAt, resumeDeferred, dispose });
+    return Object.freeze({ prepare, update, snapshot, featureAt, resumeDeferred, setOccluded, dispose });
   }
 
   root.SloiGeoJsonMotion = Object.freeze({ create });

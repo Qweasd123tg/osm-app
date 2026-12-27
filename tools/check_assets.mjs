@@ -56,6 +56,7 @@ for (const relative of [
   "vendor/maplibre-gl.css",
   "vendor/maplibre-gl.js",
   "map-camera.js",
+  "map-resolution.js",
   "map-gestures.js",
   "map-selection.js",
   "sheet-motion.js",

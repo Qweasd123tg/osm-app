@@ -16,8 +16,8 @@ android {
         applicationId = "app.sloi.map"
         minSdk = 26
         targetSdk = 36
-        versionCode = 49
-        versionName = "0.7.25"
+        versionCode = 50
+        versionName = "0.7.26"
         buildConfigField("boolean", "NATIVE_LAYER_BENCHMARK", (!sloiRustAbis.isNullOrEmpty()).toString())
     }
 

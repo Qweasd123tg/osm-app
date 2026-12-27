@@ -672,6 +672,7 @@ function initializeModules() {
     anchor: "route-lines-anchor", pointAnchor: "transport-icons-anchor", vehicleAnchor: "route-points-anchor",
     getWatchedVehicle, onVehicleFrame: (source, frame) => vehicleWatch?.updateVehicleFrame(source, frame),
     services: { shadows: activateShadowExtension } });
+  moduleHost.setMapOccluded(!$("settings-page").hidden);
   window.SloiBundledModules.register(moduleHost);
   window.SloiLiveTransport?.register(moduleHost, {
     getWatchedVehicle, onWatchedPosition: position => vehicleWatch?.updatePosition(position),
@@ -2819,7 +2820,10 @@ function updateBuildingVisibility(force = false, scale) {
   if (!mapReady) return;
   const { volume, flat, localFlat, fromViewport, alpha, base, owner, holdLocal, holdScene } = buildingView(scale);
   activeRoofs = owner;
-  const key = [volume, flat, localFlat, Boolean(fromViewport), base, holdLocal, holdScene].join("/");
+  // An empty GeoJSON source still generates clipping masks for every tile.
+  // Check the actual source; it can also be populated outside a scene bundle.
+  const showScene = !fromViewport && map.getSource("buildings")?._data?.features?.length !== 0;
+  const key = [volume, flat, localFlat, showScene, base, holdLocal, holdScene].join("/");
   const visibilityChanged = force || key !== buildingViewKey;
   const opacityChanged = visibilityChanged || alpha !== buildingViewAlpha;
   if (!visibilityChanged && !opacityChanged) return;
@@ -2835,7 +2839,7 @@ function updateBuildingVisibility(force = false, scale) {
   for (const ids of [sceneLayers, ...viewportLayers()]) {
     if (visibilityChanged) {
       const scene = ids === sceneLayers;
-      const available = !scene || !fromViewport;
+      const available = !scene || showScene;
       const footprint = scene ? flat : localFlat;
       setLayerVisibility(ids.flat, footprint && available);
       setLayerVisibility(ids.extrusion, volume && available);
@@ -2975,12 +2979,33 @@ function viewportLayerIds(tileId) {
     extrusion: `viewport-buildings-3d-${suffix}`, numbers: `viewport-building-numbers-${suffix}` };
 }
 
-function viewportBuildingEnter() {
-  map.getCanvas().style.cursor = "pointer";
-}
-
-function viewportBuildingLeave() {
-  map.getCanvas().style.cursor = "";
+function installBuildingHover(buildingInfo) {
+  // A delegated enter/leave pair runs two spatial queries per layer on
+  // every mouse move. Query all visible buildings once, even with a city pack.
+  const hover = window.matchMedia("(any-hover: hover)");
+  const base = [sceneLayers.flat, sceneLayers.extrusion, "basemap-volumes",
+    "base-light:building", "base-dark:building", ...buildingInfo.baseNumberLayers];
+  const canvas = map.getCanvas();
+  function reset() {
+    if (canvas.style.cursor === "pointer") canvas.style.cursor = "";
+  }
+  function move(event) {
+    if (!hover.matches || mapTouchActive || map.isMoving() || event.originalEvent?.buttons) return reset();
+    const ids = base.slice();
+    for (const { layers } of viewport.loaded.values()) {
+      if (layers) ids.push(layers.flat, layers.extrusion);
+    }
+    const layers = ids.filter(id => {
+      const layer = map.getLayer(id);
+      return layer && layer.visibility !== "none";
+    });
+    if (layers.length && map.queryRenderedFeatures(event.point, { layers }).length) {
+      if (canvas.style.cursor !== "pointer") canvas.style.cursor = "pointer";
+    } else reset();
+  }
+  map.on("mousemove", move);
+  map.on("mouseout", reset);
+  map.on("movestart", reset);
 }
 
 function removeViewportTile(tileId) {
@@ -2989,8 +3014,6 @@ function removeViewportTile(tileId) {
   if (!ids) return;
   if (map.getLayer(ids.numbers)) map.removeLayer(ids.numbers);
   for (const layerId of [ids.flat, ids.extrusion]) {
-    map.off("mouseenter", layerId, viewportBuildingEnter);
-    map.off("mouseleave", layerId, viewportBuildingLeave);
     if (map.getLayer(layerId)) map.removeLayer(layerId);
   }
   if (map.getSource(ids.source)) map.removeSource(ids.source);
@@ -3325,12 +3348,6 @@ function addViewportTile(tileId, payload) {
     const numbers = window.SloiBuildingInfo.labelLayer(ids.numbers, ids.source, state.basemap);
     numbers.layout.visibility = volume || localFlat ? "visible" : "none";
     map.addLayer(numbers, "building-numbers");
-  }
-  if (window.matchMedia("(any-hover: hover)").matches) {
-    for (const layerId of [ids.flat, ids.extrusion]) {
-      map.on("mouseenter", layerId, viewportBuildingEnter);
-      map.on("mouseleave", layerId, viewportBuildingLeave);
-    }
   }
   viewport.loaded.set(tileId, { featureCount: payload.featureCount, byteSize, bounds, layers: ids, ready: false, settled: false,
     features: payload.buildings.features });
@@ -4141,6 +4158,7 @@ function openSettingsPage(panel = "settings", { detail = null, opener = document
     page.hidden = false;
     page.inert = false;
     page.setAttribute("aria-hidden", "false");
+    moduleHost?.setMapOccluded(true);
   } else if (activeSettingsPanel !== panel || activeExtensionDetail !== detail) {
     settingsTrail.push({ panel: activeSettingsPanel, detail: activeExtensionDetail, opener });
   }
@@ -4156,6 +4174,7 @@ function closeSettingsPage(restoreFocus = true, { animate = restoreFocus } = {})
   page.hidden = true;
   page.inert = true;
   page.setAttribute("aria-hidden", "true");
+  if (wasOpen) moduleHost?.setMapOccluded(false);
   $("nav-settings").setAttribute("aria-expanded", "false");
   setMapInert(Boolean(activePanel));
   if (wasOpen && restoreFocus) {
@@ -4886,6 +4905,7 @@ try {
       showFrame(state.frame, false);
     }
   }
+  const resolution = window.SloiMapResolution.install(map, () => mapTouchActive);
   window.SloiMapGestures.install(map, { onActiveChange(active) {
     mapTouchActive = active;
     if (active) return;
@@ -4895,6 +4915,7 @@ try {
     }
     // An index can finish loading even if both fingers stayed still.
     stopNames?.settle();
+    resolution.settle();
   } });
   const updateCompass = () => {
     const bearing = map.getBearing();
@@ -5064,10 +5085,7 @@ try {
     elements.loading.classList.add("is-hidden");
     if (pendingGeo) { const request = pendingGeo; pendingGeo = null; openGeoRequest(request); }
 
-    for (const layer of ["buildings-flat", "buildings-3d", "basemap-volumes", "base-light:building", "base-dark:building", ...buildingInfo.baseNumberLayers]) {
-      map.on("mouseenter", layer, () => { map.getCanvas().style.cursor = "pointer"; });
-      map.on("mouseleave", layer, () => { map.getCanvas().style.cursor = ""; });
-    }
+    installBuildingHover(buildingInfo);
   };
   // Local overlays must not wait for raster tiles or a load event that already fired.
   function startLayers() {

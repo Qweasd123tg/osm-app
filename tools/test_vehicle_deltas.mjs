@@ -202,6 +202,63 @@ assert.equal(sources.get(id).patches.length, 0);
 assert.equal(Object.keys(watched.properties).length, 64);
 assert.equal(watched.properties.heading, 45);
 assert.ok(!Object.hasOwn(watched.properties, "__moduleVehicleHeading"));
+
+// Settings can cover the map while its live source is busy. The worker
+// receives the latest queued full fix, and the watched marker follows it.
+await host.disable("spb-live");
+await host.enable("spb-live");
+submit(fleet(10, 350, 30.33, 0));
+const covered = sources.get(id);
+submit(fleet(10, 10, 30.331, 10));
+step(6500);
+assert.equal(watched.properties.__moduleVehicleHeading, 355);
+assert.equal(covered.patches.length, 1);
+covered.busy = true;
+step(6750);
+assert.equal(tick, null);
+const fullBefore = covered.full;
+host.setMapOccluded(true);
+assert.equal(host.get("spb-live").status, "ready");
+assert.equal(sources.get(id), covered);
+assert.equal(tick, null);
+assert.equal(covered.full, fullBefore);
+submit(fleet(10, 40, 30.332, 20));
+submit(fleet(10, 60, 30.333, 30));
+submit(fleet(10, 40, 30.332, 20));
+assert.equal(tick, null);
+host.setMapOccluded(false);
+covered.busy = false;
+fire("sourcedata");
+assert.equal(covered.full, fullBefore+1);
+assert.equal(covered.data.features[0].geometry.coordinates[0], 30.333);
+assert.equal(watched.properties.__moduleVehicleHeading, 60);
+assert.equal(covered.patches.length, 1);
+assert.equal(tick, null);
+
+submit(fleet(10, 80, 30.334, 40));
+step(7000);
+assert.equal(watched.properties.__moduleVehicleHeading, 65);
+host.setMapOccluded(true);
+assert.equal(covered.data.features[0].geometry.coordinates[0], 30.334);
+assert.equal(watched.properties.__moduleVehicleHeading, 80);
+assert.equal(tick, null);
+const fullSettled = covered.full;
+host.setMapOccluded(true);
+assert.equal(covered.full, fullSettled);
+
+// Settings stay open while a preview/reconfiguration rebuilds the module.
+// The replacement source must also avoid animation until the map returns.
+await host.refresh("spb-live");
+submit(fleet(10, 0, 30.33, 0));
+const replacement = sources.get(id);
+submit(fleet(10, 20, 30.331, 10));
+assert.equal(replacement.data.features[0].geometry.coordinates[0], 30.331);
+assert.equal(watched.properties.__moduleVehicleHeading, 20);
+assert.equal(tick, null);
+host.setMapOccluded(false);
+submit(fleet(10, 40, 30.332, 20));
+step(7250);
+assert.equal(watched.properties.__moduleVehicleHeading, 25);
 host.dispose();
 assert.equal(tick, null);
 assert.equal(events.size, 0);

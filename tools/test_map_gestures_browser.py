@@ -101,6 +101,91 @@ def pure_pinches(page, cdp):
         assert abs(after["zoom"] - expected) < .12, (before, after, expected)
 
 
+def burst_inputs(page):
+    # Dispatch several motion samples within a single event-loop task,
+    # as can happen when the renderer falls behind hardware input.
+    result = page.evaluate("""async () => {
+        const target = map.getCanvas();
+        const current = () => ({
+            center: map.getCenter().toArray(), zoom: map.getZoom(),
+            pitch: map.getPitch(), bearing: map.getBearing()
+        });
+        let moves = 0;
+        const count = () => moves++;
+        map.on("moveend", count);
+        function dispatch(type, points, changed=points) {
+            const convert = values => values.map(([x,y],index) => new Touch({
+                identifier:index, target, clientX:x, clientY:y, pageX:x, pageY:y, screenX:x, screenY:y
+            }));
+            target.dispatchEvent(new TouchEvent(type, {
+                bubbles:true, cancelable:true, touches:convert(points),
+                targetTouches:convert(points), changedTouches:convert(changed)
+            }));
+        }
+        function pairAt(radius,degrees,centerY=420) {
+            const radians=degrees*Math.PI/180;
+            const x=radius*Math.cos(radians), y=radius*Math.sin(radians);
+            return [[190-x,centerY-y],[190+x,centerY+y]];
+        }
+        const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+        async function run(burst, scenario) {
+            map.jumpTo({center:[30.32,59.9],zoom:scenario.zoom ?? 15,pitch:29,bearing:175});
+            const before=current();
+            await frame();
+            moves=0;
+            dispatch("touchstart",scenario.start);
+            for (const [index,points] of scenario.samples.entries()) {
+                dispatch("touchmove",points);
+                if (index===0 && Math.abs(current().zoom-before.zoom)<.01 &&
+                    Math.abs(current().pitch-before.pitch)<.01) throw Error("First sample was delayed");
+                if (!burst) await frame();
+            }
+            const end = scenario.samples.at(-1);
+            if (scenario.cancel) dispatch("touchcancel",[],end);
+            else if (scenario.third) {
+                dispatch("touchstart",[...end,[310,460]]);
+                dispatch("touchmove",scenario.release);
+                dispatch("touchend",[],scenario.release);
+            } else dispatch("touchend",[],scenario.release);
+            const after=current(), count=moves;
+            await frame();
+            if (JSON.stringify(current())!==JSON.stringify(after) || mapTouchActive ||
+                !map.dragPan.isEnabled()) throw Error("Camera changed after ending gesture");
+            return {count,after};
+        }
+        const scenarios = [
+            // A burst of incremental zoom and wrapped rotations followed by
+            // a different final sample simulates a raw Android pointer-up.
+            {start:pairAt(70,0),samples:Array.from({length:45},(_,i)=>pairAt(90+i*.7,12+i*.6)),
+             release:pairAt(106,30)},
+            // Reversing near maxZoom must lose the same excess movement
+            // for every sample, even when rendering only the final pose.
+            {start:pairAt(70,0),zoom:18.8,samples:[pairAt(100,10),pairAt(130,24),pairAt(92,35),pairAt(80,44)],
+             release:pairAt(77,48)},
+            // A transform can become a coherent pitch gesture before the next
+            // frame. The new mode starts from the accumulated camera pose.
+            {start:pairAt(70,0),samples:[pairAt(90,15),...Array.from({length:12},(_,i)=>pairAt(90,15,420-6*(i+1))),
+                 pairAt(115,40,350),pairAt(118,43,350)],release:pairAt(116,42,350)},
+            {start:pairAt(70,0),samples:Array.from({length:12},(_,i)=>pairAt(90+i,12+i)),cancel:true},
+            {start:pairAt(70,0),samples:Array.from({length:12},(_,i)=>pairAt(90+i,12+i)),third:true,
+             release:pairAt(80,-20)}
+        ];
+        try {
+            const results=[];
+            for (const scenario of scenarios) {
+                results.push({individual:await run(false,scenario),burst:await run(true,scenario)});
+            }
+            return results;
+        } finally { map.off("moveend",count); }
+    }""")
+    for scenario in result:
+        individual, burst = scenario["individual"], scenario["burst"]
+        same_center(individual["after"], burst["after"])
+        assert_camera_axes(individual["after"], burst["after"], "zoom", "pitch", "bearing")
+        assert burst["count"] <= 2 and burst["count"] < individual["count"], scenario
+    print(f"Pair burst camera updates {result[0]['individual']['count']} -> {result[0]['burst']['count']}")
+
+
 def coincident_contacts(page, cdp):
     # A transient zero span has no angle or scale. Continue from the last
     # valid pair, or wait for the first valid pair if contacts started together.
@@ -387,6 +472,7 @@ def main():
             tilt_two_fingers(page, cdp)
             tilt_after_a_longer_lead(page, cdp)
             pure_pinches(page, cdp)
+            burst_inputs(page)
             coincident_contacts(page, cdp)
             capture_and_cancel(page, cdp)
             for release in ["simultaneous", "staged", "survivor-moved"]:

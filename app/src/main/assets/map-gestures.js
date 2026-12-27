@@ -47,6 +47,50 @@
     let blocked = false;
     let restorePan = false;
     let disposed = false;
+    let cameraFrame = null;
+    let pendingCamera = null;
+
+    function cameraPose() {
+      return pendingCamera?.pose || { zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch() };
+    }
+
+    function commitCamera() {
+      if (!pendingCamera) return;
+      const { pose, event } = pendingCamera;
+      pendingCamera = null;
+      map.jumpTo(pose, { originalEvent: event });
+    }
+
+    function finishCamera(apply = true) {
+      if (cameraFrame !== null) root.cancelAnimationFrame(cameraFrame);
+      cameraFrame = null;
+      if (apply) commitCamera();
+      else pendingCamera = null;
+    }
+
+    function updateCamera(pose, event, force = false) {
+      const current = cameraPose();
+      if (pose.zoom === current.zoom && pose.pitch === current.pitch
+        && !angleDelta(pose.bearing - current.bearing)) return;
+      pendingCamera = { pose, event };
+      if (force) { finishCamera(); return; }
+      if (cameraFrame !== null) return;
+      // Respond to the first sample immediately. When input outruns the
+      // display, combine subsequent samples into the next camera update.
+      // Register before jumpTo so its scheduled render sees the final pose.
+      cameraFrame = root.requestAnimationFrame(() => {
+        cameraFrame = null;
+        commitCamera();
+      });
+      commitCamera();
+    }
+
+    function blockPair() {
+      // Apply the last valid pair before rejecting the remaining contacts.
+      finishCamera();
+      blocked = true;
+      pair = null;
+    }
 
     function suppress(event) {
       if (event.cancelable) event.preventDefault();
@@ -64,6 +108,7 @@
 
     function reset(notify = true) {
       const wasCaptured = captured;
+      finishCamera(notify !== false);
       if (captured) {
         map.stop();
         if (restorePan) map.dragPan.enable();
@@ -107,8 +152,7 @@
       suppress(event);
       if (blocked) { pair = null; return; }
       if (count !== 2) {
-        blocked = true;
-        pair = null;
+        blockPair();
       } else if (!blocked && !pair) {
         startPair(event.touches, event);
       }
@@ -121,16 +165,14 @@
       suppress(event);
       if (blocked) { pair = null; return; }
       if (count !== 2) {
-        blocked = true;
-        pair = null;
+        blockPair();
         return;
       }
       if (!pair) { startPair(event.touches, event); return; }
       const touches = Array.from(event.touches, point);
       const points = pair.points.map((start) => touches.find((touch) => touch.id === start.id));
       if (points.some((touch) => !touch)) {
-        blocked = true;
-        pair = null;
+        blockPair();
         return;
       }
       updatePair(points, event);
@@ -192,7 +234,7 @@
         // both fingers move vertically together, let them tilt without lifting
         // or undoing the scale/rotation the user has already made.
         if (!finalSample && pair.verticalSamples >= 2 && Math.abs(pair.verticalTravel) >= 8) {
-          pair.mode = "pitch"; pair.pitch = map.getPitch();
+          pair.mode = "pitch"; pair.pitch = cameraPose().pitch;
           pair.pitchOriginY = (points[0].y + points[1].y) / 2 - pair.verticalTravel;
           pair.pitchDistance = separation; pair.pitchAngle = angle(...points);
         }
@@ -207,14 +249,21 @@
       }
       if (pair.mode === "pitch") {
         const pitchTravel = (points[0].y + points[1].y) / 2 - pair.pitchOriginY;
-        map.jumpTo({ pitch: clamp(pair.pitch - pitchTravel * .45, map.getMinPitch(), map.getMaxPitch()) }, { originalEvent: event });
+        updateCamera({ ...cameraPose(), pitch: clamp(pair.pitch - pitchTravel * .45, map.getMinPitch(), map.getMaxPitch()) }, event);
       } else if (pair.mode === "transform" && (zoomChange || rotationChange)) {
         // Apply both deltas in one camera update, around the fixed map centre.
-        map.jumpTo({
-          zoom: clamp(map.getZoom() + zoomChange, map.getMinZoom(), map.getMaxZoom()),
-          bearing: map.getBearing() + rotationChange,
-          pitch: map.getPitch(),
-        }, { originalEvent: event });
+        const current = cameraPose();
+        const zoom = clamp(current.zoom + zoomChange, map.getMinZoom(), map.getMaxZoom());
+        // At the world edges or minimum usable viewport zoom, MapLibre may
+        // constrain both zoom and centre. Commit those samples one by one to
+        // preserve its constraints when the user's gesture reverses direction.
+        let force = false;
+        if (cameraFrame !== null) {
+          const center = map.getCenter();
+          const constrained = map.transform.getConstrained(center, zoom);
+          force = constrained.zoom !== zoom || constrained.center.lng !== center.lng || constrained.center.lat !== center.lat;
+        }
+        updateCamera({ ...current, zoom, bearing: current.bearing + rotationChange }, event, force);
       }
     }
 
@@ -236,6 +285,9 @@
         const points = pair.points.map(start => ended.get(start.id));
         if (points.every(Boolean)) updatePair(points, event, true);
       }
+      // The last end sample can correct the queued pose. Publish it before
+      // persisting the camera or recording a staged release.
+      finishCamera();
       // Never let a surviving finger resume an old native drag. A new one-finger
       // gesture starts only after the entire captured gesture has been released.
       if (event.touches.length === 0) reset();
@@ -272,9 +324,14 @@
       if (initial.cooperative) map.cooperativeGestures.enable();
       surface.style.touchAction = initial.surfaceTouchAction;
       canvas.style.touchAction = initial.canvasTouchAction;
+      map.off("movestart", onExternalMove);
       map.off("remove", onRemove);
     }
+    // An explicit camera update may supersede a pending sample. Own jumpTo
+    // events arrive after commitCamera clears the queue.
+    function onExternalMove() { if (pendingCamera) finishCamera(false); }
     function onRemove() { dispose(true); }
+    map.on("movestart", onExternalMove);
     map.on("remove", onRemove);
     return dispose;
   }
