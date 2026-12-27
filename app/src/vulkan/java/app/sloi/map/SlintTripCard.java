@@ -6,6 +6,7 @@ import android.widget.FrameLayout;
 
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 import java.util.function.Supplier;
 
@@ -28,7 +29,10 @@ final class SlintTripCard extends FrameLayout {
         this.fallback=fallback;
         float density=getResources().getDisplayMetrics().density;
         boolean simple=LabTimeline.simple(route.timeline());
-        cardHeight=Math.round((simple?72:89)*density*Math.max(1f,getResources().getConfiguration().fontScale));
+        String summary=LabJourneyDetails.summary(route);
+        JSONArray rides=encodeRides(route,3);
+        cardHeight=Math.round(((simple?72:89)+(summary.isEmpty()?0:34)+(rides.length()>0?29:0))
+            *density*Math.max(1f,getResources().getConfiguration().fontScale));
         scene=SlintScene.create(context,SlintScene.TRIP,command->{
             if(command==1&&start!=null)start.run();
         },this::useFallback);
@@ -40,8 +44,12 @@ final class SlintTripCard extends FrameLayout {
         addView(scene,new FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT,LayoutParams.MATCH_PARENT));
         try{
             JSONObject model=new JSONObject()
-                .put("duration",title[0])
+                .put("duration",route.description().contains("Офлайн")||route.description().contains("По сохранённой схеме")?"≈ "+title[0]:title[0])
                 .put("distance",title.length>1?title[1]:"")
+                .put("arrival",LabJourneyDetails.arrival(route))
+                .put("summary",summary)
+                .put("page",total>1&&!simple?(position+1)+" / "+total:"")
+                .put("rides",rides)
                 .put("active",active)
                 .put("simple",simple)
                 .put("start",start!=null)
@@ -50,6 +58,22 @@ final class SlintTripCard extends FrameLayout {
         }catch(JSONException failure){
             useFallback();
         }
+    }
+
+    static JSONArray encodeRides(LabRouter.Route route,int limit) {
+        JSONArray rides=new JSONArray();
+        int count=0;
+        try{
+            for(LabJourneyDetails.Leg leg:route.legs()){
+                if(!leg.transit())continue;
+                count++;
+                if(count>limit)continue;
+                rides.put(new JSONObject().put("mark",LabTimeline.mark(leg.mode())).put("number",leg.number().isEmpty()?leg.title():leg.number())
+                    .put("color",LabTimeline.color(leg.color())));
+            }
+            if(count>limit)rides.put(new JSONObject().put("mark","").put("number","+"+(count-limit)).put("color",0xff737e92));
+        }catch(JSONException invalid){return new JSONArray();}
+        return rides;
     }
 
     static String encodeTimeline(Context context,java.util.List<LabTimeline.Segment> segments,boolean dark){

@@ -73,7 +73,9 @@ final class LabLivePreview {
         if(!sameVehicle(old,next)||next.observedAt()<old.observedAt())return old;
         return new LabTransit.Vehicle(old.id(),prefer(next.routeId(),old.routeId()),old.type(),
             prefer(next.number(),old.number()),prefer(next.fleet(),old.fleet()),prefer(next.plate(),old.plate()),
-            next.lon(),next.lat(),next.bearing(),next.observedAt());
+            next.lon(),next.lat(),next.bearing(),next.observedAt(),
+            next.observedAt()==old.observedAt()?old.receivedAt():next.receivedAt(),
+            next.confirmed(),next.direction());
     }
 
     private static String prefer(String received,String saved) {

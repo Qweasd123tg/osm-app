@@ -59,6 +59,12 @@ public final class MainActivity extends Activity {
     private static final String APP_HOST = "appassets.androidplatform.net";
     private static final String APP_URL = APP_ORIGIN + "/assets/index.html";
     private static final String VULKAN_ACTIVITY = "app.sloi.map.NativeMapActivity";
+
+    interface NativeHost { boolean hasNativeWindow(); }
+
+    private boolean nativeWindowOpen() {
+        return getApplication() instanceof NativeHost host && host.hasNativeWindow();
+    }
     private static final String OPEN_VULKAN = "app.sloi.map.OPEN_VULKAN";
     // VK_MAKE_API_VERSION(0, 1, 0, 3), MapLibre Native's minimum Vulkan version.
     private static final int VULKAN_VERSION = 0x00400003;
@@ -139,7 +145,7 @@ public final class MainActivity extends Activity {
                 || "app.sloi.map.WATCH".equals(getIntent().getAction())
                 || (Intent.ACTION_VIEW.equals(getIntent().getAction()) && "geo".equals(getIntent().getScheme())))
                 && supportsVulkan()
-                && getSharedPreferences("renderer", MODE_PRIVATE).getBoolean("vulkan", true)
+                && (nativeWindowOpen() || getSharedPreferences("renderer", MODE_PRIVATE).getBoolean("vulkan", true))
                 && openVulkan()) return;
         if (savedInstanceState == null) acceptGeoIntent(getIntent());
 
@@ -506,7 +512,9 @@ public final class MainActivity extends Activity {
         if (!supportsVulkan() || destroyed || isFinishing()) return false;
         // A native initialization crash must not trap the next launcher start
         // in a loop. NativeMapActivity restores the choice when the renderer is ready.
-        if (!getSharedPreferences("renderer", MODE_PRIVATE).edit().putBoolean("vulkan", false).commit())
+        // A second geo link can arrive before the first style has finished loading.
+        // Deliver it to the existing window without changing the crash recovery preference.
+        if (!nativeWindowOpen() && !getSharedPreferences("renderer", MODE_PRIVATE).edit().putBoolean("vulkan", false).commit())
             return false;
         try {
             Intent target = new Intent(OPEN_VULKAN).setClassName(this, VULKAN_ACTIVITY)

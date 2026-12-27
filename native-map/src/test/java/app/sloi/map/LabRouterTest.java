@@ -30,20 +30,43 @@ public class LabRouterTest {
     @Test public void boardingWaitFollowsWalkingAndDoesNotCountTransferTwice() throws Exception {
         JSONObject walk = stage("walk", "", 120);
         JSONObject transfer = stage("transfer", "", 75).put("waitTime", 1230);
-        JSONObject bus = stage("bus", "45", 1080);
+        JSONObject bus = stage("bus", "45", 1080).put("routeID","1234")
+            .put("stops",new JSONArray("""
+                [{"stopID":"55","stopName":"СТ. МЕТРО КУПЧИНО","stopLongitude":30.3,"stopLatitude":59.9},
+                {"stopID":"56","stopName":"Ул. Димитрова","stopLongitude":30.31,"stopLatitude":59.91}]
+                """));
         JSONObject tram = stage("tram", "3", 300);
         JSONObject trip = new JSONObject().put("sumTime", 2805).put("sumDistance", 5000)
-            .put("startTime", "2026-12-27T11:17:00")
+            .put("startTime", "2026-12-27T11:17:00").put("endTime","2026-12-27T12:03:45")
             .put("stages", new JSONArray().put(walk).put(bus).put(transfer).put(tram));
         Instant requestedAt = Instant.parse("2026-12-27T08:00:00Z");
         LabRouter.Candidate candidate = LabRouter.parseTrip(trip, requestedAt, null, "bus,tram,trolley,subway");
         assertEquals(3825, candidate.duration(), 0);
+        LabJourneyDetails.Leg first=candidate.route().legs().get(1),second=candidate.route().legs().get(3);
+        assertEquals("11:19",LabJourneyDetails.clock(first.boardingTime()));
+        assertEquals("11:58",LabJourneyDetails.clock(second.boardingTime()));
+        assertEquals(1020,first.waitSeconds(),0);
+        assertEquals(1230,second.waitSeconds(),0);
+        assertEquals(300,first.metres(),0);
+        assertEquals("55",first.stops().get(0).id());
+        assertEquals("Ул. Димитрова",first.stops().get(1).displayName());
+        assertTrue(first.canLoadHeadway());
+        assertEquals("12:03",LabJourneyDetails.arrival(candidate.route()));
+        assertTrue(LabJourneyDetails.summary(candidate.route()).contains("600 м пешком"));
+        assertTrue(Double.isNaN(candidate.route().legs().get(0).waitSeconds()));
         assertTrue(candidate.route().description().contains("Пешком 2 мин → Ожидание 17 мин → Автобус 45"));
         assertTrue(candidate.route().description().contains("Переход 1 мин → Ожидание 21 мин → Трамвай 3"));
         assertEquals("walk", feature(candidate.route(), 0).getJSONObject("properties").getString("mode"));
         assertEquals("#eb5a2b", feature(candidate.route(), 3).getJSONObject("properties").getString("color"));
         assertNull(LabRouter.parseTrip(trip, requestedAt, null, "bus"));
+        trip.put("sumTime",2806.5);
+        assertEquals(-1,LabRouter.parseTrip(trip,requestedAt,null,"bus,tram").route().legs().get(1).boardingTime());
+        trip.put("sumTime",2805);
         trip.remove("startTime");
+        LabRouter.Route partial=LabRouter.parseTrip(trip,requestedAt,null,"bus,tram").route();
+        assertTrue(Double.isNaN(partial.legs().get(1).waitSeconds()));
+        assertEquals(-1,partial.legs().get(1).boardingTime());
+        assertTrue(LabJourneyDetails.summary(partial).contains("Ожидание неизвестно"));
         assertFalse(LabRouter.parseTrip(trip, requestedAt, null, "bus,tram").route().description().contains("Ожидание 17 мин"));
     }
 

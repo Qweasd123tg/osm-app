@@ -56,6 +56,8 @@ final class NativePlaces {
         void destination(LatLng point);
         default void destination(LatLng point,Runnable returnTo) { destination(point); }
         void journey(LatLng a, LatLng b, String mode);
+        default void journey(LatLng a,LatLng b,String mode,Runnable returnTo) { journey(a,b,mode); }
+        default boolean metroStation(String id,LatLng point,Runnable returnTo) { return false; }
         void line(String id, String name);
         default void line(String id,String name,Runnable returnTo) { line(id,name); }
         default void journeyPreferences(JSONObject prefs) {}
@@ -80,7 +82,8 @@ final class NativePlaces {
     private Style style;
     private GeoJsonSource source;
     private boolean dark, closed;
-    private int revision, searchRevision;
+    private int revision, searchRevision, searchCatalogRevision;
+    private OfflinePlaceStore placeCatalog;
     private Runnable pending;
     private final Set<String> images = new HashSet<>();
     private final HashMap<String, JSONObject> rendered = new HashMap<>();
@@ -97,7 +100,18 @@ final class NativePlaces {
         });
         search = new NativePlacesSearch(activity);
     }
-    void setOffline(OfflinePlaceStore offline, TransitPackStore pack) { search.offline(offline, pack); routePack=pack; }
+    void setOffline(OfflinePlaceStore offline, TransitPackStore pack) {
+        searchCatalogRevision++;
+        search.offline(offline, pack);
+        placeCatalog=offline;
+        routePack=pack;
+    }
+
+    private String searchCatalogToken() {
+        JSONObject pack=routePack==null?null:routePack.record();
+        return searchCatalogRevision + ":" + (placeCatalog==null?0:placeCatalog.catalogRevision())
+            + ":" + (pack==null?"":pack.optString("version"));
+    }
     void attach(Style value, boolean dark) {
         if (closed) return;
         this.dark = dark;
@@ -302,10 +316,8 @@ final class NativePlaces {
 
     List<JSONObject> recentTransport() {
         List<JSONObject> recent = new ArrayList<>();
-        Set<String> shown = new HashSet<>();
         for (JSONObject entry : store.history()) {
-            if ("transport".equals(entry.optString("kind")) && entry.has("routeId")
-                && shown.add(entry.optString("transportType")+":"+entry.optString("number").toUpperCase(Locale.ROOT)))
+            if ("transport".equals(entry.optString("kind")) && entry.has("routeId"))
                 recent.add(entry);
             if (recent.size() == 6) break;
         }
@@ -384,15 +396,27 @@ final class NativePlaces {
     }
 
     private void openSearch(String query, int startTab, SearchMode mode) {
-        openSearch(query,startTab,mode,null,0);
+        openSearch(query,startTab,mode,null);
     }
 
-    private void openSearch(String query,int startTab,SearchMode mode,String category,int scroll) {
+    private record SearchResults(String query,String catalog,List<NativePlacesSearch.Hit> hits) {
+        boolean current(String text,String currentCatalog) {
+            return query.equals(text) && catalog.equals(currentCatalog);
+        }
+    }
+    private record SearchTrail(String category,int[] scroll,SearchResults results) {}
+
+    private void openSearch(String query,int startTab,SearchMode mode,SearchTrail trail) {
         if (closed) return;
         dismiss();
         SlintSearch page = new SlintSearch(query, startTab, mode);
-        page.category=category;
-        page.restoreScroll=scroll;
+        if (trail!=null) {
+            page.category=trail.category;
+            System.arraycopy(trail.scroll,0,page.tabScroll,0,page.tabScroll.length);
+            page.restoreScroll=page.tabScroll[page.tab];
+            page.results=trail.results;
+        }
+        page.returning=trail!=null;
         if (page.scene == null) {
             openSearchAndroid(query, startTab, mode);
             return;
@@ -415,6 +439,10 @@ final class NativePlaces {
         int scrollRevision;
         int scrollPosition;
         int restoreScroll;
+        final int[] tabScroll=new int[3];
+        SearchResults results;
+        boolean returning;
+        boolean loading;
         int scrollStart;
         int nextAction = 100;
         String category;
@@ -478,19 +506,29 @@ final class NativePlaces {
                 public void onTextChanged(CharSequence s,int start,int before,int count) {}
                 public void afterTextChanged(Editable e) {
                     tab=0;
+                    tabScroll[0]=0;
                     restoreScroll=0;
-                    refresh();
+                    results=null;
+                    refreshAt(0);
                 }
             });
             field.setOnFocusChangeListener((view,focused)->{
                 if (current==null || dialog!=current) return;
-                if (focused && tab!=0) { tab=0; refresh(); }
+                if (focused && tab!=0) switchTab(0);
                 else publish();
             });
             field.setOnEditorActionListener((v,action,event)->{
-                if(action!=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH && event==null) return false;
-                tab=0;
-                refresh();
+                if(action!=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+                    && (event==null||event.getKeyCode()!=android.view.KeyEvent.KEYCODE_ENTER))return false;
+                if(event!=null&&event.getAction()!=android.view.KeyEvent.ACTION_DOWN)return true;
+                if(tab!=0)switchTab(0);
+                if(!mode.placesOnly()) {
+                    String queryText=field.getText().toString().trim();
+                    if(!queryText.isEmpty())store.remember(object("kind","query","query",clip(queryText,160),"title",clip(queryText,160)));
+                }
+                hideKeyboard();
+                String queryText=field.getText().toString().trim();
+                if(!loading && (results==null||!results.current(queryText,searchCatalogToken())))refresh();
                 return true;
             });
         }
@@ -505,8 +543,8 @@ final class NativePlaces {
             // Assign the owner before the first Slint frame or focus callback.
             own(candidate);
             if (dialog!=candidate) return;
-            refresh();
-            if (tab==0 && field.length()==0) focusField();
+            refreshAt(restoreScroll);
+            if (!returning && tab==0 && field.length()==0) focusField();
             else hideKeyboard();
         }
 
@@ -525,6 +563,9 @@ final class NativePlaces {
         }
 
         void hideKeyboard() {
+            android.view.Window window=current==null?null:current.getWindow();
+            if(window!=null)window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                |android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
             content.requestFocus();
             field.clearFocus();
             var ime=activity.getSystemService(android.view.inputmethod.InputMethodManager.class);
@@ -540,22 +581,16 @@ final class NativePlaces {
 
         void action(int id) {
             if (closed || dialog!=current || !current.isShowing()) return;
-            if(id<0){scrollPosition=-id-1;return;}
+            if(id<0){scrollPosition=-id-1;tabScroll[tab]=scrollPosition;return;}
             if (id>=10 && id<=12) {
-                int selected=id-10;
-                if (selected!=tab) {
-                    tab=selected;
-                    restoreScroll=0;
-                    if (tab!=0) hideKeyboard();
-                    refresh();
-                }
+                switchTab(id-10);
                 return;
             }
             switch(id) {
                 case 1 -> closeSearch(mode);
                 case 2 -> location();
                 case 3 -> { field.setText(""); focusField(); }
-                case 4 -> { tab=0; refresh(); focusField(); }
+                case 4 -> { switchTab(0); focusField(); }
                 default -> {
                     Runnable action=callbacks.get(id);
                     if (action!=null) action.run();
@@ -563,11 +598,22 @@ final class NativePlaces {
             }
         }
 
+        void switchTab(int selected) {
+            if(selected==tab)return;
+            tabScroll[tab]=scrollPosition;
+            tab=selected;
+            restoreScroll=tabScroll[tab];
+            if(tab!=0)hideKeyboard();
+            refreshAt(tabScroll[tab]);
+        }
+
         void location() {
+            Runnable returnTo=returnToSearch();
+            hideKeyboard();
             dismiss();
             if (mode.point!=null) actions.origin(point->mode.point.accept(point,"Моё место"));
             else if (mode.role!=null) actions.origin(point->
-                editPicked(point,"Моё место",NativePlacesSearch.coordinateLabel(point.getLatitude(),point.getLongitude()),mode.role));
+                editPicked(point,"Моё место",NativePlacesSearch.coordinateLabel(point.getLatitude(),point.getLongitude()),mode.role,returnTo));
             else actions.locate();
         }
 
@@ -576,11 +622,15 @@ final class NativePlaces {
             callbacks.clear();
         }
 
-        void refresh() {
+        void refresh() { refreshAt(scrollPosition); }
+
+        void refreshAt(int scroll) {
             if(closed || current==null || dialog!=current) return;
             cancelSearch();
             deferred=null;
+            loading=false;
             scrollRevision++;
+            restoreScroll=Math.max(0,scroll);
             scrollStart=restoreScroll;
             scrollPosition=scrollStart;
             if(tab!=0||field.length()==0)restoreScroll=0;
@@ -594,9 +644,16 @@ final class NativePlaces {
                         shortcuts();
                         historyRows(false);
                     } else {
-                        renderResults(query,List.of());
-                        note("Поиск…");
-                        find(query);
+                        if(results!=null && results.current(query,searchCatalogToken())){
+                            renderResults(query,results.hits);
+                            if(rows.length()==0)note("Ничего не найдено");
+                            restoreScroll=0;
+                        }else{
+                            renderResults(query,List.of());
+                            if(rows.length()==0 || (!mode.placesOnly() && NativePlacesSearch.routeQuery(query)!=null))note("Поиск…");
+                            loading=true;
+                            find(query);
+                        }
                     }
                 }
             } catch(RuntimeException problem) {
@@ -706,18 +763,33 @@ final class NativePlaces {
                     refresh();
                 }:null;
                 if(direct) result(entry.optString("title"),"",icon,"",0,
-                    ()->history(entry,mode,returnToSearch()),"DIRECTIONS",()->routeTo(point(entry)),remove);
+                    ()->activateHistory(entry),"DIRECTIONS",()->routeTo(point(entry)),remove);
                 else result(entry.optString("title"),"",icon,"",0,
-                    ()->history(entry,mode,returnToSearch()),"CLOSE",remove,null);
+                    ()->activateHistory(entry),"CLOSE",remove,null);
             }
+        }
+
+        void activateHistory(JSONObject entry) {
+            if("query".equals(entry.optString("kind"))){
+                String query=entry.optString("query");
+                if(field.getText().toString().equals(query)){
+                    switchTab(0);
+                    if(results==null||!results.current(query,searchCatalogToken()))refresh();
+                }else field.setText(query);
+                hideKeyboard();
+                return;
+            }
+            history(entry,mode,returnToSearch());
         }
 
         Runnable returnToSearch() {
             String query=field.getText().toString();
             int previousTab=tab;
             String previousCategory=category;
-            int previousScroll=scrollPosition;
-            return ()->openSearch(query,previousTab,mode,previousCategory,previousScroll);
+            int[] scroll=tabScroll.clone();
+            scroll[previousTab]=scrollPosition;
+            SearchTrail trail=new SearchTrail(previousCategory,scroll,results);
+            return ()->openSearch(query,previousTab,mode,trail);
         }
 
         void routeTo(LatLng point) {
@@ -734,7 +806,8 @@ final class NativePlaces {
             new SlintAlert.Builder(activity,dark).setTitle("Категория")
                 .setItems(names,(d,w)->{
                     category=w==0?null:w==1?"":groups.get(w-2).optString("id");
-                    refresh();
+                    tabScroll[tab]=0;
+                    refreshAt(0);
                 }).show();
         }
 
@@ -742,7 +815,8 @@ final class NativePlaces {
             JSONObject item=group==null?object("id",id(),"name","","color",COLORS[count%COLORS.length],"visible",true):group;
             java.util.function.Consumer<String> changed=saved->{
                 category=saved.isEmpty()?null:saved;
-                refresh();
+                tabScroll[tab]=0;
+                refreshAt(0);
             };
             if(!openCategoryForm(item,group!=null,true,changed))nativeCategoryPopup(item,changed);
         }
@@ -770,7 +844,9 @@ final class NativePlaces {
             for(JSONObject entry:rows(snapshot.optJSONArray("places"))) {
                 if(category!=null&&!category.equals(entry.optString("categoryId")))continue;
                 JSONObject group=NativePlacesStore.find(groups,entry.optString("categoryId"));
-                String subtitle=(category==null && group!=null?group.optString("name")+" · ":"")+entry.optString("address");
+                String address=entry.optString("address");
+                if(address.isEmpty())address=NativePlacesSearch.coordinateLabel(entry.optDouble("latitude"),entry.optDouble("longitude"));
+                String subtitle=(category==null && group!=null?group.optString("name")+" · ":"")+address;
                 hasPlaces=true;
                 boolean direct=!mode.placesOnly();
                 savedResult(snapshot,entry,false,subtitle,()->pickSaved(entry,mode,returnToSearch()),
@@ -782,7 +858,7 @@ final class NativePlaces {
                 for(JSONObject entry:store.journeys()) {
                     if(category!=null&&!category.equals(entry.optString("categoryId")))continue;
                     if(first){heading("Маршруты");first=false;}
-                    savedResult(snapshot,entry,true,mode(entry.optString("mode")),()->openJourney(entry),null,
+                    savedResult(snapshot,entry,true,mode(entry.optString("mode")),()->openJourney(entry,returnToSearch()),null,
                         ()->editor(entry,true,true,returnToSearch()));
                 }
             } else if(!hasPlaces)note("Сохранённых мест пока нет");
@@ -830,8 +906,12 @@ final class NativePlaces {
                     stations.add(hit);
                 }else if(bookmarks.stream().noneMatch(p->equalPoint(new LatLng(hit.latitude(),hit.longitude()),p)))addresses.add(hit);
             }
-            boolean transitFirst=NativePlacesSearch.routeQuery(query)!=null||
-                query.toLowerCase(Locale.ROOT).matches("^(?:метро|станция метро|остановка|ост) .+");
+            boolean recentOnly=!mode.placesOnly() && found.isEmpty() && NativePlacesSearch.routeQuery(query)!=null;
+            if(recentOnly)routes.addAll(NativePlacesSearch.recentRoutes(NativePlacesSearch.routeQuery(query),store.history()));
+            boolean transitFirst=NativePlacesSearch.prioritiseTransit(query,stations);
+            if(transitFirst)addresses.removeIf(address->stations.stream().anyMatch(station->
+                Math.abs(address.latitude()-station.latitude())<.00001
+                && Math.abs(address.longitude()-station.longitude())<.00001));
             Runnable locations=()->{
                 if(!bookmarks.isEmpty()){
                     heading("Закладки");
@@ -840,11 +920,11 @@ final class NativePlaces {
                             ()->pickSaved(entry,mode,returnToSearch()),
                             mode.placesOnly()?null:()->routeTo(point(entry)),null);
                 }
-                if(!addresses.isEmpty()&&(!bookmarks.isEmpty()||transitFirst))heading("Места");
+                if(!addresses.isEmpty()&&(!bookmarks.isEmpty()||(transitFirst&&(!routes.isEmpty()||!stations.isEmpty()))))heading("Места");
                 for(NativePlacesSearch.Hit hit:addresses)placeResult(query,hit);
             };
             if(!transitFirst)locations.run();
-            if(!routes.isEmpty()||!stations.isEmpty())heading("Транспорт");
+            if(!routes.isEmpty()||!stations.isEmpty())heading(recentOnly?"Недавние маршруты":"Транспорт");
             for(NativePlacesSearch.Hit hit:routes){
                 String kind=switch(hit.type()){
                     case "tram" -> "Трамвай";
@@ -863,34 +943,42 @@ final class NativePlaces {
         void searchFailed(String query,int request) {
             if(touching){deferred=()->searchFailed(query,request);return;}
             if(!active(current,request))return;
+            loading=false;
             resetRows();
             renderResults(query,List.of());
             note("Поиск недоступен. Уточните запрос или проверьте сеть.");
+            button("Повторить","REFRESH",this::refresh);
             publish();
+        }
+
+        void publishHits(String query,String catalog,int request,List<NativePlacesSearch.Hit> found,boolean complete) {
+            if(!active(current,request))return;
+            if(!catalog.equals(searchCatalogToken())){refresh();return;}
+            Runnable apply=()->{
+                if(!active(current,request))return;
+                loading=!complete;
+                results=new SearchResults(query,catalog,found);
+                resetRows();
+                renderResults(query,found);
+                if(rows.length()==0)note(complete?"Ничего не найдено":"Поиск…");
+                scrollStart=restoreScroll>0?restoreScroll:scrollPosition;
+                restoreScroll=0;
+                scrollRevision++;
+                publish();
+            };
+            if(touching)deferred=apply;else apply.run();
         }
 
         void find(String query) {
             int request=searchRevision;
+            String catalog=searchCatalogToken();
             var camera=map.getCameraPosition();
             LatLng center=camera.target==null?new LatLng(59.934,30.335):camera.target;
             pending=()->worker.execute(()->{
                 try {
-                    List<NativePlacesSearch.Hit> found=search.search(query,center.getLatitude(),center.getLongitude(),camera.zoom);
-                    main.post(()->{
-                        Runnable apply=()->{
-                            if(!active(current,request))return;
-                            resetRows();
-                            renderResults(query,found);
-                            if(rows.length()==0)note("Ничего не найдено");
-                            if(restoreScroll>0){
-                                scrollStart=restoreScroll;
-                                restoreScroll=0;
-                                scrollRevision++;
-                            }
-                            publish();
-                        };
-                        if(touching)deferred=apply;else apply.run();
-                    });
+                    List<NativePlacesSearch.Hit> found=search.search(query,center.getLatitude(),center.getLongitude(),
+                        camera.zoom,local->main.post(()->publishHits(query,catalog,request,local,false)));
+                    main.post(()->publishHits(query,catalog,request,List.copyOf(found),true));
                 }catch(Exception problem){
                     main.post(()->{if(active(current,request))searchFailed(query,request);});
                 }
@@ -1138,7 +1226,7 @@ final class NativePlaces {
         });
         field.setOnEditorActionListener((v, action, event) -> { refresh.run(); return true; });
         refresh.run();
-        if (startTab == 0) {
+        if (startTab == 0 && query.isEmpty()) {
             android.view.Window window=current.getWindow();
             if(window!=null)window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 |android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
@@ -1508,7 +1596,14 @@ final class NativePlaces {
             LatLng point=new LatLng(hit.latitude(),hit.longitude());
             center(point);
             stop(point,hit.title(),returnTo,true);
-        } else choosePoint(new LatLng(hit.latitude(),hit.longitude()),hit.title(),hit.subtitle(),mode,returnTo);
+        } else {
+            LatLng point=new LatLng(hit.latitude(),hit.longitude());
+            if(!mode.placesOnly()&&"metro_station".equals(hit.kind())){
+                dismiss();
+                if(actions.metroStation(hit.id(),point,returnTo))return;
+            }
+            choosePoint(point,hit.title(),hit.subtitle(),mode,returnTo);
+        }
     }
 
     private void history(JSONObject row,SearchMode mode) { history(row,mode,mode.returnTo); }
@@ -1526,6 +1621,10 @@ final class NativePlaces {
                 center(point);
                 stop(point,row.optString("title"),returnTo,true);
                 return;
+            }
+            if(!mode.placesOnly()&&"metro_station".equals(row.optString("placeKind"))){
+                dismiss();
+                if(actions.metroStation(row.optString("placeId"),point,returnTo))return;
             }
             choosePoint(point,row.optString("title"),row.optString("subtitle",
                 NativePlacesSearch.coordinateLabel(point.getLatitude(),point.getLongitude())),mode,returnTo);
@@ -1716,9 +1815,27 @@ final class NativePlaces {
         }
     }
 
+    /** The compact place controls also appear on map-anchored custom objects. */
+    List<SlintMapPopup.Action> popupPlaceActions(LatLng point,String name,String subtitle,Runnable reopen){
+        int accent=dark?0xffbdd2f8:0xff224f9e;
+        boolean saved=false;
+        try{saved=store.places().stream().anyMatch(entry->equalPoint(point,entry));}catch(RuntimeException ignored){}
+        return List.of(
+            new SlintMapPopup.Action("Сюда","DIRECTIONS",accent,()->{
+                dismiss();actions.destination(point,reopen);
+            },true),
+            new SlintMapPopup.Action("","FROM",accent,()->{
+                dismiss();actions.origin(point,reopen);
+            },false,false,"Отсюда"),
+            new SlintMapPopup.Action("",saved?"BOOKMARK":"BOOKMARK_ADD",accent,
+                ()->savePoint(point,name,subtitle,reopen),false,saved,saved?"Изменить закладку":"Сохранить место"));
+    }
+
     private final class StopPanel {
         private LatLng point;
-        private String name;
+        private String name,type;
+        private final LatLng initialPoint;
+        private final String initialName,initialType;
         private final Runnable returnTo;
         private final boolean pinned;
         private final LinearLayout card=column(),body=column();
@@ -1727,29 +1844,54 @@ final class NativePlaces {
         private List<StopPlatform> alternatives=List.of();
         private volatile boolean detached;
         private volatile okhttp3.Call call;
+        private SlintMapPopup popup;
+        private String message="";
+        private List<SlintMapPopup.Action> entries=List.of(),footer=List.of();
+        private boolean chips;
+        private boolean fallbackShown;
 
-        private String type;
         StopPanel(LatLng point,String name,Runnable returnTo,boolean pinned,String type){
-            this.type=type;
-            this.point=point;this.name=name;this.returnTo=returnTo;this.pinned=pinned;
+            this.point=initialPoint=point;
+            this.name=initialName=name;
+            this.type=initialType=type;
+            this.returnTo=returnTo;
+            this.pinned=pinned;
         }
         void open(){
-            card.setPadding(dp(10),dp(6),dp(10),dp(10));
+            popup=SlintMapPopup.create(activity,dark,()->point,map,this::close,this::openFallback);
+            if(popup!=null)popup.onDismiss(this::cancel);
+            else openFallback();
+            if(!detached)load();
+        }
+        private void close(){
+            if(pinned&&activity instanceof NativeMapActivity screen)screen.clearMapPlace();
+            if(returnTo!=null)returnTo.run();
+        }
+        private void cancel(){
+            detached=true;
+            okhttp3.Call pending=call;
+            if(pending!=null)pending.cancel();
+        }
+        private void openFallback(){
+            if(fallbackShown)return;
+            popup=null;
+            fallbackShown=true;
+            card.setPadding(dp(12),dp(6),dp(12),dp(12));
             LinearLayout header=new LinearLayout(activity);
             header.setGravity(Gravity.CENTER_VERTICAL);
-            heading.setCompoundDrawablePadding(dp(7));
+            heading.setCompoundDrawablePadding(dp(9));
             heading.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
-            heading.setMaxLines(2);
+            heading.setMaxLines(3);
             header.addView(heading,new LinearLayout.LayoutParams(0,dp(46),1));
             header.addView(iconControl("CLOSE","Закрыть остановку",dark?0xffe7e9ed:0xff1e2430,
-                ()->SlintPointCard.back(activity)),dp(40),dp(44));
+                ()->SlintPointCard.back(activity)),dp(44),dp(44));
             card.addView(header);
             card.addView(controls);
             status.setTextColor(dark?0xffa6adb9:0xff606a7b);
             card.addView(status);
             ScrollView scroll=new ScrollView(activity){
                 @Override protected void onMeasure(int width,int height){
-                    int available=dp(234);
+                    int available=dp(180);
                     if(MeasureSpec.getMode(height)!=MeasureSpec.UNSPECIFIED)available=Math.min(available,MeasureSpec.getSize(height));
                     super.onMeasure(width,MeasureSpec.makeMeasureSpec(available,MeasureSpec.AT_MOST));
                 }
@@ -1759,53 +1901,94 @@ final class NativePlaces {
             card.addView(scroll,new LinearLayout.LayoutParams(-1,-2));
             card.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
                 public void onViewAttachedToWindow(View v){}
-                public void onViewDetachedFromWindow(View v){
-                    detached=true;
-                    okhttp3.Call pending=call;
-                    if(pending!=null)pending.cancel();
-                }
+                public void onViewDetachedFromWindow(View v){cancel();}
             });
-            updateHeading();
-            if(!SlintPointCard.showStop(activity,card,dark,()->point,map,()->{
-                if(pinned&&activity instanceof NativeMapActivity screen)screen.clearMapPlace();
-                if(returnTo!=null)returnTo.run();
-            }))return;
-            load();
+            if(!SlintPointCard.showStop(activity,card,dark,()->point,map,this::close)){
+                cancel();
+                return;
+            }
+            publish();
         }
-        void updateHeading(){
+
+        private int tint(String mode){
+            String value=LabTransit.color(mode);
+            return value==null?(dark?0xffbdd2f8:0xff224f9e):Color.parseColor(value);
+        }
+
+        private List<SlintMapPopup.Action> placeActions(){
+            return popupPlaceActions(point,name,"",()->stop(point,name,returnTo,pinned,type));
+        }
+
+        private void publish(){
+            if(detached||closed)return;
             String mark=switch(type){
                 case "bus" -> "BUS";
                 case "tram" -> "TRAM_ROUTE";
                 case "trolley","trolleybus" -> "TROLLEY_ROUTE";
                 default -> "STOP";
             };
-            String tint=LabTransit.color(type);
-            SlintRender.icon(heading,mark,tint==null?(dark?0xffa6adb9:0xff606a7b):Color.parseColor(tint),dp(22));
-            heading.setText(name.trim().isEmpty()?"Остановка":LabTransit.displayName(name));
-            controls.removeAllViews();
-            for(boolean to:new boolean[]{true,false}){
-                Button action=actionButton(to?"Сюда":"Отсюда",()->{
-                    Runnable back=()->stop(point,name,returnTo,pinned,type);
-                    dismiss();
-                    if(to)actions.destination(point,back);else actions.origin(point,back);
-                });
-                SlintRender.icon(action,to?"DIRECTIONS":"FROM",dark?0xffbdd2f8:0xff224f9e,dp(19));
-                action.setGravity(Gravity.CENTER);
-                action.setCompoundDrawablePadding(dp(5));
-                LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(0,dp(44),1);
-                layout.rightMargin=dp(5);
-                controls.addView(action,layout);
+            String title=name.trim().isEmpty()?"Остановка":LabTransit.displayName(name);
+            List<SlintMapPopup.Action> actions=placeActions();
+            if(popup!=null){
+                popup.update(title,mark,tint(type),"",message,actions,entries,chips,footer);
+                return;
             }
-            boolean saved=false;
-            try{saved=store.places().stream().anyMatch(entry->equalPoint(point,entry));}catch(RuntimeException ignored){}
-            Button bookmark=iconControl(saved?"BOOKMARK":"BOOKMARK_ADD",saved?"Изменить закладку":"Сохранить место",
-                dark?0xffbdd2f8:0xff224f9e,()->savePoint(point,name,"",()->stop(point,name,returnTo,pinned,type)));
-            bookmark.setBackground(round(dark?0xff2a2f38:0xfff0f3f8,17));
-            controls.addView(bookmark,dp(44),dp(44));
+            // Android controls are kept for TalkBack, enlarged text and devices
+            // where the Slint renderer is unavailable.
+            SlintRender.icon(heading,mark,tint(type),dp(19));
+            heading.setText(title);
+            controls.removeAllViews();
+            for(SlintMapPopup.Action action:actions){
+                Button button=fallbackButton(action,false);
+                LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(
+                    action.label().isEmpty()?dp(44):0,dp(44),action.label().isEmpty()?0:1);
+                params.rightMargin=dp(5);
+                controls.addView(button,params);
+            }
+            status.setText(message);
+            status.setVisibility(message.isEmpty()?View.GONE:View.VISIBLE);
+            body.removeAllViews();
+            if(chips){
+                LinearLayout row=null;
+                int count=0;
+                for(SlintMapPopup.Action entry:entries){
+                    if(count%4==0){
+                        row=new LinearLayout(activity);
+                        body.addView(row,-1,dp(42));
+                    }
+                    LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,dp(36),1);
+                    params.rightMargin=dp(4);
+                    row.addView(fallbackButton(entry,true),params);
+                    count++;
+                }
+            }else for(SlintMapPopup.Action entry:entries)body.addView(fallbackButton(entry,false),-1,dp(44));
+            for(SlintMapPopup.Action action:footer)body.addView(fallbackButton(action,false),-1,dp(44));
+            card.requestLayout();
+            SlintPointCard.repositionStop(card);
+        }
+
+        private Button fallbackButton(SlintMapPopup.Action action,boolean chip){
+            Button button=actionButton(action.label(),action.command());
+            button.setContentDescription(action.description());
+            int foreground=action.primary()?(dark?0xff142d54:Color.WHITE):chip?(dark?0xffe7e9ed:0xff1e2430):action.tint();
+            button.setTextColor(foreground);
+            button.setBackground(round(action.primary()?(dark?0xff9abbf5:0xff305fbc):
+                action.active()?(dark?0xff2c3b54:0xffe4edff):(dark?0xff2a2f38:0xfff0f3f8),chip?8:17));
+            if(!action.mark().isEmpty())SlintRender.icon(button,action.mark(),chip?action.tint():foreground,dp(18));
+            button.setCompoundDrawablePadding(dp(5));
+            button.setMinWidth(0);
+            return button;
+        }
+
+        private void setContent(String text,List<SlintMapPopup.Action> list,boolean asChips,List<SlintMapPopup.Action> buttons){
+            message=text;
+            entries=List.copyOf(list);
+            chips=asChips;
+            footer=List.copyOf(buttons);
+            publish();
         }
         void load(){
-            status.setText("Загружаю маршруты…");
-            body.removeAllViews();
+            setContent("Загружаю маршруты…",List.of(),false,List.of());
             LatLng requested=point;
             String requestedName=name;
             worker.execute(()->{
@@ -1828,32 +2011,29 @@ final class NativePlaces {
             });
         }
         void failure(String message){
-            status.setText(message);
-            body.removeAllViews();
-            body.addView(actionButton("Повторить",this::load),-1,dp(44));
+            setContent(message,List.of(),false,List.of(
+                new SlintMapPopup.Action("Повторить","",tint(""),this::load)));
         }
         void showPlatforms(boolean local){
-            status.setText("Выберите площадку");
-            body.removeAllViews();
+            point=initialPoint;
+            name=initialName;
+            type=initialType;
+            if(pinned&&activity instanceof NativeMapActivity screen)screen.selectMapPlace(point);
+            List<SlintMapPopup.Action> buttons=new ArrayList<>();
             for(StopPlatform candidate:alternatives){
-                Button button=actionButton(LabTransit.displayName(candidate.name)+" · "+Math.round(stopDistance(point,candidate.point))+" м",
-                    ()->select(candidate,local));
-                SlintRender.icon(button,transportIcon(candidate.type),dark?0xffbdd2f8:0xff224f9e,dp(18));
-                button.setCompoundDrawablePadding(dp(6));
-                body.addView(button,-1,dp(46));
+                String label=LabTransit.displayName(candidate.name)+" · "+Math.round(stopDistance(point,candidate.point))+" м";
+                buttons.add(new SlintMapPopup.Action(label,transportIcon(candidate.type),tint(candidate.type),
+                    ()->select(candidate,local),false,false,stopType(candidate.type)+", "+label));
             }
+            setContent(local?"Площадки из сохранённых схем":"Выберите площадку",buttons,false,List.of());
         }
         void select(StopPlatform platform,boolean local){
             point=platform.point;
             name=platform.name;
             if(platform.type!=null&&!platform.type.isEmpty())type=platform.type;
             if(pinned&&activity instanceof NativeMapActivity screen)screen.selectMapPlace(point);
-            updateHeading();
-            body.removeAllViews();
-            status.setText("Загружаю маршруты…");
-            card.requestLayout();
-            SlintPointCard.repositionStop(card);
-            if(local){renderRoutes(platform.routes,true);return;}
+            setContent("Загружаю маршруты…",List.of(),false,List.of());
+            if(local){renderRoutes(platform.routes,true,platform);return;}
             worker.execute(()->{
                 try{
                     JSONObject answer=(JSONObject)request("/"+platform.id,null);
@@ -1861,36 +2041,37 @@ final class NativePlaces {
                     if(actual==null||stopDistance(platform.point,actual.point)>75)
                         throw new java.io.IOException("Площадка не найдена");
                     List<StopRoute> result=portalRoutes(answer.optJSONArray("Routes"));
-                    main.post(()->{if(!closed&&!detached)renderRoutes(result,false);});
+                    main.post(()->{
+                        if(closed||detached)return;
+                        point=actual.point;
+                        name=actual.name;
+                        type=actual.type;
+                        if(pinned&&activity instanceof NativeMapActivity screen)screen.selectMapPlace(point);
+                        renderRoutes(result,false,actual);
+                    });
                 }catch(Exception error){
-                    main.post(()->{if(!closed&&!detached)failure("Не удалось загрузить маршруты");});
+                    main.post(()->{
+                        if(closed||detached)return;
+                        // A request for more routes preserves the saved list
+                        // when the portal is unavailable.
+                        if(!platform.routes.isEmpty())renderRoutes(platform.routes,true,platform);
+                        else failure("Не удалось загрузить маршруты");
+                    });
                 }
             });
         }
-        void renderRoutes(List<StopRoute> routes,boolean local){
-            body.removeAllViews();
-            status.setText(routes.isEmpty()?"Маршруты не найдены":local?"Сохранённые маршруты":"");
-            LinearLayout row=null;
-            int count=0;
+        void renderRoutes(List<StopRoute> routes,boolean local,StopPlatform platform){
+            List<SlintMapPopup.Action> items=new ArrayList<>(),buttons=new ArrayList<>();
             for(StopRoute route:routes){
-                if(count%4==0){
-                    row=new LinearLayout(activity);
-                    body.addView(row,-1,dp(44));
-                }
+                String label=stopType(route.type)+" "+route.number;
                 Runnable back=()->stop(point,name,returnTo,pinned,type);
-                Button chip=actionButton(route.number,()->{dismiss();actions.line(route.id,stopType(route.type)+" "+route.number,back);});
-                int color=switch(route.type){case "tram"->0xffeb5a2b;case "trolley"->0xffc48900;default->0xff1a73f0;};
-                chip.setTextColor(color);
-                chip.setContentDescription(stopType(route.type)+" "+route.number+(route.detail.isEmpty()?"":" · "+route.detail));
-                SlintRender.icon(chip,transportIcon(route.type),color,dp(18));
-                chip.setGravity(Gravity.CENTER);
-                chip.setCompoundDrawablePadding(dp(3));
-                LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,dp(40),1);
-                params.rightMargin=dp(4);
-                row.addView(chip,params);
-                count++;
+                items.add(new SlintMapPopup.Action(route.number,transportIcon(route.type),tint(route.type),
+                    ()->{dismiss();actions.line(route.id,label,back);},false,false,
+                    label+(route.detail.isEmpty()?"":" · "+route.detail)));
             }
-            if(alternatives.size()>1)body.addView(actionButton("Другие площадки",()->showPlatforms(local)),-1,dp(44));
+            if(local)buttons.add(new SlintMapPopup.Action("Запросить все","",tint(""),()->select(platform,false)));
+            if(alternatives.size()>1)buttons.add(new SlintMapPopup.Action("Другие площадки","",tint(""),()->showPlatforms(local)));
+            setContent(routes.isEmpty()?"Портал не указал маршруты":local?"Сохранённые маршруты":"",items,true,buttons);
         }
         Object request(String path,okhttp3.RequestBody body) throws Exception{
             if(detached)throw new java.io.IOException("Загрузка отменена");
@@ -2040,7 +2221,7 @@ final class NativePlaces {
         card.setOnCancelListener(d->close.run());
     }
 
-    private void savePoint(LatLng point,String name,String subtitle,Runnable returnTo) {
+    void savePoint(LatLng point,String name,String subtitle,Runnable returnTo) {
         dismiss();
         try{
             for(JSONObject entry:store.places()) {
@@ -2112,11 +2293,12 @@ final class NativePlaces {
     private static String mode(String wire) {
         return switch (wire) { case "walk" -> "Пешком"; case "bicycle" -> "Велосипед"; default -> "Транспорт"; };
     }
-    private void openJourney(JSONObject entry) {
+    private void openJourney(JSONObject entry) { openJourney(entry,null); }
+    private void openJourney(JSONObject entry,Runnable returnTo) {
         dismiss();
         actions.journeyPreferences(entry.optJSONObject("preferences"));
         actions.journey(point(entry.optJSONObject("from")), point(entry.optJSONObject("to")),
-            "bicycle".equals(entry.optString("mode")) ? "bike" : entry.optString("mode"));
+            "bicycle".equals(entry.optString("mode")) ? "bike" : entry.optString("mode"),returnTo);
     }
     void bookmarks() {
         openSearch("",1,new SearchMode("Поиск",null,null));
@@ -2786,7 +2968,23 @@ final class NativePlaces {
         LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT);
         layout.bottomMargin=dp(6);list.addView(row,layout);row.setOnClickListener(v -> action.run());row.setFocusable(true);
     }
-    private void dismiss(){SlintPointCard.dismiss(activity);endPointSearch();revision++;cancelSearch();if(dialog!=null){SlintAlert prior=dialog;dialog=null;prior.dismiss();}}
+    private void dismiss(){
+        SlintPointCard.dismiss(activity);
+        endPointSearch();
+        revision++;
+        cancelSearch();
+        if(dialog!=null){
+            SlintAlert prior=dialog;
+            dialog=null;
+            View focused=prior.getCurrentFocus();
+            if(focused instanceof EditText){
+                var ime=activity.getSystemService(android.view.inputmethod.InputMethodManager.class);
+                if(ime!=null)ime.hideSoftInputFromWindow(focused.getWindowToken(),0);
+                focused.clearFocus();
+            }
+            prior.dismiss();
+        }
+    }
     private SlintAlert.Builder builder(String title,View view){
         dismiss();
         LinearLayout wrapper=column();wrapper.setPadding(dp(18),dp(8),dp(18),dp(8));wrapper.addView(view);

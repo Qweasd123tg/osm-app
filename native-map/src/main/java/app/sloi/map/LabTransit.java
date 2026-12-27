@@ -39,7 +39,13 @@ import java.util.regex.Pattern;
 /** Municipal vehicle positions and route shapes, with the same endpoints and freshness rules as the web client. */
 final class LabTransit {
     record Vehicle(String id, String routeId, String type, String number, String fleet, String plate,
-                   double lon, double lat, double bearing, long observedAt) {}
+                   double lon, double lat, double bearing, long observedAt,
+                   long receivedAt, boolean confirmed, int direction) {
+        Vehicle(String id,String routeId,String type,String number,String fleet,String plate,
+                double lon,double lat,double bearing,long observedAt) {
+            this(id,routeId,type,number,fleet,plate,lon,lat,bearing,observedAt,observedAt,true,0);
+        }
+    }
     record Stop(String name, double lon, double lat) {
         String displayName() { return LabTransit.displayName(name); }
     }
@@ -135,7 +141,7 @@ final class LabTransit {
         }
     }
 
-    private record Page(Object value, long referenceTime, int bytes) {}
+    private record Page(Object value, long referenceTime, long receivedAt, int bytes) {}
     private record CachedLine(Line line, long timestamp) {}
     private record Point(double lon, double lat) {
         JSONArray json() throws JSONException { return new JSONArray().put(lon).put(lat); }
@@ -149,7 +155,7 @@ final class LabTransit {
         Map<String, Long> timestamps = new HashMap<>();
         Map<String, Vehicle> result = new LinkedHashMap<>();
         JSONArray data = vehicleRows(first);
-        merge(result, parseVehicles(data, box, first.referenceTime, timestamps));
+        merge(result, parseVehicles(data, box, first.referenceTime, timestamps, first.receivedAt));
         if (data.length() == PAGE_LIMIT) {
             // Refine a truncated viewport sequentially, sharing the same deadline and byte budget.
             // A failed secondary page does not erase the first valid reply.
@@ -160,7 +166,7 @@ final class LabTransit {
                 try {
                     Page page = vehiclePage(area, ticket, deadline, bytes);
                     bytes -= page.bytes;
-                    merge(result, parseVehicles(vehicleRows(page), area, page.referenceTime, timestamps));
+                    merge(result, parseVehicles(vehicleRows(page), area, page.referenceTime, timestamps, page.receivedAt));
                 } catch (IOException error) {
                     check(ticket);
                     break;
@@ -268,7 +274,7 @@ final class LabTransit {
             JSONTokener tokenizer = new JSONTokener(raw);
             Object value = tokenizer.nextValue();
             if (tokenizer.nextClean() != 0) throw new JSONException("Trailing data");
-            return new Page(value, reference, bytes.size());
+            return new Page(value, reference, now, bytes.size());
         } catch (JSONException invalid) {
             throw new IOException("Источник транспорта вернул повреждённый JSON", invalid);
         } finally {
@@ -280,6 +286,11 @@ final class LabTransit {
 
     static List<Vehicle> parseVehicles(JSONArray rows, Bounds box, long referenceTime,
                                        Map<String, Long> timestamps) throws IOException {
+        return parseVehicles(rows, box, referenceTime, timestamps, referenceTime);
+    }
+
+    private static List<Vehicle> parseVehicles(JSONArray rows, Bounds box, long referenceTime,
+                                                Map<String,Long> timestamps, long receivedAt) throws IOException {
         if (rows.length() > MAX_ROWS) throw new IOException("Несовместимый список транспорта");
         // Some portal responses place Moscow wall time in a field marked UTC.
         // Infer a correction for the response only from rows which are actually recent.
@@ -313,7 +324,11 @@ final class LabTransit {
             if (plate.equalsIgnoreCase(fleet)) plate = "";
             double heading = numeric(row.opt("Direction"));
             if (!(heading >= 0 && heading < 360)) heading = Double.NaN;
-            Vehicle vehicle = new Vehicle(type + ":" + id, route, type, number, fleet, plate, lon, lat, heading, time - offset);
+            // RouteDirection is zero-based and independent from the GPS bearing.
+            double routeDirection = numeric(row.opt("RouteDirection"));
+            int direction = routeDirection == 0 ? 1 : routeDirection == 1 ? 2 : 0;
+            Vehicle vehicle = new Vehicle(type + ":" + id, route, type, number, fleet, plate, lon, lat, heading,
+                time - offset, receivedAt, offset == 0, direction);
             result.merge(vehicle.id, vehicle, LabTransit::newest);
         }
         return Collections.unmodifiableList(new ArrayList<>(result.values()));

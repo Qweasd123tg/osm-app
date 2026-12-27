@@ -34,6 +34,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     private final LabMobility mobility;
     private final NativePlaces places;
     private final NativeGuidance guidance;
+    private final NativeVehicleCard vehicleCard;
     private final NativeOffline offline;
     private final NativeTripOptions options;
     private final NativeShadows shadows;
@@ -83,12 +84,15 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         places = new NativePlaces(screen,map,this);
         offline.setPlacesReady(places::setOffline);
         guidance = new NativeGuidance(screen,map,root);
+        vehicleCard = new NativeVehicleCard(screen,map,mobility,guidance,this);
         guidance.setOnNavigationEnded(mobility::navigationEnded);
+        guidance.navigationActions(mobility::fitNavigation,mobility::finishNavigation);
         options = new NativeTripOptions(screen,offline,mobility::routeOptionsChanged);
         outdoor = new NativeOutdoor(screen,map);
         shadows = new NativeShadows(screen,map,offline);
-        metro = new NativeMetroLayer(screen,map,places::place);
+        metro = new NativeMetroLayer(screen,map,places);
         imports = new NativeImports(screen,map);
+        imports.setPlaces(places);
         imports.setChanged(this::updateLayers);
         modules=new NativeModuleState(screen);
         mobility.initMode(state.read(ExtensionStateStore.ROUTE_MODE_KEY));
@@ -98,7 +102,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         transportPanel.setWatches(this::watches);
         gestures=new NativeMapGestures(screen,map);
         gestures.setOnTouchDown(mobility::remember);
-        gestures.setOnManualInput(()->{overview(false);guidance.manualMove();});
+        gestures.setOnManualInput(()->{overview(false);guidance.manualMove();vehicleCard.manualMove();});
         gestures.setOnActiveChange(active->{if(!active)idle();});
         readDistances();
         frameLimit();
@@ -179,6 +183,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         style = null;
         defaultRoof=null;
         visible.clear();
+        vehicleCard.dismiss();
         guidance.detach();
         places.detach();
         outdoor.detach();
@@ -225,6 +230,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         transportPanel.close();
         style = null;
         defaultRoof=null;
+        vehicleCard.close();
         guidance.close();
         outdoor.close();
         shadows.close();
@@ -276,7 +282,20 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         } catch (NumberFormatException ignored) {}
         return null;
     }
-    public boolean back() { return transportPanel.back() || places.back() || guidance.back() || outdoor.back(); }
+    public boolean back() { return places.back() || transportPanel.back() || guidance.back() || outdoor.back(); }
+    public boolean inspectVehicle(LabTransit.Vehicle vehicle,LabTransit.Line line,boolean navigating) {
+        cancelMapLocate();
+        metro.cancelStationSearch();
+        places.closePlace();
+        vehicleCard.open(vehicle,line,navigating);
+        return true;
+    }
+    public void vehicles(List<LabTransit.Vehicle> display) { vehicleCard.update(display); }
+    public boolean dismissPopup() { return vehicleCard.dismiss() || SlintPointCard.dismissPopup(screen); }
+    public boolean metroStation(String id,LatLng point,Runnable returnTo) {
+        beforeTrip();
+        return metro.searchStation(id,point,returnTo);
+    }
     public boolean pick(LatLng point) { return places.pick(point) || guidance.tap(point) || outdoor.tap(point); }
     public boolean tap(LatLng point) {
         return places.tap(point) || metro.tap(point) || imports.tap(point) || shadows.tap(point);
@@ -300,14 +319,15 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     }
     public void locate() { places.closePlace(); guidance.locate(); }
     public void cancelMapLocate() { guidance.cancelMapLocate(); }
-    public void beforeTrip() { cancelMapLocate(); places.closePlace(); transportPanel.close(); }
+    public void beforeTrip() { cancelMapLocate(); metro.cancelStationSearch(); vehicleCard.dismiss(); places.closePlace(); transportPanel.close(); }
     public void addSkateMark() { beforeTrip(); outdoor.addSkateMark(); }
     public void origin(Consumer<LatLng> action) { guidance.origin(action); }
     public void origin(LatLng point) { origin(point,null); }
     public void origin(LatLng point,Runnable returnTo) { beforeTrip(); mobility.origin(point,returnTo); }
     public void destination(LatLng point) { destination(point,null); }
     public void destination(LatLng point,Runnable returnTo) { beforeTrip(); mobility.destination(point,returnTo); }
-    public void journey(LatLng a,LatLng b,String mode) { beforeTrip(); mobility.journey(a,b,mode); }
+    public void journey(LatLng a,LatLng b,String mode) { journey(a,b,mode,null); }
+    public void journey(LatLng a,LatLng b,String mode,Runnable returnTo) { beforeTrip(); mobility.journey(a,b,mode,returnTo); }
     public void journeyPreferences(JSONObject value) { options.load(value); }
     public JSONObject preferences() { return options.json(); }
     public void line(String id,String name) { line(id,name,null); }

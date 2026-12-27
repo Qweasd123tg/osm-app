@@ -119,7 +119,7 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         tapAndQuickZoom();
         if(verifyScenes){ classicSymbols(); sceneInteraction(); }
         pointSelection();
-        if(verifyScenes) stopFocusAndRecenter();
+        if(verifyScenes){ stopFocusAndRecenter(); guideInteraction(); }
     }
 
     private void stopFocusAndRecenter() throws Exception {
@@ -135,6 +135,44 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         close(centered.x,cx,3*density,"Recenter horizontal");
         close(centered.y,cy,3*density,"Recenter vertical");
         report.append("Station focus above sheet and recenter after closing OK\n");
+    }
+
+    private void guideInteraction() throws Exception {
+        NativeMapActivity screen=(NativeMapActivity)activity;
+        var root=(android.widget.FrameLayout)ui(()->activity.findViewById(android.R.id.content));
+        var route=LabRouter.route("15 мин · 3 км","",new org.json.JSONArray("""
+            [{"type":"Feature","geometry":{"type":"LineString","coordinates":[[30.34,59.93],[30.35,59.94]]},
+            "properties":{"mode":"tram","number":"45","duration":900,"distance":3000,"color":"#eb5a2b",
+            "stops":[{"name":"А","latitude":59.93,"longitude":30.34},{"name":"Б","latitude":59.94,"longitude":30.35}]}}]
+            """));
+        var snapshot=new NativeGuidanceProgress.Snapshot(NativeGuidanceProgress.State.ON_ROUTE,.4,1800,540,"tram","45");
+        AtomicInteger command=new AtomicInteger();
+        var guide=ui(()->{
+            NativeGuidePanel card=new NativeGuidePanel(screen,map,root,command::set,()->command.set(-1));
+            require(card.available(),"Guide scene unavailable");
+            card.update(route,false,true,"Трамвай 45\nОсталось 1,8 км · ≈ 9 мин",snapshot);
+            return card;
+        });
+        try {
+            waitForIdleSync();
+            var sheet=ui(()->(ViewGroup)root.getChildAt(root.getChildCount()-1));
+            View scene=ui(()->sheet.getChildAt(0));
+            require(scene instanceof SlintScene,"Guide switched to fallback");
+            sceneTouch(scene,MotionEvent.ACTION_DOWN,115,96);
+            sceneTouch(scene,MotionEvent.ACTION_UP,115,96);
+            waitForIdleSync();
+            require(ui(()->sheet.getChildAt(1).getVisibility())==View.VISIBLE,"Missing journey details");
+            require(ui(guide::collapse),"Back could not collapse navigation details");
+            require(!ui(guide::collapse),"Collapsed guide consumed a second Back");
+            sceneTouch(scene,MotionEvent.ACTION_DOWN,22,22);
+            sceneTouch(scene,MotionEvent.ACTION_UP,22,22);
+            require(command.get()==1,"Return to route alternatives");
+            float close=ui(()->scene.getWidth()/density)-22;
+            sceneTouch(scene,MotionEvent.ACTION_DOWN,close,22);
+            sceneTouch(scene,MotionEvent.ACTION_UP,close,22);
+            require(command.get()==4,"Finish journey");
+            report.append("Guide cue, itinerary expansion, Back, variants and finish OK\n");
+        } finally {ui(()->{guide.close();return null;});}
     }
 
     private void classicSymbols() throws Exception {

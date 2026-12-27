@@ -33,9 +33,13 @@ final class NativeOfflineMetro {
     };
     record Door(String id, Point point, String kind) {}
     record Station(String id, String line, int index, String name, Point point, boolean closed, List<Door> doors, double offset) {}
-    record Ride(Station start, Station end, double distance, double seconds, JSONArray coordinates, String color) {
+    record Ride(Station start, Station end, double distance, double seconds, JSONArray coordinates, String color,List<Station> stations) {
         JSONObject feature() throws JSONException {
-            return NativeOfflineRoads.feature("metro", start.line, start.line, color, seconds, coordinates);
+            JSONObject feature=NativeOfflineRoads.feature("metro",start.line,start.line,color,seconds,coordinates);
+            JSONArray stops=new JSONArray();
+            for(Station station:stations)stops.put(new LabJourneyDetails.Stop(station.id,station.name,station.point.lon(),station.point.lat()).json());
+            feature.getJSONObject("properties").put("distance",distance).put("stops",stops);
+            return feature;
         }
     }
     record Connection(Station start, Station end, Door board, Door exit, double score) {}
@@ -154,7 +158,7 @@ final class NativeOfflineMetro {
                 coordinates.put(new JSONArray().put(point.lon()).put(point.lat()));
                 previous = point;
             }
-            if (length > 0) result = new Ride(start, end, length, Math.round(length / 10), coordinates, rail.color());
+            if (length > 0) result = new Ride(start, end, length, Math.round(length / 10), coordinates, rail.color(),List.copyOf(run));
         }
         if (rideCache.size() >= 96) rideCache.clear();
         rideCache.put(key, result);

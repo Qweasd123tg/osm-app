@@ -175,6 +175,7 @@ final class SlintOptionsView extends FrameLayout {
         for(Ride ride:rides) labels.add(ride.type+" "+ride.number);
         String lines=String.join(" › ",labels);
         String metrics=description;
+        String summary=LabJourneyDetails.summary(route);
         if(!rides.isEmpty()){
             String walking=walk>0?"Пешком "+Math.max(1,Math.round(walk/60))+" мин":"Без подхода";
             String waiting=wait>0?"Ждать "+LabTimeline.minutes(wait)+" мин":
@@ -185,11 +186,12 @@ final class SlintOptionsView extends FrameLayout {
                 changes%10==1?"пересадка":changes%10>=2&&changes%10<=4?"пересадки":"пересадок");
             metrics=walking+" · "+transfer+" · "+waiting;
         }
+        if(!summary.isEmpty())metrics=summary;
         try{
-            JSONArray chips=new JSONArray();
-            for(Ride ride:rides)chips.put(new JSONObject().put("mark",ride.mark).put("number",ride.number));
-            JSONObject row=new JSONObject().put("id",100+index).put("duration",title[0])
-                .put("distance",title.length>1?title[1]:"").put("lines",lines).put("metrics",metrics)
+            JSONArray chips=SlintTripCard.encodeRides(route,100);
+            if(chips.length()==0)for(Ride ride:rides)chips.put(new JSONObject().put("mark",ride.mark).put("number",ride.number));
+            JSONObject row=new JSONObject().put("id",100+index).put("duration",route.description().contains("Офлайн")||route.description().contains("По сохранённой схеме")?"≈ "+title[0]:title[0])
+                .put("distance",title.length>1?title[1]:"").put("arrival",LabJourneyDetails.arrival(route)).put("lines",lines).put("metrics",metrics)
                 .put("rides",chips).put("selected",selected).put("simple",LabTimeline.simple(route.timeline()))
                 .put("timeline",SlintTripCard.encodeTimeline(context,route.timeline(),dark));
             List<List<String>> labelsByRide=new ArrayList<>();

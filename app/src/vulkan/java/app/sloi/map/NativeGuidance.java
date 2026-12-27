@@ -97,10 +97,17 @@ final class NativeGuidance {
     private Future<?> preparing;
     private int generation;
     private String navMessage = "";
-    private SlintAlert dialog;
+    private final FrameLayout guideContainer;
+    private NativeGuidePanel guidePanel;
+    private LabRouter.Route currentRoute;
+    private NativeGuidanceProgress.Snapshot snapshot;
+    private Runnable fitNavigation,finishNavigation;
+    private boolean useGuideFallback;
+    private android.app.Dialog dialog;
 
     NativeGuidance(Activity activity, MapLibreMap map, FrameLayout container) {
         this.activity = activity;
+        guideContainer=container;
         this.map = map;
         manager = activity.getSystemService(LocationManager.class);
         panel = new LinearLayout(activity);
@@ -186,6 +193,7 @@ final class NativeGuidance {
         if (closed) return;
         pause();
         closed = true;
+        removeGuide();
         generation++;
         if (preparing != null) preparing.cancel(true);
         worker.shutdownNow();
@@ -230,12 +238,55 @@ final class NativeGuidance {
         requestLocation();
     }
 
+    void navigationActions(Runnable fit,Runnable finish) {
+        fitNavigation=fit;
+        finishNavigation=finish;
+    }
+
+    private void guideAction(int command) {
+        if(!guidance||closed)return;
+        switch(command){
+            case 1 -> stopNavigation();
+            case 2 -> {
+                manualMove();
+                if(guidePanel!=null)guidePanel.collapse();
+                if(fitNavigation!=null)fitNavigation.run();
+            }
+            case 3 -> { if(following)manualMove();else follow(); }
+            case 4 -> {if(finishNavigation!=null)finishNavigation.run();else stopNavigation();}
+            case 6 -> manualMove();
+        }
+    }
+
+    private void removeGuide() {
+        if(guidePanel!=null)guidePanel.close();
+        guidePanel=null;
+        currentRoute=null;
+        snapshot=null;
+    }
+
+    private void drawGuide() {
+        if(!guidance||currentRoute==null||closed||useGuideFallback)return;
+        if(guidePanel==null && activity instanceof NativeMapActivity screen){
+            guidePanel=new NativeGuidePanel(screen,map,guideContainer,this::guideAction,()->{
+                useGuideFallback=true;
+                guidePanel=null;
+                updatePanel();
+            });
+            if(!guidePanel.available()){guidePanel=null;useGuideFallback=true;}
+        }
+        if(guidePanel!=null)guidePanel.update(currentRoute,dark,following,navMessage,snapshot);
+    }
+
     void navigate(LabRouter.Route route, LatLng target) {
         if (closed || route == null) return;
         int token = ++generation;
         if (preparing != null) preparing.cancel(true);
         progress = null;
         guidance = true;
+        currentRoute=route;
+        snapshot=null;
+        useGuideFallback=false;
         following = true;
         firstCenter = true;
         navMessage = "Подготовка маршрута";
@@ -272,6 +323,7 @@ final class NativeGuidance {
         if (preparing != null) preparing.cancel(true);
         preparing = null;
         guidance = following = firstCenter = false;
+        removeGuide();
         progress = null;
         navMessage = "";
         stopLocationIfIdle();
@@ -444,6 +496,7 @@ final class NativeGuidance {
 
     private void updateProgress(Location location) {
         NativeGuidanceProgress.Snapshot s = progress.update(location.getLongitude(), location.getLatitude(), location.getAccuracy());
+        snapshot=s;
         switch (s.state()) {
             case UNCERTAIN -> navMessage = "Уточняем местоположение";
             case OFF_ROUTE -> navMessage = "Вы отклонились от маршрута";
@@ -544,42 +597,10 @@ final class NativeGuidance {
         if (closed || !resumed || vehicle == null) return;
         draft = vehicle;
         updatePanel();
-        List<LabTransit.Stop> candidates = new ArrayList<>();
-        List<String> names = new ArrayList<>();
-        List<String> terminals = new ArrayList<>();
-        List<Integer> groups = new ArrayList<>();
-        if (directions.size()>1) {
-            for (int i=0;i<directions.size();i++) {
-                LabTransit.Direction path = directions.get(i);
-                terminals.add(path.terminal());
-                for(LabTransit.Stop stop:path.stops()) {
-                    candidates.add(stop);
-                    names.add(stop.name());
-                    groups.add(i);
-                }
-            }
-        } else if(stops!=null) {
-            for(LabTransit.Stop stop:stops) {
-                candidates.add(stop);names.add(stop.name());
-            }
-        }
-        SlintAlert.Builder builder = new SlintAlert.Builder(activity,dark)
-            .setTitle(step(vehicle.type(), vehicle.number())+" · Уведомление")
-            .setFilterable("Поиск остановки")
-            .setItems(names.toArray(new String[0]),(d,which)->{
-                if(which>=0 && which<candidates.size()){
-                    LabTransit.Stop chosen=candidates.get(which);
-                    confirmWatch(new LatLng(chosen.lat(),chosen.lon()),chosen.name());
-                }
-            }).setPositiveButton("Выбрать точку на карте",(d,which)->updatePanel())
-            .setNegativeButton("Отмена",(d,which)->clearDraft())
-            .setOnCancelListener(d->clearDraft());
-        if(!terminals.isEmpty()){
-            int[] rowGroups=new int[groups.size()];
-            for(int i=0;i<rowGroups.length;i++)rowGroups[i]=groups.get(i);
-            builder.setItemGroups(terminals.toArray(new String[0]),rowGroups,direction);
-        }
-        showDialog(builder);
+        if(dialog!=null)dialog.dismiss();
+        dialog=new SlintWatchPicker(activity,dark,vehicle,stops,directions,direction,chosen->
+            confirmWatch(new LatLng(chosen.lat(),chosen.lon()),chosen.name()),this::updatePanel,this::clearDraft);
+        dialog.show();
     }
 
     private void confirmWatch(LatLng point, String name) {
@@ -643,6 +664,13 @@ final class NativeGuidance {
         updatePanel();
     }
 
+    boolean watches(LabTransit.Vehicle vehicle) {
+        JSONObject watch = watchState.optJSONObject("watch");
+        return activeWatch() && watch != null && rawId(vehicle).equals(watch.optString("vehicleId"))
+            && vehicle.type().equals(watch.optString("type"))
+            && vehicle.number().equalsIgnoreCase(watch.optString("number"));
+    }
+
     private boolean activeWatch() {
         return watchState.optBoolean("active") || watchState.optBoolean("pending");
     }
@@ -704,7 +732,7 @@ final class NativeGuidance {
     boolean back() {
         if (draft != null) { clearDraft(); return true; }
         if (notificationPending != null) { notificationPending = null; updatePanel(); return true; }
-        if (guidance) { stopNavigation(); return true; }
+        if (guidance) { if(guidePanel==null || !guidePanel.collapse())stopNavigation(); return true; }
         if (locating || pointCallback != null) { cancelLocationRequest(); return true; }
         return false;
     }
@@ -769,10 +797,12 @@ final class NativeGuidance {
         if (closed) return;
         boolean watching = draft != null || notificationPending != null || activeWatch();
         if(activity instanceof NativeMapActivity screen)screen.controls().watching(watching);
-        navigation.setVisibility(guidance ? View.VISIBLE : View.GONE);
+        drawGuide();
+        boolean topNavigation=guidance&&guidePanel==null;
+        navigation.setVisibility(topNavigation ? View.VISIBLE : View.GONE);
         observation.setVisibility(watching ? View.VISIBLE : View.GONE);
-        panel.setVisibility(guidance || watching ? View.VISIBLE : View.GONE);
-        if (guidance) {
+        panel.setVisibility(topNavigation || watching ? View.VISIBLE : View.GONE);
+        if (topNavigation) {
             if (!navMessage.contentEquals(navText.getText())) navText.setText(navMessage);
             followButtonState();
         }
@@ -787,6 +817,7 @@ final class NativeGuidance {
     }
 
     private void followButtonState() {
+        if(guidePanel!=null){drawGuide();return;}
         followButton.setEnabled(!following);
         followButton.setText(following ? "GPS" : "Ко мне");
         followButton.setContentDescription(following ? "Следование по GPS" : "Возобновить слежение камеры");

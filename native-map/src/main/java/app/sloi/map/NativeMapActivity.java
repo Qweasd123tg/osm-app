@@ -73,6 +73,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        if(getApplication() instanceof LabPlatform.Provider host) host.opening(this);
         MapLibre.getInstance(getApplicationContext());
         backend = RenderingEngine.getCurrentType().name().toLowerCase(Locale.ROOT);
         installResources(getApplicationContext().getAssets(), new java.lang.ref.WeakReference<>(this));

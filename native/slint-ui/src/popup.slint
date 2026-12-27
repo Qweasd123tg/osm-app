@@ -1,0 +1,103 @@
+import { Glyph } from "icons.slint";
+
+export struct PopupEntry {
+    label: string,
+    mark: string,
+    tint: color,
+    command: int,
+    style: int,
+    primary: bool,
+    active: bool,
+    left: float,
+    top: float,
+    extent: float,
+    height: float,
+}
+
+export component PopupPanel inherits Window {
+    in property <bool> dark;
+    in property <float> font-scale: 1;
+    in property <string> heading;
+    in property <string> mark;
+    in property <color> tint;
+    in property <float> heading-height: 36;
+    in property <float> content-height;
+    in property <[PopupEntry]> entries;
+    callback chosen(int);
+
+    default-font-family: "Roboto";
+    background: transparent;
+    private property <color> paper: dark ? #1e2127 : #ffffff;
+    private property <color> ink: dark ? #e7e9ed : #1e2430;
+    private property <color> muted: dark ? #a6adb9 : #606a7b;
+    private property <color> strong: dark ? #bdd2f8 : #224f9e;
+    private property <color> accent: dark ? #9abbf5 : #305fbc;
+    private property <color> surface: dark ? #2a2f38 : #f0f3f8;
+    private property <color> soft: dark ? #2c3b54 : #e4edff;
+    private property <color> symbol: dark ? root.tint.mix(white, 0.65) : root.tint;
+    private property <length> header: root.heading-height * 1px;
+    private property <length> badge-width: root.mark == "" ? 0px : 41px;
+
+    Rectangle { background: root.paper; border-radius: 20px; }
+    if root.mark != "": Rectangle {
+        x: 12px; y: 12px; width: 32px; height: 32px; border-radius: 11px;
+        background: root.paper.mix(root.symbol, 0.88);
+        Glyph { name: root.mark; ink: root.symbol; width: 19px; height: 19px; }
+    }
+    Text {
+        x: 12px + root.badge-width; y: 12px;
+        width: max(1px,root.width - 50px - root.badge-width);
+        height: root.header;
+        text: root.heading; color: root.ink; font-size: 16px * root.font-scale;
+        font-weight: 600; wrap: word-wrap; overflow: elide; vertical-alignment: center;
+    }
+    Rectangle {
+        x: root.width - 44px; y: 2px; width: 44px; height: 44px; border-radius: 22px;
+        background: close.pressed ? root.surface : transparent;
+        Glyph {name: "CLOSE"; ink: root.muted; width: 22px; height: 22px;}
+        close := TouchArea { clicked => {root.chosen(1);} }
+    }
+    body := Flickable {
+        x: 12px; y: 12px + root.header;
+        width: max(1px,root.width - 24px);
+        height: max(1px,root.height - self.y - 12px);
+        content-width: self.width;
+        content-height: max(self.height,root.content-height * 1px);
+        mouse-drag-pan-enabled: true;
+        for row in root.entries: Rectangle {
+            x: row.left * 1px; y: row.top * 1px;
+            width: row.extent * 1px; height: row.height * 1px;
+            if row.style == 0 || row.style == 5: Text {
+                width: parent.width; height: parent.height;
+                text: row.label; color: row.style == 5 ? root.ink : root.muted;
+                font-size: (row.style == 5 ? 14px : 13px) * root.font-scale; font-weight: row.style == 5 ? 550 : 400;
+                wrap: word-wrap; overflow: elide; vertical-alignment: center;
+            }
+            if row.style != 0 && row.style != 5: button := Rectangle {
+                border-radius: row.style == 3 ? 8px : row.style == 1 ? 17px : 14px;
+                private property <color> base: row.primary ? root.accent : row.active ? root.soft : root.surface;
+                background: press.pressed ? root.soft : self.base;
+                animate background { duration: 130ms; }
+                private property <color> fg: row.primary && !press.pressed ? (root.dark ? #142d54 : white) : row.style == 3 ? root.ink : root.strong;
+                private property <length> glyph: row.mark == "" ? 0px : row.style == 3 ? 18px : 19px;
+                private property <length> gap: row.label != "" && row.mark != "" ? 5px : 0px;
+                private property <length> start: row.style == 2 ? 10px : max(4px,(self.width - caption.preferred-width - self.glyph - self.gap)/2);
+                if row.mark != "": Glyph {
+                    x: row.label == "" ? (parent.width - self.width)/2 : parent.start;
+                    width: parent.glyph; height: self.width; name: row.mark;
+                    ink: row.style == 2 || row.style == 3 ? (root.dark ? row.tint.mix(white,0.7) : row.tint) : parent.fg;
+                }
+                caption := Text {
+                    x: parent.start + parent.glyph + parent.gap;
+                    width: max(1px,parent.width - self.x - 4px);
+                    height: parent.height;
+                    text: row.label; color: parent.fg; font-size: 14px * root.font-scale;
+                    font-weight: row.style == 3 ? 650 : 500;
+                    vertical-alignment: center;
+                    overflow: elide; wrap: row.style == 2 ? word-wrap : no-wrap;
+                }
+                press := TouchArea { clicked => {root.chosen(row.command);} }
+            }
+        }
+    }
+}

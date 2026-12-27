@@ -4,7 +4,15 @@ import android.app.Application;
 import android.widget.FrameLayout;
 import org.maplibre.android.maps.MapLibreMap;
 
-public final class VulkanApplication extends Application implements LabPlatform.Provider, LabWidgets {
+public final class VulkanApplication extends Application implements LabPlatform.Provider, LabWidgets, MainActivity.NativeHost {
+    private java.lang.ref.WeakReference<NativeMapActivity> nativeWindow=new java.lang.ref.WeakReference<>(null);
+    @Override public void opening(NativeMapActivity activity) {
+        nativeWindow=new java.lang.ref.WeakReference<>(activity);
+    }
+    @Override public boolean hasNativeWindow() {
+        NativeMapActivity window=nativeWindow.get();
+        return window!=null && !window.isDestroyed() && !window.isFinishing();
+    }
     @Override public android.widget.TextView text(android.content.Context c) { return SlintRender.text(c); }
     @Override public android.widget.Button button(android.content.Context c) { return SlintRender.button(c); }
     @Override public LabTimeline timeline(android.content.Context c,java.util.List<LabTimeline.Segment> rows,boolean dark) {

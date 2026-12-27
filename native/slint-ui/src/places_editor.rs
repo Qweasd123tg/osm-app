@@ -1,3 +1,4 @@
+use super::places::bookmark_ink;
 use super::scene::Panel;
 use serde_json::Value;
 use slint::{Color, ComponentHandle, ModelRc, SharedString, VecModel};
@@ -55,7 +56,9 @@ impl Panel for EditorPanel {
         v.set_category_label(text(&model, "categoryLabel"));
         v.set_preview_icon(text(&model, "previewIcon"));
         v.set_preview_text(text(&model, "previewText"));
-        v.set_preview_color(argb(&model, "previewColor"));
+        let preview_color = argb(&model, "previewColor");
+        v.set_preview_color(preview_color);
+        v.set_preview_ink(bookmark_ink(preview_color));
         v.set_category_color(argb(&model, "categoryColor"));
         v.set_note(text(&model, "note"));
         v.set_error(text(&model, "error"));

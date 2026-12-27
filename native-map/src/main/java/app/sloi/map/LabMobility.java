@@ -68,7 +68,7 @@ final class LabMobility {
     private Runnable journeyReturn, lineReturn;
 
     private LabTransit.Line line;
-    private int directionIndex;
+    private int directionIndex, initialDirection;
     private String mode = "transit", error = "", feedLabel = "Транспорт";
     private LatLng a, b;
     private String aLabel = "", bLabel = "";
@@ -87,6 +87,11 @@ final class LabMobility {
         this.controls = controls;
         controls.cameraHold(this::holdCardCamera);
         controls.onJourneyCollapsed(this::returnFromJourney);
+        controls.setJourneyStopAction(point -> {
+            if (!interactive() || !trip || point == null) return;
+            holdCardCamera();
+            NativeMapActivity.focusStop(map,view,point,controls.coveredHeight());
+        });
         this.classic = classic;
         prefs = view.getContext().getSharedPreferences("vulkan-map", 0);
         live = prefs.getBoolean("live", classic==null);
@@ -168,9 +173,12 @@ final class LabMobility {
         }
     }
 
-    void journey(LatLng start, LatLng target, String nextMode) {
+    void journey(LatLng start, LatLng target, String nextMode) { journey(start,target,nextMode,null); }
+
+    void journey(LatLng start, LatLng target, String nextMode, Runnable returnTo) {
         if (!interactive() || target == null) return;
         reset();
+        journeyReturn=returnTo;
         trip = true;
         mode = "bicycle".equals(nextMode) || "bike".equals(nextMode) ? "bike" :
             "walk".equals(nextMode) ? "walk" : "transit";
@@ -233,11 +241,36 @@ final class LabMobility {
 
     void openLine(String id, String name) { openLine(id,name,null); }
 
-    void openLine(String id, String name,Runnable returnTo) {
+    void openLine(String id, String name,Runnable returnTo) { openLine(id,name,returnTo,0); }
+
+    void openVehicleLine(Vehicle vehicle) {
+        if (!interactive() || navigating || vehicle.routeId().isEmpty()) return;
+        if (vehicle.routeId().equals(lineId) && line!=null) {
+            controls.expandPanel();
+            if(vehicle.direction()!=0)chooseDirection(directionIndex(line,vehicle.direction()));
+            card();
+        } else openLine(vehicle.routeId(),vehicleTitle(vehicle),null,vehicle.direction());
+    }
+
+    static int directionIndex(LabTransit.Line line,int requested) {
+        if(line!=null && requested>0) {
+            for(int i=0;i<line.directions().size();i++)if(line.directions().get(i).id()==requested)return i;
+        }
+        return 0;
+    }
+
+    static String vehicleTitle(Vehicle vehicle) {
+        return switch(vehicle.type()){
+            case "tram" -> "Трамвай "; case "trolley" -> "Троллейбус "; default -> "Автобус ";
+        } + vehicle.number();
+    }
+
+    private void openLine(String id, String name,Runnable returnTo,int direction) {
         if (!interactive() || id == null || id.isEmpty()) return;
         reset();
         controls.expandPanel();
         lineReturn = returnTo;
+        initialDirection=direction;
         lineId = id;
         lineName = name;
         requestPath();
@@ -435,6 +468,7 @@ final class LabMobility {
         }
         markers.preview(selection.preview());
         markers.update(display);
+        if (platform!=null && scene==null) platform.vehicles(display);
         label(scene!=null||selection.enabled()?(selection.preview()?"Транспорт маршрута · ":"Транспорт · ")+display.size()
             :"Транспорт выкл.");
         if(selected!=null&&scene==null&&!filters)card();
@@ -464,6 +498,7 @@ final class LabMobility {
         String id = markers.hit(map, map.getProjection().toScreenLocation(point));
         if (id != null) {
             for (Vehicle v : positions) if (id.equals(v.id()) && matches(v)) {
+                if(platform!=null && platform.inspectVehicle(v,v.routeId().equals(lineId)?line:null,navigating))return true;
                 if (LabLivePreview.sameVehicle(selected,v) && !filters) { controls.expandPanel(); card(); return true; }
                 if(platform!=null)platform.beforeTrip();
                 reset();
@@ -482,7 +517,7 @@ final class LabMobility {
                 return true;
             }
         }
-        if (platform != null && platform.tap(point)) return true;
+        if (platform != null && (platform.tap(point) || platform.dismissPopup())) return true;
         if (filters || selected != null || lineId != null) { if(!controls.collapsePanel())dismiss(); return true; }
         return false;
     }
@@ -526,7 +561,11 @@ final class LabMobility {
     }
 
     void navigationEnded() {
-        if(navigating){navigating=false;card();}
+        if(navigating){
+            navigating=false;
+            card();
+            if(interactive() && !routes.isEmpty())fit();
+        }
     }
 
     private void reset() {
@@ -543,6 +582,7 @@ final class LabMobility {
         filters = trip = busy = false;
         selected = null;
         lineId = lineName = null;
+        initialDirection=0;
         line = null;
         directionIndex=0;
         routes = emptyList();
@@ -616,7 +656,7 @@ final class LabMobility {
                     ui.post(() -> {
                         if (closed || ticket != planVersion) return;
                         line = result;
-                        directionIndex=0;
+                        directionIndex=directionIndex(result,initialDirection);
                         busy = false;
                         render();
                         card();
@@ -686,6 +726,16 @@ final class LabMobility {
         fitGeneration++;
         if(fitInProgress && SystemClock.uptimeMillis()-fitStartedAt<500) map.cancelTransitions();
         fitInProgress=false;
+    }
+
+    void fitNavigation() {
+        if(navigating && trip && !routes.isEmpty())fit();
+    }
+
+    void finishNavigation() {
+        if(!navigating)return;
+        reset();
+        controls.closePanel();
     }
 
     private void fit() {
@@ -805,15 +855,15 @@ final class LabMobility {
                 LabRouter.Route r = routes.get(index);
                 title = r.title() + (routes.size() > 1 ? "   " + (index + 1) + "/" + routes.size() : "");
                 body = r.description();
-                if (routes.size() > 1) {
-                    actions.add(option("‹ Назад", () -> page(-1)));
+                if (routes.size() > 1 || (platform!=null && "transit".equals(mode))) {
+                    if (routes.size()>1) actions.add(option("‹ Назад", () -> page(-1)));
                     if (platform!=null) actions.add(option("Все варианты",()->{
                         List<LabRouter.Route> offered=routes;
                         platform.alternatives(offered,index,i->{
                             if (interactive() && offered==routes && i>=0 && i<routes.size() && i!=index) page(i-index);
                         });
                     }));
-                    actions.add(option("Далее ›", () -> page(1)));
+                    if(routes.size()>1)actions.add(option("Далее ›", () -> page(1)));
                 }
                 actions.add(option("Обзор", this::fit));
             } else if (!error.isEmpty()) actions.add(option("Повторить", this::requestPath));

@@ -38,6 +38,10 @@ impl super::scene::Panel for Trip {
             .set_duration(data["duration"].as_str().unwrap_or_default().into());
         self.component
             .set_distance(data["distance"].as_str().unwrap_or_default().into());
+        self.component.set_arrival(data["arrival"].as_str().unwrap_or_default().into());
+        self.component.set_summary(data["summary"].as_str().unwrap_or_default().into());
+        self.component.set_page(data["page"].as_str().unwrap_or_default().into());
+        self.component.set_rides(super::options::rides(&data));
         let stages: Vec<Stage> =
             super::widgets::stages(data["timeline"].as_str().unwrap_or_default());
         self.component
@@ -95,6 +99,13 @@ mod tests {
             button,
         });
         assert_eq!(trip.action(), 1);
+        let body=LogicalPosition::new(42.,64.);
+        window.dispatch_event(WindowEvent::PointerPressed {position:body,button});
+        window.dispatch_event(WindowEvent::PointerReleased {position:body,button});
+        assert_eq!(trip.action(),1,"completed tap anywhere on selected card");
+        window.dispatch_event(WindowEvent::PointerPressed {position:body,button});
+        window.dispatch_event(WindowEvent::PointerReleased {position:LogicalPosition::new(-10.,64.),button});
+        assert_eq!(trip.action(),0,"cancelled swipe");
         trip.update(
             &model.replace(r#""start":true"#, r#""start":false"#),
             false,

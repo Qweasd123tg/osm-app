@@ -27,28 +27,25 @@ fn text(row: &Value, key: &str) -> slint::SharedString {
     row[key].as_str().unwrap_or_default().into()
 }
 
+pub(super) fn rides(row: &Value) -> slint::ModelRc<RouteRide> {
+    Rc::new(VecModel::from(row["rides"].as_array().map(|rides| {
+        rides.iter().map(|ride| RouteRide {
+            mark: text(ride,"mark"),
+            number: text(ride,"number"),
+            tint: slint::Color::from_argb_encoded(ride["color"].as_i64().unwrap_or_default() as u32)
+        }).collect::<Vec<_>>()
+    }).unwrap_or_default())).into()
+}
+
 fn route(row: &Value) -> RouteOption {
     let stages: Vec<Stage> = super::widgets::stages(row["timeline"].as_str().unwrap_or_default());
     RouteOption {
         id: row["id"].as_i64().unwrap_or_default() as i32,
         duration: text(row, "duration"),
         distance: text(row, "distance"),
+        arrival: text(row,"arrival"),
         lines: text(row, "lines"),
-        rides: Rc::new(VecModel::from(
-            row["rides"]
-                .as_array()
-                .map(|rides| {
-                    rides
-                        .iter()
-                        .map(|ride| RouteRide {
-                            mark: text(ride, "mark"),
-                            number: text(ride, "number"),
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-        ))
-        .into(),
+        rides: rides(row),
         metrics: text(row, "metrics"),
         selected: row["selected"].as_bool().unwrap_or(false),
         simple: row["simple"].as_bool().unwrap_or(false),

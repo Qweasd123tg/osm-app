@@ -88,6 +88,7 @@ export component BookmarkEditor inherits Window {
     in property <string> preview-icon;
     in property <string> preview-text;
     in property <color> preview-color;
+    in property <color> preview-ink: white;
     in property <color> category-color;
     in property <[string]> icons;
     in property <[color]> palette;
@@ -224,9 +225,9 @@ export component BookmarkEditor inherits Window {
             Rectangle {
                 x: 12px; width: root.preview-text.character-count > 2 ? 54px : 36px;
                 height: 36px; border-radius: 20px; background: root.preview-color;
-                if root.preview-text == "": Glyph {name: root.preview-icon; ink: white; width: 24px; height: 24px;}
+                if root.preview-text == "": Glyph {name: root.preview-icon; ink: root.preview-ink; width: 24px; height: 24px;}
                 if root.preview-text != "": Text {
-                    text: root.preview-text; color: white; font-weight: 700;
+                    text: root.preview-text; color: root.preview-ink; font-weight: 700;
                     font-size: root.preview-text.character-count > 2 ? 12px : root.preview-text.character-count == 2 ? 14px : 18px;
                     width: parent.width - 4px; vertical-alignment: center; horizontal-alignment: center; overflow: elide;
                 }

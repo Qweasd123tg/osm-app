@@ -4,12 +4,14 @@ import { Timeline, Stage } from "components.slint";
 export struct RouteRide {
     mark: string,
     number: string,
+    tint: color,
 }
 
 export struct RouteOption {
     id: int,
     duration: string,
     distance: string,
+    arrival: string,
     lines: string,
     rides: [RouteRide],
     metrics: string,
@@ -44,7 +46,7 @@ component OptionCard inherits Rectangle {
     Glyph { x: parent.width - 40px; y: 14px; width: 24px; height: 24px; name: "CHEVRON"; ink: root.muted; }
     Text {
         x: 16px; y: 41px; width: parent.width - 32px; height: 18px;
-        text: root.route.distance + (root.route.selected ? " · На карте" : "");
+        text: root.route.distance + (root.route.arrival == "" ? "" : " · К " + root.route.arrival) + (root.route.selected ? " · На карте" : "");
         color: root.muted; font-size: 13px * root.font-scale; vertical-alignment: center; overflow: elide;
     }
     if root.route.rides.length > 0 && root.route.rides.length <= 4: Rectangle {
@@ -53,9 +55,7 @@ component OptionCard inherits Rectangle {
         for ride[i] in root.route.rides: Rectangle {
             x: i*(parent.slot+4px); width: parent.slot; height: parent.height;
             border-radius: 8px; background: root.marker-background;
-            Glyph { x: 6px; width: 18px; height: 18px; name: ride.mark; ink: ride.mark=="TRAM_ROUTE" ? (root.dark?#ffaa81:#a3452b) :
-                ride.mark=="TROLLEY_ROUTE" ? (root.dark?#eac36c:#987021) :
-                ride.mark=="SUBWAY" ? (root.dark?#d0a8eb:#83529e) : root.primary; }
+            Glyph { x: 6px; width: 18px; height: 18px; name: ride.mark; ink: ride.tint != transparent ? ride.tint.mix(root.dark ? white : #0f182a,root.dark ? 0.72 : 0.78) : root.primary; }
             Text {
                 x: 27px; width: max(1px,parent.width - 30px); height: parent.height;
                 text: ride.number; font-size: 13px * root.font-scale; color: root.ink;

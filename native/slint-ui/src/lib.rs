@@ -2,11 +2,14 @@
 //! The UI thread owns the components. The map never goes through this buffer.
 
 mod menu;
+mod guide;
+mod watch_picker;
 mod offline;
 mod options;
 mod places;
 mod places_editor;
 mod point;
+mod popup;
 mod scene;
 mod sheet;
 mod transport;

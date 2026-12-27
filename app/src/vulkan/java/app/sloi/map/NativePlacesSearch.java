@@ -156,6 +156,19 @@ final class NativePlacesSearch {
         return vehicleType(type) && (query.type().isEmpty() || query.type().equals(type))
             && number(num).startsWith(query.number());
     }
+    static List<Hit> recentRoutes(RouteQuery query,List<JSONObject> history) {
+        if(query==null)return List.of();
+        List<Hit> recent=new ArrayList<>();
+        Set<String> shown=new HashSet<>();
+        for(JSONObject row:history){
+            String id=row.optString("routeId"),type=row.optString("transportType"),num=row.optString("number");
+            if(!"transport".equals(row.optString("kind")) || !id.matches("[1-9][0-9]{0,15}")
+                    || !matches(query,type,num) || !shown.add(type+":"+id))continue;
+            recent.add(Hit.route(vehicleLabel(type)+" "+num,"Из истории",id,type,num));
+        }
+        return rankRoutes(recent,query);
+    }
+
     private List<Hit> localRoutes(RouteQuery query) throws Exception {
         TransitPackStore pack = transit;
         if (pack == null) return Collections.emptyList();
@@ -238,6 +251,21 @@ final class NativePlacesSearch {
         landmarks = result;
         return result;
     }
+    /** Distances refer to the station marker, not a walking route or the user's position. */
+    static String stationOffset(double lat,double lon,double stationLat,double stationLon) {
+        double north=(lat-stationLat)*111320;
+        double east=(lon-stationLon)*111320*Math.cos(Math.toRadians(stationLat));
+        double metres=Math.hypot(east,north);
+        if(!Double.isFinite(metres)||metres>1200)return "";
+        if(metres<10)return "Рядом с метро";
+        String direction=switch(Math.floorMod((int)Math.round(Math.atan2(east,north)*4/Math.PI),8)){
+            case 0 -> "к северу"; case 1 -> "к северо-востоку"; case 2 -> "к востоку";
+            case 3 -> "к юго-востоку"; case 4 -> "к югу"; case 5 -> "к юго-западу";
+            case 6 -> "к западу"; default -> "к северо-западу";
+        };
+        return Math.round(metres/5)*5+" м "+direction+" от метро";
+    }
+
     private List<Hit> local(String query, double latitude, double longitude) throws Exception {
         String folded = fold(query);
         boolean stop = folded.matches("^(?:остановка|ост) .*");
@@ -265,9 +293,31 @@ final class NativePlacesSearch {
             if (seen.add(key)) ranked.add(hit);
             if (ranked.size() == 8) break;
         }
+        // Several street platforms often share the station name. Keep every coordinate
+        // selectable and distinguish the platforms by their position around the station.
+        Hit anchor=ranked.stream().filter(hit->"metro_station".equals(hit.kind)&&fold(hit.title).equals(q))
+            .findFirst().orElse(null);
+        if(anchor!=null)for(int i=0;i<ranked.size();i++){
+            Hit stopHit=ranked.get(i);
+            if(!stopHit.kind.equals("bus_stop")||!fold(stopHit.title).contains(q))continue;
+            String offset=stationOffset(stopHit.latitude,stopHit.longitude,anchor.latitude,anchor.longitude);
+            if(!offset.isEmpty())ranked.set(i,Hit.place(stopHit.title,offset,stopHit.latitude,stopHit.longitude,stopHit.kind,stopHit.id));
+        }
         return ranked;
     }
-    List<Hit> search(String query, double latitude, double longitude, double zoom) throws Exception {
+    static boolean prioritiseTransit(String query,List<Hit> matches) {
+        String q=fold(query);
+        return routeQuery(query)!=null || q.matches("^(?:станция метро|ст м|метро|м|остановка|ост) .*")
+            || matches.stream().anyMatch(hit->("metro_station".equals(hit.kind()) || "bus_stop".equals(hit.kind()))
+                && fold(hit.title()).equals(q));
+    }
+
+    List<Hit> search(String query,double latitude,double longitude,double zoom) throws Exception {
+        return search(query,latitude,longitude,zoom,null);
+    }
+
+    List<Hit> search(String query,double latitude,double longitude,double zoom,
+                     java.util.function.Consumer<List<Hit>> interim) throws Exception {
         final long version;
         synchronized (this) { version = generation; check(version); }
         Hit coordinates = coordinate(query);
@@ -278,6 +328,10 @@ final class NativePlacesSearch {
         try { result.addAll(local(query, latitude, longitude)); } catch (Exception ignored) {}
         check(version);
         if (!result.isEmpty() && fold(query).matches("^(?:станция метро|ст м|метро|м|остановка|ост) .*")) return result;
+        // An exact local transport hit is actionable without a successful network request.
+        // Only publish early when these rows will keep their position in the final list.
+        if (interim != null && !result.isEmpty() && prioritiseTransit(query,result))
+            interim.accept(List.copyOf(result));
         try {
             String json = addresses.search(query, 6, latitude, longitude, zoom);
             check(version);

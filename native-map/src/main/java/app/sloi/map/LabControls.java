@@ -155,6 +155,11 @@ final class LabControls extends FrameLayout {
                                 String title, String description, List<String> modes,
                                 List<String> actions, boolean dark) {}
     private JourneyView presentedJourney;
+    private LabJourneyPanel journeyDetails;
+    private Consumer<org.maplibre.android.geometry.LatLng> journeyStopAction=point->{};
+    void setJourneyStopAction(Consumer<org.maplibre.android.geometry.LatLng> action){
+        journeyStopAction=action;
+    }
     private final java.util.WeakHashMap<Button, ButtonStyle> buttonStyles = new java.util.WeakHashMap<>();
     private record ButtonStyle(int background,int foreground,int ripple) {}
 
@@ -248,7 +253,7 @@ final class LabControls extends FrameLayout {
             @Override protected void onMeasure(int w, int h) {
                 int total=LabControls.this.getHeight();
                 if(total<=0)total=getResources().getDisplayMetrics().heightPixels;
-                int height=trip&&platform!=null?Math.min(dp(476),total*65/100):
+                int height=trip&&platform!=null?Math.min(dp(journeyDetails==null?476:552),total*65/100):
                     lineCard?total*47/100:total*38/100;
                 int limit=Math.max(dp(78),height-header.getMeasuredHeight()-dp(26));
                 if(leaveInput!=null) limit=Math.max(dp(96), Math.min(dp(340),total*91/100)-dp(60));
@@ -956,6 +961,7 @@ final class LabControls extends FrameLayout {
         }
         if (presentedJourney != null) {
             presentedJourney = null;
+            journeyDetails=null;
             headerActions.removeAllViews();
             rail = null;
         }
@@ -1182,6 +1188,9 @@ final class LabControls extends FrameLayout {
         finishInput();
         panel.cancelRail();
         boolean pageChanged = presentedJourney != null && presentedJourney.page()!=journeyIndex;
+        ScrollView journeyScroll=(ScrollView)panelBody.getParent();
+        boolean sameRoute=presentedJourney!=null&&presentedJourney.routes().equals(journeyPages)&&!pageChanged;
+        int previousScroll=sameRoute?journeyScroll.getScrollY():0;
         presentedJourney=next;
         modeButtons.clear();
         actionButtons.clear();
@@ -1215,6 +1224,10 @@ final class LabControls extends FrameLayout {
             TextView count=label(12,true);count.setText(Integer.toString(journeyPages.size()));
             count.setTextColor(highlightText);count.setBackground(shape(highlight,16));count.setGravity(Gravity.CENTER);
             count.setPadding(dp(6),dp(3),dp(6),dp(3));
+            // Slint and TextView have different digit advances. Reserve enough ink space
+            // even for two- and three-digit lists.
+            count.setSingleLine();
+            count.setMinWidth(dp(16)+Math.round(count.getPaint().measureText(count.getText().toString())*1.18f));
             LinearLayout.LayoutParams countBounds=new LinearLayout.LayoutParams(WRAP,WRAP);countBounds.leftMargin=dp(4);
             allButton.addView(count,countBounds);
             allButton.setContentDescription("Все варианты · "+journeyPages.size());
@@ -1309,6 +1322,15 @@ final class LabControls extends FrameLayout {
         if(journeyPages.isEmpty())modeParams.topMargin=dp(8);
         panelBody.addView(modeRow,modeParams);
 
+        if(journeyPages.isEmpty()||journeyIndex<0||journeyIndex>=journeyPages.size()||journeyPages.get(journeyIndex).legs().isEmpty()){
+            journeyDetails=null;
+        }else{
+            LabRouter.Route selectedRoute=journeyPages.get(journeyIndex);
+            if(journeyDetails==null||!journeyDetails.isFor(selectedRoute,dark))
+                journeyDetails=new LabJourneyPanel(getContext(),selectedRoute,dark,point->journeyStopAction.accept(point),journeyDetails);
+            LinearLayout.LayoutParams extra=new LinearLayout.LayoutParams(MATCH,WRAP);extra.topMargin=dp(8);
+            panelBody.addView(journeyDetails,extra);
+        }
         TextView status=label(12,false);
         status.setTextColor(secondary);
         status.setPadding(dp(3),dp(8),dp(3),dp(2));
@@ -1318,6 +1340,16 @@ final class LabControls extends FrameLayout {
         if(!journeyPages.isEmpty()){
             int last=description.lastIndexOf('\n');
             if(last>=0)info=description.substring(last+1);
+            LabRouter.Route route=journeyPages.get(journeyIndex);
+            if(info.contains("По расписанию")){
+                boolean surface=route.legs().stream().anyMatch(leg->leg.transit()&&!"metro".equals(leg.mode()));
+                info="По расписанию, МСК. Возможны задержки."+(surface?" Часть машин не передаёт координаты.":"");
+            }
+            for(LabJourneyDetails.Leg leg:route.legs()){
+                if(leg.startGap()>=10)info+=" · До начала пути "+LabJourneyDetails.distance(leg.startGap());
+                if(leg.endGap()>=10)info+=" · От конца пути до цели "+LabJourneyDetails.distance(leg.endGap());
+                if(leg.drawbridge()&&!info.contains("разводной мост"))info+=" · На пути разводной мост. Уточните время разводки.";
+            }
         }
         status.setText(info);
         if(fields.refresh()!=null && !journeyPages.isEmpty()){
@@ -1333,7 +1365,8 @@ final class LabControls extends FrameLayout {
             retry.setOnClickListener(v->runAction("Повторить"));
             panelBody.addView(retry,new LinearLayout.LayoutParams(MATCH,dp(44)));
         }
-        if(!pageChanged)((ScrollView)panelBody.getParent()).scrollTo(0,0);
+        if(sameRoute)journeyScroll.post(()->{if(presentedJourney==next)journeyScroll.scrollTo(0,previousScroll);});
+        else journeyScroll.scrollTo(0,0);
         updatePanel();
         updateAppearance();
     }
@@ -1468,13 +1501,16 @@ final class LabControls extends FrameLayout {
         String[] title=route.title().split(" · ",2);
         LinearLayout copy=column();
         TextView minutes=label(21,true);
-        minutes.setText(title[0]);minutes.setTextColor(ink);
+        minutes.setText((route.description().contains("Офлайн")||route.description().contains("По сохранённой схеме")?"≈ ":"")+title[0]);minutes.setTextColor(ink);
         copy.addView(minutes);
         if(title.length>1) {
-            TextView detail=label(12,false);detail.setText(title[1]);detail.setTextColor(secondary);copy.addView(detail);
+            TextView detail=label(12,false);String arrival=LabJourneyDetails.arrival(route);
+            detail.setText(title[1]+(arrival.isEmpty()?"":" · К "+arrival));detail.setTextColor(secondary);copy.addView(detail);
         }
         top.addView(copy,new LinearLayout.LayoutParams(0,WRAP,1));
         if(active && choice(actionChoices,"В путь")!=null) {
+            content.setOnClickListener(v->runAction("В путь"));
+            content.setContentDescription("Начать навигацию · "+route.title());
             Button start=button("В путь");
             start.setMinHeight(0);start.setMinimumHeight(0);
             start.setPadding(dp(10),0,dp(12),0);
@@ -1484,9 +1520,34 @@ final class LabControls extends FrameLayout {
             top.addView(start,new LinearLayout.LayoutParams(WRAP,dp(36)));
         }
         content.addView(top);
+        String summary=LabJourneyDetails.summary(route);
+        if(!summary.isEmpty()){
+            TextView meta=label(12,false);meta.setText(summary);meta.setTextColor(secondary);
+            meta.setMaxLines(2);meta.setEllipsize(TextUtils.TruncateAt.END);
+            content.addView(meta,new LinearLayout.LayoutParams(MATCH,dp(34)));
+        }
         LinearLayout.LayoutParams timelineParams=new LinearLayout.LayoutParams(MATCH,dp(LabTimeline.simple(route.timeline())?6:24));
         timelineParams.topMargin=dp(6);
         content.addView(widgets.timeline(getContext(),route.timeline(),dark),timelineParams);
+        List<LabJourneyDetails.Leg> rides=route.legs().stream().filter(LabJourneyDetails.Leg::transit)
+            .collect(java.util.stream.Collectors.toList());
+        if(!rides.isEmpty()){
+            LinearLayout badges=row();
+            for(int i=0;i<Math.min(3,rides.size());i++){
+                LabJourneyDetails.Leg ride=rides.get(i);
+                TextView badge=label(12,true);badge.setText(ride.number());badge.setTextColor(ink);
+                badge.setSingleLine(true);badge.setGravity(Gravity.CENTER);badge.setPadding(dp(4),0,dp(4),0);
+                badge.setBackground(shape(dark?0xff232730:0xfff7f8fa,8));
+                widgets.icon(badge,LabTimeline.mark(ride.mode()),LabTimeline.color(ride.color()),dp(16));
+                LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(24),1);lp.rightMargin=dp(3);badges.addView(badge,lp);
+            }
+            if(rides.size()>3){
+                TextView more=label(12,true);more.setText("+"+(rides.size()-3));more.setTextColor(secondary);
+                badges.addView(more,new LinearLayout.LayoutParams(WRAP,WRAP));
+            }
+            LinearLayout.LayoutParams bounds=new LinearLayout.LayoutParams(MATCH,dp(29));bounds.topMargin=dp(4);
+            content.addView(badges,bounds);
+        }
         return content;
     }
 
@@ -1802,9 +1863,18 @@ final class LabControls extends FrameLayout {
         panelBody.addView(group, new LinearLayout.LayoutParams(MATCH, WRAP));
     }
 
+    private int guidanceHeight;
+    void guidanceHeight(int height) {
+        if(guidanceHeight!=height) {
+            guidanceHeight=height;
+            updatePanel();
+        }
+    }
+
     private void updatePanel() {
+        boolean guiding=guidanceHeight>0;
         boolean picking=cancelPick!=null||externalPicking;
-        boolean show = hasPanel && !running && !showingResults && !picking && !transportPanel&&placeHeight==0&&!outdoorEditing;
+        boolean show = !guiding && hasPanel && !running && !showingResults && !picking && !transportPanel&&placeHeight==0&&!outdoorEditing;
         if (show && panel.getVisibility() != VISIBLE) {
             panel.cancelMotion();
             panel.setTranslationY(dp(8));
@@ -1818,12 +1888,12 @@ final class LabControls extends FrameLayout {
         if(extras!=null){
             boolean compact=show&&collapsed;
             boolean abovePlace=placeHeight>0&&!picking&&!running;
-            boolean home = (!show||compact) && !running && !showingResults && !picking && !transportPanel&&!abovePlace&&!outdoorEditing;
+            boolean home = !guiding && (!show||compact) && !running && !showingResults && !picking && !transportPanel&&!abovePlace&&!outdoorEditing;
             boolean aboveTransport=transportPanel&&transportHeight>0&&!picking&&!running&&!abovePlace;
             boolean aboveLine=show&&lineCard&&!collapsed;
-            extras.setVisibility((home||aboveTransport||abovePlace||aboveLine||picking)&&!outdoorEditing?VISIBLE:GONE);
-            mapActions.setVisibility(picking&&!externalPicking?GONE:VISIBLE);
-            badge.setVisibility(externalPicking||outdoorEditing?GONE:VISIBLE);
+            extras.setVisibility((guiding||home||aboveTransport||abovePlace||aboveLine||picking)&&!outdoorEditing?VISIBLE:GONE);
+            mapActions.setVisibility(guiding||picking&&!externalPicking?GONE:VISIBLE);
+            badge.setVisibility(guiding||externalPicking||outdoorEditing?GONE:VISIBLE);
             placeSearch.setVisibility(abovePlace&&!outdoorEditing?VISIBLE:GONE);
             boolean showQuick=home&&!compact&&quick.getChildCount()>0;
             ((View) quick.getParent()).setVisibility(showQuick?VISIBLE:GONE);
@@ -1839,7 +1909,7 @@ final class LabControls extends FrameLayout {
             FrameLayout.LayoutParams params=(FrameLayout.LayoutParams)bottom.getLayoutParams();
             int margin=wide?0:dp(12);
             int safe= Math.max(0,dp(12)-getPaddingBottom());
-            int bottomMargin=abovePlace?placeHeight+safe:aboveTransport?transportHeight+safe:wide?0:safe;
+            int bottomMargin=guiding?guidanceHeight:abovePlace?placeHeight+safe:aboveTransport?transportHeight+safe:wide?0:safe;
             if(params.leftMargin!=margin || params.bottomMargin!=bottomMargin) {
                 params.setMargins(margin,0,margin,bottomMargin);
                 bottom.setLayoutParams(params);
@@ -1887,7 +1957,7 @@ final class LabControls extends FrameLayout {
             }
             panelTitle.setContentDescription(compact?"Развернуть маршрут · "+panelTitle.getText():null);
             panelTitle.setClickable(compact||lineCard);
-            boolean showDock=!wide&&!picking&&!transportPanel&&!abovePlace&&!outdoorEditing;
+            boolean showDock=!guiding&&!wide&&!picking&&!transportPanel&&!abovePlace&&!outdoorEditing;
             toolbar.setVisibility(showDock&&dock==null?VISIBLE:GONE);
             if(dock!=null)dock.view().setVisibility(showDock?VISIBLE:GONE);
         }
@@ -1902,6 +1972,7 @@ final class LabControls extends FrameLayout {
             panelBody.removeAllViews();
             presentedCard = null;
             presentedJourney=null;
+            journeyDetails=null;
             headerActions.removeAllViews();
             rail=null;
             pager=null;

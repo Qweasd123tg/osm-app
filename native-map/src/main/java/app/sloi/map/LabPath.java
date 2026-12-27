@@ -362,9 +362,12 @@ final class LabPath {
     void fit(MapLibreMap map, int height, int occluded) {
         if (bounds == null || height == 0) return;
         int side = Math.round(36 * density);
-        map.easeCamera(CameraUpdateFactory.newLatLngBounds(bounds, 0, 0, side,
-            Math.min(Math.round(92 * density), height / 5), side,
-            Math.min(occluded + side, height * 2 / 3)), 480);
+        // Leave the endpoint inside the usable map even when expanded transit details
+        // take up more than two thirds of the window. Preserve room on short displays.
+        int top=Math.min(Math.round(92*density),height/5);
+        int minimum=Math.min(Math.round(96*density),height/4);
+        int bottom=Math.min(Math.max(0,occluded)+side,height-top-minimum);
+        map.easeCamera(CameraUpdateFactory.newLatLngBounds(bounds,0,0,side,top,side,bottom),480);
     }
 
     private static JSONObject point(double lon, double lat, String name, String color) throws JSONException {

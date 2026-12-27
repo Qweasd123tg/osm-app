@@ -36,7 +36,12 @@ import okhttp3.ResponseBody;
 /** Online journey providers used by the production app, callable from a native worker. */
 final class LabRouter {
     record Route(String title, String description, String geoJson, List<LabTimeline.Segment> timeline,
-            java.util.Set<String> services, Bounds bounds) {}
+            java.util.Set<String> services, Bounds bounds,List<LabJourneyDetails.Leg> legs) {
+        Route(String title,String description,String geoJson,List<LabTimeline.Segment> timeline,
+              java.util.Set<String> services,Bounds bounds){
+            this(title,description,geoJson,timeline,services,bounds,List.of());
+        }
+    }
     record Bounds(double west, double south, double east, double north) {}
 
     static Route route(String title, String description, JSONArray features) throws JSONException {
@@ -61,7 +66,7 @@ final class LabRouter {
         }
         String json = collection(features);
         return new Route(title, description, json, LabTimeline.parse(json), services,
-            new Bounds(west, south, east, north));
+            new Bounds(west, south, east, north),LabJourneyDetails.fromFeatures(features));
     }
     record Point(double lon, double lat) {}
     record Candidate(Route route, double duration) {}
@@ -239,7 +244,9 @@ final class LabRouter {
             JSONObject geometry = item.getJSONObject("geometry");
             if (!"LineString".equals(geometry.optString("type"))) throw invalidGeometry();
             List<Point> points = points(geometry.getJSONArray("coordinates"), false);
-            JSONArray features = new JSONArray().put(feature(mode, "", "", points, color(mode, ""), seconds));
+            JSONObject road=feature(mode,"","",points,color(mode,""),seconds);
+            road.getJSONObject("properties").put("distance",meters);
+            JSONArray features = new JSONArray().put(road);
             String label = mode.equals("walk") ? "Пешком" : "На велосипеде";
             candidates.add(new Candidate(route(title(seconds, meters),
                 label + " · " + duration(seconds) + "\nOSRM / FOSSGIS · © OpenStreetMap", features), seconds));
@@ -334,12 +341,24 @@ final class LabRouter {
         if (stages.length() == 0 || stages.length() > 100) throw invalidGeometry();
 
         double initialWait = 0;
+        boolean initialKnown=false;
         long start = timestamp(item.optString("startTime"));
         if (start != -1) {
             double delay = (start - requestedAt.toEpochMilli()) / 1000.0;
-            if (delay >= 0 && delay < 86400) initialWait = delay;
+            if (delay >= 0 && delay < 86400) {initialWait = delay;initialKnown=true;}
         }
 
+        // The portal includes waits after stages in its total duration.
+        double accounted=0;
+        for(int i=0;i<stages.length();i++){
+            JSONObject stage=stages.getJSONObject(i);
+            accounted+=nonnegative(stage,"time");
+            double wait=stage.optDouble("waitTime",0);
+            if(Double.isFinite(wait)&&wait>0&&wait<=seconds)accounted+=wait;
+        }
+        boolean complete=initialKnown&&Math.abs(accounted-seconds)<=1;
+        double elapsed=0;
+        boolean waitKnown=initialKnown;
         JSONArray features = new JSONArray();
         List<String> segments = new ArrayList<>();
         double pendingWait = initialWait;
@@ -356,6 +375,7 @@ final class LabRouter {
             String canonical = mode.equals("metro") ? "subway" : mode;
             boolean walking = mode.equals("walk");
             double waitBefore = walking ? 0 : pendingWait;
+            boolean boardingWaitKnown=waitKnown;
             if (!walking) {
                 if (!("bus".equals(mode) || "tram".equals(mode) || "trolley".equals(mode) || "metro".equals(mode))) {
                     return null;
@@ -364,9 +384,10 @@ final class LabRouter {
                 boardings++;
                 if (pendingWait > 0) segments.add("Ожидание " + duration(pendingWait));
                 pendingWait = 0;
+                waitKnown=complete;
             }
             double stageSeconds = nonnegative(stage, "time");
-            nonnegative(stage, "distance");
+            double stageMetres=nonnegative(stage, "distance");
             String number = shortText(stage, "routeNumber");
             if (walking) number = "";
             String routeId = shortText(stage, "routeID");
@@ -399,7 +420,11 @@ final class LabRouter {
             }
             if ((count += points.size()) > MAX_POINTS) throw invalidGeometry();
             JSONObject leg = feature(mode, number, routeId, points, legColor, stageSeconds);
-            if (waitBefore > 0) leg.getJSONObject("properties").put("waitBefore", waitBefore);
+            JSONObject properties=leg.getJSONObject("properties").put("distance",stageMetres);
+            // Zero is distinguishable from missing timetable data.
+            if(!walking&&boardingWaitKnown)properties.put("waitBefore",waitBefore);
+            if(!walking&&complete)properties.put("boardingTime",start+Math.round(elapsed*1000));
+            if(!walking)properties.put("stops",LabJourneyDetails.portalStops(stage.optJSONArray("stops")));
             features.put(leg);
             String label = switch (mode) {
                 case "bus" -> "Автобус";
@@ -409,11 +434,20 @@ final class LabRouter {
                 default -> raw.equals("walk") ? "Пешком" : "Переход";
             };
             if (!number.isEmpty()) label += " " + number;
+            properties.put("label",label);
             if (stageSeconds > 0) segments.add(label + (walking ? " " : " · ") + duration(stageSeconds));
             double wait = stage.optDouble("waitTime", 0);
-            if (Double.isFinite(wait) && wait > 0 && wait <= seconds) pendingWait += wait;
+            elapsed+=stageSeconds;
+            if(Double.isFinite(wait)&&wait>0&&wait<=seconds){
+                pendingWait+=wait;
+                waitKnown=true;
+                elapsed+=wait;
+            }
         }
         if (boardings == 0) return null;
+        long arrival=timestamp(item.optString("endTime"));
+        if(start>=0&&arrival>=start&&arrival-start<=7*24*3600_000L)
+            features.getJSONObject(features.length()-1).getJSONObject("properties").put("arrivalTime",arrival);
         String description = String.join(" → ", segments) + "\nПо расписанию · возможны отклонения";
         return new Candidate(route(title(seconds + initialWait, meters), description, features),
             seconds + initialWait);

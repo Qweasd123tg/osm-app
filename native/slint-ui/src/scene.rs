@@ -31,6 +31,9 @@ impl Scene {
         let panel = match kind {
             1 => super::sheet::create(),
             9 => super::point::create(),
+            10 => super::popup::create(),
+            11 => super::guide::create(),
+            12 => super::watch_picker::create(),
             8 => super::places_editor::create(),
             2 => super::places::create(),
             3 => super::transport::create(),
@@ -278,6 +281,22 @@ mod tests {
         }));
         assert!(pixels.iter().any(|pixel| pixel.alpha > 0));
     }
+    #[test]
+    fn navigation_tools_and_expansion_use_separate_targets() {
+        let mut guide = Scene::new(11).unwrap();
+        layout(
+            &mut guide,
+            r#"{"remaining":"12 мин","following":true,"expandable":true,"title":"Трамвай 45","mark":"TRAM_ROUTE"}"#,
+        );
+        for (x, id) in [(22., 1), (270., 2), (314., 3), (358., 4)] {
+            assert_eq!(tap(&mut guide, x, 20., true), 0);
+            assert_eq!(tap(&mut guide, x, 20., false), id);
+        }
+        assert_eq!(tap(&mut guide, 200., 104., false), 5);
+        layout(&mut guide, r#"{"expandable":false}"#);
+        assert_eq!(tap(&mut guide, 200., 104., false), 0);
+    }
+
     #[test]
     fn independent_trees_and_cancelled_touches() {
         let mut transport = Scene::new(3).unwrap();

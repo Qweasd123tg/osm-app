@@ -49,6 +49,9 @@ final class OfflinePlaceStore {
     private volatile String indexingId;
     private volatile String lastError;
     private long generation;
+    private volatile long catalogRevision;
+
+    long catalogRevision() { return catalogRevision; }
 
     interface Progress { void update(String phase, long current, long total); }
 
@@ -95,7 +98,9 @@ final class OfflinePlaceStore {
             if (pointer.exists() && !pointer.delete()) throw new IOException("Не удалось удалить индекс адресов");
             next.remove(id);
         }
+        boolean removed = active.size() != next.size();
         active = Collections.unmodifiableMap(next);
+        if (removed) catalogRevision++;
         // SQLite readers already opened on an immutable file retain their own handle.
         for (File file : children(directory)) if (file.getName().endsWith(".sqlite")
             && ids.stream().noneMatch(id -> file.getName().startsWith(id + "-"))) deleteDatabaseFiles(file);
@@ -134,6 +139,7 @@ final class OfflinePlaceStore {
                 writePointer(source.id, built.json());
                 Map<String, Record> next = new LinkedHashMap<>(active); next.put(source.id, built);
                 active = Collections.unmodifiableMap(next); committed = true;
+                catalogRevision++;
             }
             // Keep prior revisions through this process so an in-flight reader never
             // opens a disappearing filename. Constructor removes them on next launch.

@@ -1,5 +1,6 @@
 import { Glyph } from "icons.slint";
 import { Stage, Timeline } from "components.slint";
+import { RouteRide } from "options.slint";
 
 export component TripScene inherits Window {
     in property <bool> dark;
@@ -9,6 +10,10 @@ export component TripScene inherits Window {
     in property <float> font-scale: 1;
     in property <string> duration;
     in property <string> distance;
+    in property <string> arrival;
+    in property <string> summary;
+    in property <string> page;
+    in property <[RouteRide]> rides;
     in property <[Stage]> stages;
     callback chosen(int);
 
@@ -19,6 +24,8 @@ export component TripScene inherits Window {
     private property <color> primary: dark ? #9abbf5 : #305fbc;
     private property <color> on-primary: dark ? #142d54 : white;
     private property <length> margin: 16px;
+    private property <length> rides-height: root.rides.length > 0 ? 29px * root.font-scale : 0px;
+    private property <length> summary-height: root.summary != "" ? 34px * root.font-scale : 0px;
     private property <length> start-width: root.width > 288px ? 86px : 76px;
 
     Rectangle {
@@ -43,7 +50,7 @@ export component TripScene inherits Window {
             Text {
                 x: 0px; y: 26px*root.font-scale;
                 width: parent.width - (root.can-start ? root.start-width + 6px : 0px);
-                height: 17px * root.font-scale; text: root.distance;
+                height: 17px * root.font-scale; text: root.distance + (root.arrival == "" ? "" : " · К " + root.arrival);
                 color: root.muted;
                 font-size: 12px*root.font-scale;
                 vertical-alignment: center; overflow: elide;
@@ -52,7 +59,7 @@ export component TripScene inherits Window {
                 x: parent.width - root.start-width;
                 y: 2px; width: root.start-width; height: 36px;
                 border-radius: 24px;
-                background: start-touch.pressed ? root.primary.darker(10%) : root.primary;
+                background: trip-touch.pressed ? root.primary.darker(10%) : root.primary;
                 animate background { duration: 160ms; easing: ease-out; }
                 if root.width > 288px: Glyph {
                     x: 10px; width: 17px; height: 17px;
@@ -67,13 +74,42 @@ export component TripScene inherits Window {
                     horizontal-alignment: center; vertical-alignment: center;
                     overflow: elide;
                 }
-                start-touch := TouchArea { clicked => { root.chosen(1); } }
             }
+        }
+        if root.summary != "": Text {
+            x: root.margin; y: parent.height - 37px - root.rides-height - root.summary-height;
+            height: root.summary-height; width: parent.width - 2*root.margin;
+            text:root.summary; color:root.muted; font-size:12px*root.font-scale;
+            vertical-alignment:center; wrap:word-wrap; overflow:elide;
         }
         Timeline {
             x: root.margin;
-            y: root.simple ? parent.height - 15px : parent.height - 37px; width: parent.width - root.margin*2; height: root.simple ? 6px : 24px;
+            y: root.simple ? parent.height - 15px : parent.height - 37px - root.rides-height; width: parent.width - root.margin*2; height: root.simple ? 6px : 24px;
             font-size: 12px*root.font-scale; stages: root.stages;
+        }
+        if root.rides.length > 0: Rectangle {
+            x:root.margin; y:parent.height - root.rides-height - 5px;
+            width:parent.width - 2*root.margin - (root.page!="" ? 46px : 0px); height:root.rides-height;
+            private property <length> slot: min(73px,max(1px,(self.width - (root.rides.length - 1)*3px)/max(1,root.rides.length)));
+            for ride[i] in root.rides: Rectangle {
+                x:i*(parent.slot+3px); width:parent.slot; height: 24px;
+                background:root.dark?#e0eaff20:#ffffff8a; border-radius:7px;
+                if ride.mark!="": Glyph {x:4px;width:16px;height:16px;name:ride.mark;
+                    ink: ride.tint.mix(root.dark?white:#0f182a,root.dark?0.72:0.78);}
+                Text {x:ride.mark!=""?23px:2px;width:max(1px,parent.width - self.x - 2px);
+                    height:parent.height; text:ride.number;color:root.ink;
+                    font-size:12px*root.font-scale;font-weight:600;
+                    vertical-alignment:center;horizontal-alignment:center;overflow:elide;}
+            }
+        }
+        if root.page != "" && root.rides.length>0: Text {
+            x:parent.width - root.margin - 43px; y:parent.height - root.rides-height - 5px;
+            width:43px;height:root.rides-height;color:root.muted;text:root.page;
+            font-size:11px*root.font-scale;horizontal-alignment:right;vertical-alignment:center;
+        }
+        trip-touch := TouchArea {
+            enabled: root.can-start && root.active;
+            clicked => { root.chosen(1); }
         }
     }
 }

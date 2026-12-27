@@ -6,6 +6,9 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 import java.util.List;
 import java.util.UUID;
 
@@ -163,10 +166,34 @@ final class NativePlacesStore {
         });
     }
     static String id() { return UUID.randomUUID().toString(); }
+    private static String foldHistory(String value) {
+        return value.trim().replaceAll("\\s+"," ").toLowerCase(Locale.ROOT);
+    }
+    private static String historyIdentity(JSONObject entry) {
+        String kind=entry.optString("kind");
+        if("place".equals(kind)) {
+            double latitude=entry.optDouble("latitude");
+            double longitude=entry.optDouble("longitude");
+            return "place:"+latitude+","+longitude+":"+foldHistory(entry.optString("title"));
+        }
+        String route=entry.optString("routeId");
+        if("transport".equals(kind)&&!route.isEmpty())
+            return "route:"+entry.optString("transportType")+":"+route;
+        return kind+":"+foldHistory(entry.optString("query"));
+    }
+    private static List<JSONObject> uniqueHistory(JSONArray data) {
+        List<JSONObject> result=new ArrayList<>();
+        Set<String> seen=new HashSet<>();
+        for(JSONObject item:rows(data)) {
+            if(seen.add(historyIdentity(item)))result.add(item);
+            if(result.size()==30)break;
+        }
+        return result;
+    }
     List<JSONObject> history() {
         try {
             String raw = store.read(HISTORY);
-            return raw == null ? new ArrayList<>() : rows(new JSONArray(raw));
+            return raw == null ? new ArrayList<>() : uniqueHistory(new JSONArray(raw));
         } catch (JSONException invalid) { return new ArrayList<>(); }
     }
     void remember(JSONObject hit) {
@@ -174,9 +201,14 @@ final class NativePlacesStore {
             String previous = backend.read(HISTORY);
             try {
                 if (previous != null) ExtensionStateStore.validate(HISTORY, previous);
-                List<JSONObject> entries = previous == null ? new ArrayList<>() : rows(new JSONArray(previous));
-                entries.removeIf(item -> hit.optString("query").equalsIgnoreCase(item.optString("query"))
-                    && hit.optString("title").equals(item.optString("title")));
+                List<JSONObject> entries = previous == null ? new ArrayList<>() : uniqueHistory(new JSONArray(previous));
+                String identity=historyIdentity(hit);
+                String query=foldHistory(hit.optString("query"));
+                // Selecting a concrete result replaces its submitted query; distinct
+                // lines with the same route number retain separate history entries.
+                entries.removeIf(item -> identity.equals(historyIdentity(item))
+                    || (!"query".equals(hit.optString("kind")) && "query".equals(item.optString("kind"))
+                    && query.equals(foldHistory(item.optString("query")))));
                 entries.add(0, hit);
                 if (entries.size() > 30) entries.subList(30, entries.size()).clear();
                 if (store.compareAndSet(HISTORY, previous, new JSONArray(entries).toString()) != 0) return;
@@ -197,10 +229,9 @@ final class NativePlacesStore {
             if (previous == null) return true;
             try {
                 ExtensionStateStore.validate(HISTORY, previous);
-                List<JSONObject> entries = rows(new JSONArray(previous));
+                List<JSONObject> entries = uniqueHistory(new JSONArray(previous));
                 if (removed == null) entries.clear();
-                else entries.removeIf(item -> removed.optString("query").equalsIgnoreCase(item.optString("query"))
-                    && removed.optString("title").equals(item.optString("title")));
+                else entries.removeIf(item -> historyIdentity(removed).equals(historyIdentity(item)));
                 int result = store.compareAndSet(HISTORY, previous, new JSONArray(entries).toString());
                 if (result != 0) return result == 1;
             } catch (JSONException | RuntimeException invalid) {

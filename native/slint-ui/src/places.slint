@@ -1,6 +1,6 @@
 import { Glyph } from "icons.slint";
 
-export struct PlaceChip { title: string, icon: string, badge: string, color: color, action: int, plus: bool }
+export struct PlaceChip { title: string, icon: string, badge: string, color: color, marker-ink: color, action: int, plus: bool }
 export struct PlaceRow {
     kind: int,
     top: float,
@@ -10,6 +10,7 @@ export struct PlaceRow {
     icon: string,
     badge: string,
     color: color,
+    marker-ink: color,
     accented: bool,
     action: int,
     secondary: int,
@@ -83,7 +84,7 @@ component Shortcut inherits Rectangle {
             width: 24px;
             Badge {
                 width: 24px; height: 24px; marker: true;
-                icon: root.chip.icon; badge: root.chip.badge; ink: white; fill: root.chip.color;
+                icon: root.chip.icon; badge: root.chip.badge; ink: root.chip.marker-ink; fill: root.chip.color;
             }
         }
         Text {
@@ -124,7 +125,7 @@ component ResultRow inherits Rectangle {
             marker: root.marker; icon: root.data.icon;
             badge: root.data.badge;
             fill: root.data.color == transparent ? (root.data.accented ? root.soft : root.container) : root.data.color;
-            ink: root.data.color == transparent ? (root.data.accented ? root.accent : root.muted) : white;
+            ink: root.data.color == transparent ? (root.data.accented ? root.accent : root.muted) : root.data.marker-ink;
         }
         labels := VerticalLayout {
             x: 16px + root.badge-width;
@@ -144,14 +145,14 @@ component ResultRow inherits Rectangle {
         hit := TouchArea { clicked => { if root.data.action > 0 { root.chosen(root.data.action); } } }
     }
     if root.data.secondary > 0: RoundIcon {
-        x: root.main-width; width: 44px; height: 44px;
+        x: root.main-width; y: (parent.height - self.height) / 2; width: 44px; height: 44px;
         icon: root.data.secondary-icon;
         ink: root.data.secondary-icon == "DIRECTIONS" ? root.accent : root.muted;
         hover: root.container; icon-size: root.data.secondary-icon == "DIRECTIONS" ? 22px : 19px;
         chosen => { root.chosen(root.data.secondary); }
     }
     if root.data.tertiary > 0: RoundIcon {
-        x: parent.width - 44px; width: 44px; height: 44px;
+        x: parent.width - 44px; y: (parent.height - self.height) / 2; width: 44px; height: 44px;
         icon: root.data.tertiary-icon; ink: root.muted; hover: root.container; icon-size: 19px;
         chosen => { root.chosen(root.data.tertiary); }
     }
@@ -301,7 +302,7 @@ export component Places inherits Window {
                 x: row.kind == 6 ? parent.width - self.width : 0px;
                 width: row.kind == 6 ? min(parent.width, 154px) : parent.width;
                 height: 44px; y: 4px;
-                chip: {title: row.title, icon: row.icon, badge: "", color: transparent, action: row.action, plus: false};
+                chip: {title: row.title, icon: row.icon, badge: "", color: transparent, marker-ink: white, action: row.action, plus: false};
                 ink: row.kind == 6 ? root.muted : root.accent;
                 accent: root.accent; container: row.kind == 6 ? transparent : row.kind == 7 ? root.container : root.soft;
                 pressed-color: root.high; font-scale: root.font-scale;

@@ -1,0 +1,80 @@
+import { Glyph } from "icons.slint";
+
+component Tool inherits Rectangle {
+    in property <string> mark;
+    in property <color> ink;
+    in property <color> surface;
+    in property <color> pressed-surface;
+    callback clicked;
+    width: 44px; height: 44px; border-radius: 22px;
+    background: hit.pressed ? pressed-surface : surface;
+    animate background { duration: 130ms; easing: ease-out; }
+    Glyph { name: root.mark; ink: root.ink; width: hit.pressed ? 21px : 24px; height: self.width; }
+    hit := TouchArea { clicked => { root.clicked(); } }
+}
+
+export component GuidePanel inherits Window {
+    in property <bool> dark;
+    in property <float> font-scale: 1;
+    in property <bool> following;
+    in property <bool> expanded;
+    in property <bool> expandable;
+    in property <float> fraction;
+    in property <string> remaining;
+    in property <string> total;
+    in property <string> cue-title;
+    in property <string> detail;
+    in property <string> mark;
+    callback chosen(int);
+    background: transparent;
+    default-font-family: "Roboto";
+    private property <color> ink: dark ? #e7e9ed : #1e2430;
+    private property <color> muted: dark ? #c3c7d4 : #454c5c;
+    private property <color> accent: dark ? #9abbf5 : #305fbc;
+    private property <color> strong: dark ? #bdd2f8 : #224f9e;
+    private property <color> soft: dark ? #334a70 : #d7e3ff;
+    private property <color> neutral: dark ? #303640 : #e3e7f0;
+    Tool { x: 0px; y: 0px; mark: "BACK"; ink: root.muted; surface: transparent;
+        pressed-surface: root.neutral; clicked => { root.chosen(1); } }
+    Rectangle {
+        x: 49px; y: 0px; height: 44px; width: parent.width - 183px;
+        Text { x: 0px; y: 1px; width: parent.width; height: 23px; color: root.ink; text: root.remaining;
+            font-weight: 650; font-size: 16px * root.font-scale; overflow: elide; }
+        Text { x: 0px; y: 24px; width: parent.width; height: 19px; color: root.muted; text: root.total;
+            font-size: 12px * root.font-scale; overflow: elide; }
+    }
+    Tool { x: root.width - 132px; y: 0px; mark: "FIT"; ink: root.muted; surface: transparent;
+        pressed-surface: root.neutral; clicked => { root.chosen(2); } }
+    Tool { x: root.width - 88px; y: 0px; mark: "LOCATION"; ink: root.following ? root.strong : root.muted;
+        surface: root.following ? root.soft : transparent; pressed-surface: root.neutral; clicked => { root.chosen(3); } }
+    Tool { x: root.width - 44px; y: 0px; mark: "CLOSE"; ink: root.dark ? #ffb4ab : #ba1a1a; surface: transparent;
+        pressed-surface: root.neutral; clicked => { root.chosen(4); } }
+    Rectangle {
+        x: 4px; y: 51px; width: root.width - 8px; height: 4px; border-radius: 2px;
+        background: root.neutral;
+        Rectangle { x: 0px; width: parent.width * root.fraction; border-radius: 2px; background: root.accent;
+            animate width { duration: 210ms; easing: ease-out; } }
+    }
+    Rectangle {
+        y: 62px; width: root.width; height: root.height - self.y;
+        border-radius: 20px;
+        background: tap.pressed ? root.neutral : root.dark ? #242934 : #ffffff;
+        animate background { duration: 130ms; easing: ease-out; }
+        Rectangle {
+            x: 12px; width: 48px; height: 48px; border-radius: 24px;
+            background: root.dark ? #2c3b54 : #e4edff;
+            Glyph { name: root.mark; ink: root.strong; width: 28px; height: 28px; }
+        }
+        VerticalLayout {
+            x: 72px; width: parent.width - 114px; height: parent.height;
+            alignment: center; spacing: 3px;
+            Text { text: root.cue-title; font-weight: 650; font-size: 16px * root.font-scale; wrap: word-wrap;
+                max-height: 44px * root.font-scale; color: root.ink; overflow: elide; }
+            if root.detail != "": Text { text: root.detail; font-size: 12px * root.font-scale; color: root.muted;
+                overflow: elide; wrap: word-wrap; max-height: 34px * root.font-scale; }
+        }
+        if root.expandable: Glyph { x: parent.width - 34px; name: root.expanded ? "EXPAND" : "DOWN";
+            width: 22px; height: 22px; ink: root.muted; }
+        tap := TouchArea { enabled: root.expandable; clicked => { root.chosen(5); } }
+    }
+}

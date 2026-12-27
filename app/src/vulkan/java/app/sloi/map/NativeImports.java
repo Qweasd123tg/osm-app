@@ -31,6 +31,7 @@ import org.maplibre.android.style.layers.LineLayer;
 import org.maplibre.android.style.layers.Layer;
 import org.maplibre.android.style.sources.GeoJsonSource;
 import org.maplibre.geojson.Feature;
+import org.maplibre.geojson.Point;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -61,6 +62,10 @@ final class NativeImports {
     private Style style;
     private SlintAlert dialog;
     private Runnable changed;
+    private NativePlaces places;
+    private SlintMapPopup popup;
+    private String popupOwner;
+    private final MapLibreMap.OnCameraIdleListener popupZoom=this::checkPopupZoom;
     private record Entry(JSONObject record, String id, String data) {
         Entry(JSONObject raw) { this(raw, raw.optString("id"), raw.optJSONObject("data").toString()); }
         boolean enabled() { return record.optBoolean("enabled", true); }
@@ -71,10 +76,12 @@ final class NativeImports {
         this.activity = activity;
         this.map = map;
         store = new NativeImportsStore(activity);
+        map.addOnCameraIdleListener(popupZoom);
         work(() -> {}, null);
     }
 
     void attach(Style style, boolean dark) {
+        dismissPopup();
         this.style = style;
         this.dark = dark;
         visible.clear();
@@ -82,12 +89,15 @@ final class NativeImports {
     }
 
     void detach() {
+        dismissPopup();
         if (style != null) for (String id : new ArrayList<>(visible.keySet())) remove(id);
         visible.clear();
         style = null;
     }
 
     void close() {
+        map.removeOnCameraIdleListener(popupZoom);
+        dismissPopup();
         closed = true;
         changed = null;
         if (dialog != null) dialog.dismiss();
@@ -101,6 +111,7 @@ final class NativeImports {
     }
     int count() { int count=0; for (Entry entry:entries) if (entry.enabled()) count++; return count; }
     void setChanged(Runnable callback) { changed = callback; }
+    void setPlaces(NativePlaces value) { places = value; }
 
     private void reconcile() {
         if (style == null || !style.isFullyLoaded()) return;
@@ -114,12 +125,16 @@ final class NativeImports {
                 if (old == null) add(entry);
                 else {
                     if (old.data != entry.data) {
+                        if(entry.id.equals(popupOwner))dismissPopup();
                         GeoJsonSource source = style.getSourceAs(entry.id + "-source");
                         if (source != null) source.setGeoJson(entry.data);
                     }
                     if (!old.record.optString("color").equals(entry.record.optString("color"))
                         || old.record.optDouble("opacity") != entry.record.optDouble("opacity")
-                        || !old.record.optString("extension").equals(entry.record.optString("extension"))) paint(entry);
+                        || !old.record.optString("extension").equals(entry.record.optString("extension"))) {
+                        if(entry.id.equals(popupOwner))dismissPopup();
+                        paint(entry);
+                    }
                 }
                 visible.put(entry.id, entry);
             } catch (RuntimeException failure) { remove(entry.id); }
@@ -172,6 +187,7 @@ final class NativeImports {
     }
 
     private void remove(String id) {
+        if(id.equals(popupOwner))dismissPopup();
         if (style != null) {
             for (String suffix : SUFFIXES) if (style.getLayer(id+suffix)!=null) style.removeLayer(id+suffix);
             if (style.getSource(id+"-source") != null) style.removeSource(id+"-source");
@@ -330,17 +346,76 @@ final class NativeImports {
             String id = entry.id;
             List<Feature> hits=map.queryRenderedFeatures(area,id+"-point",id+"-line",id+"-fill");
             if (hits.isEmpty()) continue;
-            LinearLayout body=column();
-            Feature feature = hits.get(0);
-            if (feature.properties()!=null) for (Map.Entry<String, JsonElement> property : feature.properties().entrySet()) {
-                JsonElement value=property.getValue();
-                if (value != null && value.isJsonPrimitive()) label(body,property.getKey()+" · "+value.getAsString());
-            }
-            if (body.getChildCount()==0) label(body,"Объект локального слоя");
-            show(entry.name(),body);
+            showFeature(entry,hits.get(0),point);
             return true;
         }
         return false;
+    }
+
+    private void checkPopupZoom(){
+        if(popupOwner==null)return;
+        Entry entry=visible.get(popupOwner);
+        JSONObject extension=entry==null?null:entry.record.optJSONObject("extension");
+        if(entry==null||(extension!=null&&map.getCameraPosition().zoom<extension.optInt("minZoom",13)))dismissPopup();
+    }
+
+    private void dismissPopup(){
+        SlintMapPopup old=popup;
+        popup=null;
+        popupOwner=null;
+        if(old!=null)old.dismiss();
+    }
+
+    private static String clipped(String text,int limit){
+        if(text.length()<=limit)return text;
+        int cut=Character.isHighSurrogate(text.charAt(limit-1))?limit-1:limit;
+        return text.substring(0,cut)+"…";
+    }
+
+    private void showFeature(Entry entry,Feature feature,LatLng tapped){
+        if(closed||style==null||!visible.containsKey(entry.id))return;
+        dismissPopup();
+        if(dialog!=null&&dialog.isShowing())dialog.dismiss();
+        JsonElement titleProperty=feature.properties()!=null?feature.getProperty("name"):null;
+        String title=titleProperty!=null&&titleProperty.isJsonPrimitive()
+            ?clipped(titleProperty.getAsString(),160).trim():"";
+        if(title.isEmpty())title=entry.name();
+        String label=title;
+        LatLng point=feature.geometry() instanceof Point anchor?new LatLng(anchor.latitude(),anchor.longitude()):tapped;
+        List<String> properties=new ArrayList<>();
+        if(feature.properties()!=null)for(Map.Entry<String,JsonElement> property:feature.properties().entrySet()){
+            if("name".equals(property.getKey()))continue;
+            JsonElement value=property.getValue();
+            if(value==null||value.isJsonNull())continue;
+            properties.add(clipped(property.getKey(),80)+": "+clipped(value.isJsonPrimitive()?value.getAsString():value.toString(),240));
+            if(properties.size()==8)break;
+        }
+        List<SlintMapPopup.Action> actions=places!=null&&feature.geometry() instanceof Point
+            ?places.popupPlaceActions(point,label,entry.name(),()->showFeature(entry,feature,tapped)):List.of();
+        Runnable fallback=()->{
+            popup=null;
+            popupOwner=null;
+            LinearLayout body=column();
+            for(String property:properties)label(body,property);
+            for(SlintMapPopup.Action action:actions){
+                Button control=SlintRender.button(activity);
+                control.setText(action.label().isEmpty()?action.description():action.label());
+                control.setAllCaps(false);
+                if(!action.mark().isEmpty())SlintRender.icon(control,action.mark(),action.tint(),dp(18));
+                control.setOnClickListener(v->{if(dialog!=null)dialog.dismiss();action.command().run();});
+                body.addView(control);
+            }
+            show(label,body);
+        };
+        popup=SlintMapPopup.create(activity,dark,()->point,map,()->{},fallback);
+        if(popup==null){fallback.run();return;}
+        popupOwner=entry.id;
+        popup.onDismiss(()->{
+            popup=null;
+            popupOwner=null;
+        });
+        popup.update(label,"",Color.parseColor(entry.record.optString("color")),String.join("\n",properties),"",
+            actions,List.of(),false,List.of());
     }
 
     @FunctionalInterface private interface Job { void run() throws Exception; }

@@ -13,8 +13,11 @@ import java.util.Locale;
 final class NativeOfflineRoads {
     record Leg(JSONArray coordinates, double distance, double seconds, double startGap, double endGap, boolean drawbridge) {
         JSONObject feature(String mode) throws JSONException {
-            return NativeOfflineRoads.feature(mode, "", "", mode.equals("bike") ? "#27814f" : "#335eac",
-                seconds, coordinates);
+            JSONObject feature=NativeOfflineRoads.feature(mode,"","",mode.equals("bike")?"#27814f":"#335eac",
+                seconds,coordinates);
+            feature.getJSONObject("properties").put("distance",distance)
+                .put("startGap",startGap).put("endGap",endGap).put("drawbridge",drawbridge);
+            return feature;
         }
     }
 

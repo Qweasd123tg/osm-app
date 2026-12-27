@@ -101,7 +101,9 @@ final class SlintRender {
             if (width<=0 || height<=0 || (long)width*height>LIMIT || !available(host.getContext())) return false;
             float d=host.getResources().getDisplayMetrics().density;
             if (night(host.getContext())) flags|=NIGHT;
-            if (host.isPressed()) flags|=PRESSED;
+            // Passive labels inherit the Android parent's pressed state. Only the
+            // interactive control owns the feedback, including when it grows on tap.
+            if (host.isPressed() && host.isClickable()) flags|=PRESSED;
             Model model=new Model(width,height,d,role,flags,size,ink,iconColor,fill,radius,mark,iconSize,
                 copy,detail,value);
             if (!model.equals(rendered)) {

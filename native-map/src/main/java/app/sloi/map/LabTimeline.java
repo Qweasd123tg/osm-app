@@ -204,8 +204,8 @@ class LabTimeline extends View {
             case "walk","transfer" -> 0xff198452;
             case "bike","bicycle" -> 0xff117970;
             case "wait" -> dark ? 0xff505b77 : 0xffdce1f0;
-            case "bus","tram","trolley","trolleybus","metro","subway","train","rail","ferry" -> transitColor(parseColor(segment.color()));
-            default -> parseColor(segment.color());
+            case "bus","tram","trolley","trolleybus","metro","subway","train","rail","ferry" -> transitColor(color(segment.color()));
+            default -> color(segment.color());
         };
     }
 
@@ -216,7 +216,7 @@ class LabTimeline extends View {
         return 0xff000000|(r<<16)|(g<<8)|b;
     }
 
-    private static int parseColor(String color) {
+    static int color(String color) {
         if (color.length() == 7 && color.matches("#[0-9a-fA-F]{6}"))
             return 0xff000000 | Integer.parseInt(color.substring(1), 16);
         return DEFAULT_FILL;

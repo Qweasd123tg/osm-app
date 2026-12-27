@@ -55,7 +55,8 @@ final class NativeMetroLayer {
     private static final String EMPTY="{\"type\":\"FeatureCollection\",\"features\":[]}";
     private final Activity activity;
     private final MapLibreMap map;
-    private final Consumer<LatLng> place;
+    private final NativePlaces places;
+    private int stationSearch;
     private final SharedPreferences preferences;
     private final NativeModuleState modules;
     private final Handler main=new Handler(Looper.getMainLooper());
@@ -73,8 +74,8 @@ final class NativeMetroLayer {
     private Future<?> pending;
     private SlintAlert dialog;
 
-    NativeMetroLayer(Activity activity,MapLibreMap map,Consumer<LatLng> place){
-        this.activity=activity;this.map=map;this.place=place;
+    NativeMetroLayer(Activity activity,MapLibreMap map,NativePlaces places){
+        this.activity=activity;this.map=map;this.places=places;
         preferences=activity.getSharedPreferences("native-metro",Activity.MODE_PRIVATE);
         on=preferences.getBoolean("enabled",false);
         showEntrances=preferences.getBoolean("entrances",true);
@@ -172,6 +173,7 @@ final class NativeMetroLayer {
     }
     private void cancel(){generation++;if(pending!=null){pending.cancel(true);pending=null;}}
     void detach(){
+        cancelStationSearch();
         cancel();
         if(dialog!=null){dialog.dismiss();dialog=null;}
         layers.clear();rails=stops=doors=null;style=null;groups=Collections.emptyMap();
@@ -221,10 +223,10 @@ final class NativeMetroLayer {
         RectF target=new RectF(pixel.x-margin,pixel.y-margin,pixel.x+margin,pixel.y+margin);
         for(Feature hit:map.queryRenderedFeatures(target,ENTRANCES,ENTRANCE_NAMES)){
             Entrance entrance=catalog.entrances.get(id(hit));
-            if(entrance!=null){entrance(entrance);return true;}
+            if(entrance!=null){showEntrance(entrance,null);return true;}
         }
         for(Feature hit:map.queryRenderedFeatures(target,STATIONS,STATION_NAMES)){
-            Group group=groups.get(id(hit));if(group!=null){station(group);return true;}
+            Group group=groups.get(id(hit));if(group!=null){showStation(group,point,null);return true;}
         }
         for(Feature hit:map.queryRenderedFeatures(pixel,LINES)){
             String id=hit.hasProperty("line")?hit.getStringProperty("line"):"";
@@ -359,6 +361,90 @@ final class NativeMetroLayer {
             ()->station(new Group(stop.id(),stop.name(),Collections.singletonList(stop))));
         show(line.id()+" · "+line.name(),list);
     }
+    void cancelStationSearch(){stationSearch++;}
+
+    boolean searchStation(String id,LatLng point,Runnable returnTo) {
+        if(closed||point==null||id==null||id.isEmpty()||!SlintRender.available(activity))return false;
+        if(catalog!=null&&!catalog.stations.containsKey(id))return false;
+        int token=++stationSearch;
+        panelLines(ignored->{
+            if(closed||stationSearch!=token)return;
+            Station station=catalog==null?null:catalog.stations.get(id);
+            if(station==null) {places.place(point);return;}
+            LatLng center=latLng(station.point());
+            map.easeCamera(NativeMapActivity.centerPoint(map,center,Math.max(16.4,map.getZoom())),400);
+            showStation(new Group(station.id(),station.name(),List.of(station)),center,returnTo);
+        });
+        return true;
+    }
+
+    private void showStation(Group group,LatLng tap,Runnable returnTo){
+        if(group.stations().isEmpty())return;
+        places.closePlace();
+        Station first=group.stations().get(0);
+        LatLng center=latLng(first.point());
+        for(Station station:group.stations()){
+            LatLng position=latLng(station.point());
+            if(position.distanceTo(tap)<center.distanceTo(tap))center=position;
+        }
+        LatLng anchor=center;
+        SlintMapPopup popup=SlintMapPopup.create(activity,dark,()->anchor,map,
+            ()->{if(returnTo!=null)returnTo.run();},()->station(group));
+        if(popup==null){station(group);return;}
+        popup.limitHeight(324);
+        Runnable reopen=()->showStation(group,anchor,returnTo);
+        List<SlintMapPopup.Action> items=new ArrayList<>();
+        List<String> details=new ArrayList<>();
+        java.util.Set<String> seen=new java.util.HashSet<>();
+        for(Station station:group.stations()){
+            Line line=catalog.lines.get(station.line());
+            if(line==null)continue;
+            details.add("Линия "+line.id()+" · "+line.name()+(station.note().isBlank()?"":" · "+station.note()));
+            int color=Color.parseColor(line.color());
+            items.add(new SlintMapPopup.Action("Станции линии "+line.id(),"LIST",color,()->{
+                popup.dismiss();line(line);
+            }));
+            List<Entrance> entrances=catalog.entrances(station);
+            for(Entrance entry:entrances){
+                if(!seen.add(entry.id()))continue;
+                String caption=entry.label();
+                if(entrances.stream().filter(e->e.label().equals(entry.label())).limit(2).count()>1){
+                    String offset=NativePlacesSearch.stationOffset(entry.point().lat(),entry.point().lon(),
+                        station.point().lat(),station.point().lon());
+                    if(!offset.isEmpty())caption+=" · "+offset;
+                }
+                items.add(new SlintMapPopup.Action(caption,"METROTAB",color,()->{
+                    popup.dismiss();
+                    map.easeCamera(NativeMapActivity.centerPoint(map,latLng(entry.point()),Math.max(17,map.getZoom())),350);
+                    showEntrance(entry,reopen);
+                }));
+            }
+        }
+        popup.update(group.name(),"SUBWAY",Color.parseColor(catalog.lines.get(first.line()).color()),
+            String.join("\n",details),"",places.popupPlaceActions(anchor,group.name(),"Метро",reopen),
+            items,false,List.of());
+    }
+
+    private void showEntrance(Entrance entrance,Runnable returnTo){
+        places.closePlace();
+        Station station=catalog.stations.get(entrance.station());
+        Line line=catalog.lines.get(entrance.line());
+        LatLng point=latLng(entrance.point());
+        SlintMapPopup popup=SlintMapPopup.create(activity,dark,()->point,map,
+            ()->{if(returnTo!=null)returnTo.run();},()->entrance(entrance));
+        if(popup==null){entrance(entrance);return;}
+        Runnable reopen=()->showEntrance(entrance,returnTo);
+        String name=station.name()+" · "+entrance.label();
+        int color=Color.parseColor(line.color());
+        popup.update(name,"METROTAB",color,"Линия "+line.id()+" · "+line.name(),"",
+            places.popupPlaceActions(point,name,"Метро",reopen),List.of(),false,
+            List.of(new SlintMapPopup.Action("Все входы станции","LIST",color,()->{
+                popup.dismiss();
+                if(returnTo!=null)returnTo.run();
+                else showStation(new Group(station.id(),station.name(),List.of(station)),point,null);
+            })));
+    }
+
     private void station(Group group){
         LinearLayout list=content();
         for(Station stop:group.stations()){
@@ -387,6 +473,6 @@ final class NativeMetroLayer {
     private void go(Coordinate point){
         LatLng location=latLng(point);
         map.animateCamera(CameraUpdateFactory.newLatLngZoom(location,16.8),350);
-        place.accept(location);
+        places.place(location);
     }
 }

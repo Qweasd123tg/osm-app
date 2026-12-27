@@ -31,6 +31,25 @@ public class LabTransitTest {
             .put("Location", new JSONObject().put("Latitude", lat).put("Longitude", lon));
     }
 
+    @Test public void vehiclePopupDistinguishesCourseDirectionAndClockCorrection() throws Exception {
+        JSONArray data = new JSONArray()
+            .put(vehicle(1,"tram","2026-12-27T10:58:30Z",30.34,59.92).put("RouteDirection",1))
+            .put(vehicle(2,"tram","2026-12-27T10:58:00Z",30.36,59.94).put("RouteDirection",0))
+            .put(vehicle(3,"bus","2026-12-27T10:58:15Z",30.38,59.94));
+        List<LabTransit.Vehicle> vehicles = LabTransit.parseVehicles(data,CENTER,NOW,new HashMap<>());
+        assertEquals(3,vehicles.size());
+        assertFalse(vehicles.get(0).confirmed());
+        assertEquals(53,vehicles.get(0).bearing(),0);
+        assertEquals(2,vehicles.get(0).direction());
+        assertEquals(1,vehicles.get(1).direction());
+        assertEquals(0,vehicles.get(2).direction());
+        LabTransit.Line line = new LabTransit.Line("6","",List.of(),List.of(
+            new LabTransit.Direction(1,"Туда","",List.of()),new LabTransit.Direction(2,"Обратно","",List.of())));
+        assertEquals(1,LabMobility.directionIndex(line,vehicles.get(0).direction()));
+        assertEquals(0,LabMobility.directionIndex(line,0));
+        assertEquals(0,LabMobility.directionIndex(null,2));
+    }
+
     @Test public void freshPositionsAndNumbersAreDeduplicatedByTypedIdentity() throws Exception {
         JSONArray data = new JSONArray()
             .put(vehicle(12, "tram", "2026-12-27T07:58:50Z", 30.33, 59.95)

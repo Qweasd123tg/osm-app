@@ -1,0 +1,106 @@
+use super::ui::{PopupEntry, PopupPanel};
+use super::*;
+use slint::{Color, ModelRc, VecModel};
+
+struct MapPopup {
+    panel: PopupPanel,
+    action: Rc<Cell<i32>>,
+}
+
+pub(super) fn create() -> Option<Box<dyn scene::Panel>> {
+    let panel = PopupPanel::new().ok()?;
+    let action = Rc::new(Cell::new(0));
+    let signal = action.clone();
+    panel.on_chosen(move |value| signal.set(value));
+    panel.show().ok()?;
+    Some(Box::new(MapPopup { panel, action }))
+}
+
+impl scene::Panel for MapPopup {
+    fn update(&self, model: &str, dark: bool, font_scale: f32) {
+        let Ok(data) = serde_json::from_str::<serde_json::Value>(model) else {
+            return;
+        };
+        let string = |key: &str| data[key].as_str().unwrap_or_default().into();
+        self.panel.set_dark(dark);
+        self.panel.set_font_scale(font_scale);
+        self.panel.set_heading(string("name"));
+        self.panel.set_mark(string("mark"));
+        self.panel
+            .set_tint(Color::from_argb_encoded(data["tint"].as_i64().unwrap_or(0) as u32));
+        self.panel
+            .set_heading_height(data["headingHeight"].as_f64().unwrap_or(36.) as f32);
+        self.panel
+            .set_content_height(data["contentHeight"].as_f64().unwrap_or(0.) as f32);
+        let entries = data["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| PopupEntry {
+                label: row["label"].as_str().unwrap_or_default().into(),
+                mark: row["mark"].as_str().unwrap_or_default().into(),
+                tint: Color::from_argb_encoded(row["tint"].as_i64().unwrap_or(0) as u32),
+                command: row["command"].as_i64().unwrap_or_default() as i32,
+                style: row["style"].as_i64().unwrap_or_default() as i32,
+                primary: row["primary"] == true,
+                active: row["active"] == true,
+                left: row["left"].as_f64().unwrap_or(0.) as f32,
+                top: row["top"].as_f64().unwrap_or(0.) as f32,
+                extent: row["extent"].as_f64().unwrap_or(0.) as f32,
+                height: row["height"].as_f64().unwrap_or(0.) as f32,
+            })
+            .collect::<Vec<_>>();
+        self.panel.set_entries(ModelRc::new(VecModel::from(entries)));
+    }
+    fn action(&self) -> i32 {
+        self.action.take()
+    }
+    fn hide(&self) {
+        let _ = self.panel.hide();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn map_popup_actions_require_a_completed_tap() {
+        platform(RepaintBufferType::NewBuffer).unwrap();
+        let popup = create().unwrap();
+        let window = ALLOCATED.take().unwrap();
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1. });
+        window.set_size(PhysicalSize::new(300, 180));
+        popup.update(
+            &serde_json::json!({
+                "name":"Ст. метро Купчино","mark":"TRAM_ROUTE","tint":0xffeb5a2bu32,
+                "headingHeight":36,"contentHeight":116,
+                "rows":[
+                    {"label":"Сюда","mark":"DIRECTIONS","tint":0xff305fbcu32,
+                     "command":2,"style":1,"primary":true,"left":0,"top":0,"extent":178,"height":44},
+                    {"label":"45","mark":"TRAM","tint":0xffeb5a2bu32,
+                     "command":3,"style":3,"left":0,"top":56,"extent":58,"height":36}
+                ]
+            }).to_string(),
+            false,
+            1.,
+        );
+        let mut pixels = vec![Pixel::default(); 300 * 180];
+        assert!(window.draw_if_needed(|renderer| { renderer.render(&mut pixels, 300); }));
+        assert_eq!(pixels[83 * 300 + 100].alpha, 255);
+        let button=PointerEventButton::Left;
+        let point=LogicalPosition::new(44., 118.);
+        window.dispatch_event(WindowEvent::PointerPressed { position: point, button });
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(-10., -10.), button
+        });
+        assert_eq!(popup.action(), 0);
+        window.dispatch_event(WindowEvent::PointerPressed { position: point, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position: point, button });
+        assert_eq!(popup.action(), 3);
+        let close=LogicalPosition::new(278.,24.);
+        window.dispatch_event(WindowEvent::PointerPressed { position: close, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position: close, button });
+        assert_eq!(popup.action(), 1);
+        popup.hide();
+    }
+}

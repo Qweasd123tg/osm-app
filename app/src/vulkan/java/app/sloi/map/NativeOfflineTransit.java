@@ -251,9 +251,17 @@ final class NativeOfflineTransit {
             metres += access.distance(); seconds += access.seconds();
             parts.put(access.feature("walk")); description = "Пешком " + NativeOfflineRoads.duration(access.seconds()) + " → ";
         }
+        double rideMetres=metres-(access==null?0:access.distance());
         double rideTime = candidate.seconds > 0 ? candidate.seconds : (seconds - (access == null ? 0 : access.seconds()));
         String color = switch (candidate.type) { case "tram" -> "#eb5736"; case "trolley" -> "#b67f00"; default -> "#1672f0"; };
-        parts.put(NativeOfflineRoads.feature(candidate.type, candidate.number, candidate.id, color, rideTime, coordinates));
+        JSONObject feature=NativeOfflineRoads.feature(candidate.type,candidate.number,candidate.id,color,rideTime,coordinates);
+        JSONArray stops=new JSONArray();
+        for(int i=candidate.start;i<=candidate.end;i++){
+            Platform platform=candidate.path.get(i);
+            stops.put(new LabJourneyDetails.Stop(platform.id,platform.name,platform.point.lon(),platform.point.lat()).json());
+        }
+        feature.getJSONObject("properties").put("distance",rideMetres).put("stops",stops);
+        parts.put(feature);
         description += switch (candidate.type) { case "tram" -> "Трамвай "; case "trolley" -> "Троллейбус "; default -> "Автобус "; };
         description += candidate.number + " · " + NativeOfflineRoads.duration(rideTime);
         if (exit != null) {

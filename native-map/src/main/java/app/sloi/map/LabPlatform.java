@@ -21,6 +21,7 @@ interface LabPlatform {
     }
     Dock dock(java.util.function.IntConsumer action,Runnable fallback);
     interface Provider {
+        default void opening(NativeMapActivity activity) {}
         LabPlatform create(NativeMapActivity activity, FrameLayout root, MapLibreMap map, LabMobility mobility);
     }
 
@@ -37,6 +38,9 @@ interface LabPlatform {
     void open(Intent intent);
     boolean back();
     boolean tap(LatLng point);
+    default boolean inspectVehicle(LabTransit.Vehicle vehicle,LabTransit.Line line,boolean navigating) { return false; }
+    default void vehicles(List<LabTransit.Vehicle> rows) {}
+    default boolean dismissPopup() { return false; }
     boolean pick(LatLng point);
     void place(LatLng point);
     default void stop(LatLng point,String name,String type) { place(point); }

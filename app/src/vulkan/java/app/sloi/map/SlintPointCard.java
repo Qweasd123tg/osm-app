@@ -21,7 +21,7 @@ import static app.sloi.map.NativePlacesStore.object;
 
 /** A card within the map window: the surrounding map retains its touch gestures and focus. */
 final class SlintPointCard {
-    private record Card(View view,Runnable close) {}
+    private record Card(View view,Runnable close,boolean anchored) {}
     private static final WeakHashMap<Activity, WeakReference<Card>> open=new WeakHashMap<>();
     private SlintPointCard(){}
 
@@ -42,6 +42,13 @@ final class SlintPointCard {
             parent.removeView(card.view());
     }
 
+    static boolean dismissPopup(Activity host){
+        Card card=current(host);
+        if(card==null||!card.anchored()||card.view().getParent()==null)return false;
+        dismiss(host);
+        return true;
+    }
+
     static boolean back(Activity host) {
         Card card=current(host);
         if(card==null)return false;
@@ -50,50 +57,159 @@ final class SlintPointCard {
         return true;
     }
 
-    /** Map-anchored stop popup. Other map controls and the transport sheet keep their focus. */
+    /** Map-space available to a popup. The native controls may occupy its lower portion. */
+    static android.graphics.Rect popupRoom(Activity host,FrameLayout root){
+        float density=host.getResources().getDisplayMetrics().density;
+        int padding=Math.round(8*density);
+        int top=padding;
+        int bottom=root.getHeight()-padding;
+        if(host instanceof NativeMapActivity screen){
+            int[] base=new int[2],origin=new int[2];
+            root.getLocationOnScreen(base);
+            screen.mapView().getLocationOnScreen(origin);
+            int offset=origin[1]-base[1];
+            top=Math.max(top,offset+padding);
+            bottom=Math.min(bottom,offset+screen.mapView().getHeight()-screen.controls().coveredHeight()-padding);
+        }
+        // A very tall editor or a short split-screen window may leave a tiny map strip.
+        // Retain enough space for the accessible close and route controls.
+        int minimum=Math.min(root.getHeight()-2*padding,Math.round(144*density));
+        bottom=Math.min(root.getHeight()-padding,Math.max(bottom,top+minimum));
+        return new android.graphics.Rect(padding,top,Math.max(padding+1,root.getWidth()-padding),Math.max(top+1,bottom));
+    }
+
+    static boolean isShowing(Activity host,View body) {
+        Card card=current(host);
+        return card!=null && card.view().isAttachedToWindow()
+            && (card.view()==body || body.getParent()==card.view());
+    }
+
+    static boolean dismiss(Activity host,View body){
+        if(!isShowing(host,body))return false;
+        dismiss(host);
+        return true;
+    }
+
+    /** Map-anchored popup. The surrounding map continues receiving its own touch stream. */
     static boolean showStop(Activity host,View body,boolean dark,java.util.function.Supplier<LatLng> initial,
                             org.maplibre.android.maps.MapLibreMap map,Runnable closed) {
         if(host.isFinishing()||host.isDestroyed()||
             !(host.findViewById(android.R.id.content) instanceof FrameLayout root))return false;
         dismiss(host);
         float d=host.getResources().getDisplayMetrics().density;
-        int width=Math.min(Math.round(300*d),root.getWidth()-Math.round(20*d));
+        int width=Math.min(Math.round(300*d),Math.round(root.getWidth()*.9f));
         if(width<=0)return false;
+
+        int paper=dark?0xff1e2127:Color.WHITE;
         GradientDrawable background=new GradientDrawable();
-        background.setColor(dark?0xff1e2127:Color.WHITE);
-        background.setCornerRadius(18*d);
+        background.setColor(paper);
+        background.setCornerRadius(20*d);
         body.setBackground(background);
         body.setElevation(6*d);
+        body.setClipToOutline(true);
         body.setClickable(true);
-        Card card=new Card(body,closed);
+
+        // Keep the pointer outside the content bounds so touching the map next
+        // to a popup behaves like any other map gesture.
+        final int pointer=Math.round(10*d);
+        FrameLayout anchor=new FrameLayout(host) {
+            private final android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Path path=new android.graphics.Path();
+            @Override protected void onDraw(android.graphics.Canvas canvas){
+                int tip=getTag() instanceof Integer side?side:0;
+                if(tip==0)return;
+                int y=tip>0?getHeight()-pointer:pointer;
+                float cx=getWidth()/2f;
+                paint.setColor(paper);
+                path.reset();
+                path.moveTo(cx-pointer,y);
+                path.lineTo(cx+pointer,y);
+                path.lineTo(cx,y+tip*pointer);
+                path.close();
+                canvas.drawPath(path,paint);
+            }
+            @Override public boolean dispatchTouchEvent(android.view.MotionEvent event){
+                if(event.getActionMasked()==android.view.MotionEvent.ACTION_DOWN
+                    && (event.getY()<pointer || event.getY()>=getHeight()-pointer))return false;
+                return super.dispatchTouchEvent(event);
+            }
+        };
+        anchor.setWillNotDraw(false);
+        anchor.setPadding(0,pointer,0,pointer);
+        anchor.setClipChildren(false);
+        anchor.setClipToPadding(false);
+        anchor.setElevation(12*d);
+        int contentWidth=body.getLayoutParams()!=null&&body.getLayoutParams().width>0?body.getLayoutParams().width:width;
+        int contentHeight=body.getLayoutParams()!=null?body.getLayoutParams().height:ViewGroup.LayoutParams.WRAP_CONTENT;
+        anchor.addView(body,new FrameLayout.LayoutParams(contentWidth,contentHeight));
+
+        Card card=new Card(anchor,closed,true);
         open.put(host,new WeakReference<>(card));
         Runnable position=()->{
-            if(body.getParent()!=root)return;
+            if(anchor.getParent()!=root||body.getWidth()==0||body.getHeight()==0)return;
             android.graphics.PointF target=map.getProjection().toScreenLocation(initial.get());
+            if(!Float.isFinite(target.x)||!Float.isFinite(target.y))return;
             if(host instanceof NativeMapActivity screen){
                 int[] base=new int[2],origin=new int[2];
                 root.getLocationOnScreen(base);screen.mapView().getLocationOnScreen(origin);
                 target.offset(origin[0]-base[0],origin[1]-base[1]);
             }
-            int x=Math.max(Math.round(8*d),Math.min(root.getWidth()-body.getWidth()-Math.round(8*d),
-                Math.round(target.x-body.getWidth()/2f)));
-            int above=Math.round(target.y-body.getHeight()-16*d);
-            int y=above>=Math.round(16*d)?above:Math.round(target.y+16*d);
-            y=Math.max(Math.round(16*d),Math.min(root.getHeight()-body.getHeight()-Math.round(32*d),y));
-            body.setTranslationX(x);
-            body.setTranslationY(y);
+            android.graphics.Rect room=popupRoom(host,root);
+            int left=Math.round(target.x-body.getWidth()/2f);
+            int above=Math.round(target.y-body.getHeight()-12*d);
+            boolean useAbove=above>=room.top || target.y+12*d+body.getHeight()>room.bottom;
+            int top=useAbove?above:Math.round(target.y+12*d);
+            int x=Math.max(room.left,Math.min(room.right-body.getWidth(),left));
+            int y=Math.max(room.top,Math.min(room.bottom-body.getHeight(),top));
+            // Hide the tip if the controls forced the popup away from the point.
+            anchor.setTranslationX(x);
+            anchor.setTranslationY(y-pointer);
+            int side=Math.abs(left-x)+Math.abs(top-y)<=8*d?(useAbove?1:-1):0;
+            if(!Integer.valueOf(side).equals(anchor.getTag())){
+                anchor.setTag(side);
+                anchor.invalidate();
+            }
         };
+        // The tag is a simple side indicator used by the tip's draw pass.
         body.setTag(position);
         org.maplibre.android.maps.MapLibreMap.OnCameraMoveListener camera=position::run;
-        body.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->position.run());
-        body.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
-            @Override public void onViewAttachedToWindow(View view){map.addOnCameraMoveListener(camera);}
+        android.view.ViewTreeObserver.OnGlobalLayoutListener layout=position::run;
+        boolean[] manual={false};
+        org.maplibre.android.maps.MapLibreMap.OnCameraMoveStartedListener started=reason->
+            manual[0]|=reason==org.maplibre.android.maps.MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE;
+        org.maplibre.android.maps.MapLibreMap.OnCameraIdleListener idle=()->{
+            if(anchor.getParent()!=root)return;
+            if(manual[0]&&host instanceof NativeMapActivity screen){
+                android.graphics.PointF target=map.getProjection().toScreenLocation(initial.get());
+                if(target.x<0||target.y<0||target.x>screen.mapView().getWidth()||target.y>screen.mapView().getHeight()){
+                    dismiss(host,body);
+                    return;
+                }
+            }
+            manual[0]=false;
+            position.run();
+        };
+        anchor.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
+            @Override public void onViewAttachedToWindow(View view){
+                map.addOnCameraMoveListener(camera);
+                map.addOnCameraMoveStartedListener(started);
+                map.addOnCameraIdleListener(idle);
+                root.getViewTreeObserver().addOnGlobalLayoutListener(layout);
+            }
             @Override public void onViewDetachedFromWindow(View view){
                 map.removeOnCameraMoveListener(camera);
+                map.removeOnCameraMoveStartedListener(started);
+                map.removeOnCameraIdleListener(idle);
+                if(root.getViewTreeObserver().isAlive())root.getViewTreeObserver().removeOnGlobalLayoutListener(layout);
                 if(current(host)==card)open.remove(host);
             }
         });
-        root.addView(body,new FrameLayout.LayoutParams(width,ViewGroup.LayoutParams.WRAP_CONTENT,Gravity.TOP|Gravity.LEFT));
+        root.addView(anchor,new FrameLayout.LayoutParams(contentWidth,ViewGroup.LayoutParams.WRAP_CONTENT,Gravity.TOP|Gravity.LEFT));
+        if(android.animation.ValueAnimator.areAnimatorsEnabled()){
+            body.setAlpha(.35f);
+            body.setTranslationY(4*d);
+            body.animate().translationY(0).alpha(1).setDuration(170).setInterpolator(SlintMotion.SPATIAL).start();
+        }
         return true;
     }
 
@@ -155,7 +271,7 @@ final class SlintPointCard {
         scene.setBackground(background);
         scene.setElevation(5*d);
         scene.setClipToOutline(true);
-        Card card=new Card(scene,closed);
+        Card card=new Card(scene,closed,false);
         open.put(host,new WeakReference<>(card));
         scene.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
             @Override public void onViewAttachedToWindow(View view){}

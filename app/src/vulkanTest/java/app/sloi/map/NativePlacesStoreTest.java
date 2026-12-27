@@ -76,6 +76,29 @@ public class NativePlacesStoreTest {
         assertEquals("broken",memory.values.get(HISTORY));
     }
 
+    @Test public void historyUsesResultIdentityAcrossSearches() {
+        NativePlacesStore store = new NativePlacesStore(new Memory());
+        JSONObject route=object("query","45","title","Трамвай 45","kind","transport",
+            "routeId","123","number","45","transportType","tram");
+        store.remember(object("query","45","title","45","kind","query"));
+        store.remember(route);
+        assertEquals(1,store.history().size());
+        store.remember(object("query","трамвай 45","title","Трамвай 45","kind","transport",
+            "routeId","123","number","45","transportType","tram"));
+        assertEquals(1,store.history().size());
+        store.remember(object("query","45","title","Автобус 45","kind","transport",
+            "routeId","123","number","45","transportType","bus"));
+        assertEquals(2,store.history().size());
+        assertTrue(store.removeHistory(route));
+        assertEquals("bus",store.history().get(0).optString("transportType"));
+
+        store.remember(object("query","Дом","title","Дом","kind","place","latitude",59,"longitude",30));
+        store.remember(object("query","дом на карте","title","дом","kind","place","latitude",59,"longitude",30));
+        assertEquals(2,store.history().size());
+        store.remember(object("query","дом на карте","title","дом","kind","place","latitude",59,"longitude",31));
+        assertEquals(3,store.history().size());
+    }
+
     @Test public void invalidSnapshotIsNotSilentlyReplaced() {
         Memory memory = new Memory();
         memory.values.put(PLACES,"broken");

@@ -20,12 +20,23 @@ fn number(value: &Value, key: &str) -> i32 {
 fn color(value: &Value, key: &str) -> Color {
     Color::from_argb_encoded(number(value, key) as u32)
 }
+// Same relative luminance threshold as bookmark-style.js and the map sprite
+// renderer. A custom symbol must keep its colour on every screen.
+pub(super) fn bookmark_ink(fill: Color) -> Color {
+    let linear = |channel: u8| {
+        let c = channel as f32 / 255.;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    let luminance = 0.2126 * linear(fill.red()) + 0.7152 * linear(fill.green()) + 0.0722 * linear(fill.blue());
+    Color::from_argb_encoded(if luminance > 0.2 { 0xff16181c } else { 0xffffffff })
+}
 fn chip(value: &Value) -> PlaceChip {
     PlaceChip {
         title: text(value, "title"),
         icon: text(value, "icon"),
         badge: text(value, "badge"),
         color: color(value, "color"),
+        marker_ink: bookmark_ink(color(value, "color")),
         action: number(value, "action"),
         plus: value["plus"].as_bool().unwrap_or_default(),
     }
@@ -91,6 +102,7 @@ fn rows(value: &Value, width: f32, font_scale: f32) -> Vec<PlaceRow> {
                 icon: text(row, "icon"),
                 badge: text(row, "badge"),
                 color: color(row, "color"),
+                marker_ink: bookmark_ink(color(row, "color")),
                 accented: row["accented"].as_bool().unwrap_or_default(),
                 action: number(row, "action"),
                 secondary: number(row, "secondary"),
