@@ -133,6 +133,9 @@
       this.indexedDB = settings.indexedDB || root.indexedDB;
       this.runtime = settings.runtime || null;
       this.database = null;
+      this.nativeHost = !settings.indexedDB && root.AndroidHost
+        && typeof root.AndroidHost.listImportedLayers === "function" ? root.AndroidHost : null;
+      this.migration = null;
     }
 
     open() {
@@ -161,7 +164,39 @@
       });
     }
 
+    async nativeEntries() {
+      if (!this.nativeHost) return null;
+      if (!this.migration) this.migration = this.migrateNative().catch(() => false);
+      if (!await this.migration) return null;
+      const state = JSON.parse(this.nativeHost.listImportedLayers());
+      if (!state || !Array.isArray(state.entries)) throw new Error("Не удалось открыть библиотеку приложения");
+      return state.entries;
+    }
+
+    async migrateNative() {
+      const state = JSON.parse(this.nativeHost.listImportedLayers());
+      if (state && state.migrated) return true;
+      const { entries, warnings } = await this.legacyLoad();
+      if (warnings.length) return false;
+      let settings = {};
+      try { settings = JSON.parse(root.localStorage.getItem("sloi-map-state") || "{}").customLayers || {}; }
+      catch (_error) {}
+      const records = entries.map((entry) => ({
+        ...entry, enabled: Boolean(settings[entry.id]?.enabled),
+        opacity: Number.isFinite(settings[entry.id]?.opacity) ? settings[entry.id].opacity : .7,
+      }));
+      return this.nativeHost.migrateImportedLayers(JSON.stringify({ entries: records }));
+    }
+
     async load() {
+      const nativeEntries = await this.nativeEntries();
+      if (nativeEntries) return { entries: nativeEntries, warnings: [] };
+      const legacy = await this.legacyLoad();
+      if (this.nativeHost) legacy.warnings.push("Не удалось перенести слои в нативную библиотеку");
+      return legacy;
+    }
+
+    async legacyLoad() {
       const database = await this.open();
       return new Promise((resolve, reject) => {
         let transaction;
@@ -193,6 +228,13 @@
 
     async put(input) {
       const entry = normalizeEntry(input, { runtime: this.runtime });
+      if (await this.nativeEntries()) {
+        const result = this.nativeHost.putImportedLayer(JSON.stringify({
+          ...entry, enabled: true, opacity: entry.extension ? .95 : .7,
+        }), false);
+        if (!result) throw new Error("Слой не сохранён. Проверьте лимиты и наличие пакета");
+        return JSON.parse(result);
+      }
       const database = await this.open();
       return new Promise((resolve, reject) => {
         let settled = false;
@@ -263,6 +305,10 @@
       if (typeof id !== "string" || !customIdPattern.test(id)) {
         throw new Error("Некорректный идентификатор локального слоя");
       }
+      if (await this.nativeEntries()) {
+        if (!this.nativeHost.removeImportedLayer(id)) throw new Error("Не удалось удалить слой");
+        return;
+      }
       const database = await this.open();
       return new Promise((resolve, reject) => {
         let transaction;
@@ -295,6 +341,14 @@
     async updateRecord(id, modify, label) {
       if (typeof id !== "string" || !customIdPattern.test(id)) {
         throw new Error("Некорректный идентификатор локального слоя");
+      }
+      const nativeEntries = await this.nativeEntries();
+      if (nativeEntries) {
+        const record = nativeEntries.find((entry) => entry.id === id);
+        if (!record) throw new Error("Локальный слой не найден");
+        const result = this.nativeHost.putImportedLayer(JSON.stringify(modify(record)), true);
+        if (!result) throw new Error("Не удалось изменить " + label);
+        return JSON.parse(result);
       }
       const database = await this.open();
       return new Promise((resolve, reject) => {

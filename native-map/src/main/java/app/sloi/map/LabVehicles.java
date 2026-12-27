@@ -47,6 +47,7 @@ final class LabVehicles {
     private Style style;
     private boolean dark, paused, closed;
     private String selected;
+    private final Map<String, Integer> custom = new LinkedHashMap<>();
 
     LabVehicles(Context context) {
         density = context.getResources().getDisplayMetrics().density;
@@ -90,7 +91,31 @@ final class LabVehicles {
                 }
             }
         }
+        paintPresets();
         redraw();
+    }
+
+    void setPresetColors(Map<String,String> values) {
+        custom.clear();
+        for (Map.Entry<String,String> value : values.entrySet()) {
+            if (custom.size() == 20) break;
+            if (value.getValue() != null && value.getValue().matches("#[0-9a-fA-F]{6}"))
+                custom.put(value.getKey(), Color.parseColor(value.getValue()));
+        }
+        if (style != null && !paused) paintPresets();
+        for (Track track : tracks.values()) track.setFocus(track.target.id().equals(selected));
+        redraw();
+    }
+
+    // At most 20 preset slots. Recolouring reuses the same sprite names.
+    private void paintPresets() {
+        int index = 0;
+        for (int color : custom.values()) {
+            String name = "preset-" + index++;
+            for (boolean direction : new boolean[]{false,true})
+                for (boolean focus : new boolean[]{false,true})
+                    style.addImage(spriteId(name,direction,focus),sprite(color,direction,focus,dark));
+        }
     }
 
     void update(List<LabTransit.Vehicle> vehicles) {
@@ -248,7 +273,7 @@ final class LabVehicles {
         return bitmap;
     }
 
-    private static final class Track {
+    private final class Track {
         private final LabTransit.Vehicle target;
         private final LabVehicleMotion.Pose from, to;
         private final long start, duration;
@@ -273,9 +298,19 @@ final class LabVehicles {
             JsonObject props = new JsonObject();
             int length = target.number().length();
             props.addProperty("vehicleId", target.id());
-            props.addProperty("sprite", spriteId(target.type(), LabVehicleMotion.hasBearing(to.bearing()), focus));
+            String sprite = target.type();
+            boolean light = target.type().equals("bus");
+            if (!custom.isEmpty()) {
+                String key = target.type() + ":" + target.number().toUpperCase(java.util.Locale.ROOT);
+                Integer color = custom.get(key);
+                if (color != null) {
+                    sprite = "preset-" + new ArrayList<>(custom.keySet()).indexOf(key);
+                    light = Color.luminance(color) < .21f;
+                }
+            }
+            props.addProperty("sprite", spriteId(sprite, LabVehicleMotion.hasBearing(to.bearing()), focus));
             props.addProperty("label", target.number());
-            props.addProperty("ink", target.type().equals("bus") ? "#ffffff" : "#18212d");
+            props.addProperty("ink", light ? "#ffffff" : "#18212d");
             props.addProperty("iconScale", length <= 3 ? 1 : length <= 5 ? 1.18 : 1.38);
             props.addProperty("size", length <= 3 ? 12 : length <= 5 ? 10 : Math.max(6, 65.0 / length));
             props.addProperty("priority", focus ? 1 : 0);

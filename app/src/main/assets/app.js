@@ -747,8 +747,13 @@ function setImportBusy(busy) {
 async function restoreCustomLayers() {
   try {
     const result = await layerLibrary.load();
-    for (const entry of result.entries) attachCustomLayer(entry);
-    if (result.warnings.length) setImportStatus("Некоторые сохранённые слои повреждены и пропущены.", true);
+    for (const entry of result.entries) {
+      if (typeof entry.enabled === "boolean" && Number.isFinite(entry.opacity)) {
+        state.customLayers[entry.id] = { enabled: entry.enabled, opacity: entry.opacity };
+      }
+      attachCustomLayer(entry);
+    }
+    if (result.warnings.length) setImportStatus(result.warnings.join(". "), true);
     applyMapState();
   } catch (error) {
     setImportStatus(`Не удалось открыть библиотеку: ${error.message}`, true);
@@ -1178,12 +1183,33 @@ async function importGeoJson(name, text) {
   } finally { setImportBusy(false); }
 }
 
+let lastImportedDisplay = "";
+let importedDisplayTimer = null;
+function syncImportedDisplay() {
+  if (importedDisplayTimer !== null) window.clearTimeout(importedDisplayTimer);
+  importedDisplayTimer = null;
+  if (!libraryLoaded || typeof window.AndroidHost?.setImportedLayerDisplay !== "function") return;
+  const display = JSON.stringify(state.customLayers);
+  if (display === lastImportedDisplay) return;
+  try {
+    if (window.AndroidHost.setImportedLayerDisplay(display)) lastImportedDisplay = display;
+  } catch (_error) {}
+}
+window.addEventListener("pagehide", syncImportedDisplay);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") syncImportedDisplay();
+});
 function saveState() {
   const serialized = JSON.stringify(state);
   if (serialized === lastSavedState) return;
   try {
     localStorage.setItem("sloi-map-state", serialized);
     lastSavedState = serialized;
+    if (libraryLoaded && typeof window.AndroidHost?.setImportedLayerDisplay === "function"
+      && JSON.stringify(state.customLayers) !== lastImportedDisplay) {
+      if (importedDisplayTimer !== null) window.clearTimeout(importedDisplayTimer);
+      importedDisplayTimer = window.setTimeout(syncImportedDisplay, 250);
+    }
   } catch (error) {
     setPresetStatus("Настройки действуют, но не сохранятся после закрытия приложения.", true);
   }

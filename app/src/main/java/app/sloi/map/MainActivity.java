@@ -135,7 +135,9 @@ public final class MainActivity extends Activity {
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        if (savedInstanceState == null && launchesFromHome(getIntent())
+        if (savedInstanceState == null && (launchesFromHome(getIntent())
+                || "app.sloi.map.WATCH".equals(getIntent().getAction())
+                || (Intent.ACTION_VIEW.equals(getIntent().getAction()) && "geo".equals(getIntent().getScheme())))
                 && supportsVulkan()
                 && getSharedPreferences("renderer", MODE_PRIVATE).getBoolean("vulkan", true)
                 && openVulkan()) return;
@@ -507,8 +509,12 @@ public final class MainActivity extends Activity {
         if (!getSharedPreferences("renderer", MODE_PRIVATE).edit().putBoolean("vulkan", false).commit())
             return false;
         try {
-            startActivity(new Intent(OPEN_VULKAN).setClassName(this, VULKAN_ACTIVITY)
-                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            Intent target = new Intent(OPEN_VULKAN).setClassName(this, VULKAN_ACTIVITY)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            if (Intent.ACTION_VIEW.equals(getIntent().getAction()) && "geo".equals(getIntent().getScheme())
+                    && getIntent().getDataString().length() <= 1024) target.setData(getIntent().getData());
+            if ("app.sloi.map.WATCH".equals(getIntent().getAction())) target.putExtra("watch", true);
+            startActivity(target);
             finish();
             return true;
         } catch (ActivityNotFoundException | SecurityException failure) {
@@ -1190,6 +1196,41 @@ public final class MainActivity extends Activity {
         private void copyPoint(String text) {
             ClipboardManager clipboard = getSystemService(ClipboardManager.class);
             if (clipboard != null) clipboard.setPrimaryClip(ClipData.newPlainText("Место", text));
+        }
+
+        @JavascriptInterface
+        public String listImportedLayers() {
+            if (destroyed) return null;
+            try { return new NativeImportsStore(MainActivity.this).list(); }
+            catch (java.io.IOException failure) { return null; }
+        }
+
+        @JavascriptInterface
+        public String putImportedLayer(String record, boolean update) {
+            if (destroyed) return null;
+            try { return new NativeImportsStore(MainActivity.this).put(record, update); }
+            catch (java.io.IOException failure) { return null; }
+        }
+
+        @JavascriptInterface
+        public boolean removeImportedLayer(String id) {
+            if (destroyed) return false;
+            try { new NativeImportsStore(MainActivity.this).delete(id); return true; }
+            catch (java.io.IOException failure) { return false; }
+        }
+
+        @JavascriptInterface
+        public boolean migrateImportedLayers(String records) {
+            if (destroyed) return false;
+            try { return new NativeImportsStore(MainActivity.this).migrate(records); }
+            catch (java.io.IOException failure) { return false; }
+        }
+
+        @JavascriptInterface
+        public boolean setImportedLayerDisplay(String settings) {
+            if (destroyed) return false;
+            try { return new NativeImportsStore(MainActivity.this).display(settings); }
+            catch (java.io.IOException failure) { return false; }
         }
 
         @JavascriptInterface

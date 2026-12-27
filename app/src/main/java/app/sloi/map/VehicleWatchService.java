@@ -296,7 +296,7 @@ public final class VehicleWatchService extends Service {
     }
 
     private PendingIntent openApp() {
-        return PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class)
+        return PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class).setAction("app.sloi.map.WATCH")
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP), PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
     }
 

@@ -54,6 +54,17 @@ final class LabControls extends FrameLayout {
     private boolean trip;
     private boolean hasPanel;
     private boolean showingResults;
+    private Button search, bookmarks, locate;
+    private TextView count;
+    private LabScale scale;
+    private LabPlatform.Dock dock;
+    private LinearLayout quick;
+    private View extras;
+    private boolean collapsed;
+    private LinearLayout header;
+    private LinearLayout bottom;
+    private LabPlatform platform;
+    private LabControls.Actions actions;
     private int ink, secondary, card, highlight, highlightText;
 
     record Choice(String text, boolean active, Runnable action) {}
@@ -76,6 +87,7 @@ final class LabControls extends FrameLayout {
 
     LabControls(Context context, String backend, Actions actions) {
         super(context);
+        this.actions = actions;
         setClickable(false);
         setFocusable(false);
 
@@ -113,7 +125,7 @@ final class LabControls extends FrameLayout {
         addView(liveButton, liveParams);
         statusLabel.setMaxWidth(dp(157));
 
-        LinearLayout bottom = column();
+        bottom = column();
         bottom.setClipChildren(false);
         bottom.setClipToPadding(false);
         FrameLayout.LayoutParams bottomParams = new FrameLayout.LayoutParams(
@@ -127,7 +139,7 @@ final class LabControls extends FrameLayout {
         panel.setElevation(dp(4));
         panel.setClickable(true);
         panel.setVisibility(GONE);
-        LinearLayout header = row();
+        header = row();
         panelTitle = label(16, true);
         panelTitle.setMaxLines(2);
         panelTitle.setEllipsize(TextUtils.TruncateAt.END);
@@ -246,11 +258,175 @@ final class LabControls extends FrameLayout {
         updateAppearance();
     }
 
-    void offerClassic(Runnable classic) {
-        backendLabel.setText("Vulkan  ·  Классика  ›");
-        badge.setContentDescription("Открыть классическую карту");
+    void integrate(LabPlatform features) {
+        platform = features;
+        backendLabel.setText("Слои");
+        backendLabel.setCompoundDrawablePadding(dp(7));
+        badge.removeView(backendLabel);
+        LinearLayout heading = row();
+        heading.addView(backendLabel);
+        count = label(11, true);
+        count.setText("0");
+        count.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams counter = new LinearLayout.LayoutParams(dp(20), dp(20));
+        counter.leftMargin = dp(7);
+        heading.addView(count, counter);
+        badge.addView(heading, 0);
+        FrameLayout.LayoutParams badgePos = (FrameLayout.LayoutParams) badge.getLayoutParams();
+        badgePos.gravity = Gravity.TOP | Gravity.END;
+        badgePos.topMargin = badgePos.rightMargin = dp(16);
+        badge.setMinimumHeight(dp(44));
+        badge.setGravity(Gravity.CENTER_VERTICAL);
+        badge.setPadding(dp(12), dp(7), dp(12), dp(7));
+        badge.setContentDescription("Слои карты");
         badge.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-        badge.setOnClickListener(v -> { if (!running) classic.run(); });
+        badge.setOnClickListener(v -> { if (running) actions.toggleBenchmark(); else { hideResults(); features.layers(); } });
+        ((LayoutParams) bottom.getLayoutParams()).bottomMargin = dp(6);
+        removeView(liveButton);
+        toolbar.removeAllViews();
+        toolbar.setPadding(dp(5), dp(5), dp(5), dp(5));
+        search = button("Поиск");
+        search.setTextSize(15);
+        search.setCompoundDrawablePadding(dp(12));
+        search.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        search.setPadding(dp(12), 0, dp(3), 0);
+        search.setOnClickListener(v -> { hideResults(); features.search(); });
+        toolbar.addView(search, new LinearLayout.LayoutParams(0, dp(48), 1));
+        tripButton.setCompoundDrawablePadding(dp(6));
+        tripButton.setPadding(dp(14),0,dp(14),0);
+        toolbar.addView(tripButton, new LinearLayout.LayoutParams(WRAP, dp(46)));
+        liveButton.setPadding(dp(12),0,0,0);
+        liveButton.setText("");
+        liveButton.setElevation(0);
+        liveButton.setContentDescription("Транспорт и метро");
+        LinearLayout.LayoutParams liveLayout = new LinearLayout.LayoutParams(dp(46), dp(46));
+        liveLayout.setMarginStart(dp(5));
+        toolbar.addView(liveButton, liveLayout);
+        toolbar.addView(benchmarkButton, new LinearLayout.LayoutParams(MATCH, dp(48)));
+
+        bookmarks = iconButton("Закладки", features::bookmarks);
+        bookmarks.setPadding(dp(8),0,0,0);
+        bookmarks.setElevation(dp(3));
+        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(dp(38), dp(38), Gravity.TOP | Gravity.END);
+        bp.setMargins(0,dp(71),dp(17),0);
+        addView(bookmarks,bp);
+
+        FrameLayout tools = new FrameLayout(getContext());
+        tools.setClipChildren(false);
+        extras = tools;
+        scale = new LabScale(getContext());
+        tools.addView(scale, new LayoutParams(dp(114), dp(28), Gravity.BOTTOM | Gravity.START));
+        locate = iconButton("Моё место", features::locate);
+        locate.setPadding(dp(12),0,0,0);
+        locate.setElevation(dp(4));
+        tools.addView(locate, new LayoutParams(dp(48), dp(48), Gravity.BOTTOM | Gravity.END));
+        LinearLayout.LayoutParams extraParams = new LinearLayout.LayoutParams(MATCH, dp(54));
+        extraParams.setMargins(dp(5),0,dp(5),dp(12));
+        bottom.addView(tools, 0, extraParams);
+        android.widget.HorizontalScrollView shortcuts = new android.widget.HorizontalScrollView(getContext());
+        shortcuts.setHorizontalScrollBarEnabled(false);
+        quick = row();
+        shortcuts.addView(quick);
+        bottom.addView(shortcuts, 1, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        View handle = new View(getContext());
+        handle.setBackground(shape(0xffaeb4bf, 3));
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(dp(34), dp(4));
+        hp.gravity = Gravity.CENTER_HORIZONTAL;
+        hp.topMargin = dp(5);
+        panel.addView(handle,0,hp);
+        header.setOnClickListener(v -> collapse(!collapsed));
+        header.setOnTouchListener(new OnTouchListener() {
+            private float start;
+            @Override public boolean onTouch(View v, android.view.MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case android.view.MotionEvent.ACTION_DOWN -> start = event.getRawY();
+                    case android.view.MotionEvent.ACTION_MOVE -> panel.setTranslationY(
+                        Math.max(0, Math.min(dp(72), (event.getRawY() - start) * .55f)));
+                    case android.view.MotionEvent.ACTION_UP -> {
+                        float delta = event.getRawY() - start;
+                        if (Math.abs(delta) < dp(8)) v.performClick();
+                        else if (delta < -dp(12)) collapse(false);
+                        else if (delta > dp(22)) collapse(true);
+                        panel.animate().translationY(0).setDuration(145).start();
+                    }
+                    case android.view.MotionEvent.ACTION_CANCEL -> panel.setTranslationY(0);
+                }
+                return true;
+            }
+        });
+        quickButtons();
+        configureDock();
+    }
+
+    boolean useDock() { return dock != null; }
+    void configureDock() {
+        removeDock();
+        dock = platform.dock(index -> {
+            hideResults();
+            switch (index) {
+                case 1 -> platform.search();
+                case 2 -> actions.toggleTrip();
+                case 3 -> actions.toggleLivePanel();
+            }
+        }, this::removeDock);
+        if (dock != null) {
+            bottom.addView(dock.view(), new LinearLayout.LayoutParams(MATCH,dp(58)));
+            toolbar.setVisibility(GONE);
+        }
+        updateAppearance();
+    }
+    private void removeDock() {
+        if (dock == null) return;
+        bottom.removeView(dock.view());
+        dock = null;
+        toolbar.setVisibility(VISIBLE);
+    }
+
+    private void collapse(boolean next) {
+        collapsed = next;
+        ((View) panelBody.getParent()).setVisibility(next ? GONE : VISIBLE);
+        header.setContentDescription(next ? "Развернуть карточку" : "Свернуть карточку");
+    }
+
+    void updateScale(double meters) { if (scale != null) scale.distance(meters); }
+
+    void updateCount(int layers) {
+        if (count == null) return;
+        String label = Integer.toString(layers);
+        if (!label.contentEquals(count.getText())) count.setText(label);
+    }
+
+    void quickButtons() {
+        if (quick == null) return;
+        quick.removeAllViews();
+        for (Choice c : platform.quick()) {
+            Button shortcut = button(c.text());
+            shortcut.setMaxWidth(dp(184));
+            shortcut.setEllipsize(TextUtils.TruncateAt.END);
+            shortcut.setCompoundDrawablePadding(dp(8));
+            shortcut.setPadding(dp(13),0,dp(16),0);
+            shortcut.setElevation(dp(3));
+            icon(shortcut, LabIcon.Kind.BOOKMARK, dark ? 0xffadc6ff : 0xff2457bb,18);
+            styleButton(shortcut,dark ? 0xff20252d : Color.WHITE, dark ? 0xffedf1f7 : 0xff202933);
+            shortcut.setOnClickListener(v -> c.action().run());
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(WRAP, dp(44));
+            p.setMargins(dp(2),dp(4),dp(6),dp(6));
+            quick.addView(shortcut,p);
+        }
+        updatePanel();
+    }
+
+    private Button iconButton(String label, Runnable callback) {
+        Button b = button("");
+        b.setContentDescription(label);
+        b.setPadding(dp(11), 0, 0, 0);
+        b.setOnClickListener(v -> { hideResults(); callback.run(); });
+        return b;
+    }
+
+    private void icon(TextView v, LabIcon.Kind type, int color, int size) {
+        v.setCompoundDrawables(new LabIcon(type, dp(size), color), null, null, null);
     }
 
     void setTilted(boolean tilted) {
@@ -280,7 +456,8 @@ final class LabControls extends FrameLayout {
     }
 
     void transport(String label, boolean enabled) {
-        liveButton.setText(label);
+        if (platform == null) liveButton.setText(label);
+        else liveButton.setContentDescription("Транспорт и метро · " + label);
         if (live != enabled) {
             live = enabled;
             updateAppearance();
@@ -297,6 +474,7 @@ final class LabControls extends FrameLayout {
 
     void showPanel(boolean routing, String title, String description, List<Choice> modes, List<Choice> choices,
             List<LabTimeline.Segment> timeline) {
+        if (!hasPanel || routing != trip) collapse(false);
         hasPanel = true;
         trip = routing;
         panelTitle.setText(title);
@@ -324,7 +502,15 @@ final class LabControls extends FrameLayout {
     private void addChoices(List<Choice> choices) {
         if (choices.isEmpty()) return;
         LinearLayout group = row();
+        int count = choices.size();
+        int split = count > 4 ? (count + 1) / 2 : count;
+        int n = 0;
         for (Choice choice : choices) {
+            if (n++ == split) {
+                panelBody.addView(group, new LinearLayout.LayoutParams(MATCH, WRAP));
+                group = row();
+                group.setPadding(0, dp(5), 0, 0);
+            }
             Button control = button(choice.text());
             control.setSingleLine(false);
             control.setMaxLines(2);
@@ -340,7 +526,19 @@ final class LabControls extends FrameLayout {
     }
 
     private void updatePanel() {
-        panel.setVisibility(hasPanel && !running && !showingResults ? VISIBLE : GONE);
+        boolean show = hasPanel && !running && !showingResults;
+        if (show && panel.getVisibility() != VISIBLE) {
+            panel.setTranslationY(dp(16));
+            panel.setAlpha(0f);
+            panel.animate().translationY(0).alpha(1f).setDuration(190)
+                .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+        }
+        panel.setVisibility(show ? VISIBLE : GONE);
+        if (extras != null) {
+            boolean home = !show && !running && !showingResults;
+            extras.setVisibility(home ? VISIBLE : GONE);
+            ((View) quick.getParent()).setVisibility(home && quick.getChildCount() > 0 ? VISIBLE : GONE);
+        }
     }
 
     void closePanel() {
@@ -451,7 +649,7 @@ final class LabControls extends FrameLayout {
         int muted = dark ? 0xffb7c2d4 : 0xff526174;
         int neutral = dark ? 0xff303841 : 0xffedf1f8;
         int selected = dark ? 0xff394b70 : 0xffdce7ff;
-        int accent = dark ? 0xffadc6ff : 0xff305cc1;
+        int accent = dark ? 0xffadc6ff : 0xff2c58bd;
         int accentInk = dark ? 0xff143365 : Color.WHITE;
         int selectedInk = dark ? 0xffdbe6ff : 0xff274eab;
         int disabledInk = dark ? 0xff8e98a5 : 0xff758090;
@@ -493,6 +691,39 @@ final class LabControls extends FrameLayout {
         benchmarkButton.setText(running ? "Отменить" : "FPS");
         benchmarkButton.setEnabled(ready || running);
         styleButton(benchmarkButton, running ? accent : neutral, running ? accentInk : muted);
+        if (platform != null) {
+            int active = ready ? (dark ? accent : selectedInk) : disabledInk;
+            badge.setBackground(shape(surface, 15));
+            backendLabel.setText(running ? "Отменить замер" : "Слои");
+            count.setVisibility(running ? GONE : VISIBLE);
+            count.setBackground(shape(selected, 10));
+            count.setTextColor(selectedInk);
+            icon(backendLabel, LabIcon.Kind.LAYERS, active, 20);
+            styleButton(search, Color.TRANSPARENT, text);
+            styleButton(bookmarks, surface, active);
+            styleButton(locate, surface, active);
+            styleButton(liveButton, live ? selected : neutral, active);
+            scale.setBackground(shape(dark ? 0xe420252d : 0xeaffffff, 9));
+            scale.color(text);
+            icon(search, LabIcon.Kind.SEARCH, active, 22);
+            icon(bookmarks, LabIcon.Kind.BOOKMARK, active, 22);
+            icon(locate, LabIcon.Kind.LOCATION, active, 24);
+            icon(liveButton, LabIcon.Kind.BUS, active, 22);
+            if (getResources().getConfiguration().screenWidthDp >= 345)
+                icon(tripButton, LabIcon.Kind.ROUTE, trip ? selectedInk : accentInk, 19);
+            for (View v : new View[]{locate, bookmarks, search}) {
+                v.setVisibility(running ? GONE : VISIBLE);
+                v.setEnabled(ready && !running);
+            }
+            benchmarkButton.setVisibility(GONE);
+            search.setVisibility(VISIBLE);
+            liveButton.setVisibility(VISIBLE);
+            tripButton.setVisibility(VISIBLE);
+            if (dock!=null) {
+                dock.view().setBackground(shape(surface,30));
+                dock.update(dark,live,trip,ready && !running);
+            }
+        }
 
         results.setBackground(shape(surface, 24));
         resultsTitle.setTextColor(text);

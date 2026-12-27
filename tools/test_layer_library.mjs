@@ -172,4 +172,61 @@ missingLibrary.database = fakeDatabase(null);
 await assert.rejects(missingLibrary.updateColor("custom-missing", "#abcdef"), /не найден/);
 assert.equal(validationCalls, 0);
 
+// The classic renderer shares the Android catalogue and migrates its legacy
+// IndexedDB exactly once. Native records already present must take precedence.
+let nativeState = {
+  migrated: false,
+  entries: [{ ...normalized, color: "#123456", enabled: false, opacity: .2 }],
+};
+let migrationCalls = 0;
+context.window.localStorage = {
+  getItem() {
+    return JSON.stringify({ customLayers: { "custom-native-test": { enabled: true, opacity: .3 } } });
+  },
+};
+context.window.AndroidHost = {
+  listImportedLayers: () => JSON.stringify(nativeState),
+  migrateImportedLayers(records) {
+    migrationCalls++;
+    for (const record of JSON.parse(records).entries) {
+      if (!nativeState.entries.some(existing => existing.id === record.id)) nativeState.entries.push(record);
+    }
+    nativeState.migrated = true;
+    return true;
+  },
+  putImportedLayer(record) {
+    const parsed = JSON.parse(record);
+    nativeState.entries = [...nativeState.entries.filter(e => e.id !== parsed.id), parsed];
+    return JSON.stringify(parsed);
+  },
+  removeImportedLayer(id) {
+    nativeState.entries = nativeState.entries.filter(e => e.id !== id);
+    return true;
+  },
+};
+const shared = new libraryApi.Library({ runtime });
+shared.legacyLoad = async () => ({
+  warnings: [], entries: [normalized, { ...normalized, id: "custom-native-test" }],
+});
+const migrated = (await shared.load()).entries;
+assert.equal(migrated.length, 2);
+assert.equal(migrated.find(e => e.id === normalized.id).color, "#123456");
+assert.equal(migrated.find(e => e.id === "custom-native-test").opacity, .3);
+assert.equal(migrated.find(e => e.id === "custom-native-test").enabled, true);
+assert.equal((await shared.updateColor("custom-native-test", "#010203")).color, "#010203");
+await shared.remove("custom-native-test");
+await shared.put({ ...normalized, id: "custom-new" });
+assert.equal((await shared.load()).entries.length, 2);
+assert.equal(migrationCalls, 1);
+
+// A failed migration leaves the old library available and untouched.
+nativeState.migrated = false;
+context.window.AndroidHost.migrateImportedLayers = () => false;
+const failed = new libraryApi.Library({ runtime });
+failed.legacyLoad = async () => ({ warnings: [], entries: [normalized] });
+const preserved = await failed.load();
+assert.equal(preserved.entries.length, 1);
+assert.equal(preserved.entries[0], normalized);
+assert.equal(preserved.warnings.length, 1);
+
 console.log("Layer library OK");

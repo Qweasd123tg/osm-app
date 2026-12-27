@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-compile the optional Rust layer library into a Gradle jniLibs directory."""
+"""Cross-compile a Sloi Rust component into a Gradle jniLibs directory."""
 
 import argparse
 import os
@@ -11,7 +11,10 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-LIBRARY = "libsloi_layers.so"
+COMPONENTS = {
+    "layers": ("native/layers/Cargo.toml", "libsloi_layers.so"),
+    "slint": ("native/slint-ui/Cargo.toml", "libsloi_ui.so"),
+}
 MIN_SDK = 26
 ABI_TARGETS = {
     "arm64-v8a": ("aarch64-linux-android", "aarch64-linux-android"),
@@ -86,7 +89,7 @@ def build_library(cargo, abi, args, bin_dir):
     command += ["--", "-C", "link-arg=-Wl,-z,max-page-size=16384",
                 "-C", "link-arg=-Wl,-z,common-page-size=16384"]
     subprocess.run(command, env=env, cwd=args.manifest.parent, check=True)
-    library = args.target_dir / target / "release" / LIBRARY
+    library = args.target_dir / target / "release" / COMPONENTS[args.component][1]
     if not library.is_file():
         raise ValueError(f"Cargo did not produce {library}")
     readelf = executable(bin_dir, "llvm-readelf")
@@ -103,16 +106,18 @@ def build_library(cargo, abi, args, bin_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--component", choices=COMPONENTS, default="layers")
     parser.add_argument("--abis", required=True, type=parse_abis)
     parser.add_argument("--output", required=True, type=Path, help="generated Android jniLibs directory")
     parser.add_argument("--target-dir", required=True, type=Path, help="Cargo build directory")
-    parser.add_argument("--manifest", type=Path, default=ROOT / "native/layers/Cargo.toml")
+    parser.add_argument("--manifest", type=Path, help="override the selected component's Cargo manifest")
     parser.add_argument("--ndk", type=Path, help="override the installed Android NDK")
     parser.add_argument("--toolchain", default=os.environ.get("SLOI_RUST_TOOLCHAIN", "1.100.1"),
                         help="rustup toolchain with the selected Android targets")
     parser.add_argument("--offline", action="store_true", help="use only cached Cargo dependencies")
     args = parser.parse_args()
-    args.manifest = args.manifest.resolve()
+    manifest, filename = COMPONENTS[args.component]
+    args.manifest = (args.manifest or ROOT / manifest).resolve()
     args.output = args.output.resolve()
     args.target_dir = args.target_dir.resolve()
 
@@ -123,23 +128,23 @@ def main():
         args.output.mkdir(parents=True, exist_ok=True)
         # Compile all requested ABIs before replacing the generated libraries.
         # A failed Cargo invocation must also fail the Gradle build.
-        with tempfile.TemporaryDirectory(prefix="sloi-layers-", dir=args.output.parent) as staging:
+        with tempfile.TemporaryDirectory(prefix=f"sloi-{args.component}-", dir=args.output.parent) as staging:
             pending = Path(staging)
             for abi in args.abis:
                 library = build_library(cargo, abi, args, bin_dir)
                 directory = pending / abi
                 directory.mkdir()
-                shutil.copyfile(library, directory / LIBRARY)
+                shutil.copyfile(library, directory / filename)
             for abi in args.abis:
                 destination = args.output / abi
                 destination.mkdir(exist_ok=True)
-                (pending / abi / LIBRARY).replace(destination / LIBRARY)
+                (pending / abi / filename).replace(destination / filename)
             # A different selection must not package binaries from an earlier
             # invocation. This directory may contain other native libraries.
             for abi in ABI_TARGETS.keys() - set(args.abis):
-                (args.output / abi / LIBRARY).unlink(missing_ok=True)
+                (args.output / abi / filename).unlink(missing_ok=True)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"Rust layers build failed: {error}\n")
+        parser.exit(1, f"Rust {args.component} build failed: {error}\n")
 
 
 if __name__ == "__main__":

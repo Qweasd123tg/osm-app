@@ -360,6 +360,7 @@ public final class ExtensionStateStore {
             validateText(place, "name", 80, false);
             validateText(place, "address", 240, true);
             validateCoordinates(place);
+            if (place.has("marker")) validateMarker(place.optJSONObject("marker"));
             if (place.has("pinned") && !(place.opt("pinned") instanceof Boolean)) throw new IllegalArgumentException();
             if (place.has("categoryId")) {
                 Object category = place.opt("categoryId");
@@ -368,6 +369,32 @@ public final class ExtensionStateStore {
             String role = place.optString("role");
             if (!"favorite".equals(role) && (!("home".equals(role) || "work".equals(role)) || !roles.add(role))) {
                 throw new IllegalArgumentException();
+            }
+        }
+    }
+
+    private static void validateMarker(JSONObject marker) {
+        if (marker == null || marker.length() > 3) throw new IllegalArgumentException();
+        for (java.util.Iterator<String> keys = marker.keys(); keys.hasNext();) {
+            String key = keys.next();
+            Object value = marker.opt(key);
+            if (!(value instanceof String)) throw new IllegalArgumentException();
+            String text = (String) value;
+            switch (key) {
+                case "color":
+                    if (!MAP_COLOR.matcher(text).matches()) throw new IllegalArgumentException();
+                    break;
+                case "icon":
+                    if (!Arrays.asList("home", "work", "favorite", "star", "pin", "restaurant", "local_cafe",
+                            "shopping_cart", "school", "park", "local_hospital", "sports_soccer", "train",
+                            "bus", "bicycle", "hotel", "local_gas_station").contains(text)) throw new IllegalArgumentException();
+                    break;
+                case "text":
+                    if (text.isEmpty() || text.length() > 128
+                            || text.matches("(?s).*[\\p{Cc}\\p{Cs}\\u202a-\\u202e\\u2066-\\u2069\\u200b\\ufeff].*"))
+                        throw new IllegalArgumentException();
+                    break;
+                default: throw new IllegalArgumentException();
             }
         }
     }
@@ -398,12 +425,13 @@ public final class ExtensionStateStore {
             validateId(item, ids, 64);
             validateText(item, "name", 100, false);
             // Categories live in a separate snapshot. JS clears dangling links.
-            if (item.length() != 8 || !(item.opt("pinned") instanceof Boolean)
+            if (item.length() != (item.has("marker") ? 9 : 8) || !(item.opt("pinned") instanceof Boolean)
                     || !(item.opt("categoryId") instanceof String)
                     || !item.optString("categoryId").matches("[a-zA-Z0-9_-]{0,64}")
                     || !Arrays.asList("walk", "bicycle", "transit").contains(item.opt("mode"))) {
                 throw new IllegalArgumentException();
             }
+            if (item.has("marker")) validateMarker(item.optJSONObject("marker"));
             if (item.opt("from") != JSONObject.NULL) validateEndpoint(item.optJSONObject("from"));
             validateEndpoint(item.optJSONObject("to"));
             JSONObject preferences = item.optJSONObject("preferences");

@@ -79,6 +79,7 @@ VULKAN_NOTICE = "assets/vendor/maplibre-native.LICENSE.txt"
 VULKAN_STYLES = {"assets/light.json", "assets/dark.json"}
 MAP_LIBRARY = "libmaplibre.so"
 RUST_LIBRARY = "libsloi_layers.so"
+SLINT_LIBRARY = "libsloi_ui.so"
 # Values are ELF class (32/64 bit) and e_machine.
 ANDROID_ELF = {"arm64-v8a": (2, 183), "armeabi-v7a": (1, 40), "x86_64": (2, 62), "x86": (1, 3)}
 
@@ -109,12 +110,15 @@ def check_elf(data, abi, entry):
         raise ValueError(f"Invalid ELF load alignment (minimum {minimum} bytes): {entry}")
 
 
-def check_vulkan_libraries(apk, names):
+def check_vulkan_libraries(apk, names, require_slint=False):
     libraries = {name for name in names if name.startswith("lib/") and not name.endswith("/")}
     abis = {name.split("/")[1] for name in libraries}
     if not abis or not abis.issubset(ANDROID_ELF):
         raise ValueError("Missing or unsupported Vulkan ABI")
-    expected = {f"lib/{abi}/{name}" for abi in abis for name in (MAP_LIBRARY, RUST_LIBRARY)}
+    components = {MAP_LIBRARY, RUST_LIBRARY}
+    if require_slint or any(name.endswith("/" + SLINT_LIBRARY) for name in libraries):
+        components.add(SLINT_LIBRARY)
+    expected = {f"lib/{abi}/{name}" for abi in abis for name in components}
     if missing := sorted(expected - libraries):
         raise ValueError("Missing Vulkan libraries: " + ", ".join(missing))
     if extra := sorted(libraries - expected):
@@ -127,16 +131,22 @@ def check_vulkan_libraries(apk, names):
             for symbol in ("initialize", "visible"):
                 if f"Java_app_sloi_map_StopNameLayer_{symbol}\0".encode() not in binary:
                     raise ValueError("Missing Rust stop layer JNI symbol: " + entry)
+        if entry.endswith("/" + SLINT_LIBRARY):
+            for symbol in ("frame", "release"):
+                if f"Java_app_sloi_map_SlintDock_{symbol}\0".encode() not in binary:
+                    raise ValueError(f"Missing Slint JNI symbol {symbol}: {entry}")
 
 
-def check_apk(path, require_vulkan=False):
+def check_apk(path, require_vulkan=False, require_slint=False):
     with ZipFile(path) as apk:
         names = archive_entries(apk)
         if "assets/map-data.js" in names or any(n.startswith("assets/fixtures/") for n in names):
             raise ValueError("Test district bundled with the APK")
-        vulkan = require_vulkan or any(re.fullmatch(r"lib/[^/]+/libmaplibre\.so", name) for name in names)
+        vulkan = require_vulkan or require_slint or any(
+            re.fullmatch(r"lib/[^/]+/(?:libmaplibre|libsloi_ui)\.so", name) for name in names
+        )
         if vulkan:
-            check_vulkan_libraries(apk, names)
+            check_vulkan_libraries(apk, names, require_slint=require_slint)
             with tempfile.TemporaryDirectory(prefix="sloi-verify-style-") as directory:
                 output = Path(directory)
                 subprocess.run(["node", str(TOOLS / "prepare_native_map_style.mjs"), str(output)],
@@ -224,16 +234,20 @@ def main():
     parser.add_argument("--chromium", type=Path, help="Also run mobile browser tests with this Chromium executable")
     parser.add_argument("--apk", type=Path, help="Also check a built APK against this checkout")
     parser.add_argument("--vulkan", action="store_true", help="Require the integrated Vulkan build when checking --apk")
+    parser.add_argument("--slint", action="store_true", help="Require Vulkan with Slint when checking --apk")
     parser.add_argument("--extension-apks", type=Path, nargs=2, metavar=("WIND_APK", "SKATE_APK"),
                         help="Also check the wind and skate APKs (requires Android SDK build-tools)")
     args = parser.parse_args()
     if args.vulkan and not args.apk:
         parser.error("--vulkan requires --apk")
+    if args.slint and not args.apk:
+        parser.error("--slint requires --apk")
     commands = [
         ["node", "tools/check_assets.mjs"],
         ["node", "tools/patch_maplibre_placement.mjs", "--check"],
         ["node", "tools/prepare_map_fonts.mjs", "--check"],
         [sys.executable, "tools/test_surface_frames.py"],
+        [sys.executable, "tools/test_android_libraries.py"],
     ]
     js = sorted(TOOLS.glob("test_*.mjs"))
     commands.extend(["node", str(path)] for path in js)
@@ -259,7 +273,7 @@ def main():
             failed.append(name)
     if args.apk:
         try:
-            check_apk(args.apk, require_vulkan=args.vulkan)
+            check_apk(args.apk, require_vulkan=args.vulkan, require_slint=args.slint)
         except (BadZipFile, OSError, ValueError, subprocess.SubprocessError) as error:
             failed.append(f"{args.apk}: {error}")
     if args.extension_apks:
@@ -278,7 +292,7 @@ def main():
                 failed.append(f"{path}: {error}")
     if failed:
         raise SystemExit("Failed: " + ", ".join(failed))
-    print(f"Passed 3 asset checks, SurfaceFlinger sampler tests, {len(js)} JS suites and {len(browsers)} browser suites.")
+    print(f"Passed 3 asset checks, SurfaceFlinger sampler tests, Android library tests, {len(js)} JS suites and {len(browsers)} browser suites.")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,75 @@
+package app.sloi.map;
+
+import org.json.JSONObject;
+import org.junit.Test;
+
+import java.util.HashMap;
+import java.util.Map;
+
+import static app.sloi.map.NativePlacesStore.*;
+import static org.junit.Assert.*;
+
+public class NativePlacesStoreTest {
+    private static class Memory implements ExtensionStateStore.Backend {
+        final Map<String,String> values = new HashMap<>();
+        @Override public String read(String key) { return values.get(key); }
+        @Override public boolean write(String key,String value) { values.put(key,value); return true; }
+    }
+
+    @Test public void sharesLegacyBookmarksAndPreservesAppearance() {
+        Memory memory = new Memory();
+        memory.values.put(PLACES, """
+            {"version":1,"places":[{"id":"a","role":"favorite","name":"Кафе","address":"","latitude":59,"longitude":30}]}
+            """.trim());
+        NativePlacesStore store = new NativePlacesStore(memory);
+        store.category("c","Дела","#25824d",true);
+        JSONObject place = store.places().get(0);
+        put(place,"categoryId","c");
+        put(place,"marker",object("text","☕","color","#3272dc"));
+        store.save(place,false);
+        JSONObject saved = new NativePlacesStore(memory).places().get(0);
+        assertEquals("a",saved.optString("id"));
+        assertEquals("#3272dc",color(store.read(PLACES),saved));
+        store.category("c","Дела","#25824d",false);
+        assertFalse(visible(store.read(PLACES),saved));
+        store.mapEnabled(false);
+        assertFalse(visible(store.read(PLACES),saved));
+        store.remove("a",false);
+        assertTrue(store.places().isEmpty());
+        assertEquals(1,store.categories().size());
+    }
+
+    @Test public void roleUpdateAndHistoryStayValid() {
+        Memory memory = new Memory();
+        NativePlacesStore store = new NativePlacesStore(memory);
+        JSONObject home = object("id","one","role","home","name","Дом","address","","latitude",59,"longitude",30,"categoryId","");
+        store.save(home,false);
+        put(home,"id","two");
+        put(home,"longitude",31);
+        store.save(home,false);
+        assertEquals(1,store.places().size());
+        assertEquals("two",store.places().get(0).optString("id"));
+        JSONObject route = object("query","45","title","Трамвай 45","kind","transport","routeId","123","number","45","transportType","tram");
+        store.remember(route);
+        store.remember(route);
+        assertEquals(1,store.history().size());
+        assertEquals("45",store.history().get(0).optString("query"));
+    }
+
+    @Test public void invalidSnapshotIsNotSilentlyReplaced() {
+        Memory memory = new Memory();
+        memory.values.put(PLACES,"broken");
+        NativePlacesStore store = new NativePlacesStore(memory);
+        assertThrows(IllegalStateException.class,() -> store.mapEnabled(false));
+        assertEquals("broken",memory.values.get(PLACES));
+    }
+
+    @Test public void parsesCoordinatesAndRouteNumbers() {
+        assertEquals(59.934,NativePlacesSearch.coordinate("59.934, 30.335").latitude(),1e-6);
+        assertEquals(30.335,NativePlacesSearch.coordinate("59,934; 30,335").longitude(),1e-6);
+        assertNull(NativePlacesSearch.coordinate("99.0,30.3"));
+        assertEquals("tram",NativePlacesSearch.routeQuery("трамвай №45").type());
+        assertEquals("45А",NativePlacesSearch.routeQuery("автобус 45a").number());
+        assertNull(NativePlacesSearch.routeQuery("Невский 40"));
+    }
+}

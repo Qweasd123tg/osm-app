@@ -3,7 +3,7 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x400003"
         android:required="false" tools:replace="android:required"/>
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" tools:node="remove"/>
-    <application>
+    <application android:name=".VulkanApplication">
         <activity android:name=".NativeMapActivity" android:launchMode="singleTop" android:enableOnBackInvokedCallback="false"
             android:exported="${sloiBenchmark}" android:theme="@android:style/Theme.Material.Light.NoActionBar"
             android:configChanges="keyboardHidden|orientation|screenSize|uiMode" />

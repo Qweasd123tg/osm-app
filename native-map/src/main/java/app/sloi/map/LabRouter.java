@@ -39,7 +39,7 @@ final class LabRouter {
             java.util.Set<String> services, Bounds bounds) {}
     record Bounds(double west, double south, double east, double north) {}
 
-    private static Route route(String title, String description, JSONArray features) throws JSONException {
+    static Route route(String title, String description, JSONArray features) throws JSONException {
         // Extract fit bounds and vehicle filters on the planner thread, once per itinerary.
         java.util.Set<String> services = new java.util.HashSet<>();
         double west = 180, east = -180, south = 90, north = -90;
@@ -131,6 +131,12 @@ final class LabRouter {
 
     private List<Route> plan(String mode, double lonA, double latA, double lonB, double latB, boolean supplemental)
             throws IOException {
+        return plan(mode, lonA, latA, lonB, latB, supplemental, ALL_TYPES, null);
+    }
+
+    List<Route> plan(String mode, double lonA, double latA, double lonB, double latB,
+            boolean supplemental, String types, Instant departure)
+            throws IOException {
         Point from = new Point(lonA, latA), to = new Point(lonB, latB);
         if (!coordinate(from) || !coordinate(to) || from.equals(to))
             throw new IOException("Выберите разные точки начала и конца маршрута");
@@ -142,7 +148,7 @@ final class LabRouter {
         try {
             List<Route> result = switch (mode) {
                 case "walk", "bike" -> road(mode, from, to, operation);
-                case "transit" -> transit(from, to, operation, supplemental);
+                case "transit" -> transit(from, to, operation, supplemental, types, departure);
                 default -> throw new IOException("Этот способ передвижения недоступен");
             };
             operation.check();
@@ -241,14 +247,17 @@ final class LabRouter {
         return ordered(candidates);
     }
 
-    private List<Route> transit(Point from, Point to, Operation operation, boolean supplemental) throws IOException, JSONException {
-        Instant requestedAt = Instant.now().truncatedTo(ChronoUnit.SECONDS);
+    private List<Route> transit(Point from, Point to, Operation operation, boolean supplemental, String types,
+            Instant departure) throws IOException, JSONException {
+        Instant requestedAt = (departure == null ? Instant.now() : departure).truncatedTo(ChronoUnit.SECONDS);
         String startTime = DateTimeFormatter.ISO_OFFSET_DATE_TIME.format(requestedAt.atOffset(MOSCOW));
         Map<String, Candidate> alternatives = new LinkedHashMap<>();
         IOException firstError = null;
         int failures = 0;
-        String[] subsets = supplemental ? new String[]{ALL_TYPES, "tram", "trolley", "bus", "subway"}
-            : new String[]{ALL_TYPES};
+        List<String> groups = new ArrayList<>();
+        groups.add(types);
+        if (supplemental && types.contains(",")) Collections.addAll(groups, types.split(","));
+        String[] subsets = groups.toArray(new String[0]);
         for (int i = 0; i < subsets.length; i++) {
             operation.check();
             if (alternatives.size() >= MAX_ALTERNATIVES) break;

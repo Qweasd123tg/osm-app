@@ -339,6 +339,27 @@ public final class ExtensionStateStoreTest {
         assertTrue(store.write(key, "{\"version\":1,\"journeys\":[]}"));
     }
 
+    @Test public void savedJourneyCanCarryItsOwnMarkerAndOlderEntriesRemainReadable() {
+        Memory memory = new Memory();
+        ExtensionStateStore store = new ExtensionStateStore(memory);
+        String key = ExtensionStateStore.JOURNEYS_KEY;
+        String entry = """
+                {"id":"j1","name":"Домой","categoryId":"","pinned":true,"from":null,
+                 "to":{"longitude":30.3,"latitude":59.9,"name":"Дом"},"mode":"transit",
+                 "preferences":{"directOnly":false,"sort":"duration","transportTypes":["bus","tram"]}}
+                """.trim();
+        String root = "{\"version\":1,\"journeys\":[" + entry + "]}";
+        assertTrue(store.write(key, root));
+        String customized = root.replace("\"id\":\"j1\"", "\"marker\":{\"text\":\"🚋\",\"color\":\"#3272dc\"},\"id\":\"j1\"");
+        assertTrue(store.write(key, customized));
+        assertEquals(customized, new ExtensionStateStore(memory).read(key));
+        assertFalse(store.write(key, customized.replace("#3272dc", "#ff")));
+        assertFalse(store.write(key, customized.replace("🚋", repeat("x", 129))));
+        assertFalse(store.write(key, customized.replace("\"text\"","\"invalid\"")));
+        assertFalse(store.write(key, customized.replace("\"text\":\"🚋\"", "\"icon\":\"unknown\"")));
+        assertEquals(customized, store.read(key));
+    }
+
     @Test public void offlineTransitBookmarkCoexistsWithOlderEntriesAcrossRestart() {
         Memory memory = new Memory();
         String key = ExtensionStateStore.JOURNEYS_KEY;

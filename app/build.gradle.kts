@@ -7,6 +7,8 @@ plugins {
 }
 
 val sloiVulkan = providers.gradleProperty("sloiVulkan").orNull == "true"
+val sloiSlint = providers.gradleProperty("sloiSlint").orNull == "true"
+require(!sloiSlint || sloiVulkan) { "Slint requires -PsloiVulkan=true" }
 val sloiRustAbis = providers.gradleProperty("sloiRustAbis").orNull?.trim()
     ?: if (sloiVulkan) "arm64-v8a,armeabi-v7a,x86_64,x86" else null
 val nativeMap = rootProject.file("native-map/src")
@@ -20,10 +22,11 @@ android {
         applicationId = "app.sloi.map"
         minSdk = 26
         targetSdk = 36
-        versionCode = 51
-        versionName = "0.7.27"
+        versionCode = 52
+        versionName = "0.7.28"
         buildConfigField("boolean", "NATIVE_LAYER_BENCHMARK", (!sloiVulkan && !sloiRustAbis.isNullOrEmpty()).toString())
         buildConfigField("boolean", "SLOI_VULKAN", sloiVulkan.toString())
+        buildConfigField("boolean", "SLOI_SLINT", sloiSlint.toString())
         if (sloiVulkan) {
             require(!sloiRustAbis.isNullOrBlank())
             ndk { abiFilters += sloiRustAbis.split(",").map { it.trim() } }
@@ -51,9 +54,13 @@ android {
     if (sloiVulkan) {
         sourceSets.named("main") {
             java.srcDir(nativeMap.resolve("main/java"))
+            java.srcDir("src/vulkan/java")
             assets.srcDirs(nativeMap.resolve("main/assets"), stylesDir.get().asFile)
         }
-        sourceSets.named("test") { java.srcDir(nativeMap.resolve("test/java")) }
+        sourceSets.named("test") {
+            java.srcDir(nativeMap.resolve("test/java"))
+            java.srcDir("src/vulkanTest/java")
+        }
         for (type in listOf("debug", "release")) {
             sourceSets.named(type) { manifest.srcFile("src/vulkan/AndroidManifest.xml") }
             buildTypes.named(type) { manifestPlaceholders["sloiBenchmark"] = (type == "debug").toString() }
@@ -88,8 +95,8 @@ if (sloiVulkan) {
     tasks.named("preBuild") { dependsOn(generateVulkanStyles) }
 }
 
-// The map uses the bundled Rust/Wasm index. Only the optional comparison
-// build needs a second copy compiled as Android shared libraries.
+// The classic map uses the bundled Rust/Wasm index. Vulkan builds also need
+// the Android JNI layer library and can optionally include the Slint UI.
 @DisableCachingByDefault(because = "Cargo tracks native compiler dependencies")
 abstract class BuildAndroidLayers : DefaultTask() {
     @get:Inject abstract val runner: ExecOperations
@@ -97,6 +104,7 @@ abstract class BuildAndroidLayers : DefaultTask() {
     @get:Internal abstract val cargoTargetDir: DirectoryProperty
     @get:Input abstract val abis: Property<String>
     @get:Input abstract val rustToolchain: Property<String>
+    @get:Input abstract val component: Property<String>
     @get:Input abstract val offline: Property<Boolean>
     @get:OutputDirectory abstract val libraries: DirectoryProperty
 
@@ -104,6 +112,7 @@ abstract class BuildAndroidLayers : DefaultTask() {
     fun build() {
         val args = mutableListOf(
             "python3", script.get().asFile.absolutePath,
+            "--component", component.get(),
             "--abis", abis.get(),
             "--toolchain", rustToolchain.get(),
             "--target-dir", cargoTargetDir.get().asFile.absolutePath,
@@ -119,6 +128,7 @@ if (!sloiRustAbis.isNullOrEmpty()) {
         .orElse(providers.environmentVariable("SLOI_RUST_TOOLCHAIN"))
         .orElse("1.100.1")
     val rustBuildDir = layout.buildDirectory.dir("rustLayers/cargo")
+    val slintBuildDir = layout.buildDirectory.dir("slint/cargo")
     val buildScript = rootProject.layout.projectDirectory.file("tools/build_android_layers.py")
     val offlineBuild = gradle.startParameter.isOffline
 
@@ -127,6 +137,7 @@ if (!sloiRustAbis.isNullOrEmpty()) {
         val nativeLayers = tasks.register<BuildAndroidLayers>("build${capitalized}RustLayers") {
             abis.set(sloiRustAbis)
             rustToolchain.set(sloiRustToolchain)
+            component.set("layers")
             script.set(buildScript)
             cargoTargetDir.set(rustBuildDir)
             offline.set(offlineBuild)
@@ -135,5 +146,17 @@ if (!sloiRustAbis.isNullOrEmpty()) {
             outputs.upToDateWhen { false }
         }
         variant.sources.jniLibs?.addGeneratedSourceDirectory(nativeLayers, BuildAndroidLayers::libraries)
+        if (sloiSlint) {
+            val slint = tasks.register<BuildAndroidLayers>("build${capitalized}Slint") {
+                abis.set(sloiRustAbis)
+                rustToolchain.set(sloiRustToolchain)
+                component.set("slint")
+                script.set(buildScript)
+                cargoTargetDir.set(slintBuildDir)
+                offline.set(offlineBuild)
+                outputs.upToDateWhen { false }
+            }
+            variant.sources.jniLibs?.addGeneratedSourceDirectory(slint, BuildAndroidLayers::libraries)
+        }
     }
 }
