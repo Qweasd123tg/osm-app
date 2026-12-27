@@ -5,6 +5,7 @@ import android.widget.FrameLayout;
 import org.maplibre.android.maps.MapLibreMap;
 
 public final class VulkanApplication extends Application implements LabPlatform.Provider, LabWidgets, MainActivity.NativeHost {
+    NativeWatchMarker activeMarker; // Coordinates only, survives activity recreation in the same watch.
     private java.lang.ref.WeakReference<NativeMapActivity> nativeWindow=new java.lang.ref.WeakReference<>(null);
     @Override public void opening(NativeMapActivity activity) {
         nativeWindow=new java.lang.ref.WeakReference<>(activity);

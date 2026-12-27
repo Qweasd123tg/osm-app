@@ -25,7 +25,7 @@ final class VehicleWatchFeed {
     static final int RADIUS_METRES = 300;
     private static final int MAX_BYTES = 2 * 1024 * 1024;
     private static final int MAX_ROWS = 5000;
-    private static final int PAGE_LIMIT = 1000;
+    static final int PAGE_LIMIT = 1000;
     private static final long MAX_AGE_MS = 5 * 60_000L;
     private static final long ALERT_AGE_MS = 60_000L;
     private static final long POSITION_HOLD_MS = 40_000L;
@@ -125,7 +125,7 @@ final class VehicleWatchFeed {
         String bbox() { return String.format(Locale.ROOT, "%.5f,%.5f,%.5f,%.5f", east, north, west, south); }
     }
 
-    private record Page(JSONArray data, long referenceTime, int bytes) {}
+    record Page(JSONArray data, long referenceTime, int bytes) {}
 
     static final class PageBuffer extends ByteArrayOutputStream {
         JSONArray decode() throws IOException, JSONException {
@@ -159,6 +159,17 @@ final class VehicleWatchFeed {
             newest = merge(newest, latest(watch, part.data, part.referenceTime, timestamps));
         }
         return newest;
+    }
+
+    static Page fetchNear(Request watch, double lon, double lat, int radiusMetres)
+            throws IOException, JSONException {
+        if (!(lon >= WEST && lon <= EAST && lat >= SOUTH && lat <= NORTH)
+                || radiusMetres <= 0 || radiusMetres > 1200) return null;
+        double dy = radiusMetres / 111_195.0, dx = dy / Math.cos(Math.toRadians(lat));
+        Box box = new Box(Math.max(WEST, lon - dx), Math.max(SOUTH, lat - dy),
+            Math.min(EAST, lon + dx), Math.min(NORTH, lat + dy));
+        long deadline = System.nanoTime() + 8_000_000_000L;
+        return fetch(watch.type, box, deadline, MAX_BYTES);
     }
 
     private static Page fetch(String type, Box box, long deadline, int byteLimit) throws IOException, JSONException {

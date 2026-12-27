@@ -66,7 +66,9 @@ final class NativeGuidance {
     private final TextView navText, watchText;
     private final Button followButton, stopButton, watchButton, cancelWatchButton;
     private final Consumer<JSONObject> watchListener = this::watchChanged;
-    private final Runnable expireMarker = this::draw;
+    private final Runnable expireMarker = this::markerChanged;
+    private final NativeWatchTracking tracking;
+    private LabTransit.Vehicle permissionVehicle;
     private final Runnable expireFix = this::locationExpired;
     private final Runnable originTimeout = this::locationTimeout;
     private final MapLibreMap.OnCameraMoveStartedListener cameraListener = reason -> {
@@ -107,6 +109,7 @@ final class NativeGuidance {
 
     NativeGuidance(Activity activity, MapLibreMap map, FrameLayout container) {
         this.activity = activity;
+        tracking = new NativeWatchTracking((VulkanApplication) activity.getApplication(), main, this::markerChanged);
         guideContainer=container;
         this.map = map;
         manager = activity.getSystemService(LocationManager.class);
@@ -117,6 +120,7 @@ final class NativeGuidance {
         observation = row();
         navText = text();
         watchText = text();
+        watchText.setEllipsize(android.text.TextUtils.TruncateAt.END);
         followButton = button("Ко мне", v -> follow());
         stopButton = button("×", v -> stopNavigation());
         stopButton.setContentDescription("Завершить навигацию");
@@ -184,6 +188,7 @@ final class NativeGuidance {
     void pause() {
         resumed = false;
         VehicleWatchService.unlisten(watchListener);
+        tracking.pause();
         stopProviderUpdates();
         main.removeCallbacks(originTimeout);
         main.removeCallbacks(expireFix);
@@ -198,6 +203,7 @@ final class NativeGuidance {
         generation++;
         if (preparing != null) preparing.cancel(true);
         worker.shutdownNow();
+        tracking.close();
         main.removeCallbacksAndMessages(null);
         pointCallback = null;
         notificationPending = null;
@@ -637,7 +643,7 @@ final class NativeGuidance {
                 .setMessage(request.title() + "\n" + request.name() + "\n\nУведомление при приближении на "
                     + VehicleWatchFeed.RADIUS_METRES + " м. Наблюдение до двух часов. Возможны задержки GPS."
                     + (activeWatch() ? "\nНовое наблюдение заменит текущее." : ""))
-                .setPositiveButton("Начать", (d, which) -> beginWatch(request))
+                .setPositiveButton("Начать", (d, which) -> beginWatch(request, vehicle))
                 .setNegativeButton("Отмена", (d, which) -> clearDraft())
                 .setOnCancelListener(d -> clearDraft()));
         } catch (Exception invalid) {
@@ -651,17 +657,19 @@ final class NativeGuidance {
         return vehicle.id().startsWith(prefix) ? vehicle.id().substring(prefix.length()) : vehicle.id();
     }
 
-    private void beginWatch(VehicleWatchFeed.Request request) {
+    private void beginWatch(VehicleWatchFeed.Request request, LabTransit.Vehicle vehicle) {
         clearDraft();
         if (Build.VERSION.SDK_INT >= 33 && activity.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
             notificationPending = request;
+            permissionVehicle = vehicle;
             if (!permissionPending) {
                 permissionPending = true;
                 activity.requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_REQUEST);
             }
             updatePanel();
         } else if (resumed) {
+            tracking.start(request, vehicle);
             VehicleWatchService.start(activity, request);
             watchChanged(VehicleWatchService.state());
         }
@@ -671,8 +679,12 @@ final class NativeGuidance {
         VehicleWatchFeed.Request request = notificationPending;
         notificationPending = null;
         if (request == null) return;
-        if (VehicleWatchService.permitted(activity)) VehicleWatchService.start(activity, request);
+        if (VehicleWatchService.permitted(activity)) {
+            tracking.start(request, permissionVehicle);
+            VehicleWatchService.start(activity, request);
+        }
         else toast("Разрешите уведомления транспорта в настройках Android");
+        permissionVehicle = null;
         watchChanged(VehicleWatchService.state());
     }
 
@@ -680,7 +692,16 @@ final class NativeGuidance {
         if (closed) return;
         String previousError = watchState.optString("error");
         watchState = state;
+        if (resumed) tracking.sync(state, activeWatch());
         if (resumed && state.has("error") && !state.optString("error").equals(previousError)) toast(state.optString("error"));
+        draw();
+        updatePanel();
+    }
+
+    void vehicles(List<LabTransit.Vehicle> rows) { tracking.vehicles(rows); }
+
+    private void markerChanged() {
+        if (closed || !resumed) return;
         draw();
         updatePanel();
     }
@@ -720,17 +741,23 @@ final class NativeGuidance {
         }
         try {
             VehicleWatchFeed.Request data = VehicleWatchFeed.Request.parse(request);
+            boolean hasPosition = tracking.fresh() != null;
             SlintAlert.Builder builder = new SlintAlert.Builder(activity, dark).setTitle(data.title())
-                .setMessage(data.name() + "\n" + watchStatus());
+                .setMessage(data.name() + "\n" + watchStatus()
+                    + (activeWatch() && !hasPosition ? "\nПока нет свежей позиции машины" : ""));
             if (activeWatch()) builder
-                .setPositiveButton("На карте", (d, which) -> showWatchOnMap(data))
+                .setPositiveButton(hasPosition ? "К машине" : "К точке", (d, which) -> showWatchOnMap(data, hasPosition))
                 .setNeutralButton("Остановить", (d, which) -> cancelObservation());
             showDialog(builder.setNegativeButton("Закрыть", null));
         } catch (JSONException invalid) { toast("Наблюдение недоступно"); }
     }
 
-    private void showWatchOnMap(VehicleWatchFeed.Request request) {
-        JSONArray fix = freshWatchCoordinates();
+    private void showWatchOnMap(VehicleWatchFeed.Request request, boolean vehicle) {
+        JSONArray fix = vehicle ? freshWatchCoordinates() : null;
+        if (vehicle && fix == null) {
+            toast("Позиция машины устарела");
+            return;
+        }
         LatLng point = fix == null ? new LatLng(request.latitude(), request.longitude())
             : new LatLng(fix.optDouble(1), fix.optDouble(0));
         map.easeCamera(NativeMapActivity.centerPoint(map,point, 15.7), 400);
@@ -762,13 +789,13 @@ final class NativeGuidance {
 
     private void cancelObservation() {
         if (draft != null) { clearDraft(); return; }
-        if (notificationPending != null) { notificationPending = null; updatePanel(); return; }
+        if (notificationPending != null) { notificationPending = null; permissionVehicle = null; updatePanel(); return; }
         VehicleWatchService.stop();
         watchChanged(VehicleWatchService.state());
     }
 
     private JSONArray freshWatchCoordinates() {
-        JSONObject position = watchState.optJSONObject("position");
+        JSONObject position = tracking.fresh();
         if (!activeWatch() || position == null || position.optLong("expiresAt") <= System.currentTimeMillis())
             return null;
         return position.optJSONArray("coordinates");
@@ -784,9 +811,9 @@ final class NativeGuidance {
             if (request != null) {
                 JSONArray target = request.optJSONArray("coordinates");
                 if (target != null) features.put(marker(target.optDouble(0), target.optDouble(1), "target", request.optString("name")));
-                JSONArray position = freshWatchCoordinates();
+                JSONObject fix = tracking.fresh();
+                JSONArray position = fix == null ? null : fix.optJSONArray("coordinates");
                 if (position != null) {
-                    JSONObject fix = watchState.optJSONObject("position");
                     String label = step(request.optString("type"), request.optString("number"));
                     String fleet = fix.optString("fleetNumber", request.optString("fleetNumber"));
                     String plate = fix.optString("plateNumber", request.optString("plateNumber"));
@@ -794,7 +821,8 @@ final class NativeGuidance {
                     if (!plate.isEmpty()) label += " · " + plate;
                     features.put(marker(position.optDouble(0), position.optDouble(1), "vehicle", label));
                     if (resumed) main.postDelayed(expireMarker,
-                        Math.max(1, fix.optLong("expiresAt") - System.currentTimeMillis() + 1));
+                        Math.max(1, Math.min(fix.optLong("expiresAt"), fix.optLong("observedAt") + 60_000L)
+                            - System.currentTimeMillis() + 1));
                 }
             }
             String json = new JSONObject().put("type", "FeatureCollection").put("features", features).toString();
@@ -831,7 +859,12 @@ final class NativeGuidance {
             String text;
             if (draft != null) text = "Выберите остановку или точку на карте";
             else if (notificationPending != null) text = "Разрешите уведомления";
-            else text = watchStatus();
+            else {
+                JSONObject watch = watchState.optJSONObject("watch");
+                text = watch == null ? watchStatus() : step(watch.optString("type"), watch.optString("number"))
+                    + "\n" + ("unavailable".equals(watchState.optString("status")) ? watchStatus()
+                        : tracking.fresh() == null ? "Уточняем позицию" : watch.optString("name"));
+            }
             if (!text.contentEquals(watchText.getText())) watchText.setText(text);
             watchButton.setVisibility(activeWatch() && draft == null ? View.VISIBLE : View.GONE);
         }

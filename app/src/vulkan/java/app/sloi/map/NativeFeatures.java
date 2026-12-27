@@ -300,7 +300,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         vehicleCard.open(vehicle,line,navigating);
         return true;
     }
-    public void vehicles(List<LabTransit.Vehicle> display) { vehicleCard.update(display); }
+    public void vehicles(List<LabTransit.Vehicle> display) { vehicleCard.update(display); guidance.vehicles(display); }
     public boolean dismissPopup() { return vehicleCard.dismiss() || SlintPointCard.dismissPopup(screen); }
     public boolean metroStation(String id,LatLng point,Runnable returnTo) {
         beforeTrip();
