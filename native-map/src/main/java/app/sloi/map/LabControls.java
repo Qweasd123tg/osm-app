@@ -17,6 +17,8 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 import java.util.Locale;
+import java.util.List;
+import android.widget.ScrollView;
 
 /** Native controls over an interactive map. Only the cards intercept touches. */
 final class LabControls extends FrameLayout {
@@ -24,6 +26,9 @@ final class LabControls extends FrameLayout {
         void toggleTilt();
         void toggleTheme();
         void toggleBenchmark();
+        void toggleTrip();
+        void toggleLivePanel();
+        void dismissPanel();
     }
 
     private static final Locale RU = Locale.forLanguageTag("ru-RU");
@@ -39,6 +44,19 @@ final class LabControls extends FrameLayout {
     private final Button tiltedButton;
     private final Button themeButton;
     private final Button benchmarkButton;
+    private final Button tripButton;
+    private final Button liveButton;
+    private final LinearLayout panel;
+    private final LinearLayout panelBody;
+    private final TextView panelTitle;
+    private final Button dismiss;
+    private boolean live = true;
+    private boolean trip;
+    private boolean hasPanel;
+    private boolean showingResults;
+    private int ink, secondary, card, highlight, highlightText;
+
+    record Choice(String text, boolean active, Runnable action) {}
     private final LinearLayout results;
     private final TextView resultsTitle;
     private final Button closeButton;
@@ -84,6 +102,17 @@ final class LabControls extends FrameLayout {
         badgeParams.setMargins(dp(12), dp(10), dp(12), 0);
         addView(badge, badgeParams);
 
+        liveButton = button("Транспорт");
+        liveButton.setPadding(dp(16), 0, dp(16), 0);
+        liveButton.setMaxWidth(dp(185));
+        liveButton.setEllipsize(TextUtils.TruncateAt.END);
+        liveButton.setElevation(dp(3));
+        liveButton.setOnClickListener(v -> { hideResults(); actions.toggleLivePanel(); });
+        FrameLayout.LayoutParams liveParams = new FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP | Gravity.END);
+        liveParams.setMargins(0, dp(10), dp(12), 0);
+        addView(liveButton, liveParams);
+        statusLabel.setMaxWidth(dp(157));
+
         LinearLayout bottom = column();
         bottom.setClipChildren(false);
         bottom.setClipToPadding(false);
@@ -92,6 +121,35 @@ final class LabControls extends FrameLayout {
         // Keep the SDK attribution accessible below the controls.
         bottomParams.setMargins(dp(12), 0, dp(12), dp(46));
         addView(bottom, bottomParams);
+
+        panel = column();
+        panel.setPadding(dp(14), dp(4), dp(14), dp(12));
+        panel.setElevation(dp(4));
+        panel.setClickable(true);
+        panel.setVisibility(GONE);
+        LinearLayout header = row();
+        panelTitle = label(16, true);
+        panelTitle.setMaxLines(2);
+        panelTitle.setEllipsize(TextUtils.TruncateAt.END);
+        header.addView(panelTitle, new LinearLayout.LayoutParams(0, WRAP, 1f));
+        dismiss = button("×");
+        dismiss.setContentDescription("Закрыть карточку");
+        dismiss.setTextSize(23);
+        dismiss.setOnClickListener(v -> actions.dismissPanel());
+        header.addView(dismiss, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        panel.addView(header);
+        panelBody = column();
+        ScrollView scroll = new ScrollView(context) {
+            @Override protected void onMeasure(int w, int h) {
+                int limit = Math.max(dp(78), LabControls.this.getHeight() * 38 / 100);
+                super.onMeasure(w, MeasureSpec.makeMeasureSpec(Math.min(MeasureSpec.getSize(h), limit), MeasureSpec.AT_MOST));
+            }
+        };
+        scroll.addView(panelBody);
+        panel.addView(scroll, new LinearLayout.LayoutParams(MATCH, WRAP));
+        LinearLayout.LayoutParams panelLayout = new LinearLayout.LayoutParams(MATCH, WRAP);
+        panelLayout.bottomMargin = dp(8);
+        bottom.addView(panel, panelLayout);
 
         results = column();
         results.setPadding(dp(16), dp(6), dp(16), dp(12));
@@ -107,7 +165,7 @@ final class LabControls extends FrameLayout {
         closeButton = button("×");
         closeButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23);
         closeButton.setContentDescription("Закрыть результаты");
-        closeButton.setOnClickListener(v -> results.setVisibility(View.GONE));
+        closeButton.setOnClickListener(v -> hideResults());
         resultHeader.addView(closeButton, new LinearLayout.LayoutParams(dp(48), dp(48)));
         results.addView(resultHeader);
 
@@ -162,6 +220,12 @@ final class LabControls extends FrameLayout {
         themeParams.leftMargin = dp(5);
         toolbar.addView(themeButton, themeParams);
 
+        tripButton = button("Маршрут");
+        tripButton.setOnClickListener(v -> { hideResults(); actions.toggleTrip(); });
+        LinearLayout.LayoutParams tripParams = new LinearLayout.LayoutParams(0, dp(48), 1.35f);
+        tripParams.leftMargin = dp(5);
+        toolbar.addView(tripButton, tripParams);
+
         benchmarkButton = button("Замерить FPS");
         benchmarkButton.setSingleLine(false);
         benchmarkButton.setMaxLines(2);
@@ -180,6 +244,13 @@ final class LabControls extends FrameLayout {
         if (this.dark == dark) return;
         this.dark = dark;
         updateAppearance();
+    }
+
+    void offerClassic(Runnable classic) {
+        backendLabel.setText("Vulkan  ·  Классика  ›");
+        badge.setContentDescription("Открыть классическую карту");
+        badge.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+        badge.setOnClickListener(v -> { if (!running) classic.run(); });
     }
 
     void setTilted(boolean tilted) {
@@ -203,8 +274,88 @@ final class LabControls extends FrameLayout {
     void setRunning(boolean running) {
         if (this.running == running) return;
         this.running = running;
-        if (running) results.setVisibility(View.GONE);
+        if (running) hideResults();
+        updatePanel();
         updateAppearance();
+    }
+
+    void transport(String label, boolean enabled) {
+        liveButton.setText(label);
+        if (live != enabled) {
+            live = enabled;
+            updateAppearance();
+        }
+    }
+
+    void showPanel(boolean routing, String title, String description, List<Choice> modes, List<Choice> choices) {
+        showPanel(routing, title, description, modes, choices, java.util.Collections.emptyList());
+    }
+
+    int coveredHeight() {
+        return getHeight() - ((View) panel.getParent()).getTop();
+    }
+
+    void showPanel(boolean routing, String title, String description, List<Choice> modes, List<Choice> choices,
+            List<LabTimeline.Segment> timeline) {
+        hasPanel = true;
+        trip = routing;
+        panelTitle.setText(title);
+        panelBody.removeAllViews();
+        ((ScrollView) panelBody.getParent()).scrollTo(0, 0);
+        addChoices(modes);
+        if (!timeline.isEmpty()) {
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(MATCH, dp(36));
+            params.topMargin = dp(9);
+            panelBody.addView(new LabTimeline(getContext(), timeline, dark), params);
+        }
+        if (!description.isEmpty()) {
+            TextView body = label(14, false);
+            body.setLineSpacing(dp(2), 1);
+            body.setText(description);
+            body.setTextColor(ink);
+            body.setPadding(dp(2), dp(7), dp(2), dp(9));
+            panelBody.addView(body);
+        }
+        addChoices(choices);
+        updatePanel();
+        updateAppearance();
+    }
+
+    private void addChoices(List<Choice> choices) {
+        if (choices.isEmpty()) return;
+        LinearLayout group = row();
+        for (Choice choice : choices) {
+            Button control = button(choice.text());
+            control.setSingleLine(false);
+            control.setMaxLines(2);
+            control.setSelected(choice.active());
+            control.setOnClickListener(v -> choice.action().run());
+            styleButton(control, choice.active() ? highlight : card, choice.active() ? highlightText : secondary);
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, WRAP,
+                choice.text().length() > 8 ? 1.34f : 1f);
+            params.setMarginStart(group.getChildCount() == 0 ? 0 : dp(4));
+            group.addView(control, params);
+        }
+        panelBody.addView(group, new LinearLayout.LayoutParams(MATCH, WRAP));
+    }
+
+    private void updatePanel() {
+        panel.setVisibility(hasPanel && !running && !showingResults ? VISIBLE : GONE);
+    }
+
+    void closePanel() {
+        trip = hasPanel = false;
+        panelBody.removeAllViews();
+        updatePanel();
+        updateAppearance();
+    }
+
+    boolean hideResults() {
+        boolean wasVisible = showingResults;
+        showingResults = false;
+        results.setVisibility(GONE);
+        updatePanel();
+        return wasVisible;
     }
 
     void showResults(double flatFps, double flatP95Ms, double tiltFps, double tiltP95Ms) {
@@ -212,6 +363,8 @@ final class LabControls extends FrameLayout {
         flatP95Value.setText(format(flatP95Ms));
         tiltFpsValue.setText(format(tiltFps));
         tiltP95Value.setText(format(tiltP95Ms));
+        showingResults = true;
+        updatePanel();
         results.setVisibility(View.VISIBLE);
     }
 
@@ -323,10 +476,23 @@ final class LabControls extends FrameLayout {
         themeButton.setEnabled(ready && !running);
         styleButton(themeButton, neutral, ready && !running ? text : disabledInk);
 
-        benchmarkButton.setText(running ? "Отменить" : "Замерить FPS");
+        ink = text;
+        secondary = muted;
+        card = neutral;
+        highlight = accent;
+        highlightText = accentInk;
+        panel.setBackground(shape(surface, 24));
+        panelTitle.setTextColor(text);
+        styleButton(dismiss, Color.TRANSPARENT, muted);
+        liveButton.setVisibility(running ? GONE : VISIBLE);
+        liveButton.setEnabled(ready && !running);
+        styleButton(liveButton, live ? selected : surface, live ? selectedInk : muted);
+        tripButton.setVisibility(running ? GONE : VISIBLE);
+        tripButton.setEnabled(ready && !running);
+        styleButton(tripButton, trip ? selected : accent, trip ? selectedInk : accentInk);
+        benchmarkButton.setText(running ? "Отменить" : "FPS");
         benchmarkButton.setEnabled(ready || running);
-        styleButton(benchmarkButton, ready || running ? accent : neutral,
-            ready || running ? accentInk : disabledInk);
+        styleButton(benchmarkButton, running ? accent : neutral, running ? accentInk : muted);
 
         results.setBackground(shape(surface, 24));
         resultsTitle.setTextColor(text);

@@ -18,8 +18,8 @@ android {
         applicationId = "app.sloi.lab"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
         ndk { abiFilters += architectures.split(",") }
     }
     flavorDimensions += "renderer"
@@ -54,13 +54,14 @@ android {
 val labAssets by tasks.registering(Sync::class) {
     from(client.dir("assets")) {
         include("vendor/ofm-sprite*", "vendor/map-fonts/**", "vendor/ofm-*.LICENSE.txt",
-            "modules/bus-stops-spb.json")
+            "modules/bus-stops-spb.json", "modules/metro-spb.json")
     }
     into(assetsDir)
 }
 val labIcons by tasks.registering(Sync::class) {
     from(client.dir("res")) {
         include("drawable/ic_launcher*.xml", "mipmap-anydpi-v26/ic_launcher.xml", "values/colors.xml")
+        include("xml/network_security_config.xml", "raw/transit_root_ca.pem", "raw/transit_sub_ca_2024.pem")
     }
     into(resDir)
 }
@@ -90,6 +91,7 @@ dependencies {
     val sdk = "13.8.1"
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     add("openglImplementation", "org.maplibre.gl:android-sdk-opengl:$sdk")
     add("vulkanImplementation", "org.maplibre.gl:android-sdk-vulkan:$sdk")
 }

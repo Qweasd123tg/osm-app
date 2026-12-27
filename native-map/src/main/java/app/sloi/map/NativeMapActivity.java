@@ -52,6 +52,10 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
     private LabControls controls;
     private LabStops stops;
     private CameraTrial trial;
+    private LabMobility mobility;
+    private String scene = "base";
+    private boolean preparing;
+    private boolean integrated;
     private String pending;
     private String backend;
     private int revision;
@@ -70,15 +74,21 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
             View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(Color.TRANSPARENT);
-        dark = saved != null && saved.getBoolean("dark");
+        android.content.SharedPreferences prefs = getSharedPreferences("vulkan-map", MODE_PRIVATE);
+        dark = saved != null ? saved.getBoolean("dark") : prefs.getBoolean("dark", false);
         FrameLayout root = new FrameLayout(this);
         view = new MapView(this, new MapLibreMapOptions().textureMode(false)
-            .camera(CameraTrial.camera(CameraTrial.A, 0)).minZoomPreference(1).maxZoomPreference(19)
+            .camera(new CameraPosition.Builder().target(new org.maplibre.android.geometry.LatLng(
+                prefs.getFloat("lat", 59.9344f), prefs.getFloat("lon", 30.334f)))
+                .zoom(prefs.getFloat("zoom", 14.5f)).tilt(prefs.getFloat("tilt", 0))
+                .bearing(prefs.getFloat("bearing", 0)).build()).minZoomPreference(1).maxZoomPreference(19)
             .maxPitchPreference(60).foregroundLoadColor(Color.rgb(237, 240, 244)));
         view.onCreate(saved);
         stops = new LabStops(getAssets());
         root.addView(view);
         controls = new LabControls(this, backend.equals("vulkan") ? "Vulkan" : "OpenGL ES", this);
+        integrated = "app.sloi.map".equals(getPackageName());
+        if (integrated) controls.offerClassic(this::classic);
         root.addView(controls);
         setContentView(root);
         root.setOnApplyWindowInsetsListener((parent, insets) -> {
@@ -101,12 +111,15 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         });
         view.getMapAsync(renderer -> {
             map = renderer;
+            mobility = new LabMobility(view, map, controls, integrated ? this::classic : null);
+            if (resumed) mobility.resume();
             positionAttribution();
             map.addOnCameraMoveListener(this::updateBuildings);
             map.addOnCameraIdleListener(() -> {
                 if (ready) {
                     updateBuildings();
                     stops.update(map);
+                    mobility.idle();
                 }
             });
             loadTheme();
@@ -141,6 +154,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
 
     private void loadTheme() {
         ready = full = false;
+        mobility.detach();
         volumes = null;
         opacity = -1;
         int token = ++revision;
@@ -167,7 +181,9 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
                         }
                         volumes.setFillExtrusionOpacityTransition(new TransitionOptions(0, 0));
                         stops.attach(style, dark);
+                        mobility.attach(style);
                         ready = true;
+                        rememberRenderer();
                         controls.setReady(true);
                         controls.setStatus("");
                         updateBuildings();
@@ -212,11 +228,41 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
 
     @Override public void toggleBenchmark() {
         if (trial != null) trial.cancel("Замер отменён");
-        else if (ready) { pending = "manual"; startPending(); }
+        else if (preparing) failPending("Замер отменён");
+        else if (ready) {
+            scene = mobility.liveEnabled() ? "traffic" : "center";
+            pending = "manual";
+            startPending();
+        }
+    }
+
+    @Override public void toggleTrip() { if (ready) mobility.toggleTrip(); }
+    @Override public void toggleLivePanel() { if (ready) mobility.toggleFilters(); }
+    @Override public void dismissPanel() { if (mobility != null) mobility.dismiss(); }
+
+    @Override public void onBackPressed() {
+        if (trial != null || preparing) toggleBenchmark();
+        else if (!controls.hideResults() && (mobility == null || !mobility.dismiss())) super.onBackPressed();
+    }
+
+    private void classic() {
+        if (!integrated || trial != null || preparing) return;
+        getSharedPreferences("renderer", MODE_PRIVATE).edit().putBoolean("vulkan", false).apply();
+        startActivity(new Intent("app.sloi.map.CLASSIC").setClassName(this, "app.sloi.map.MainActivity")
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+        finish();
+    }
+
+    private void rememberRenderer() {
+        if (integrated && ready && "app.sloi.map.OPEN_VULKAN".equals(getIntent().getAction())) {
+            getSharedPreferences("renderer", MODE_PRIVATE).edit().putBoolean("vulkan", true).apply();
+        }
     }
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        setIntent(intent);
+        rememberRenderer();
         accept(intent);
     }
 
@@ -224,19 +270,27 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         String id = intent.getStringExtra("benchmarkId");
         if (!BuildConfig.DEBUG || id == null || !id.matches("[a-f0-9]{16}")) return;
         if (trial != null) trial.cancel("Запрошен новый замер");
+        if (preparing) failPending("Запрошен новый замер");
+        String requested = intent.getStringExtra("benchmarkScene");
+        scene = "traffic".equals(requested) || "center".equals(requested) ? requested : "base";
         pending = id;
         startPending();
     }
 
     private void startPending() {
-        if (!resumed || !ready || pending == null || trial != null) return;
-        String id = pending;
-        pending = null;
+        if (!resumed || !ready || pending == null || trial != null || preparing) return;
+        preparing = true;
         controls.setRunning(true);
+        controls.setStatus("traffic".equals(scene) ? "Загружаю транспорт" : "Подготовка");
         map.cancelTransitions();
-        trial = new CameraTrial(id, backend, dark ? "dark" : "light", view, map, stops, () -> full,
-            controls::setStatus, this::completed);
-        trial.start();
+        mobility.prepare(scene, () -> {
+            preparing = false;
+            String id = pending;
+            pending = null;
+            trial = new CameraTrial(id, backend, dark ? "dark" : "light", scene, mobility,
+                view, map, stops, () -> full, controls::setStatus, this::completed);
+            trial.start();
+        }, this::failPending);
     }
 
     private void failPending(String message) {
@@ -249,6 +303,8 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
 
     private void completed(JSONObject report) {
         trial = null;
+        preparing = false;
+        if (mobility != null) mobility.restore();
         controls.setRunning(false);
         String text = report.toString();
         Log.i(TAG, text);
@@ -276,10 +332,26 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
     }
 
     @Override protected void onStart() { super.onStart(); view.onStart(); }
-    @Override protected void onResume() { super.onResume(); view.onResume(); resumed = true; startPending(); }
+    @Override protected void onResume() {
+        super.onResume();
+        view.onResume();
+        resumed = true;
+        if (mobility != null) mobility.resume();
+        startPending();
+    }
     @Override protected void onPause() {
         resumed = false;
+        if (mobility != null) mobility.pause();
         if (trial != null) trial.cancel("Замер прерван");
+        if (preparing) failPending("Замер прерван");
+        if (ready && map != null) {
+            CameraPosition camera = map.getCameraPosition();
+            if (camera.target != null) getSharedPreferences("vulkan-map", MODE_PRIVATE).edit()
+                .putFloat("lat", (float) camera.target.getLatitude())
+                .putFloat("lon", (float) camera.target.getLongitude())
+                .putFloat("zoom", (float) camera.zoom).putFloat("tilt", (float) camera.tilt)
+                .putFloat("bearing", (float) camera.bearing).putBoolean("dark", dark).apply();
+        }
         view.onPause();
         super.onPause();
     }
@@ -293,6 +365,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
     @Override protected void onDestroy() {
         revision++;
         ready = false;
+        if (mobility != null) mobility.close();
         stops.close();
         io.shutdown();
         view.onDestroy();

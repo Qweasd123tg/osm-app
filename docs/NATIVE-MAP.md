@@ -1,5 +1,11 @@
 # Нативная карта и сравнение с WebView
 
+В этом отчёте описаны исходные прототипы 0.1. В версии 0.7.27 [карта
+Vulkan с транспортом и маршрутами](VULKAN-TRANSPORT.md) входит в сборку
+основного приложения с флагом `-PsloiVulkan=true`. В отдельных приложениях
+0.2 доступны новые слои и кнопка FPS. Для повторения старого сравнения
+используйте сценарий `base` на версии 0.1 из коммита `971e0c5`.
+
 Модуль `native-map` собирает два самостоятельных приложения с одним экраном
 карты. В основе [MapLibre Native для Android 13.8.1](https://github.com/maplibre/maplibre-native/releases/tag/android-v13.8.1).
 У [OpenGL ES и Vulkan](https://maplibre.org/maplibre-native/android/examples/data/rendering-engine/)

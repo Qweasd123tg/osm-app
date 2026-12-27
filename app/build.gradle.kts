@@ -6,7 +6,11 @@ plugins {
     id("com.android.application")
 }
 
+val sloiVulkan = providers.gradleProperty("sloiVulkan").orNull == "true"
 val sloiRustAbis = providers.gradleProperty("sloiRustAbis").orNull?.trim()
+    ?: if (sloiVulkan) "arm64-v8a,armeabi-v7a,x86_64,x86" else null
+val nativeMap = rootProject.file("native-map/src")
+val stylesDir = layout.buildDirectory.dir("generated/vulkanStyles")
 
 android {
     namespace = "app.sloi.map"
@@ -16,13 +20,23 @@ android {
         applicationId = "app.sloi.map"
         minSdk = 26
         targetSdk = 36
-        versionCode = 50
-        versionName = "0.7.26"
-        buildConfigField("boolean", "NATIVE_LAYER_BENCHMARK", (!sloiRustAbis.isNullOrEmpty()).toString())
+        versionCode = 51
+        versionName = "0.7.27"
+        buildConfigField("boolean", "NATIVE_LAYER_BENCHMARK", (!sloiVulkan && !sloiRustAbis.isNullOrEmpty()).toString())
+        buildConfigField("boolean", "SLOI_VULKAN", sloiVulkan.toString())
+        if (sloiVulkan) {
+            require(!sloiRustAbis.isNullOrBlank())
+            ndk { abiFilters += sloiRustAbis.split(",").map { it.trim() } }
+        }
     }
 
     buildTypes {
         release {
+            // Local upgrade builds keep the certificate used by the installed 0.7.x APK.
+            // Leave other release builds unsigned for their own distribution key.
+            if (providers.gradleProperty("sloiUpgradeSigning").orNull == "true") {
+                signingConfig = signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -34,6 +48,17 @@ android {
     buildFeatures {
         buildConfig = true
     }
+    if (sloiVulkan) {
+        sourceSets.named("main") {
+            java.srcDir(nativeMap.resolve("main/java"))
+            assets.srcDirs(nativeMap.resolve("main/assets"), stylesDir.get().asFile)
+        }
+        sourceSets.named("test") { java.srcDir(nativeMap.resolve("test/java")) }
+        for (type in listOf("debug", "release")) {
+            sourceSets.named(type) { manifest.srcFile("src/vulkan/AndroidManifest.xml") }
+            buildTypes.named(type) { manifestPlaceholders["sloiBenchmark"] = (type == "debug").toString() }
+        }
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -42,10 +67,25 @@ android {
 }
 
 dependencies {
+    if (sloiVulkan) {
+        implementation("org.maplibre.gl:android-sdk-vulkan:13.8.1")
+        implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    }
     implementation("androidx.webkit:webkit:1.16.0")
     implementation("org.locationtech.jts:jts-core:1.20.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
+}
+
+if (sloiVulkan) {
+    val generateVulkanStyles by tasks.registering(Exec::class) {
+        val generator = rootProject.file("tools/prepare_native_map_style.mjs")
+        inputs.files(generator, file("src/main/assets/basemap.js"), file("src/main/assets/building-info.js"),
+            file("src/main/assets/layer-settings.js"))
+        outputs.dir(stylesDir)
+        commandLine("node", generator, stylesDir.get().asFile)
+    }
+    tasks.named("preBuild") { dependsOn(generateVulkanStyles) }
 }
 
 // The map uses the bundled Rust/Wasm index. Only the optional comparison

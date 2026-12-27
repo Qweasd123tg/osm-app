@@ -180,7 +180,7 @@ for (const [id, symbol] of Object.entries({
 for (const [id, symbol] of Object.entries({
   "route-open": "route", "search-button": "search", "layers-button": "layers", "nav-map": "map",
 })) $(id).prepend(window.SloiIcons.create(symbol));
-for (const [id, symbol] of [["nav-offline", "download"], ["nav-module-settings", "layers"], ["nav-distances", "ruler"]]) {
+for (const [id, symbol] of [["nav-offline", "download"], ["nav-module-settings", "layers"], ["nav-distances", "ruler"], ["nav-vulkan", "map"]]) {
   $(id).prepend(window.SloiIcons.create(symbol));
   $(id).lastElementChild.replaceWith(window.SloiIcons.create("next"));
 }
@@ -4555,6 +4555,13 @@ $("nav-map").addEventListener("click", closeSheet);
 $("nav-offline").addEventListener("click", () => openSheet("offline"));
 $("nav-module-settings").addEventListener("click", () => openSheet("module-settings"));
 $("nav-distances").addEventListener("click", () => openSheet("distances"));
+// This bridge exists only in the Vulkan build on a supported device. Android
+// checks the calling frame before it opens the native activity.
+$("renderer-options").hidden = typeof window.VulkanRendererHost?.postMessage !== "function";
+$("nav-vulkan").addEventListener("click", () => {
+  saveCamera();
+  window.VulkanRendererHost?.postMessage("open");
+});
 $("settings-back").addEventListener("click", backSettingsPage);
 $("nav-settings").addEventListener("click", () => openSheet("settings"));
 for (const button of document.querySelectorAll("#theme-options button")) button.addEventListener("click", () => {

@@ -14,7 +14,7 @@ import sys
 import time
 
 from benchmark_native_map import (
-    BenchmarkError, adb, emulator_serial, require_success, verify_emulator,
+    BenchmarkError, NATIVE_BACKENDS, SCENES, adb, app_package, emulator_serial, require_success, verify_emulator,
 )
 
 
@@ -29,7 +29,7 @@ def find_layer(listing, backend):
     if backend == "web":
         target = r"app\.sloi\.map/app\.sloi\.map\.MainActivity"
     else:
-        activity = rf"app\.sloi\.lab\.{backend}/app\.sloi\.map\.NativeMapActivity"
+        activity = re.escape(f"{app_package(backend)}/app.sloi.map.NativeMapActivity")
         target = rf"[^\n]*SurfaceView\[{activity}\]\(BLAST\)"
     names = set()
     for line in listing.splitlines():
@@ -112,7 +112,7 @@ def read_clock(serial):
 
 
 def process_ids(serial, backend):
-    package = "app.sloi.map" if backend == "web" else f"app.sloi.lab.{backend}"
+    package = app_package(backend)
     main = require_success(adb(serial, "shell", "pidof", package), "Finding app process").strip()
     pids = [int(main)]
     if backend == "web":
@@ -206,7 +206,9 @@ def summarize(benchmark, history, offset_ns):
     return results
 
 
-def benchmark_with_samples(serial, backend, resources=False):
+def benchmark_with_samples(serial, backend, resources=False, scene="base"):
+    if backend == "web" and scene != "base":
+        raise BenchmarkError("The web benchmark supports only the base scene")
     listing = require_success(
         adb(serial, "shell", "dumpsys SurfaceFlinger --list"), "Listing presentation layers",
     ).decode()
@@ -229,7 +231,8 @@ def benchmark_with_samples(serial, backend, resources=False):
     if backend == "web":
         command = ["node", "tools/benchmark_android_map.mjs", serial, "--frames"]
     else:
-        command = [sys.executable, "tools/benchmark_native_map.py", serial, "--backend", backend]
+        command = [sys.executable, "tools/benchmark_native_map.py", serial, "--backend", backend,
+                   "--scene", scene]
 
     deadline = time.monotonic() + TIMEOUT_SECONDS
     with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
@@ -260,6 +263,7 @@ def benchmark_with_samples(serial, backend, resources=False):
 
     return {
         "backend": backend,
+        "scene": scene,
         "layer": layer,
         "refreshPeriodNs": history.refresh_ns,
         "sampleCount": history.count,
@@ -275,13 +279,14 @@ def benchmark_with_samples(serial, backend, resources=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("serial", type=emulator_serial)
-    parser.add_argument("--backend", choices=("web", "opengl", "vulkan"), required=True)
+    parser.add_argument("--backend", choices=("web", *NATIVE_BACKENDS), required=True)
+    parser.add_argument("--scene", choices=SCENES, default="base")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--resources", action="store_true", help="Also sample app CPU time and PSS on Android 16")
     args = parser.parse_args(argv)
     try:
         verify_emulator(args.serial)
-        report = benchmark_with_samples(args.serial, args.backend, args.resources)
+        report = benchmark_with_samples(args.serial, args.backend, args.resources, args.scene)
         args.output.write_text(json.dumps(report, indent=2) + "\n")
         for run in report["presentation"]:
             print(

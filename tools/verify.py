@@ -7,8 +7,10 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 from zipfile import BadZipFile, ZipFile
 
 TOOLS = Path(__file__).resolve().parent
@@ -36,10 +38,23 @@ def archive_entries(apk):
     return set(names)
 
 
-def check_assets(apk, names, directory):
+def check_assets(apk, names, directory, additional=None):
     assets = source_files(directory, "assets/")
     if not assets:
         raise ValueError(f"No source assets in {directory}")
+    if additional:
+        if assets.keys() & additional.keys():
+            raise ValueError("Generated assets overlap source assets")
+        assets.update(additional)
+    if directory == ASSETS and any(name.startswith("assets/dexopt/") for name in names):
+        # AGP embeds a paired ART profile in release builds. Compare both binaries
+        # with the actual Gradle outputs, keeping the rest of the asset set strict.
+        for filename, group in (("baseline.prof", "binary_art_profile"),
+                                ("baseline.profm", "binary_art_profile_metadata")):
+            profile = ROOT / "app/build/intermediates" / group / "release/compileReleaseArtProfile" / filename
+            if not profile.is_file():
+                raise ValueError("Build the release APK first to verify " + filename)
+            assets["assets/dexopt/" + filename] = profile
     included = {name for name in names if name.startswith("assets/") and not name.endswith("/")}
     if missing := sorted(assets.keys() - included):
         raise ValueError("Missing APK assets: " + ", ".join(missing[:10]))
@@ -60,12 +75,77 @@ def print_apk_result(path, asset_count):
     print(f"{path}: APK matches {asset_count} files. SHA-256 {hashlib.sha256(path.read_bytes()).hexdigest()}")
 
 
-def check_apk(path):
+VULKAN_NOTICE = "assets/vendor/maplibre-native.LICENSE.txt"
+VULKAN_STYLES = {"assets/light.json", "assets/dark.json"}
+MAP_LIBRARY = "libmaplibre.so"
+RUST_LIBRARY = "libsloi_layers.so"
+# Values are ELF class (32/64 bit) and e_machine.
+ANDROID_ELF = {"arm64-v8a": (2, 183), "armeabi-v7a": (1, 40), "x86_64": (2, 62), "x86": (1, 3)}
+
+
+def check_elf(data, abi, entry):
+    elf_class, machine = ANDROID_ELF[abi]
+    header_size, offset_position, table_position, format_string = (
+        (64, 32, 54, "<Q") if elf_class == 2 else (52, 28, 42, "<I")
+    )
+    if (len(data) < header_size or data[:6] != b"\x7fELF" + bytes((elf_class, 1))
+            or struct.unpack_from("<HH", data, 16) != (3, machine)):
+        raise ValueError("Invalid ELF shared library for " + entry)
+    offset = struct.unpack_from(format_string, data, offset_position)[0]
+    entry_size, count = struct.unpack_from("<HH", data, table_position)
+    expected_size = 56 if elf_class == 2 else 32
+    if not count or entry_size != expected_size or offset + entry_size * count > len(data):
+        raise ValueError("Invalid ELF program headers in " + entry)
+    alignment_position = 48 if elf_class == 2 else 28
+    alignments = [
+        struct.unpack_from(format_string, data, p + alignment_position)[0]
+        for p in range(offset, offset + entry_size * count, entry_size)
+        if struct.unpack_from("<I", data, p)[0] == 1  # PT_LOAD
+    ]
+    # Android's 16 KiB page check targets arm64-v8a and x86_64. MapLibre's
+    # two 32-bit prebuilts target 4 KiB pages. Our Rust library uses 16 KiB on all ABIs.
+    minimum = 4096 if elf_class == 1 and entry.endswith("/" + MAP_LIBRARY) else 16384
+    if not alignments or any(x < minimum or x & (x - 1) for x in alignments):
+        raise ValueError(f"Invalid ELF load alignment (minimum {minimum} bytes): {entry}")
+
+
+def check_vulkan_libraries(apk, names):
+    libraries = {name for name in names if name.startswith("lib/") and not name.endswith("/")}
+    abis = {name.split("/")[1] for name in libraries}
+    if not abis or not abis.issubset(ANDROID_ELF):
+        raise ValueError("Missing or unsupported Vulkan ABI")
+    expected = {f"lib/{abi}/{name}" for abi in abis for name in (MAP_LIBRARY, RUST_LIBRARY)}
+    if missing := sorted(expected - libraries):
+        raise ValueError("Missing Vulkan libraries: " + ", ".join(missing))
+    if extra := sorted(libraries - expected):
+        raise ValueError("Unexpected Vulkan libraries: " + ", ".join(extra))
+    for entry in sorted(expected):
+        abi = entry.split("/")[1]
+        binary = apk.read(entry)
+        check_elf(binary, abi, entry)
+        if entry.endswith("/" + RUST_LIBRARY):
+            for symbol in ("initialize", "visible"):
+                if f"Java_app_sloi_map_StopNameLayer_{symbol}\0".encode() not in binary:
+                    raise ValueError("Missing Rust stop layer JNI symbol: " + entry)
+
+
+def check_apk(path, require_vulkan=False):
     with ZipFile(path) as apk:
         names = archive_entries(apk)
         if "assets/map-data.js" in names or any(n.startswith("assets/fixtures/") for n in names):
             raise ValueError("Test district bundled with the APK")
-        asset_count = check_assets(apk, names, ASSETS)
+        vulkan = require_vulkan or any(re.fullmatch(r"lib/[^/]+/libmaplibre\.so", name) for name in names)
+        if vulkan:
+            check_vulkan_libraries(apk, names)
+            with tempfile.TemporaryDirectory(prefix="sloi-verify-style-") as directory:
+                output = Path(directory)
+                subprocess.run(["node", str(TOOLS / "prepare_native_map_style.mjs"), str(output)],
+                               cwd=ROOT, timeout=30, check=True, capture_output=True)
+                additional = {name: output / PurePosixPath(name).name for name in VULKAN_STYLES}
+                additional[VULKAN_NOTICE] = ROOT / "native-map/src/main" / VULKAN_NOTICE
+                asset_count = check_assets(apk, names, ASSETS, additional)
+        else:
+            asset_count = check_assets(apk, names, ASSETS)
         check_integrity(apk)
     print_apk_result(path, asset_count)
 
@@ -143,9 +223,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chromium", type=Path, help="Also run mobile browser tests with this Chromium executable")
     parser.add_argument("--apk", type=Path, help="Also check a built APK against this checkout")
+    parser.add_argument("--vulkan", action="store_true", help="Require the integrated Vulkan build when checking --apk")
     parser.add_argument("--extension-apks", type=Path, nargs=2, metavar=("WIND_APK", "SKATE_APK"),
                         help="Also check the wind and skate APKs (requires Android SDK build-tools)")
     args = parser.parse_args()
+    if args.vulkan and not args.apk:
+        parser.error("--vulkan requires --apk")
     commands = [
         ["node", "tools/check_assets.mjs"],
         ["node", "tools/patch_maplibre_placement.mjs", "--check"],
@@ -176,8 +259,8 @@ def main():
             failed.append(name)
     if args.apk:
         try:
-            check_apk(args.apk)
-        except (BadZipFile, OSError, ValueError) as error:
+            check_apk(args.apk, require_vulkan=args.vulkan)
+        except (BadZipFile, OSError, ValueError, subprocess.SubprocessError) as error:
             failed.append(f"{args.apk}: {error}")
     if args.extension_apks:
         try:

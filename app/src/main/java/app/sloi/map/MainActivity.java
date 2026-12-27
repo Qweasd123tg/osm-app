@@ -58,6 +58,10 @@ public final class MainActivity extends Activity {
     private static final String APP_ORIGIN = "https://appassets.androidplatform.net";
     private static final String APP_HOST = "appassets.androidplatform.net";
     private static final String APP_URL = APP_ORIGIN + "/assets/index.html";
+    private static final String VULKAN_ACTIVITY = "app.sloi.map.NativeMapActivity";
+    private static final String OPEN_VULKAN = "app.sloi.map.OPEN_VULKAN";
+    // VK_MAKE_API_VERSION(0, 1, 0, 3), MapLibre Native's minimum Vulkan version.
+    private static final int VULKAN_VERSION = 0x00400003;
     private static final int LOCATION_PERMISSION_REQUEST = 1001;
     private static final int GEOJSON_IMPORT_REQUEST = 1002;
     private static final int CITY_PACK_IMPORT_REQUEST = 1003;
@@ -131,6 +135,10 @@ public final class MainActivity extends Activity {
     @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (savedInstanceState == null && launchesFromHome(getIntent())
+                && supportsVulkan()
+                && getSharedPreferences("renderer", MODE_PRIVATE).getBoolean("vulkan", true)
+                && openVulkan()) return;
         if (savedInstanceState == null) acceptGeoIntent(getIntent());
 
         SharedPreferences extensionPreferences = getSharedPreferences("extension-state", MODE_PRIVATE);
@@ -338,6 +346,23 @@ public final class MainActivity extends Activity {
                         handleVehicleWatchMessage(message.getData());
                 });
             VehicleWatchService.listen(vehicleWatchListener);
+            if (supportsVulkan()) {
+                // Navigation is an origin-scoped message, since JavascriptInterface
+                // cannot establish the origin of an embedded calling frame.
+                WebViewCompat.addWebMessageListener(webView, "VulkanRendererHost",
+                    java.util.Collections.singleton(APP_ORIGIN),
+                    (view, message, sourceOrigin, isMainFrame, replyProxy) -> {
+                        if (destroyed || !activityResumed || !isMainFrame
+                                || !LocationAccessPolicy.isAppOrigin(sourceOrigin.toString())
+                                || !APP_URL.equals(view.getUrl())
+                                || message.getType() != androidx.webkit.WebMessageCompat.TYPE_STRING
+                                || !"open".equals(message.getData())) return;
+                        if (!openVulkan()) {
+                            android.widget.Toast.makeText(this, "Не удалось открыть карту Vulkan",
+                                android.widget.Toast.LENGTH_SHORT).show();
+                        }
+                    });
+            }
         }
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
@@ -465,6 +490,33 @@ public final class MainActivity extends Activity {
         onCityDataChangedForSearch();
     }
 
+    private static boolean launchesFromHome(Intent intent) {
+        return intent != null && Intent.ACTION_MAIN.equals(intent.getAction())
+            && intent.hasCategory(Intent.CATEGORY_LAUNCHER) && intent.getData() == null;
+    }
+
+    private boolean supportsVulkan() {
+        return BuildConfig.SLOI_VULKAN && getPackageManager()
+            .hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_VERSION, VULKAN_VERSION);
+    }
+
+    private boolean openVulkan() {
+        if (!supportsVulkan() || destroyed || isFinishing()) return false;
+        // A native initialization crash must not trap the next launcher start
+        // in a loop. NativeMapActivity restores the choice when the renderer is ready.
+        if (!getSharedPreferences("renderer", MODE_PRIVATE).edit().putBoolean("vulkan", false).commit())
+            return false;
+        try {
+            startActivity(new Intent(OPEN_VULKAN).setClassName(this, VULKAN_ACTIVITY)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+            finish();
+            return true;
+        } catch (ActivityNotFoundException | SecurityException failure) {
+            Log.w(TAG, "Vulkan activity unavailable", failure);
+            return false;
+        }
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
@@ -511,6 +563,7 @@ public final class MainActivity extends Activity {
         int[] grantResults
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (webView == null) return;
         if (requestCode == VEHICLE_WATCH_PERMISSION_REQUEST) {
             vehicleWatchPermissionInFlight = false;
             VehicleWatchFeed.Request watch = pendingVehicleWatch;
@@ -534,6 +587,7 @@ public final class MainActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (webView == null) return;
         if (requestCode == TransitPackController.IMPORT) {
             transitPacks.picked(resultCode, data);
             return;
@@ -630,8 +684,10 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onSaveInstanceState(Bundle outState) {
-        outState.putBoolean("choosingTransitZip", transitPacks.choosing());
-        webView.saveState(outState);
+        if (webView != null) {
+            outState.putBoolean("choosingTransitZip", transitPacks.choosing());
+            webView.saveState(outState);
+        }
         super.onSaveInstanceState(outState);
     }
 
@@ -643,6 +699,10 @@ public final class MainActivity extends Activity {
     }
 
     private void handleBackPressed() {
+        if (webView == null) {
+            finishAfterTransition();
+            return;
+        }
         webView.evaluateJavascript(
             "Boolean(window.SloiApp && window.SloiApp.closeTransientUi())",
             result -> {
@@ -709,13 +769,14 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         activityResumed = false;
-        webView.onPause();
+        if (webView != null) webView.onPause();
         super.onPause();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (webView == null) return;
         activityResumed = true;
         webView.onResume();
         refreshInstalledExtensions();
@@ -731,9 +792,15 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        if (webView == null) {
+            super.onDestroy();
+            return;
+        }
         VehicleWatchService.unlisten(vehicleWatchListener);
-        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER))
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
             WebViewCompat.removeWebMessageListener(webView, "VehicleWatchHost");
+            if (supportsVulkan()) WebViewCompat.removeWebMessageListener(webView, "VulkanRendererHost");
+        }
         installedExtensions.unwatch();
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
             && backInvokedCallback != null) {

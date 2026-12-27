@@ -284,6 +284,9 @@ body.has-scene .map-scale { bottom: calc(var(--bottom-inset) + 220px); }
 .settings-link > :first-child { color: var(--accent-strong); }
 .settings-link > :last-child { margin-left: auto; color: var(--muted); width: 18px; height: 18px; font-size: 20px; line-height: 1; }
 .settings-link:active { background: var(--container-high); }
+#nav-vulkan { border-radius: 20px; min-height: 68px; }
+.renderer-copy { display: grid; gap: 4px; }
+.renderer-copy small { color: var(--muted); font-size: 12px; line-height: 1.4; font-weight: 400; }
 #installed-data-layers:not(:empty) { margin-top: 14px; }
 .catalog-item { display: flex; align-items: center; gap: 10px; justify-content: space-between; padding: 13px; background: var(--container); border-radius: 20px; }
 .catalog-heading { display: grid; gap: 4px; min-width: 0; }
