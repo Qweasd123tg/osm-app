@@ -93,14 +93,30 @@ async function measureFrames() {
       await sleep(650);
       for (let i = 0; i < 75 && !map.loaded(); i++) await sleep(100);
       if (!map.loaded()) throw Error("Basemap not settled");
-      const buildings = map.queryRenderedFeatures({layers: ["base-light:building", "base-dark:building", "basemap-volumes"]}).length;
-      if (!buildings || Math.abs(map.getPitch() - pitch) > 0.1) throw Error("Check map content and pitch");
-      const intervals = [];
+      const footprints = map.queryRenderedFeatures({layers: ["base-light:building", "base-dark:building"]}).length;
+      const extrusions = map.queryRenderedFeatures({layers: ["basemap-volumes"]}).length;
+      const buildings = footprints + extrusions;
+      const stops = map.getSource("stop-names")?._data?.features?.length;
+      const opacity = map.getPaintProperty("basemap-volumes", "fill-extrusion-opacity");
+      if (!footprints || (pitch ? !extrusions || !(opacity > 0) : opacity !== 0)
+          || Math.abs(map.getPitch() - pitch) > 0.1
+          || Math.abs(map.getZoom() - 16.2) > .001 || map.getCenter().distanceTo([b, 59.8981019]) > 1) {
+        throw Error("Check map content and camera position");
+      }
+      const y = 59.8981019;
+      const project = [[b,y], [b+.001,y], [b,y+.001], [b,y-.001]].map(pos => {
+        const point = map.project(pos);
+        return [point.x * fullRatio, point.y * fullRatio];
+      });
+      const width = map.painter.width, height = map.painter.height;
+      const intervals = [], windowsMs = [];
       lowestRatio = fullRatio;
       for (let i = 0; i < 3; i++) {
         frames.length = 0;
         map.on("render", onFrame);
+        const start = Date.now();
         await move(i % 2 ? b : a, 2400);
+        windowsMs.push([start, Date.now()]);
         map.off("render", onFrame);
         for (let j = 1; j < frames.length; j++) intervals.push(frames[j] - frames[j - 1]);
         await sleep(220);
@@ -108,7 +124,9 @@ async function measureFrames() {
       }
       if (!intervals.length) throw Error("No map frames");
       intervals.sort((a, b) => a - b);
-      results.push({pitch, buildings, intervals: intervals.length, lowestRatio, fullRatio,
+      if (map.painter.width !== width || map.painter.height !== height) throw Error("Viewport changed");
+      results.push({pitch, buildings, footprints, extrusions, opacity, stops, width, height, project, windowsMs,
+        intervals: intervals.length, lowestRatio, fullRatio,
         fps: 1000 * intervals.length / intervals.reduce((a, b) => a + b, 0),
         medianMs: intervals[Math.floor(intervals.length / 2)],
         p95Ms: intervals[Math.ceil(intervals.length * .95) - 1]});

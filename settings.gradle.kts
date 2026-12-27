@@ -17,3 +17,6 @@ dependencyResolutionManagement {
 rootProject.name = "SloiMap"
 include(":app")
 include(":extensions:wind", ":extensions:skate")
+
+// The renderer comparison is independent of the offline production build.
+if (providers.gradleProperty("sloiNativeLab").orNull == "true") include(":native-map")

@@ -150,6 +150,7 @@ def main():
         ["node", "tools/check_assets.mjs"],
         ["node", "tools/patch_maplibre_placement.mjs", "--check"],
         ["node", "tools/prepare_map_fonts.mjs", "--check"],
+        [sys.executable, "tools/test_surface_frames.py"],
     ]
     js = sorted(TOOLS.glob("test_*.mjs"))
     commands.extend(["node", str(path)] for path in js)
@@ -194,7 +195,7 @@ def main():
                 failed.append(f"{path}: {error}")
     if failed:
         raise SystemExit("Failed: " + ", ".join(failed))
-    print(f"Passed 3 asset checks, {len(js)} JS suites and {len(browsers)} browser suites.")
+    print(f"Passed 3 asset checks, SurfaceFlinger sampler tests, {len(js)} JS suites and {len(browsers)} browser suites.")
 
 
 if __name__ == "__main__":
