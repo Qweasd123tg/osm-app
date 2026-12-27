@@ -19,6 +19,12 @@ MATERIAL = {
     "DOWNLOAD": "download", "CLOCK": "wait", "BATTERY": "power",
     "CHECK": "check", "PLUS": "add", "BACK": "back", "HOME": "home",
     "WORK": "work", "HISTORY": "history", "RULER": "ruler",
+    "EDIT": "edit", "DIRECTIONS": "direction", "STAR": "star",
+    "RESTAURANT": "restaurant", "CAFE": "local_cafe", "CART": "shopping_cart",
+    "SCHOOL": "school", "PARK": "park", "HOSPITAL": "local_hospital",
+    "SOCCER": "sports_soccer", "TRAIN": "train", "HOTEL": "hotel",
+    "GAS": "local_gas_station", "FROM": "from", "COPY": "copy",
+    "BOOKMARK_ADD": "bookmark_add", "SHARE": "share",
 }
 # Transport filters use the same city symbols as transport-ui.js.
 CITY = {"CITYBUS": "bus", "METRO": "metro", "METROTAB": "metro-plain",

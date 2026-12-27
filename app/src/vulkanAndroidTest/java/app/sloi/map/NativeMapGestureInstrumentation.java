@@ -47,10 +47,12 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
     private float cx;
     private float cy;
     private long downTime;
+    private boolean verifyScenes;
     private final StringBuilder report = new StringBuilder();
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        verifyScenes=arguments!=null && "true".equals(arguments.getString("scenes"));
         start();
     }
 
@@ -115,7 +117,94 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         releasedSurvivorAndCancellation();
         panAndInertia();
         tapAndQuickZoom();
+        if(verifyScenes)sceneInteraction();
         pointSelection();
+    }
+
+    private void sceneInteraction() throws Exception {
+        AtomicInteger chosen=new AtomicInteger();
+        String routes="{\"metro\":false,\"live\":false}";
+        String metro="{\"metro\":true,\"live\":false,\"loading\":false}";
+        ViewGroup host=ui(()->activity.findViewById(android.R.id.content));
+        SlintScene scene=ui(()->{
+            SlintScene panel=SlintScene.create(activity,SlintScene.TRANSPORT,chosen::set,()->chosen.set(-1));
+            require(panel!=null,"Native Slint disabled");
+            panel.update(routes,false);
+            host.addView(panel,new ViewGroup.LayoutParams(Math.round(density*320),Math.round(density*218)));
+            return panel;
+        });
+        try {
+            SystemClock.sleep(350);
+            require(ui(scene::generation)!=0,"Missing Slint surface");
+            sceneTouch(scene,MotionEvent.ACTION_DOWN,190,42);
+            sceneTouch(scene,MotionEvent.ACTION_CANCEL,190,42);
+            require(chosen.get()==0,"Cancelled tab press invoked an action");
+            sceneTouch(scene,MotionEvent.ACTION_DOWN,190,42);
+            sceneTouch(scene,MotionEvent.ACTION_UP,190,42);
+            require(chosen.get()==2,"Metro tab event "+chosen.get());
+            int start=ui(()->{scene.update(metro,false);return scene.generation();});
+            SystemClock.sleep(650);
+            int end=ui(scene::generation);
+            require(start!=end,"The Slint animation did not advance");
+            SystemClock.sleep(220);
+            require(!ui(scene::pendingFrame)&&ui(scene::generation)==end,"Idle panel still rendering");
+            ui(()->{scene.update(metro,false);return null;});
+            require(ui(scene::generation)==end,"An unchanged model repainted");
+            sceneTouch(scene,MotionEvent.ACTION_DOWN,120,90);
+            sceneTouch(scene,MotionEvent.ACTION_UP,120,90);
+            require(chosen.get()==10,"Metro content hit testing failed");
+            require(SlintMotion.dismissDrag(38,520,55) && !SlintMotion.dismissDrag(38,520,200)
+                    && SlintMotion.dismissDrag(48,200,300) && !SlintMotion.dismissDrag(47,200,300),
+                    "Sheet drag thresholds");
+            report.append("Slint tabs, hit tests, cancellation, animation, idle and sheet thresholds OK\n");
+        } finally {
+            ui(()->{ host.removeView(scene);return null; });
+        }
+        require(ui(scene::generation)==0&&!ui(scene::pendingFrame),"Detached Slint scene still owns a frame");
+
+        // The bookmark form's parent owns vertical scrolling, while a tap
+        // on a role is delivered by the child Slint panel.
+        chosen.set(0);
+        android.widget.ScrollView form=ui(()->{
+            android.widget.ScrollView scroller=new android.widget.ScrollView(activity);
+            SlintScene editor=SlintScene.create(activity,SlintScene.BOOKMARK_EDITOR,chosen::set,()->chosen.set(-1));
+            require(editor!=null,"Missing bookmark editor");
+            editor.update("{\"nameVisible\":true,\"expanded\":true}",false);
+            // Mirror BookmarkForm. ScrollView measures its immediate child
+            // with an unbounded height, and FrameLayout sizes the scene.
+            android.widget.FrameLayout content=new android.widget.FrameLayout(activity);
+            content.addView(editor,new android.widget.FrameLayout.LayoutParams(-1,Math.round(800*density)));
+            scroller.addView(content,new android.widget.FrameLayout.LayoutParams(-1,-2));
+            host.addView(scroller,new ViewGroup.LayoutParams(Math.round(320*density),Math.round(190*density)));
+            return scroller;
+        });
+        try {
+            SystemClock.sleep(280);
+            require(ui(()->form.getChildAt(0).getHeight())>700*density,"Bookmark form was not measured");
+            sceneTouch(form,MotionEvent.ACTION_DOWN,150,22);
+            sceneTouch(form,MotionEvent.ACTION_UP,150,22);
+            require(chosen.get()==11,"Role tap was lost. Action "+chosen.get());
+            chosen.set(0);
+            sceneTouch(form,MotionEvent.ACTION_DOWN,110,173);
+            for(int i=1;i<9;i++){
+                SystemClock.sleep(16);
+                sceneTouch(form,MotionEvent.ACTION_MOVE,110,173-18*i);
+            }
+            sceneTouch(form,MotionEvent.ACTION_UP,110,24);
+            require(ui(form::getScrollY)>40*density && chosen.get()==0,"Form failed to scroll or fired a tap");
+            report.append("Bookmark editor role tap and parent scroll OK\n");
+        } finally {ui(()->{host.removeView(form);return null;});}
+    }
+
+    private void sceneTouch(View scene,int type,float x,float y) throws Exception {
+        ui(()->{
+            long now=SystemClock.uptimeMillis();
+            if(type==MotionEvent.ACTION_DOWN)downTime=now;
+            MotionEvent event=MotionEvent.obtain(downTime,now,type,x*density,y*density,0);
+            try {require(scene.dispatchTouchEvent(event),"Scene rejected motion");}
+            finally {event.recycle();}
+            return null;
+        });
     }
 
     private void pinchAndRotate() throws Exception {

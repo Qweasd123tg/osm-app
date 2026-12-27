@@ -89,7 +89,20 @@ final class NativePlacesStore {
     }
 
     List<JSONObject> places() { return rows(read(PLACES).optJSONArray("places")); }
-    List<JSONObject> journeys() { return rows(read(JOURNEYS).optJSONArray("journeys")); }
+    List<JSONObject> journeys() {
+        List<JSONObject> entries=rows(read(JOURNEYS).optJSONArray("journeys"));
+        // Category IDs and trip records are stored in separate documents.
+        // A classic client or interrupted category deletion may leave an
+        // orphaned ID. Treat it as uncategorized without discarding the trip.
+        try {
+            List<JSONObject> groups=categories();
+            for(JSONObject entry:entries) {
+                String category=entry.optString("categoryId");
+                if(!category.isEmpty()&&find(groups,category)==null)put(entry,"categoryId","");
+            }
+        } catch(RuntimeException ignored) { /* Preserve trips if groups are temporarily unreadable. */ }
+        return entries;
+    }
     List<JSONObject> categories() { return rows(read(PLACES).optJSONArray("categories")); }
     void mapEnabled(boolean enabled) { update(PLACES, doc -> put(doc, "mapEnabled", enabled)); }
     void category(String id, String name, String color, boolean visible) {
@@ -104,6 +117,29 @@ final class NativePlacesStore {
             put(doc, "categories", new JSONArray(groups));
         });
     }
+    void removeCategory(String id) {
+        if(id.isEmpty())return;
+        update(PLACES,doc->{
+            List<JSONObject> groups=rows(doc.optJSONArray("categories"));
+            groups.removeIf(group->id.equals(group.optString("id")));
+            put(doc,"categories",new JSONArray(groups));
+            List<JSONObject> entries=rows(doc.optJSONArray("places"));
+            for(JSONObject entry:entries)if(id.equals(entry.optString("categoryId")))put(entry,"categoryId","");
+            put(doc,"places",new JSONArray(entries));
+        });
+        // The relationships in the places document change in one CAS.
+        // Journeys use a second CAS. If a classic client concurrently saves an
+        // old category ID or the second write fails, journeys() resolves that
+        // orphan to "Без категории". No record is removed.
+        try {
+            update(JOURNEYS,doc->{
+                List<JSONObject> entries=rows(doc.optJSONArray("journeys"));
+                for(JSONObject entry:entries)if(id.equals(entry.optString("categoryId")))put(entry,"categoryId","");
+                put(doc,"journeys",new JSONArray(entries));
+            });
+        }catch(RuntimeException ignored) { /* The read-time fallback keeps every saved trip available. */ }
+    }
+
     void save(JSONObject item, boolean journey) {
         String key = journey ? JOURNEYS : PLACES;
         String field = journey ? "journeys" : "places";

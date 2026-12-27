@@ -14,6 +14,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
+import static app.sloi.map.NativePlacesStore.object;
 import org.maplibre.android.camera.CameraUpdateFactory;
 import org.maplibre.android.geometry.LatLng;
 import org.maplibre.android.maps.MapLibreMap;
@@ -32,9 +34,12 @@ final class NativeTransportPanel {
     private final NativeMetroLayer metro;
     private final NativePresets presets;
     private final LabMobility mobility;
+    private final Runnable layersChanged;
     private final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private LinearLayout panel;
+    private SlintScene scene;
+    private final List<Runnable> commands = new ArrayList<>();
     private LinearLayout content;
     private LinearLayout tabs;
     private LinearLayout sticky;
@@ -44,13 +49,14 @@ final class NativeTransportPanel {
     private Runnable watches;
 
     NativeTransportPanel(NativeMapActivity activity, MapLibreMap map, NativePlaces places,
-                         NativeMetroLayer metro, NativePresets presets, LabMobility mobility) {
+                         NativeMetroLayer metro, NativePresets presets, LabMobility mobility, Runnable layersChanged) {
         this.activity=activity;
         this.map=map;
         this.places=places;
         this.metro=metro;
         this.presets=presets;
         this.mobility=mobility;
+        this.layersChanged=layersChanged;
     }
 
     void setWatches(Runnable action) { watches = action; }
@@ -62,7 +68,9 @@ final class NativeTransportPanel {
         return true;
     }
 
-    void open() {
+    void open() { open(true); }
+
+    private void open(boolean useSlint) {
         if (visible()) { close(); return; }
         if (activity.isFinishing() || !(activity.findViewById(android.R.id.content) instanceof FrameLayout root)) return;
         panel=column();
@@ -70,29 +78,33 @@ final class NativeTransportPanel {
         panel.setBackground(round(surface(),24));
         panel.setElevation(dp(6));
         panel.setClickable(true);
-        LinearLayout actualPanel = panel;
+        if(useSlint)scene=SlintScene.create(activity,SlintScene.TRANSPORT,this::activate,()->{
+            if(panel==null||scene==null)return;
+            close(false);
+            open(false);
+        });
+        if(scene!=null){
+            panel.setPadding(0,0,0,0);
+            panel.addView(scene,MATCH,MATCH);
+            View.OnTouchListener grip=SlintMotion.drag(panel,this::close);
+            scene.setOnTouchListener(new View.OnTouchListener(){
+                boolean captured;
+                public boolean onTouch(View v,MotionEvent event){
+                    if(event.getActionMasked()==MotionEvent.ACTION_DOWN)captured=event.getY()<dp(21);
+                    return captured && grip.onTouch(v,event);
+                }
+            });
+        }else androidBody();
+        attach(root);
+    }
+
+    private void androidBody(){
         FrameLayout handle=new FrameLayout(activity);
         View grip=new View(activity);
         grip.setBackground(round(dark()?0xff465262:0xffd8dee8,4));
-        handle.addView(grip,new FrameLayout.LayoutParams(dp(34),dp(4),Gravity.CENTER));
+        handle.addView(grip,new FrameLayout.LayoutParams(dp(36),dp(4),Gravity.CENTER));
         panel.addView(handle,MATCH,dp(14));
-        handle.setOnTouchListener(new View.OnTouchListener(){
-            private float start;
-            public boolean onTouch(View v,MotionEvent e){
-                switch(e.getActionMasked()){
-                    case MotionEvent.ACTION_DOWN -> {start=e.getRawY();return true;}
-                    case MotionEvent.ACTION_MOVE -> {actualPanel.setTranslationY(Math.max(0,e.getRawY()-start));return true;}
-                    case MotionEvent.ACTION_UP -> {
-                        float delta=e.getRawY()-start;
-                        actualPanel.setTranslationY(0);
-                        if(delta>dp(60))close();
-                        return true;
-                    }
-                    case MotionEvent.ACTION_CANCEL -> {actualPanel.setTranslationY(0);return true;}
-                    default -> {return true;}
-                }
-            }
-        });
+        handle.setOnTouchListener(SlintMotion.drag(panel,this::close));
 
         LinearLayout header=new LinearLayout(activity);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -114,20 +126,39 @@ final class NativeTransportPanel {
         content=column();
         scroll.addView(content,MATCH,WRAP);
         panel.addView(scroll,new LinearLayout.LayoutParams(MATCH,0,1));
-        FrameLayout.LayoutParams bounds=new FrameLayout.LayoutParams(MATCH,dp(218),Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+    }
+    private void attach(FrameLayout root){
+        int cardWidth=Math.min(dp(520),activity.getResources().getDisplayMetrics().widthPixels-dp(20));
+        FrameLayout.LayoutParams bounds=new FrameLayout.LayoutParams(cardWidth,dp(218),Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
         int nav=dp(24);
         if(root.getRootWindowInsets()!=null)nav=Math.max(nav,root.getRootWindowInsets().getSystemWindowInsetBottom());
         bounds.setMargins(dp(10),0,dp(10),nav);
         activity.controls().transportPanel(true);
         root.addView(panel,bounds);
+        panel.setAlpha(.25f);
+        panel.setTranslationY(dp(18));
+        panel.animate().translationY(0).alpha(1).setDuration(230).setInterpolator(SlintMotion.ENTER).start();
         render();
     }
 
-    void close() {
+    void close() { close(!activity.isFinishing()&&!activity.isDestroyed()); }
+    private void close(boolean animated) {
         LinearLayout existing=panel;
+        if(existing==null)return;
         panel=content=tabs=sticky=null;
-        if(existing!=null&&existing.getParent() instanceof ViewGroup parent)parent.removeView(existing);
-        if(existing!=null)activity.controls().transportPanel(false);
+        if(scene!=null)scene.setEnabled(false);
+        scene=null;
+        commands.clear();
+        if(existing.getParent() instanceof ViewGroup parent){
+            existing.animate().cancel();
+            if(animated){
+                existing.setOnTouchListener((v,e)->true);
+                existing.animate().translationY(existing.getHeight()+dp(32)).alpha(0)
+                    .setDuration(165).setInterpolator(SlintMotion.EXIT)
+                    .withEndAction(()->parent.removeView(existing)).start();
+            } else parent.removeView(existing);
+        }
+        activity.controls().transportPanel(false);
     }
 
     private void selectTab(boolean next) {
@@ -137,6 +168,11 @@ final class NativeTransportPanel {
 
     private void render() {
         if(!visible())return;
+        if(scene!=null){
+            layout();
+            renderScene();
+            return;
+        }
         tabs.removeAllViews();
         Button routes = button("Наборы","CITYBUS",metroTab?Color.TRANSPARENT:surface(),
             metroTab?muted():accent(),()->selectTab(false));
@@ -153,6 +189,10 @@ final class NativeTransportPanel {
         sticky.setVisibility(metroTab?View.VISIBLE:View.GONE);
         if(metroTab)renderMetro();
         else renderRoutes();
+        layout();
+    }
+
+    private void layout(){
         int height=218;
         if(metroTab) {
             if(!metro.panelSelected().isEmpty())height=356;
@@ -167,7 +207,83 @@ final class NativeTransportPanel {
         int next=Math.min(dp(height),cap);
         if(layout.height!=next){layout.height=next;panel.setLayoutParams(layout);}
         activity.controls().transportPanel(next);
+        layersChanged.run();
 
+    }
+
+    private int command(Runnable action) {
+        commands.add(action);
+        return 100+commands.size()-1;
+    }
+    private void activate(int id){
+        if(!visible())return;
+        if(id>=100){
+            if(id-100<commands.size())commands.get(id-100).run();
+            return;
+        }
+        switch(id){
+            case 1,2 -> { if(metroTab!=(id==2))selectTab(id==2); }
+            case 3 -> close();
+            case 4 -> {if(metroTab)metro.panelHide();else mobility.toggleLive(false);render();}
+            case 5 -> {close();places.transportSearch();}
+            case 6 -> {presets.panelChoose(null);render();}
+            case 7 -> {close();if(presets.panelState().presets().isEmpty())presets.newPreset();else presets.menu();}
+            case 8 -> {close();mobility.openFilterOptions();}
+            case 9 -> {close();if(watches!=null)watches.run();}
+            case 10 -> {metroLines=null;render();}
+        }
+    }
+    private void renderScene(){
+        commands.clear();
+        JSONArray lines=new JSONArray(),items=new JSONArray(),recent=new JSONArray();
+        String route="";
+        if(!metroTab){
+            for(JSONObject row:places.recentTransport()){
+                String mark=switch(row.optString("transportType")){
+                    case "tram"->"TRAM";case "trolley"->"TROLLEY";default->"CITYBUS";
+                };
+                int tint=switch(mark){case "TRAM"->0xffd34d21;case "TROLLEY"->0xffaf7e00;default->accent();};
+                recent.put(object("label",row.optString("number"),"mark",mark,"tint",tint,
+                    "command",command(()->{close();places.openRecentTransport(row);})));
+            }
+            for(NativePresets.Preset preset:presets.panelState().presets())
+                items.put(object("label",preset.name(),"detail",preset.preview(),"selected",presets.panelSelected(preset),
+                    "command",command(()->{presets.panelChoose(preset.id());render();})));
+        }else if(metroLines!=null&&!metroLines.isEmpty()){
+            String selected=metro.panelSelected();
+            lines.put(object("selected",selected.isEmpty(),"command",command(()->choose("",true))));
+            for(Line line:metroLines){
+                boolean current=line.id().equals(selected);
+                int tint=Color.parseColor(line.color());
+                int cmd=command(()->choose(current?"":line.id(),!current));
+                JSONObject entry=object("number",line.id(),"label",line.name(),"selected",current,
+                        "tint",tint,"command",cmd);
+                lines.put(entry);
+                if(selected.isEmpty())items.put(entry);
+                if(current){
+                    route=line.name();
+                    for(Station station:line.stations()){
+                        items.put(object("label",station.name()+(station.closed()?" (закрыта)":""),
+                            "tint",tint,"command",command(()->{
+                                metro.enable(true);
+                                map.animateCamera(CameraUpdateFactory.newLatLngZoom(
+                                    new LatLng(station.point().lat(),station.point().lon()),16.8),350);
+                            })));
+                    }
+                }
+            }
+        }
+        scene.update(object("metro",metroTab,"live",metroTab?metro.enabled():mobility.liveEnabled(),
+            "all",mobility.liveEnabled()&&mobility.numbers().isEmpty(),"watching",watches!=null,
+            "route",route,"lines",lines,"recent",recent,"items",items,"loading",metroLines==null).toString(),dark());
+        if(metroTab&&metroLines==null&&!metroLoading){
+            metroLoading=true;
+            metro.panelLines(data->{
+                metroLoading=false;
+                metroLines=new ArrayList<>(data);
+                if(visible()&&metroTab)render();
+            });
+        }
     }
 
     private void renderRoutes() {
@@ -336,7 +452,13 @@ final class NativeTransportPanel {
     }
 
     private void choose(String id,boolean fit) {
-        metro.panelChoose(id,panel.getHeight()+dp(54),fit);
+        // Fit against the destination layout. The previous 218 dp panel is
+        // still on screen when a selected line expands to its station list.
+        int height=Math.min(dp(id.isEmpty()?218:356),
+            Math.round(activity.getResources().getDisplayMetrics().heightPixels*.5f));
+        int nav=((FrameLayout.LayoutParams)panel.getLayoutParams()).bottomMargin;
+        int extra=Math.max(0,nav-dp(24));
+        metro.panelChoose(id,height+dp(54)+extra,fit);
         render();
     }
 

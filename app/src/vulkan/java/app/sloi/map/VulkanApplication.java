@@ -10,6 +10,11 @@ public final class VulkanApplication extends Application implements LabPlatform.
     @Override public LabTimeline timeline(android.content.Context c,java.util.List<LabTimeline.Segment> rows,boolean dark) {
         return SlintRender.timeline(c,rows,dark);
     }
+    @Override public android.view.View tripCard(android.content.Context c, LabRouter.Route route, int position,
+                int total, boolean active, boolean dark, Runnable start,
+                java.util.function.Supplier<android.view.View> fallback) {
+        return SlintTripCard.create(c,route,position,total,active,dark,start,fallback);
+    }
     @Override public LabScale scale(android.content.Context c) { return SlintRender.scale(c); }
     @Override public void icon(android.widget.TextView v,String name,int color,int sizePx) {
         SlintRender.icon(v,name,color,sizePx);

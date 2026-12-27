@@ -1,0 +1,78 @@
+import { Glyph } from "icons.slint";
+import { Stage, Timeline } from "components.slint";
+
+export component TripScene inherits Window {
+    in property <bool> dark;
+    in property <bool> active;
+    in property <bool> can-start;
+    in property <float> font-scale: 1;
+    in property <string> duration;
+    in property <string> distance;
+    in property <[Stage]> stages;
+    callback chosen(int);
+
+    background: transparent;
+    default-font-family: "Roboto";
+    private property <color> ink: dark ? #e7e9ed : #1e2430;
+    private property <color> muted: dark ? #c3c7d4 : #454c5c;
+    private property <color> primary: dark ? #9abbf5 : #305fbc;
+    private property <color> on-primary: dark ? #142d54 : white;
+    private property <length> margin: 12px;
+    private property <length> start-width: root.width > 288px ? 86px : 76px;
+
+    Rectangle {
+        border-radius: 16px;
+        background: root.dark
+            ? (root.active ? #334a70 : #232730)
+            : (root.active ? #d7e3ff : white);
+        Rectangle {
+            x: root.margin; y: 6px; width: parent.width - root.margin*2;
+            height: parent.height - 43px;
+            Text {
+                x: 0px; y: 0px;
+                width: parent.width - (root.can-start ? root.start-width + 6px : 0px);
+                height: 26px * root.font-scale;
+                color: root.ink;
+                text: root.duration;
+                font-size: (root.width > 328px ? 22px : 19px) * root.font-scale;
+                font-weight: 600;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            Text {
+                x: 0px; y: 26px*root.font-scale;
+                width: parent.width - (root.can-start ? root.start-width + 6px : 0px);
+                height: 17px * root.font-scale; text: root.distance;
+                color: root.muted;
+                font-size: 12px*root.font-scale;
+                vertical-alignment: center; overflow: elide;
+            }
+            if root.can-start: Rectangle {
+                x: parent.width - root.start-width;
+                y: 2px; width: root.start-width; height: 36px;
+                border-radius: 24px;
+                background: start-touch.pressed ? root.primary.darker(10%) : root.primary;
+                animate background { duration: 160ms; easing: ease-out; }
+                if root.width > 288px: Glyph {
+                    x: 10px; width: 17px; height: 17px;
+                    ink: root.on-primary; name: "START";
+                }
+                Text {
+                    x: root.width > 288px ? 28px : 0px;
+                    width: parent.width - self.x - (root.width > 288px ? 6px : 0px);
+                    height: parent.height;
+                    text: "В путь"; color: root.on-primary;
+                    font-size: 13px * root.font-scale; font-weight: 600;
+                    horizontal-alignment: center; vertical-alignment: center;
+                    overflow: elide;
+                }
+                start-touch := TouchArea { clicked => { root.chosen(1); } }
+            }
+        }
+        Timeline {
+            x: root.margin;
+            y: parent.height - 37px; width: parent.width - root.margin*2; height: 28px;
+            font-size: 12px*root.font-scale; stages: root.stages;
+        }
+    }
+}

@@ -1,0 +1,245 @@
+use super::*;
+use serde_json::Value;
+use slint::{Model, VecModel};
+
+use super::ui::{SheetRow, SheetScene};
+
+struct Sheet {
+    component: SheetScene,
+    rows: Rc<VecModel<SheetRow>>,
+    action: Rc<Cell<i32>>,
+    last_scroll: Cell<i32>,
+    initialized: Cell<bool>,
+}
+
+pub(super) fn create() -> Option<Box<dyn super::scene::Panel>> {
+    new_sheet().map(|sheet| Box::new(sheet) as Box<dyn super::scene::Panel>)
+}
+
+fn new_sheet() -> Option<Sheet> {
+    let component = SheetScene::new().ok()?;
+    let action = Rc::new(Cell::new(0));
+    let signal = action.clone();
+    component.on_chosen(move |value| signal.set(value));
+    let rows = Rc::new(VecModel::default());
+    component.set_rows(rows.clone().into());
+    component.show().ok()?;
+    Some(Sheet {
+        component,
+        rows,
+        action,
+        last_scroll: Cell::new(0),
+        initialized: Cell::new(false),
+    })
+}
+
+fn number(value: &Value, name: &str) -> i32 {
+    value[name]
+        .as_i64()
+        .and_then(|n| n.try_into().ok())
+        .unwrap_or_default()
+}
+
+fn copy(value: &Value, name: &str) -> slint::SharedString {
+    value[name].as_str().unwrap_or_default().into()
+}
+
+fn flag(value: &Value, name: &str) -> bool {
+    value[name].as_bool().unwrap_or(false)
+}
+
+impl super::scene::Panel for Sheet {
+    fn update(&self, model: &str, dark: bool, font_scale: f32) {
+        let Ok(data) = serde_json::from_str::<Value>(model) else {
+            return;
+        };
+        let component = &self.component;
+        component.set_dark(dark);
+        component.set_font_scale(font_scale);
+        component.set_heading(copy(&data, "title"));
+        component.set_header_title(copy(&data, "headerTitle"));
+        component.set_header_action(number(&data, "headerAction"));
+        component.set_back_action(number(&data, "backAction"));
+        component.set_page(flag(&data, "page"));
+        component.set_layers(flag(&data, "layers"));
+        let Some(rows) = data["rows"].as_array() else {
+            return;
+        };
+        let same_length = self.rows.row_count() == rows.len();
+        if !same_length {
+            self.rows
+                .set_vec(rows.iter().map(parse_row).collect::<Vec<_>>());
+        } else {
+            for (i, value) in rows.iter().enumerate() {
+                let row = parse_row(value);
+                let previous = self.rows.row_data(i).unwrap();
+                if row_changed(&previous, &row) {
+                    self.rows.set_row_data(i, row);
+                }
+            }
+        }
+        if !self.initialized.replace(true) {
+            let offset = number(&data, "scroll").max(0) as f32;
+            component.set_initial_scroll(offset);
+        }
+    }
+
+    fn action(&self) -> i32 {
+        let action = self.action.take();
+        if action != 0 {
+            return action;
+        }
+        let offset = (-self.component.get_scroll_y()).round().clamp(0., 65535.) as i32;
+        if self.last_scroll.replace(offset) != offset {
+            // The host remembers the scroll position across settings navigation.
+            // This reserved command never invokes a control.
+            return (32767 << 16) | offset;
+        }
+        0
+    }
+    fn hide(&self) {
+        let _ = self.component.hide();
+    }
+}
+
+fn parse_row(row: &Value) -> SheetRow {
+    let options: Vec<slint::SharedString> = row["options"]
+        .as_array()
+        .map(|options| {
+            options
+                .iter()
+                .map(|value| slint::SharedString::from(value.as_str().unwrap_or_default()))
+                .collect()
+        })
+        .unwrap_or_default();
+    SheetRow {
+        kind: number(row, "kind"),
+        title: copy(row, "title"),
+        detail: copy(row, "detail"),
+        glyph: copy(row, "glyph"),
+        action: number(row, "action"),
+        alternate: number(row, "alternate"),
+        value: number(row, "value"),
+        minimum: number(row, "minimum"),
+        maximum: number(row, "maximum"),
+        first: flag(row, "first"),
+        last: flag(row, "last"),
+        options: Rc::new(VecModel::from(options)).into(),
+    }
+}
+
+fn row_changed(a: &SheetRow, b: &SheetRow) -> bool {
+    a.kind != b.kind
+        || a.title != b.title
+        || a.detail != b.detail
+        || a.glyph != b.glyph
+        || a.action != b.action
+        || a.alternate != b.alternate
+        || a.value != b.value
+        || a.minimum != b.minimum
+        || a.maximum != b.maximum
+        || a.first != b.first
+        || a.last != b.last
+        || !a.options.iter().eq(b.options.iter())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::Panel;
+
+    fn open(width: u32, height: u32, model: &str) -> (Sheet, Rc<MinimalSoftwareWindow>) {
+        platform(RepaintBufferType::NewBuffer).unwrap();
+        let sheet = new_sheet().unwrap();
+        let window = ALLOCATED.take().unwrap();
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1. });
+        window.set_size(PhysicalSize::new(width, height));
+        sheet.update(model, false, 1.);
+        (sheet, window)
+    }
+
+    fn click(window: &MinimalSoftwareWindow, x: f32, y: f32) {
+        let position = LogicalPosition::new(x, y);
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+    }
+
+    #[test]
+    fn settings_layout_clicks_follow_slint_rows_and_segment_indices() {
+        let model = r#"{"title":"Настройки","page":true,"backAction":1,"rows":[
+            {"kind":1,"title":"Офлайн-карты","glyph":"DOWNLOAD","action":2,"first":true,"last":true},
+            {"kind":0,"title":"Вид карты"},
+            {"kind":4,"action":3,"value":0,"options":["2D","3D"]},
+            {"kind":3,"title":"Режим экономии","alternate":4,"value":0}
+        ]}"#;
+        let (sheet, window) = open(380, 650, model);
+        let mut pixels = vec![Pixel::default(); 380 * 650];
+        assert!(window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 380);
+        }));
+        assert_eq!(pixels[0].alpha, 255, "full page should be opaque");
+        click(&window, 40., 110.);
+        assert_eq!(sheet.action(), 2 << 16);
+        click(&window, 280., 205.);
+        assert_eq!(sheet.action(), (3 << 16) | 1);
+        click(&window, 340., 270.);
+        assert_eq!(sheet.action(), (4 << 16) | 1);
+        click(&window, 38., 30.);
+        assert_eq!(sheet.action(), 1 << 16);
+        sheet.hide();
+    }
+
+    #[test]
+    fn restored_scroll_keeps_layer_context_for_a_reopened_sheet() {
+        let model = serde_json::json!({
+            "title":"Слои карты","layers":true,"scroll":106,
+            "rows":std::iter::once(serde_json::json!({"kind":0,"title":"Расширения","first":true}))
+                .chain((0..12).map(|i|serde_json::json!({"kind":2,"title":"Маршрут","glyph":"BUS",
+                       "action":i+1,"value":0}))).collect::<Vec<_>>()
+        });
+        let (sheet, window) = open(380, 330, &model.to_string());
+        let mut pixels = vec![Pixel::default(); 380 * 330];
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 380);
+        });
+        assert_eq!(sheet.component.get_scroll_y(), -106.);
+        assert_eq!(sheet.action(), (32767 << 16) | 106);
+        click(&window, 115., 110.);
+        assert_eq!(sheet.action(), 3 << 16);
+        sheet.hide();
+    }
+
+    #[test]
+    fn layer_title_and_switch_dispatch_different_actions() {
+        let model = r#"{"title":"Слои карты","layers":true,"backAction":1,"headerAction":2,"headerTitle":"Настройки","rows":[
+            {"kind":0,"title":"Расширения","first":true},
+            {"kind":2,"title":"Маршруты Петербурга","glyph":"ROUTE","action":3,"alternate":4,"value":0},
+            {"kind":2,"title":"Транспорт сейчас","glyph":"CITYBUS","action":5,"alternate":6,"value":0},
+            {"kind":2,"title":"Метро Петербурга","glyph":"METRO","action":7,"alternate":8,"value":0}
+        ]}"#;
+        let (sheet, window) = open(380, 400, model);
+        let mut pixels = vec![Pixel::default(); 380 * 400];
+        assert!(window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 380);
+        }));
+        assert_eq!(
+            pixels[0].alpha, 0,
+            "rounded sheet needs a transparent corner"
+        );
+        click(&window, 115., 110.);
+        assert_eq!(sheet.action(), 3 << 16);
+        click(&window, 340., 110.);
+        assert_eq!(sheet.action(), (4 << 16) | 1);
+        click(&window, 300., 39.);
+        assert_eq!(sheet.action(), 2 << 16);
+        click(&window, 344., 39.);
+        assert_eq!(sheet.action(), 1 << 16);
+        let next = model.replace(r#""value":0"#, r#""value":1"#);
+        sheet.update(&next, false, 1.);
+        assert_eq!(sheet.rows.row_data(1).unwrap().value, 1);
+        click(&window, 340., 110.);
+        assert_eq!(sheet.action(), 4 << 16);
+        sheet.hide();
+    }
+}

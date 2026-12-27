@@ -95,7 +95,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         mobility.initMode(state.read(ExtensionStateStore.ROUTE_MODE_KEY));
         presets = new NativePresets(screen,mobility);
         restoreTransport();
-        transportPanel=new NativeTransportPanel(screen,map,places,metro,presets,mobility);
+        transportPanel=new NativeTransportPanel(screen,map,places,metro,presets,mobility,this::updateLayers);
         transportPanel.setWatches(this::watches);
         gestures=new NativeMapGestures(screen,map);
         gestures.setOnTouchDown(mobility::remember);
@@ -297,6 +297,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     public void origin(Consumer<LatLng> action) { guidance.origin(action); }
     public void origin(LatLng point) { mobility.origin(point); }
     public void destination(LatLng point) { mobility.destination(point); }
+    public void destination(LatLng point,Runnable returnTo) { mobility.destination(point,returnTo); }
     public void journey(LatLng a,LatLng b,String mode) { mobility.journey(a,b,mode); }
     public void journeyPreferences(JSONObject value) { options.load(value); }
     public JSONObject preferences() { return options.json(); }
@@ -367,7 +368,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         if (outdoor.windAvailable()) sheet.item("Ветер","",outdoor.windEnabled(),outdoor::wind,on->{outdoor.windEnabled(on);updateLayers();});
         if (outdoor.skateAvailable()) sheet.item("Покрытие для скейта","",outdoor.skateEnabled(),outdoor::skate,on->{outdoor.skateEnabled(on);updateLayers();});
         sheet.section("На карте");
-        sheet.item("Закладки","",prefs.getBoolean("show-places",true),places::bookmarks,on->{
+        sheet.item("Закладки","",prefs.getBoolean("show-places",true),places::categories,on->{
             prefs.edit().putBoolean("show-places",on).apply(); updateLayers();
         });
         sheet.item("Здания","",buildingLimit>0,this::buildingOptions,on->{

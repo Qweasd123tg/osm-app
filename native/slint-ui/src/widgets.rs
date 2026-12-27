@@ -1,8 +1,5 @@
+use super::ui::{Stage, Surface};
 use super::*;
-slint::slint! {
-    #[edition = "1.19"]
-    export { Surface, Stage } from "components.slint";
-}
 
 use slint::{Color, VecModel};
 
@@ -36,7 +33,7 @@ struct State<'a> {
     value: f32,
 }
 
-fn stages(raw: &str) -> Vec<Stage> {
+pub(super) fn stages(raw: &str) -> Vec<Stage> {
     let mut rows = Vec::new();
     let mut total = 0.;
     for line in raw.lines().take(256) {

@@ -5,7 +5,7 @@ export struct Stage {
     label: string, short-label: string, waiting: bool,
 }
 
-component Timeline inherits Rectangle {
+export component Timeline inherits Rectangle {
     in property <[Stage]> stages;
     in property <length> font-size;
     clip: true;

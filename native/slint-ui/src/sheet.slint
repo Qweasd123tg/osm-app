@@ -1,0 +1,335 @@
+import { Glyph } from "icons.slint";
+
+export struct SheetRow {
+    kind: int,
+    title: string,
+    detail: string,
+    glyph: string,
+    action: int,
+    alternate: int,
+    value: int,
+    minimum: int,
+    maximum: int,
+    first: bool,
+    last: bool,
+    options: [string],
+}
+
+component SheetIconButton inherits Rectangle {
+    in property <string> glyph;
+    in property <string> label;
+    in property <color> ink;
+    in property <color> pressed-color;
+    in property <length> icon-size: 24px;
+    callback clicked();
+    border-radius: 12px;
+    background: touch.pressed ? root.pressed-color : transparent;
+    if glyph != "": Glyph { name: root.glyph; ink: root.ink; width: root.icon-size; height: root.icon-size; }
+    if glyph == "": Text {
+        text: root.label; color: root.ink;
+        font-size: 14px; font-weight: 550;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    touch := TouchArea { clicked => { root.clicked(); } }
+}
+
+component SheetSwitch inherits Rectangle {
+    in property <bool> checked;
+    in property <color> primary;
+    in property <color> neutral;
+    in property <color> muted;
+    in property <color> on-primary;
+    width: 42px;
+    height: 26px;
+    border-radius: 14px;
+    background: checked ? primary : neutral;
+    border-width: 1px;
+    border-color: checked ? primary : muted;
+    animate background, border-color { duration: 160ms; }
+    Rectangle {
+        width: 18px; height: 18px;
+        x: root.checked ? 20px : 4px;
+        border-radius: self.width / 2;
+        background: root.checked ? root.on-primary : root.muted;
+        animate x { duration: 180ms; easing: cubic-bezier(0.2,0.85,0.25,1); }
+        animate background { duration: 160ms; }
+    }
+}
+
+component SettingsRow inherits Rectangle {
+    in property <SheetRow> entry;
+    in property <bool> page;
+    in property <bool> dark;
+    in property <float> font-scale;
+    in property <color> ink;
+    in property <color> muted;
+    in property <color> primary;
+    in property <color> accent;
+    in property <color> soft;
+    in property <color> surface;
+    in property <color> container;
+    in property <color> high;
+    in property <color> on-primary;
+    callback chosen(int, int);
+    private property <length> label-size: 15px * root.font-scale;
+    height: entry.kind == 0 ? (entry.first ? 24px : page ? 47px : 43px) :
+        entry.kind == 1 ? (entry.first ? 56px : 59px) :
+        entry.kind == 2 ? (entry.detail == "" ? 53px : 62px) :
+        entry.kind == 3 ? 66px :
+        entry.kind == 4 ? 52px :
+        entry.kind == 5 ? note-text-height + 20px :
+        entry.kind == 6 ? 70px :
+        entry.kind == 7 ? 62px : 48px;
+    vertical-stretch: 0;
+    private property <length> note-text-height: note-measure.preferred-height;
+    note-measure := Text {
+        visible: false;
+        width: max(1px,root.width - 8px);
+        text: root.entry.kind == 5 ? root.entry.title : "";
+        font-size: 13px * root.font-scale; wrap: word-wrap;
+    }
+    if entry.kind == 0: Text {
+        x: root.page ? 4px : 2px; width: parent.width - self.x;
+        y: root.entry.first ? 0px : root.page ? 21px : 18px;
+        height: 17px;
+        text: root.entry.title;
+        color: root.page ? root.accent : root.muted;
+        font-size: (root.page ? 13px : 12px) * root.font-scale;
+        font-weight: root.page ? 500 : 600;
+        vertical-alignment: center;
+    }
+    if entry.kind == 1: Rectangle {
+        y: root.entry.first ? 0px : 3px; height: parent.height - self.y; width: parent.width;
+        border-top-left-radius: root.entry.first ? 20px : 6px;
+        border-top-right-radius: self.border-top-left-radius;
+        border-bottom-left-radius: root.entry.last ? 20px : 6px;
+        border-bottom-right-radius: self.border-bottom-left-radius;
+        background: link.pressed ? root.high : root.container;
+        Glyph {
+            x: 13px; width: 22px; height: 22px;
+            name: root.entry.glyph; ink: root.accent;
+        }
+        Text {
+            x: 48px; width: max(1px,parent.width - 90px); height: parent.height;
+            color: root.ink; text: root.entry.title; font-weight: 500;
+            font-size: root.label-size; vertical-alignment: center; wrap: word-wrap; overflow: elide;
+        }
+        Glyph { x: parent.width - 31px; width: 18px; height: 18px; name: "CHEVRON"; ink: root.muted; }
+        link := TouchArea { clicked => { root.chosen(root.entry.action,0); } }
+    }
+    if entry.kind == 2: Rectangle {
+        width: parent.width; height: parent.height;
+        private property <length> button-width: 44px;
+        private property <bool> switch-row: root.entry.alternate != 0;
+        Rectangle {
+            x: 0px; width: max(1px,parent.width - (parent.switch-row ? parent.button-width + 12px : 24px)); height: parent.height;
+            border-radius: 12px;
+            background: item-touch.pressed ? root.container : transparent;
+            Rectangle {
+                x: 2px; width: 34px; height: 34px; border-radius: 13px;
+                background: root.entry.value == 1 ? root.soft : root.container;
+                Glyph { name: root.entry.glyph; width: 20px; height: 20px;
+                    ink: root.entry.value == 1 ? root.accent : root.muted; }
+            }
+            VerticalLayout {
+                x: 48px; width: max(1px,parent.width - 50px);
+                alignment: center; spacing: 3px;
+                Text { text: root.entry.title; color: root.ink; font-size: root.label-size;
+                    font-weight: 500; wrap: word-wrap; overflow: elide; }
+                if root.entry.detail != "": Text {
+                    text: root.entry.detail; color: root.muted; font-size: 12px * root.font-scale;
+                    wrap: word-wrap; overflow: elide;
+                }
+            }
+            item-touch := TouchArea {
+                clicked => {
+                    if root.entry.action > 0 { root.chosen(root.entry.action,0); }
+                    else if root.entry.alternate > 0 { root.chosen(root.entry.alternate,1 - root.entry.value); }
+                }
+            }
+        }
+        if !self.switch-row: Glyph { x: parent.width - 20px; width: 16px; height: 16px; name: "CHEVRON"; ink: root.muted; }
+        if self.switch-row: Rectangle {
+            x: parent.width - 44px; width: 44px; height: 44px;
+            SheetSwitch { checked: root.entry.value == 1; primary: root.primary; neutral: root.high; muted: root.muted; on-primary: root.on-primary; }
+            TouchArea { clicked => { root.chosen(root.entry.alternate,1 - root.entry.value); } }
+        }
+        if !self.switch-row: TouchArea {
+            x: parent.width - 24px; width: 24px; height: parent.height;
+            clicked => { root.chosen(root.entry.action,0); }
+        }
+    }
+    if entry.kind == 3: Rectangle {
+        x: 5px; width: parent.width - 10px; height: parent.height;
+        Text { x: 0px; width: max(1px,parent.width - 52px); height: parent.height; text: root.entry.title;
+            color: root.ink; font-size: root.label-size; vertical-alignment: center; wrap: word-wrap; overflow: elide; }
+        Rectangle {
+            x: parent.width - 44px; width: 44px; height: 44px;
+            SheetSwitch { checked: root.entry.value == 1; primary: root.primary; neutral: root.high; muted: root.muted; on-primary: root.on-primary; }
+        }
+        TouchArea { clicked => { root.chosen(root.entry.alternate,1 - root.entry.value); } }
+    }
+    if entry.kind == 4: Rectangle {
+        border-radius: 18px; background: root.container;
+        private property <int> count: max(1,root.entry.options.length);
+        private property <length> button-width: (self.width - 8px - (count - 1)*2px)/count;
+        Rectangle {
+            x: 4px + (parent.button-width + 2px) * root.entry.value; y: 4px;
+            width: parent.button-width; height: parent.height - 8px;
+            background: root.surface; border-radius: 15px;
+            drop-shadow-color: #121d2c0f; drop-shadow-blur: 3px;
+            drop-shadow-offset-y: 1px;
+            animate x { duration: 180ms; easing: cubic-bezier(0.2,0.85,0.25,1); }
+        }
+        for label[index] in root.entry.options: Rectangle {
+            x: 4px + index * (parent.button-width+2px); y: 4px;
+            width: parent.button-width; height: parent.height - 8px;
+            Text { text: label; color: index == root.entry.value ? root.accent : root.muted;
+                font-size: 13px * root.font-scale; font-weight: 500; horizontal-alignment: center;
+                vertical-alignment: center; wrap: word-wrap; overflow: elide; }
+            TouchArea { clicked => { root.chosen(root.entry.action,index); } }
+        }
+    }
+    if entry.kind == 5: Text {
+        x: 4px; y: 8px; width: max(1px,parent.width - 8px); height: parent.height - 20px;
+        text: root.entry.title; color: root.muted; font-size: 13px * root.font-scale;
+        wrap: word-wrap; vertical-alignment: center; overflow: elide;
+    }
+    if entry.kind == 6: Rectangle {
+        border-radius: 20px; background: root.container;
+        VerticalLayout {
+            x: 13px; width: max(1px,parent.width - 132px);
+            alignment: center; spacing: 4px;
+            Text { text: root.entry.title; color: root.ink; font-size: 15px * root.font-scale; font-weight: 500; wrap: word-wrap; overflow: elide; }
+            Text { text: root.entry.detail; color: root.muted; font-size: 12px * root.font-scale; wrap: word-wrap; overflow: elide; }
+        }
+        Rectangle {
+            x: parent.width - 112px; width: 100px; height: 44px; border-radius: 16px;
+            background: install.pressed ? root.primary.darker(10%) : root.primary;
+            Text { text: "Установить"; font-size: 13px * root.font-scale; font-weight: 550; color: root.on-primary; horizontal-alignment: center; vertical-alignment: center; }
+            install := TouchArea { clicked => { root.chosen(root.entry.action,0); } }
+        }
+    }
+    if entry.kind == 7: Text {
+        y: 10px; height: parent.height - 24px;
+        text: root.entry.title; color: root.muted; font-size: 12px * root.font-scale;
+        horizontal-alignment: center; vertical-alignment: center;
+    }
+    if entry.kind == 7: TouchArea { clicked => { root.chosen(root.entry.action,0); } }
+    if entry.kind == 8: Rectangle {
+        x: 8px; width: max(1px,parent.width - 62px); height: parent.height;
+        Rectangle {
+            height: 7px; border-radius: 4px; background: root.soft;
+            Rectangle {
+                x: 0; width: parent.width * (root.entry.value - root.entry.minimum)/max(1,root.entry.maximum - root.entry.minimum);
+                height: parent.height; border-radius: 4px; background: root.primary;
+            }
+            Rectangle {
+                x: (parent.width - 6px) * (root.entry.value - root.entry.minimum)/max(1,root.entry.maximum - root.entry.minimum);
+                width: 6px; height: 25px; border-radius: 3px; background: root.primary;
+            }
+        }
+        Text { x: parent.width + 10px; width: 44px; height: parent.height; text: root.entry.value + "%"; color: root.ink;
+            font-size: 14px * root.font-scale; font-weight: 550; horizontal-alignment: center; vertical-alignment: center; }
+        range-touch := TouchArea {
+            function update() {
+                root.chosen(root.entry.action, root.entry.minimum + round(clamp(self.mouse-x / self.width,0,1)*(root.entry.maximum - root.entry.minimum)));
+            }
+            pointer-event(e) => { if e.kind == PointerEventKind.up { self.update(); } }
+            moved => { if self.pressed { self.update(); } }
+        }
+    }
+}
+
+export component SheetScene inherits Window {
+    in property <[SheetRow]> rows;
+    in property <bool> page;
+    in property <bool> layers;
+    in property <bool> dark;
+    in property <string> heading;
+    in property <string> header-title;
+    in property <int> header-action;
+    in property <int> back-action;
+    in property <float> font-scale: 1;
+    callback chosen(int);
+    in property <length> initial-scroll;
+    out property <length> scroll-y: scroll.content-y;
+    private property <length> scroll-limit: max(0px,scroll.content-height - scroll.height);
+    default-font-family: "Roboto";
+    background: transparent;
+    private property <color> ink: dark ? #e7e9ed : #1e2430;
+    private property <color> muted: dark ? #a6adb9 : #606a7b;
+    private property <color> primary: dark ? #9abbf5 : #305fbc;
+    private property <color> accent: dark ? #bdd2f8 : #224f9e;
+    private property <color> soft: dark ? #2c3b54 : #e4edff;
+    private property <color> surface: dark ? #1e2127 : #fff;
+    private property <color> container: dark ? #2a2f38 : #f0f3f8;
+    private property <color> high: dark ? #343a45 : #e7ebf2;
+    private property <color> on-primary: dark ? #142d54 : #fff;
+    private property <color> rule: dark ? #373e49 : #dde2eb;
+    private property <length> margin: root.page ? max(16px,(root.width - 640px)/2) : 16px;
+    private property <length> header-height: root.page ? 65px : 63px;
+
+    Rectangle {
+        border-top-left-radius: root.page ? 0px : 26px;
+        border-top-right-radius: self.border-top-left-radius;
+        background: root.surface;
+        clip: true;
+        if !root.page: Rectangle {
+            y: 8px; width: 32px; height: 3px; border-radius: 2px; background: root.rule;
+        }
+        Rectangle {
+            x: root.margin; width: parent.width - 2*root.margin;
+            y: root.page ? 9px : 18px; height: 44px;
+            if root.page: SheetIconButton {
+                x: 0px; width: 44px; height: 44px; glyph: "BACK"; ink: root.ink; pressed-color: root.container;
+                clicked => { root.chosen(root.back-action * 65536); }
+            }
+            Text {
+                x: root.page ? 54px : 0px;
+                width: max(1px,parent.width - self.x - (root.page ? 0px : root.header-action == 0 ? 44px : root.header-title=="Настройки" ? 92px : 124px));
+                height: parent.height; text: root.heading; font-size: (root.page ? 21px : 20px) * root.font-scale;
+                font-weight: 600; color: root.ink; vertical-alignment: center; overflow: elide;
+            }
+            if !root.page && root.header-action > 0: SheetIconButton {
+                x: parent.width - self.width - 48px; width: root.header-title == "Настройки" ? 44px : 76px; height: 44px;
+                glyph: root.header-title == "Настройки" ? "FILTERS" : ""; label: root.header-title; icon-size: 20px;
+                ink: root.header-title == "Настройки" ? root.muted : root.accent; pressed-color: root.container;
+                clicked => { root.chosen(root.header-action * 65536); }
+            }
+            if !root.page: SheetIconButton {
+                x: parent.width - 44px; width: 44px; height: 44px;
+                glyph: "CLOSE"; ink: root.ink; pressed-color: root.container; icon-size: 20px;
+                clicked => { root.chosen(root.back-action * 65536); }
+            }
+        }
+        if root.page: Rectangle { y: 64px; height: 1px; background: root.rule; }
+        scroll := Flickable {
+            x: root.margin + (root.page ? 0px : 2px); y: root.header-height;
+            width: parent.width - 2*self.x;
+            height: max(1px,parent.height - self.y - (root.layers ? 24px : root.page ? 0px : 10px));
+            content-width: self.width;
+            content-height: max(self.height,list.preferred-height + (root.page ? 12px : 0px) + 8px);
+            // Initial layout can run after the first model assignment. Keep
+            // this binding until the user's first scroll changes content-y.
+            content-y: -min(root.initial-scroll,root.scroll-limit);
+            mouse-drag-pan-enabled: true;
+            list := VerticalLayout {
+                x: 0; y: root.page ? 12px : 0px; width: parent.width; height: self.preferred-height;
+                for row in root.rows: SettingsRow {
+                    width: parent.width;
+                    entry: row; page: root.page; dark: root.dark; font-scale: root.font-scale;
+                    ink: root.ink; muted: root.muted; primary: root.primary; accent: root.accent; soft: root.soft;
+                    surface: root.surface; container: root.container; high: root.high; on-primary: root.on-primary;
+                    chosen(id, value) => { root.chosen(id * 65536 + value); }
+                }
+            }
+        }
+        if root.layers: Rectangle {
+            x: root.margin; y: parent.height - 24px; width: parent.width - 2*root.margin; height: 24px;
+            background: root.surface;
+            Rectangle { height: 1px; y: 0; background: root.rule; }
+            Text { x: 2px; y: 4px; height: 20px; text: "OpenStreetMap"; color: root.muted; font-size: 10px; vertical-alignment: center; }
+        }
+    }
+}

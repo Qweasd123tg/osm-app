@@ -140,7 +140,7 @@ def check_vulkan_libraries(apk, names, require_slint=False, expected_abis=None,
                     raise ValueError("Missing Rust stop layer JNI symbol: " + entry)
         if entry.endswith("/" + SLINT_LIBRARY):
             for owner, symbol in (("SlintDock", "frame"), ("SlintDock", "release"),
-                                  ("SlintRender", "draw")):
+                                  ("SlintRender", "draw"), ("SlintScene", "frame"), ("SlintScene", "dispose")):
                 if f"Java_app_sloi_map_{owner}_{symbol}\0".encode() not in binary:
                     raise ValueError(f"Missing Slint JNI symbol {symbol} ({owner}): {entry}")
 

@@ -10,6 +10,10 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.widget.FrameLayout;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import static app.sloi.map.NativePlacesStore.object;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -32,7 +36,8 @@ import android.widget.TextView;
  * Android handles the window, focus, keyboard, scrolling and accessibility.
  * Every text and interactive control is rendered by SlintRender.
  */
-final class SlintAlert extends Dialog {
+final class SlintAlert extends SlintMotion.PanelDialog {
+    private View animatedRoot;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
 
@@ -108,6 +113,17 @@ final class SlintAlert extends Dialog {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (!fullScreen && content==null && SlintRender.available(activity)) {
+            SlintScene scene=SlintScene.create(activity,SlintScene.MENU,this::menuAction,this::restoreAndroid);
+            if(scene!=null) {
+                installMenu(scene);
+                return;
+            }
+        }
+        installAndroid();
+    }
+
+    private void installAndroid(){
         LinearLayout root = new LinearLayout(activity) {
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
                 int limit = Math.round(activity.getResources().getDisplayMetrics().heightPixels * .90f);
@@ -120,42 +136,14 @@ final class SlintAlert extends Dialog {
                 super.onMeasure(widthSpec, heightSpec);
             }
         };
+        animatedRoot=root;
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackground(fullScreen ? new ColorDrawable(surface) : sheetBackground());
         root.setPadding(dp(14), dp(8), dp(14), dp(12));
 
         // Both the handle and header can drag down the sheet without
         // interfering with scrolling the form or selecting its controls.
-        View.OnTouchListener drag = new View.OnTouchListener() {
-            private float start;
-            private boolean dragging;
-
-            @Override public boolean onTouch(View v, MotionEvent event) {
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN -> {
-                        start = event.getRawY();
-                        dragging = true;
-                        return true;
-                    }
-                    case MotionEvent.ACTION_MOVE -> {
-                        if (dragging && cancellable) root.setTranslationY(Math.max(0, event.getRawY() - start));
-                        return true;
-                    }
-                    case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        if (dragging && cancellable && event.getActionMasked() == MotionEvent.ACTION_UP
-                                && event.getRawY() - start > dp(72)) {
-                            root.setTranslationY(0);
-                            cancel();
-                        } else {
-                            root.setTranslationY(0);
-                        }
-                        dragging = false;
-                        return true;
-                    }
-                    default -> { return dragging; }
-                }
-            }
-        };
+        View.OnTouchListener drag = cancellable ? SlintMotion.drag(this, root) : null;
         android.widget.FrameLayout handleArea = new android.widget.FrameLayout(activity);
         View grip = new View(activity);
         grip.setBackground(round(muted, 3));
@@ -230,6 +218,144 @@ final class SlintAlert extends Dialog {
         root.requestFocus();
     }
 
+    private SlintScene menu;
+    private EditText filterField;
+    private int menuHeader,menuFooter,menuWidth,revision;
+    private int[] heights;
+
+    private int textHeight(CharSequence value,int available,int size,int min,int padding) {
+        if(value==null || value.length()==0)return min;
+        android.text.TextPaint paint=new android.text.TextPaint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        paint.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,
+            size,activity.getResources().getDisplayMetrics()));
+        float scale=activity.getResources().getDisplayMetrics().density;
+        int measured=android.text.StaticLayout.Builder.obtain(value,0,value.length(),paint,Math.max(1,dp(available)))
+            .setIncludePad(false).build().getHeight();
+        return Math.max(min,(int)Math.ceil(measured/scale)+padding);
+    }
+
+    private void installMenu(SlintScene scene){
+        menu=scene;
+        float density=activity.getResources().getDisplayMetrics().density;
+        menuWidth=Math.min(560,Math.round(activity.getResources().getDisplayMetrics().widthPixels/density));
+        menuHeader=textHeight(title,menuWidth-92,20,64,32);
+        int count=(positive!=null?1:0)+(negative!=null?1:0)+(neutral!=null?1:0);
+        menuFooter=12;
+        for(Action item:new Action[]{neutral,negative,positive})if(item!=null)
+            menuFooter=Math.max(menuFooter,textHeight(item.title,(menuWidth-42)/count-16,14,44,18)+20);
+        heights=new int[items==null ? 0 : items.length];
+        int body=0;
+        if(items!=null){
+            for(int i=0;i<items.length;i++) {
+                heights[i]=textHeight(items[i],menuWidth-(singleChoice?100:64),15,50,20);
+                body+=heights[i];
+            }
+        } else body=textHeight(message,menuWidth-54,15,0,20);
+        int filterHeight=filterHint==null ? 0 : groups==null||groups.length==0 ? 58 : 126;
+        int total=dp(menuHeader+body+filterHeight+menuFooter);
+        FrameLayout root=new FrameLayout(activity){
+            @Override protected void onMeasure(int w,int h){
+                int available=Math.round(activity.getResources().getDisplayMetrics().heightPixels*.90f);
+                if(MeasureSpec.getMode(h)!=MeasureSpec.UNSPECIFIED)available=Math.min(available,MeasureSpec.getSize(h));
+                super.onMeasure(w,MeasureSpec.makeMeasureSpec(Math.min(total,available),MeasureSpec.EXACTLY));
+            }
+        };
+        animatedRoot=root;
+        root.setFocusableInTouchMode(true);
+        root.addView(scene,MATCH,MATCH);
+        if(cancellable){
+            View.OnTouchListener drag=SlintMotion.drag(this,root);
+            scene.setOnTouchListener(new View.OnTouchListener(){
+                boolean active;
+                @Override public boolean onTouch(View v,MotionEvent e){
+                    if(e.getActionMasked()==MotionEvent.ACTION_DOWN)
+                        active=e.getY()<dp(menuHeader) && e.getX()<v.getWidth()-dp(62);
+                    return active && drag.onTouch(v,e);
+                }
+            });
+        }
+        if(filterHint!=null){
+            filterField=new EditText(activity);
+            filterField.setTextColor(text);
+            filterField.setHintTextColor(muted);
+            filterField.setHint(filterHint);
+            filterField.setContentDescription(filterHint);
+            filterField.setBackground(null);
+            filterField.setTextSize(14);
+            filterField.setPadding(0,0,0,0);
+            filterField.setSingleLine(true);
+            filterField.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(MATCH,dp(46),Gravity.TOP);
+            lp.setMargins(dp(59),dp(menuHeader+filterHeight-58),dp(60),0);
+            root.addView(filterField,lp);
+            filterField.addTextChangedListener(new TextWatcher(){
+                public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+                public void onTextChanged(CharSequence s,int start,int before,int count){}
+                public void afterTextChanged(Editable value){publishMenu();}
+            });
+        }
+        NativeSheet.attachScrim(activity,root,dark);
+        setContentView(root);
+        root.requestFocus();
+        publishMenu();
+    }
+    private void publishMenu(){
+        if(menu==null)return;
+        JSONArray directions=new JSONArray(),rows=new JSONArray(),actions=new JSONArray();
+        String query=filterField==null?"":searchable(filterField.getText());
+        if(groups!=null)for(int i=0;i<groups.length;i++){
+            directions.put(object("command",100+i,"label",groups[i].toString(),"selected",selectedGroup==i));
+        }
+        if(positive!=null || negative!=null || neutral!=null){
+            Action[] buttons={neutral,negative,positive};
+            for(int i=0;i<buttons.length;i++)if(buttons[i]!=null){
+                actions.put(object("command",10+i,"label",buttons[i].title.toString(),"selected",i==2));
+            }
+        }
+        int scrollStart=0;
+        if(items==null){
+            if(message!=null)rows.put(object("label",message.toString(),
+                "extent",textHeight(message,menuWidth-54,15,0,20)));
+        }else for(int i=0;i<items.length;i++){
+            if(itemGroups!=null && itemGroups[i]!=selectedGroup)continue;
+            if(!query.isEmpty()&&!searchable(items[i]).contains(query))continue;
+            if(i<checkedItem)scrollStart+=heights[i];
+            rows.put(object("label",items[i].toString(),"extent",heights[i],"command",1000+i,"selected",checkedItem==i));
+        }
+        JSONObject data=object("title",title==null?"":title.toString(),"description",items==null,
+            "header",menuHeader,"footer",menuFooter,"cancel",cancellable,"filter",filterField!=null,
+            "query",filterField!=null && filterField.length()!=0,"start",scrollStart,"revision",++revision,
+            "groups",directions,"items",rows,"actions",actions);
+        menu.update(data.toString(),dark);
+    }
+    private void menuAction(int id){
+        if(menu==null||!isShowing())return;
+        if(id==1 && cancellable)cancel();
+        else if(id==2 && filterField!=null)filterField.setText("");
+        else if(id>=1000 && items!=null && id-1000<items.length){
+            int index=id-1000;
+            if(singleChoice)checkedItem=index;
+            if(itemListener!=null)itemListener.onClick(this,index);
+            if(!singleChoice)dismiss();
+            else if(isShowing())publishMenu();
+        }else if(id>=100 && groups!=null && id-100<groups.length){
+            selectedGroup=id-100;publishMenu();
+        }else if(id>=10 && id<=12){
+            Action command=id==10?neutral:id==11?negative:positive;
+            if(command==null)return;
+            int which=id==10?BUTTON_NEUTRAL:id==11?BUTTON_NEGATIVE:BUTTON_POSITIVE;
+            if(command.listener!=null)command.listener.onClick(this,which);
+            if(isShowing()){
+                if(command.listener==null)SlintMotion.close(this,false);else dismiss();
+            }
+        }
+    }
+    private void restoreAndroid(){
+        if(!isShowing()||menu==null)return;
+        menu=null;
+        installAndroid();
+        SlintMotion.enter(this,animatedRoot,false,false);
+    }
     private TextView label(CharSequence value, int size, boolean bold) {
         TextView view = SlintRender.text(activity);
         view.setText(value);
@@ -427,8 +553,10 @@ final class SlintAlert extends Dialog {
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-        window.setWindowAnimations(android.R.style.Animation_Dialog);
+        window.setWindowAnimations(0);
+        boolean opening=!isShowing();
         super.show();
+        if(opening) SlintMotion.enter(this,animatedRoot,fullScreen,fullScreen && title!=null);
         window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         window.setLayout(fullScreen ? MATCH : Math.min(activity.getResources().getDisplayMetrics().widthPixels, dp(560)),

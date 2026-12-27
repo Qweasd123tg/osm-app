@@ -18,6 +18,7 @@ import android.view.View;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -44,13 +45,22 @@ final class NativeOfflineScreen {
     private final SlintAlert dialog;
     private final boolean dark;
     private final int ink, muted, accent, accentStrong, container, high, surface, line, danger, primaryText;
-    private final TextView areaStatus, coverage, cityTitle, cityStatus, placeStatus, streetStatus, routeStatus, transitStatus;
+    private final TextView areaStatus, coverage, cityTitle, cityStatus, placeStatus, streetStatus, routeStatus, transitStatus, transitTitle;
     private final EditText name;
     private final LinearLayout areaList;
     private final Button areaDownload, automatic, cityDownload, cityImport, cityRemove, placeRetry, routeRetry,
         streetOpen, streetRetry, transitDownload, transitImport, transitRemove;
     private final ProgressBar areaProgress, cityProgress, transitProgress;
     private NativeOffline.ScreenState state;
+    private final LinearLayout androidRoot;
+    private final ScrollView androidScroll;
+    private final FrameLayout page;
+    private SlintScene scene;
+    private SlintOfflineModel sceneModel;
+    private boolean editingName, imeSeen;
+    private int previewCounter=100;
+    private final java.util.Map<String,Integer> areaActions=new java.util.HashMap<>();
+
     private List<NativeOffline.Area> listed;
     private final List<Button> areaRefreshButtons = new ArrayList<>(), areaRemoveButtons = new ArrayList<>();
     private Button armed;
@@ -74,6 +84,7 @@ final class NativeOfflineScreen {
         danger = dark ? 0xffffb4aa : 0xffa4372d;
         primaryText = dark ? 0xff142d54 : Color.WHITE;
         LinearLayout root = column();
+        androidRoot=root;
         root.setFocusableInTouchMode(true);
         root.setPadding(dp(2), 0, dp(2), 0);
         LinearLayout header = row();
@@ -88,6 +99,7 @@ final class NativeOfflineScreen {
         divider.setBackgroundColor(line);
         root.addView(divider, -1, Math.max(1, dp(1)));
         ScrollView scroll = new ScrollView(activity);
+        androidScroll=scroll;
         scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         scroll.setVerticalScrollBarEnabled(false);
         LinearLayout body = column();
@@ -162,7 +174,8 @@ final class NativeOfflineScreen {
 
         section(body, "Общественный транспорт");
         LinearLayout transitCard = card(body);
-        append(transitCard, text("Наземный транспорт Петербурга", 16, ink, true), 0);
+        transitTitle=text("Наземный транспорт Петербурга",16,ink,true);
+        append(transitCard, transitTitle, 0);
         transitStatus = text("Проверяю пакет…", 13, muted, false);
         append(transitCard, transitStatus, 4);
         transitProgress = progress("Подготовка транспорта");
@@ -178,7 +191,29 @@ final class NativeOfflineScreen {
         actions(transitActions, transitDownload, transitImport, transitRemove);
         append(transitCard, transitActions, 10);
 
-        dialog = new SlintAlert.Builder(activity, dark).setFullScreen(true).setView(root).setScrollContent(false)
+        page=new FrameLayout(activity);
+        page.addView(root,new FrameLayout.LayoutParams(-1,-1));
+        scene=SlintScene.create(activity,SlintScene.OFFLINE,id->{
+            if(sceneModel!=null)sceneModel.dispatch(id);
+            syncScene();
+        },this::fallback);
+        if(scene!=null){
+            page.addView(scene,new FrameLayout.LayoutParams(-1,-1));
+            root.setVisibility(View.GONE);
+        }
+        name.setOnFocusChangeListener((v,focused)->{
+            if(!focused&&editingName)finishName();
+        });
+        page.getViewTreeObserver().addOnGlobalLayoutListener(()->{
+            if(!editingName||scene==null)return;
+            boolean keyboard=keyboardVisible();
+            if(keyboard)imeSeen=true;
+            else if(imeSeen) {
+                root.requestFocus();
+                finishName();
+            }
+        });
+        dialog = new SlintAlert.Builder(activity, dark).setFullScreen(true).setView(page).setScrollContent(false)
             .setOnCancelListener(d -> {
                 if (!activity.isFinishing() && !activity.isDestroyed()) back.run();
             }).setOnDismissListener(d -> { disarm(); offline.dismissMenu(this); }).create();
@@ -270,6 +305,84 @@ final class NativeOfflineScreen {
         control(transitImport, "Из файла", !next.transitWorking(), !next.transitWorking());
         control(transitRemove, "Удалить", !next.transitWorking(), !next.transitWorking() && transit != null);
         updateProgress(transitProgress, transportBusy, next.transitDone(), next.transitTotal());
+        syncScene();
+    }
+
+    private boolean keyboardVisible(){
+        if(android.os.Build.VERSION.SDK_INT>=30&&page.getRootWindowInsets()!=null)
+            return page.getRootWindowInsets().isVisible(android.view.WindowInsets.Type.ime());
+        android.graphics.Rect visible=new android.graphics.Rect();
+        page.getWindowVisibleDisplayFrame(visible);
+        return activity.getResources().getDisplayMetrics().heightPixels-visible.bottom>dp(120);
+    }
+    private void fallback(){
+        if(scene!=null)page.removeView(scene);
+        scene=null;editingName=false;imeSeen=false;
+        androidRoot.setVisibility(View.VISIBLE);
+    }
+    private void editName(){
+        if(scene==null||!name.isEnabled())return;
+        editingName=true;imeSeen=false;
+        scene.setVisibility(View.GONE);
+        androidRoot.setVisibility(View.VISIBLE);
+        androidScroll.scrollTo(0,0);
+        name.requestFocus();
+        name.setSelection(name.length());
+        name.post(()->{
+            if(!editingName||!name.hasFocus())return;
+            InputMethodManager keyboard=activity.getSystemService(InputMethodManager.class);
+            if(keyboard!=null)keyboard.showSoftInput(name,InputMethodManager.SHOW_IMPLICIT);
+        });
+    }
+    private void finishName(){
+        if(!editingName)return;
+        editingName=false;imeSeen=false;
+        if(scene==null)return;
+        InputMethodManager keyboard=activity.getSystemService(InputMethodManager.class);
+        if(keyboard!=null)keyboard.hideSoftInputFromWindow(name.getWindowToken(),0);
+        name.clearFocus();
+        syncScene();
+        androidRoot.setVisibility(View.GONE);
+        scene.setVisibility(View.VISIBLE);
+        page.requestFocus();
+    }
+    private void syncScene(){
+        if(scene==null||state==null)return;
+        SlintOfflineModel model=new SlintOfflineModel();
+        model.on(1,this::back);
+        model.group("Карта",true);
+        model.label(areaStatus,false);model.label(coverage,false);
+        model.input(name,2,this::editName);
+        model.buttons(model.button(areaDownload,3,1));
+        model.progress(areaProgress);
+        model.buttons(model.button(automatic,4,0));
+        if(!state.areas().isEmpty()){
+            model.group("",false);
+            for(int i=0;i<state.areas().size();i++){
+                NativeOffline.Area area=state.areas().get(i);
+                int base=areaActions.computeIfAbsent(area.id(),key->{int value=previewCounter;previewCounter+=3;return value;});
+                model.area(area.name(),NativeOffline.size(area.size()),base,()->offline.openArea(area),
+                    model.button(areaRefreshButtons.get(i),base+1,3),
+                    model.button(areaRemoveButtons.get(i),base+2,4));
+            }
+        }
+        model.group("Пакет города",true);
+        model.label(cityTitle,true);model.label(cityStatus,false);
+        model.buttons(model.button(cityDownload,5,1),model.button(cityImport,6,0),model.button(cityRemove,7,2));
+        model.progress(cityProgress);
+        model.group("",false);
+        model.label(placeStatus,false);model.buttons(model.button(placeRetry,8,0));
+        model.label(streetStatus,false);model.label(routeStatus,false);
+        model.buttons(model.button(routeRetry,9,0));
+        model.buttons(model.button(streetOpen,10,0));
+        model.buttons(model.button(streetRetry,11,0));
+        model.group("Общественный транспорт",true);
+        model.label(transitTitle,true);
+        model.label(transitStatus,false);
+        model.progress(transitProgress);
+        model.buttons(model.button(transitDownload,12,1),model.button(transitImport,13,0),model.button(transitRemove,14,2));
+        sceneModel=model;
+        scene.update(model.json(),dark);
     }
 
     private void populateAreas(List<NativeOffline.Area> areas) {
@@ -366,7 +479,7 @@ final class NativeOfflineScreen {
             button.setBackground(round(high, 16));
             set(button, "Удалить?");
         } else set(button, label + "?");
-        button.postDelayed(() -> { if (armed == button) disarm(); }, 4200);
+        button.postDelayed(() -> { if (armed == button) { disarm();syncScene(); } }, 4200);
     }
     private void disarm() {
         if (armed == null) return;

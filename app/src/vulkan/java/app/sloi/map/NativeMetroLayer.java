@@ -310,7 +310,7 @@ final class NativeMetroLayer {
                 bounds.include(latLng(line.sw())).include(latLng(line.ne()));
             }
             map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(),
-                dp(30),dp(70),dp(30),Math.max(dp(64),bottomPadding)),450);
+                dp(20),dp(87),dp(20),Math.max(dp(64),bottomPadding)),450);
         }
     }
     void menu(){

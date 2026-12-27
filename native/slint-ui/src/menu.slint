@@ -1,0 +1,121 @@
+import { Glyph } from "icons.slint";
+
+export struct MenuEntry {
+    label: string, command: int, selected: bool, start: float, extent: float,
+}
+
+component MenuLabel inherits Text {
+    vertical-alignment: center;
+    overflow: elide;
+    wrap: word-wrap;
+}
+
+export component MenuPanel inherits Window {
+    in property <bool> dark;
+    in property <float> font-scale;
+    in property <bool> closable;
+    in property <string> heading;
+    in property <bool> filter;
+    in property <bool> query;
+    in property <bool> description;
+    in property <[MenuEntry]> buttons;
+    in property <[MenuEntry]> directions;
+    in property <[MenuEntry]> entries;
+    in property <float> header;
+    in property <float> footer;
+    in property <float> extent;
+    in property <float> scroll-start;
+    in property <int> revision;
+    callback chosen(int);
+    background: transparent;
+    default-font-family: "Roboto";
+    private property <color> ink: dark ? #e7e9ed : #1e2430;
+    private property <color> muted: dark ? #a6adb9 : #606a7b;
+    private property <color> accent: dark ? #bdd2f8 : #224f9e;
+    private property <color> primary: dark ? #9abbf5 : #305fbc;
+    private property <color> paper: dark ? #1e2127 : white;
+    private property <color> container: dark ? #2a2f38 : #f0f3f8;
+    private property <color> soft: dark ? #2c3b54 : #e4edff;
+    private property <color> line: dark ? #373e49 : #dde2eb;
+    private property <length> inner: max(0px,root.width - 32px);
+    private property <length> filter-height: !filter ? 0px : directions.length==0 ? 58px : 126px;
+    Rectangle {
+        background: root.paper;
+        border-top-left-radius: 26px; border-top-right-radius: 26px;
+    }
+    Rectangle { y: 8px; width: 32px; height: 4px; border-radius: 3px; background: root.line; }
+    MenuLabel {
+        x: 16px; y: 15px; width: root.inner - (root.closable ? 44px : 0px); height: root.header*1px - 18px;
+        font-size: 20px*root.font-scale; font-weight: 600; text: root.heading; color: root.ink;
+    }
+    if root.closable: Rectangle {
+        x: root.width - 60px; y: 16px; width: 44px; height: 44px; border-radius: 22px;
+        background: close.pressed ? root.container : transparent;
+        Glyph { name: "CLOSE"; width: 21px; height: 21px; ink: root.ink; }
+        close := TouchArea {clicked => {root.chosen(1);}}
+    }
+    if root.filter: Rectangle {
+        x: 16px; width: root.inner; y: root.header*1px; height: root.filter-height;
+        for item[i] in root.directions: Rectangle {
+            x: i*(self.width + 4px); y: 0px; height: 60px;
+            width: (root.inner + 4px)/max(1,root.directions.length) - 4px;
+            border-radius: item.selected ? 24px : 12px;
+            background: tab.pressed ? root.soft : item.selected ? root.primary : root.container;
+            animate border-radius, background { duration: 160ms; easing: ease-in-out; }
+            MenuLabel {
+                width: parent.width - 18px; height: parent.height - 6px;
+                text: item.label; font-size: 12px*root.font-scale; font-weight: 550;
+                color: item.selected ? (root.dark ? #142d54 : white) : root.ink;
+            }
+            tab := TouchArea { clicked => { root.chosen(item.command); } }
+        }
+        Rectangle {
+            y: parent.height - 58px; height: 46px; width: parent.width;
+            border-radius: 18px; background: root.container;
+            Glyph { x: 13px; width: 20px; height: 20px; name: "SEARCH"; ink: root.muted; }
+            if root.query: Rectangle {
+                width: 44px; height: 44px; x: parent.width - self.width;
+                Glyph { name: "CLOSE"; width: 18px; height: 18px; ink: root.muted; }
+                TouchArea {clicked => {root.chosen(2);}}
+            }
+        }
+    }
+    changed revision => { rows.content-y = -min(max(0px, rows.content-height - rows.height), root.scroll-start * 1px); }
+    rows := Flickable {
+        x: 16px; y: root.header * 1px + root.filter-height;
+        height: max(0px, root.height - self.y - root.footer*1px); width: root.inner;
+        content-width: self.width; content-height: max(self.height,root.extent*1px);
+        if root.filter && root.entries.length==0: MenuLabel {
+            x: 13px; y: 0px; width: root.inner - 26px; height: 44px;
+            text: "Остановки не найдены"; font-size: 14px; color: root.muted;
+        }
+        for item in root.entries: Rectangle {
+            x: 0px; y: item.start*1px; width: root.inner; height: item.extent*1px;
+            if self.y + self.height >= -rows.content-y - 64px && self.y <= -rows.content-y + rows.height + 64px: Rectangle {
+                border-radius: 14px; background: item.selected ? root.soft : pressed.pressed && !root.description ? root.container : transparent;
+                MenuLabel {
+                    x: root.description ? 3px : 13px;
+                    width: parent.width - self.x - (item.selected ? 44px : 10px);
+                    height: parent.height - 6px;
+                    text: item.label; font-size: 15px * root.font-scale;
+                    color: item.selected ? root.accent : root.ink;
+                }
+                if item.selected: Glyph { x: parent.width - 32px; name: "CHECK"; ink: root.accent; width: 20px; height: 20px; }
+                pressed := TouchArea { enabled: !root.description; clicked => {root.chosen(item.command);} }
+            }
+        }
+    }
+    for item[i] in root.buttons: Rectangle {
+        x: 16px + i*(self.width + 6px); y: root.height - root.footer*1px + 8px;
+        width: (root.inner+6px)/max(1, root.buttons.length) - 6px;
+        height: root.footer*1px - 20px;
+        border-radius: 22px;
+        background: button.pressed ? root.soft : item.selected ? root.primary : root.container;
+        MenuLabel {
+            text: item.label; width: parent.width - 10px; height: parent.height - 5px;
+            horizontal-alignment: center; font-size: 14px*root.font-scale; font-weight: 550;
+            color: item.selected && !button.pressed ? (root.dark ? #142d54 : white) : root.accent;
+        }
+        button := TouchArea { clicked => {root.chosen(item.command);} }
+    }
+}

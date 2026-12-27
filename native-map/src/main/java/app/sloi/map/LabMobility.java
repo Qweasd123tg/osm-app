@@ -62,6 +62,11 @@ final class LabMobility {
     private java.util.Set<String> numbers = Collections.emptySet();
     private boolean navigating;
     private long originRevision;
+    private long fitGeneration, fitStartedAt;
+    private boolean fitInProgress;
+    private boolean cameraHeld;
+    private Runnable journeyReturn;
+
     private LabTransit.Line line;
     private int directionIndex;
     private String mode = "transit", error = "", feedLabel = "Транспорт";
@@ -80,6 +85,8 @@ final class LabMobility {
         this.view = view;
         this.map = map;
         this.controls = controls;
+        controls.cameraHold(this::holdCardCamera);
+        controls.onJourneyCollapsed(this::returnFromJourney);
         this.classic = classic;
         prefs = view.getContext().getSharedPreferences("vulkan-map", 0);
         live = prefs.getBoolean("live", classic==null);
@@ -116,7 +123,19 @@ final class LabMobility {
 
     void origin(LatLng start) { setEndpoint(true,start,null); }
 
-    void destination(LatLng target) { setEndpoint(false,target,null); }
+    void destination(LatLng target) { destination(target,null); }
+
+    void destination(LatLng target,Runnable returnTo) {
+        if(!interactive()||target==null)return;
+        setEndpoint(false,target,null);
+        journeyReturn=returnTo;
+    }
+
+    private void returnFromJourney(){
+        Runnable callback=journeyReturn;
+        journeyReturn=null;
+        if(callback!=null)callback.run();
+    }
 
     private static String endpointName(LatLng point) {
         if(point==null)return "";
@@ -131,6 +150,7 @@ final class LabMobility {
         pickEndpoint=0;
         controls.pointPicking(null,null);
         controls.expandPanel();
+        cameraHeld=false;
         originRevision++;
         String label=name==null||name.trim().isEmpty()?endpointName(point):name;
         if(origin){a=point;aLabel=label;gpsOrigin="Моё место".equals(label);}
@@ -208,6 +228,7 @@ final class LabMobility {
     void openLine(String id, String name) {
         if (!interactive() || id == null || id.isEmpty()) return;
         reset();
+        controls.expandPanel();
         lineId = id;
         lineName = name;
         requestPath();
@@ -416,7 +437,10 @@ final class LabMobility {
     }
 
     void remember(android.graphics.PointF point) {
-        if(interactive())markers.remember(map,point);
+        if(interactive()){
+            if(point!=null)holdCardCamera();
+            markers.remember(map,point);
+        }
     }
 
     private boolean tap(LatLng point) {
@@ -467,8 +491,10 @@ final class LabMobility {
         if (filters) { filters = false; card(); return true; }
         if (!trip && selected == null && lineId == null) return false;
         if(trip&&!navigating&&!routes.isEmpty()&&controls.collapsePanel())return true;
+        Runnable callback=trip?journeyReturn:null;
         reset();
         controls.closePanel();
+        if(callback!=null)callback.run();
         return true;
     }
 
@@ -483,9 +509,12 @@ final class LabMobility {
     }
 
     private void reset() {
+        journeyReturn=null;
         originRevision++;
         pickEndpoint=0;
         controls.pointPicking(null,null);
+        holdCardCamera();
+        cameraHeld=false;
         if (platform!=null) platform.overview(false);
         stopNavigation();
         stopPlan();
@@ -542,6 +571,9 @@ final class LabMobility {
     }
 
     private void requestPath() {
+        holdCardCamera();
+        controls.expandPanel();
+        cameraHeld=false;
         originRevision++;
         stopNavigation();
         stopPlan();
@@ -567,7 +599,7 @@ final class LabMobility {
                         busy = false;
                         render();
                         card();
-                        if (lineId != null && interactive() && !filters) fit();
+                        if (lineId != null && interactive() && !filters && !cameraHeld) fit();
                     });
                 } else {
                     List<LabRouter.Route> result = platform != null ? platform.plan(router, method, start, end)
@@ -579,7 +611,7 @@ final class LabMobility {
                         busy = false;
                         render();
                         card();
-                        if (interactive() && !filters) fit();
+                        if (interactive() && !filters && !cameraHeld) fit();
                     });
                 }
             } catch (IOException | RuntimeException e) {
@@ -627,12 +659,24 @@ final class LabMobility {
         idle();
     }
 
+    private void holdCardCamera() {
+        cameraHeld=true;
+        fitGeneration++;
+        if(fitInProgress && SystemClock.uptimeMillis()-fitStartedAt<500) map.cancelTransitions();
+        fitInProgress=false;
+    }
+
     private void fit() {
-        // Wait for the card's real height, including wrapping and the system navigation inset.
-        long ticket = planVersion;
+        // Wait for actual card geometry. A gesture or a newer fit invalidates
+        // this callback even if it was queued after a successful request.
+        cameraHeld=false;
+        long ticket=planVersion;
+        long generation=++fitGeneration;
         view.postOnAnimation(() -> view.post(() -> {
-            if (interactive() && ticket == planVersion && !filters) {
+            if(interactive()&&ticket==planVersion&&generation==fitGeneration&&!filters&&!controls.isCollapsed()){
                 if (platform!=null) platform.overview(true);
+                fitInProgress=true;
+                fitStartedAt=SystemClock.uptimeMillis();
                 path.fit(map, view.getHeight(), controls.coveredHeight());
             }
         }));
@@ -657,13 +701,18 @@ final class LabMobility {
     private void card() {
         if (!attached || scene != null || closed) return;
         if (platform != null) platform.stateChanged();
+        controls.collapseAllowed(!navigating);
+        controls.lineCard(!filters&&!trip&&lineId!=null?lineId:null);
         controls.paging(!navigating && trip && !filters && routes.size()>1 ? this::swipePage : null);
         controls.transportDirections(!filters&&!trip&&line!=null ? line.directions() : emptyList(),
             directionIndex,this::chooseDirection);
         controls.transportStops(!filters&&!trip&&line!=null ? visibleStops() : emptyList(), stop -> {
             LatLng point=new LatLng(stop.lat(),stop.lon());
+            holdCardCamera();
             map.easeCamera(CameraUpdateFactory.newLatLngZoom(point,16.5),360);
-            if(platform!=null)platform.place(point);
+            // The classic line sheet remains visible while inspecting a stop.
+            // Its row stays selected and the map focuses the stop.
+            if(platform!=null&&lineId==null)platform.place(point);
         });
         List<Choice> actions = new ArrayList<>();
         if (filters) {
@@ -756,7 +805,9 @@ final class LabMobility {
                 if (!routes.isEmpty()) {
                     actions.add(option("Сохранить", () -> platform.saveJourney(a, b, mode)));
                     actions.add(new Choice("В путь", true, () -> {
+                        if(navigating)return;
                         navigating = true;
+                        controls.collapseAllowed(false);
                         controls.paging(null);
                         platform.navigate(routes.get(index), b);
                     }));
@@ -780,7 +831,9 @@ final class LabMobility {
 
     private void page(int delta) {
         stopNavigation();
-        index = Math.floorMod(index + delta, routes.size());
+        if(routes.isEmpty()) return;
+        index = platform==null?Math.floorMod(index + delta, routes.size()):
+            Math.max(0,Math.min(routes.size()-1,index+delta));
         render();
         card();
         fit();

@@ -92,4 +92,29 @@ public class NativePlacesStoreTest {
         assertEquals("45А",NativePlacesSearch.routeQuery("автобус 45a").number());
         assertNull(NativePlacesSearch.routeQuery("Невский 40"));
     }
+    @Test public void removingCategoryPreservesPlacesAndJourneysDuringConcurrentWrite() {
+        Memory memory=new Memory();
+        NativePlacesStore store=new NativePlacesStore(memory);
+        store.category("grp","Дела","#25824d",true);
+        JSONObject favorite=object("id","one","role","favorite","name","Кафе","address","",
+            "latitude",59,"longitude",30,"categoryId","grp","marker",object("text","☕","color","#3272dc"));
+        store.save(favorite,false);
+        JSONObject journey=object("id","trip","name","На работу","categoryId","grp",
+            "mode","walk","pinned",false,"from",JSONObject.NULL,
+            "to",object("latitude",59.9,"longitude",30.3,"name","Куда"),
+            "preferences",object("sort","recommended","directOnly",false,
+                "transportTypes",new org.json.JSONArray(java.util.List.of("bus","tram","trolley","subway"))));
+        store.save(journey,true);
+        store.removeCategory("grp");
+        assertTrue(store.categories().isEmpty());
+        assertEquals("",store.places().get(0).optString("categoryId"));
+        assertEquals("☕",store.places().get(0).optJSONObject("marker").optString("text"));
+        assertEquals("",store.journeys().get(0).optString("categoryId"));
+        // Simulate a classic client saving the stale category after the
+        // deletion's second document write.
+        store.save(journey,true);
+        assertEquals("trip",store.journeys().get(0).optString("id"));
+        assertEquals("",store.journeys().get(0).optString("categoryId"));
+    }
+
 }

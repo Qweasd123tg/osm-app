@@ -2,6 +2,8 @@ package app.sloi.map;
 
 import android.content.Context;
 import android.widget.Button;
+import android.view.View;
+import java.util.function.Supplier;
 import android.widget.TextView;
 import java.util.List;
 
@@ -20,6 +22,11 @@ interface LabWidgets {
 
     default Button button(Context context) {
         return new Button(context);
+    }
+
+    default View tripCard(Context context, LabRouter.Route route, int position, int total,
+                          boolean active, boolean dark, Runnable start, Supplier<View> fallback) {
+        return fallback.get();
     }
 
     default LabTimeline timeline(Context context, List<LabTimeline.Segment> segments, boolean dark) {

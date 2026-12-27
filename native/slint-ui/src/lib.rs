@@ -1,6 +1,17 @@
 //! Slint surfaces for map controls, sheets, forms and route cards.
 //! The UI thread owns the components. The map never goes through this buffer.
 
+mod menu;
+mod offline;
+mod options;
+mod places;
+mod places_editor;
+mod point;
+mod scene;
+mod sheet;
+mod transport;
+mod trip;
+mod ui;
 mod widgets;
 
 use slint::platform::{

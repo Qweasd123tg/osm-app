@@ -1,0 +1,71 @@
+import { Glyph } from "icons.slint";
+export component PointPanel inherits Window {
+    in property <bool> dark;
+    in property <float> font-scale;
+    in property <string> heading;
+    in property <string> detail;
+    in property <string> coordinates;
+    in property <bool> saved;
+    callback chosen(int);
+    background: transparent;
+    default-font-family: "Roboto";
+    private property <color> paper: dark ? #1e2127 : white;
+    private property <color> ink: dark ? #e7e9ed : #1e2430;
+    private property <color> muted: dark ? #a6adb9 : #606a7b;
+    private property <color> accent: dark ? #9abbf5 : #305fbc;
+    private property <color> strong: dark ? #bdd2f8 : #224f9e;
+    private property <color> surface: dark ? #2a2f38 : #f0f3f8;
+    private property <color> soft: dark ? #2c3b54 : #e4edff;
+    private property <length> caption-width: root.width - 76px;
+    Rectangle { background: root.paper; border-radius: 26px; }
+    VerticalLayout {
+        x: 17px; y: 12px; width: root.caption-width; height: root.height - 109px;
+        alignment: center; spacing: 3px;
+        Text {
+            text: root.heading; color: root.ink; font-size: 19px * root.font-scale; font-weight: 600;
+            wrap: word-wrap; overflow: elide; max-height: 48px * root.font-scale;
+        }
+        if root.detail != "": Text {
+            text: root.detail; color: root.muted; font-size: 13px * root.font-scale;
+            wrap: word-wrap; overflow: elide; max-height: 36px * root.font-scale;
+        }
+    }
+    Rectangle {
+        x: root.width - 54px; y: 9px; width: 44px; height: 44px;
+        background: close.pressed ? root.surface : transparent; border-radius: 22px;
+        Glyph { width: 22px; height: 22px; name: "CLOSE"; ink: root.muted; }
+        close := TouchArea { clicked => { root.chosen(1); } }
+    }
+    Rectangle {
+        x: 17px; y: root.height - 97px; width: root.width - 34px; height: 34px;
+        Glyph { x: 0px; width: 16px; height: 16px; name: "COPY"; ink: root.muted; }
+        Text {
+            x: 23px; width: parent.width - self.x; text: root.coordinates;
+            font-size: 13px * root.font-scale; color: copy.pressed ? root.strong : root.muted;
+        }
+        copy := TouchArea { clicked => {root.chosen(2);} }
+    }
+    HorizontalLayout {
+        x: 15px; y: root.height - 57px; height: 44px; width: root.width - 30px; spacing: 7px;
+        for mark[i] in ["DIRECTIONS","FROM",root.saved ? "BOOKMARK" : "BOOKMARK_ADD","SHARE"]: Rectangle {
+            min-width: 44px; max-width: i<2 ? 300px : 44px; horizontal-stretch: i<2 ? 1 : 0;
+            border-radius: 17px;
+            background: pressed.pressed ? root.soft : i==0 ? root.accent : i==2 && root.saved ? root.soft : root.surface;
+            animate background {duration: 125ms;}
+            private property <color> fg: i==0 && !pressed.pressed ? (root.dark ? #142d54 : white) : root.strong;
+            private property <bool> label: i<2 && self.width>=68px;
+            private property <bool> icon: !self.label || self.width>=95px*root.font-scale;
+            if icon: Glyph {
+                name: mark; ink: parent.fg; width: 21px; height: 21px;
+                x: parent.label ? max(4px, (parent.width - title.preferred-width - 27px)/2) : (parent.width - self.width)/2;
+            }
+            title := Text {
+                text: parent.label ? (i==0 ? "Сюда" : "Отсюда") : ""; font-size: 14px*root.font-scale;
+                color: parent.fg; font-weight: 550;
+                x: parent.icon ? 27px : 0px; width: parent.width - self.x;
+                horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+            }
+            pressed := TouchArea { clicked => {root.chosen(3+i);} }
+        }
+    }
+}

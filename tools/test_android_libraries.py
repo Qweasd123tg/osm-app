@@ -15,7 +15,8 @@ import verify
 
 STOP_SYMBOLS = b"Java_app_sloi_map_StopNameLayer_initialize\0Java_app_sloi_map_StopNameLayer_visible\0"
 SLINT_SYMBOLS = (b"Java_app_sloi_map_SlintDock_frame\0Java_app_sloi_map_SlintDock_release\0"
-                 b"Java_app_sloi_map_SlintRender_draw\0")
+                 b"Java_app_sloi_map_SlintRender_draw\0Java_app_sloi_map_SlintScene_frame\0"
+                 b"Java_app_sloi_map_SlintScene_dispose\0")
 
 
 def elf(abi, alignment=16384, symbols=b""):
