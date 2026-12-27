@@ -72,8 +72,8 @@ use OpenFreeMap over HTTPS. No registration or API key is required. See the
 [Quick Start](https://openfreemap.org/quick_start/) and
 [Terms of Service](https://openfreemap.org/tos/).
 
-The APK includes 15 MapLibre glyph blocks from **Noto Sans 2.008** (Regular,
-Bold and Italic), covering selected Latin, Cyrillic and punctuation ranges.
+The APK includes 18 MapLibre glyph blocks from **Noto Sans 2.008** (Regular,
+Bold and Italic), covering selected Latin, Cyrillic, punctuation and symbols such as №.
 Keep [the source notice](map-fonts/NOTICE.txt) and [SIL OFL 1.1](map-fonts/OFL.txt)
 with the files. Run `node tools/prepare_map_fonts.mjs --check` from the
 repository root to verify the bundled files offline. Omit `--check` to rebuild.

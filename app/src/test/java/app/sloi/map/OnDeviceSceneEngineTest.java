@@ -481,6 +481,34 @@ public final class OnDeviceSceneEngineTest {
         assertEquals("Каменка", alternative.getString("street"));
     }
 
+    @Test public void productionConstructorDefersEachCachePrunerToItsWriter() throws Exception {
+        File root = Files.createTempDirectory("sloi-deferred-prune-").toFile();
+        File raw = new File(root, "raw"), generated = new File(root, "generated"), viewport = new File(root, "viewport");
+        assertTrue(raw.mkdir()); assertTrue(generated.mkdir()); assertTrue(viewport.mkdir());
+        File rawTemp = new File(raw, "stale.tmp"), generatedTemp = new File(generated, "stale.tmp"),
+            viewportTemp = new File(viewport, "stale.tmp");
+        for (File file : Arrays.asList(rawTemp, generatedTemp, viewportTemp)) {
+            Files.write(file.toPath(), new byte[1]);
+            assertTrue(file.setLastModified(1_000L));
+        }
+        OnDeviceSceneEngine engine = new OnDeviceSceneEngine(raw, generated, viewport, null, null, false);
+        try {
+            assertTrue(rawTemp.exists());
+            assertTrue(generatedTemp.exists());
+            assertTrue(viewportTemp.exists());
+            engine.prepareSceneCache();
+            assertFalse(rawTemp.exists());
+            assertFalse(generatedTemp.exists());
+            assertTrue(viewportTemp.exists());
+            engine.prepareViewportBatch();
+            assertFalse(viewportTemp.exists());
+        } finally {
+            engine.close();
+            rawTemp.delete(); generatedTemp.delete(); viewportTemp.delete();
+            raw.delete(); generated.delete(); viewport.delete(); root.delete();
+        }
+    }
+
     @Test public void viewportPrunerDoesNotDeletePinnedCurrentTile() throws Exception {
         File directory = Files.createTempDirectory("sloi-viewport-prune-").toFile();
         File old = new File(directory, "old.json");

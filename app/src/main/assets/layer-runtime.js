@@ -25,7 +25,8 @@
     return value;
   }
 
-  function ownValue(object, key, label) {
+  function ownValue(object, key, label, parsed = false) {
+    if (parsed) return Object.hasOwn(object, key) ? object[key] : undefined;
     const descriptor = Object.getOwnPropertyDescriptor(object, key);
     if (!descriptor) return undefined;
     if (typeof descriptor.get === "function" || typeof descriptor.set === "function") {
@@ -34,7 +35,8 @@
     return descriptor.value;
   }
 
-  function safeArrayMap(value, label, callback) {
+  function safeArrayMap(value, label, callback, parsed = false) {
+    if (parsed) return value.map(callback);
     const result = [];
     for (let index = 0; index < value.length; index += 1) {
       const item = ownValue(value, String(index), label);
@@ -49,6 +51,7 @@
   function exceedsJsonLimit(value) {
     if (value.length * 3 <= MAX_JSON_BYTES) return false;
     if (value.length > MAX_JSON_BYTES) return true;
+    if (typeof TextEncoder === "function") return new TextEncoder().encode(value).length > MAX_JSON_BYTES;
     let bytes = 0;
     for (let index = 0; index < value.length; index += 1) {
       const code = value.charCodeAt(index);
@@ -117,8 +120,8 @@
     if (!Array.isArray(value) || value.length < 2) {
       throw new Error(`${label}: координата должна содержать долготу и широту`);
     }
-    const lon = ownValue(value, "0", label);
-    const lat = ownValue(value, "1", label);
+    const lon = ownValue(value, "0", label, counters.parsed);
+    const lat = ownValue(value, "1", label, counters.parsed);
     if (!Number.isFinite(lon) || lon < -180 || lon > 180
       || !Number.isFinite(lat) || lat < -85 || lat > 85) {
       throw new Error(`${label}: координата вне допустимых границ`);
@@ -139,7 +142,7 @@
       throw new Error(`${label}: недостаточно координат`);
     }
     return safeArrayMap(value, label, (position, index) =>
-      normalizePosition(position, counters, bounds, `${label}[${index}]`));
+      normalizePosition(position, counters, bounds, `${label}[${index}]`), counters.parsed);
   }
 
   function normalizeRing(value, counters, bounds, label) {
@@ -161,8 +164,8 @@
 
   function normalizeGeometry(value, counters, bounds, label) {
     const geometry = plainObject(value, label);
-    const type = ownValue(geometry, "type", label);
-    const coordinates = ownValue(geometry, "coordinates", label);
+    const type = ownValue(geometry, "type", label, counters.parsed);
+    const coordinates = ownValue(geometry, "coordinates", label, counters.parsed);
     if (!SUPPORTED_GEOMETRIES.has(type)) {
       throw new Error(`${label}: тип геометрии ${String(type)} не поддерживается`);
     }
@@ -171,20 +174,20 @@
       normalized = normalizePosition(coordinates, counters, bounds, `${label}.coordinates`);
     } else if (type === "MultiPoint") {
       normalized = safeArrayMap(nonEmptyArray(coordinates, label), `${label}.coordinates`, (point, index) =>
-        normalizePosition(point, counters, bounds, `${label}.coordinates[${index}]`));
+        normalizePosition(point, counters, bounds, `${label}.coordinates[${index}]`), counters.parsed);
     } else if (type === "LineString") {
       normalized = normalizeLine(coordinates, counters, bounds, `${label}.coordinates`, 2);
     } else if (type === "MultiLineString") {
       normalized = safeArrayMap(nonEmptyArray(coordinates, label), `${label}.coordinates`, (line, index) =>
-        normalizeLine(line, counters, bounds, `${label}.coordinates[${index}]`, 2));
+        normalizeLine(line, counters, bounds, `${label}.coordinates[${index}]`, 2), counters.parsed);
     } else if (type === "Polygon") {
       normalized = safeArrayMap(nonEmptyArray(coordinates, label), `${label}.coordinates`, (ring, index) =>
-        normalizeRing(ring, counters, bounds, `${label}.coordinates[${index}]`));
+        normalizeRing(ring, counters, bounds, `${label}.coordinates[${index}]`), counters.parsed);
     } else {
       normalized = safeArrayMap(nonEmptyArray(coordinates, label), `${label}.coordinates`, (polygon, polygonIndex) =>
         safeArrayMap(nonEmptyArray(polygon, `${label}.coordinates[${polygonIndex}]`),
           `${label}.coordinates[${polygonIndex}]`, (ring, ringIndex) =>
-            normalizeRing(ring, counters, bounds, `${label}.coordinates[${polygonIndex}][${ringIndex}]`)));
+            normalizeRing(ring, counters, bounds, `${label}.coordinates[${polygonIndex}][${ringIndex}]`), counters.parsed), counters.parsed);
     }
     return { type, coordinates: normalized };
   }
@@ -192,17 +195,17 @@
   function normalizeFeature(value, featureIndex, counters, bounds) {
     const label = `Объект ${featureIndex + 1}`;
     const feature = plainObject(value, label);
-    if (ownValue(feature, "type", label) !== "Feature") {
+    if (ownValue(feature, "type", label, counters.parsed) !== "Feature") {
       throw new Error(`${label}: ожидался Feature`);
     }
-    const geometry = ownValue(feature, "geometry", label);
+    const geometry = ownValue(feature, "geometry", label, counters.parsed);
     if (geometry == null) throw new Error(`${label}: geometry не может быть null`);
     const result = {
       type: "Feature",
-      properties: safeProperties(ownValue(feature, "properties", label), featureIndex, counters),
+      properties: safeProperties(ownValue(feature, "properties", label, counters.parsed), featureIndex, counters),
       geometry: normalizeGeometry(geometry, counters, bounds, `${label}.geometry`),
     };
-    const id = ownValue(feature, "id", label);
+    const id = ownValue(feature, "id", label, counters.parsed);
     if ((typeof id === "string" && id.length <= 128)
       || (typeof id === "number" && Number.isFinite(id) && Math.abs(id) <= 1e12)) {
       result.id = id;
@@ -233,12 +236,22 @@
     return normalizeCollection(JSON.parse(serialized), true, false);
   }
 
+  // ModuleHost already cloned and checked the input before decorating it.
+  // Consume that private copy without parsing again or allocating descriptors
+  // for JSON fields. Sprite labels also have their existing pre-normalization
+  // byte budget.
+  function validateOwnedGeoJson(input, labeled) {
+    if (typeof input === "string") return validateGeoJson(input);
+    if (labeled && exceedsJsonLimit(JSON.stringify(input))) throw new Error("GeoJSON: превышен лимит данных");
+    return normalizeCollection(input, true, !labeled);
+  }
+
   function normalizeCollection(value, parsed, checkOutputSize) {
     const rootObject = plainObject(value, "GeoJSON");
-    const type = ownValue(rootObject, "type", "GeoJSON");
+    const type = ownValue(rootObject, "type", "GeoJSON", parsed);
     let rawFeatures;
     if (type === "FeatureCollection") {
-      rawFeatures = ownValue(rootObject, "features", "GeoJSON");
+      rawFeatures = ownValue(rootObject, "features", "GeoJSON", parsed);
       if (!Array.isArray(rawFeatures)) throw new Error("GeoJSON.features: ожидался массив");
     } else if (type === "Feature") {
       rawFeatures = [rootObject];
@@ -254,7 +267,7 @@
     const counters = { coordinates: 0, parsed, checkOutputSize: checkOutputSize || type !== "FeatureCollection" };
     const bounds = [Infinity, Infinity, -Infinity, -Infinity];
     const features = safeArrayMap(rawFeatures, "GeoJSON.features", (feature, index) =>
-      normalizeFeature(feature, index, counters, bounds));
+      normalizeFeature(feature, index, counters, bounds), parsed);
     const data = { type: "FeatureCollection", features };
     if (counters.checkOutputSize && exceedsJsonLimit(JSON.stringify(data))) throw new Error("GeoJSON больше 2 МиБ");
     return {
@@ -498,5 +511,5 @@
     return { sourceId, layers, bindings };
   }
 
-  root.SloiLayerRuntime = Object.freeze({ Runtime, validateGeoJson, validateLabeledGeoJson, geoJsonStyle });
+  root.SloiLayerRuntime = Object.freeze({ Runtime, validateGeoJson, validateLabeledGeoJson, validateOwnedGeoJson, geoJsonStyle });
 })(typeof window !== "undefined" ? window : globalThis);

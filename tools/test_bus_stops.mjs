@@ -9,7 +9,7 @@ const city = [[29,59],[32,61]];
 const street = [[30.31,59.92],[30.35,59.95]];
 
 function harness(fetch = async () => new Response(JSON.stringify(data))) {
-  let view = { zoom: 14, bounds: street }, calls = 0;
+  let view = { zoom: 14, bounds: street }, calls = 0, boundsReads = 0;
   const listeners = {}, uploads = [], paint = {}, layers = [], warnings = [];
   const window = { fetch(...args) { calls++; return fetch(...args); } };
   source.runInNewContext({ window, AbortController, TextDecoder, console: {warn: (...args) => warnings.push(args)} });
@@ -18,7 +18,7 @@ function harness(fetch = async () => new Response(JSON.stringify(data))) {
     on(event, listener) { listeners[event] = listener; },
     once(event, listener) { listeners[event] = listener; },
     off(event, listener) { assert.equal(listeners[event], listener); delete listeners[event]; },
-    getBounds: () => ({ toArray: () => view.bounds }),
+    getBounds() { boundsReads++; return {toArray: () => view.bounds}; },
     getZoom: () => view.zoom,
     addSource(id, config) { assert.equal(id, "stop-names"); uploads.push(config.data); },
     getSource(id) { assert.equal(id, "stop-names"); return {setData: data => uploads.push(data)}; },
@@ -28,7 +28,7 @@ function harness(fetch = async () => new Response(JSON.stringify(data))) {
   };
   const labels = api.install(map, "light");
   return {api, labels, listeners, uploads, paint, layers, warnings, calls: () => calls,
-    signal:new AbortController(), latest: () => uploads.at(-1).features,
+    signal:new AbortController(), latest: () => uploads.at(-1).features, reads: () => boundsReads,
     move(patch) { view = {...view, ...patch}; return listeners.moveend(view); }};
 }
 
@@ -40,6 +40,7 @@ assert.equal(h.layers[0].type,"symbol");
 assert.equal(h.layers[0].minzoom,15.5);
 assert(h.layers[0].layout["text-field"] && !h.layers[0].layout["icon-image"]);
 await h.move({zoom:15.49});
+assert.equal(h.reads(),0,'Overview does not need projected bounds');
 await h.move({zoom:17,bounds:[[0,0],[1,1]]});
 assert.equal(h.calls(),0,"Do not load the catalogue in an overview or outside its coverage");
 await h.move({zoom:15.5,bounds:street});
@@ -47,14 +48,29 @@ assert.equal(h.calls(),1);
 assert(h.latest().length>0);
 assert(h.latest().every(f => f.properties.kind==="bus_stop" && f.properties.name && f.properties.label && f.geometry.type==="Point"));
 const uploads = h.uploads.length;
+const catalogue = await h.api.catalog({signal:h.signal.signal});
+let captionReads = 0;
+for(const row of catalogue) {
+  const name = row[1];
+  Object.defineProperty(row,1,{get(){captionReads++;return name;},configurable:true});
+}
 await h.move({zoom:15.6});
 await h.move({zoom:16,bounds:[[30.31-1e-9,59.92-1e-9],[30.35+1e-9,59.95+1e-9]]});
+assert.equal(captionReads,0,'No repeated caption work for the same ordered set of stops');
+for(const row of catalogue) Object.defineProperty(row,1,{value:row[1],writable:true,configurable:true});
 h.labels.setTheme("dark");
 assert.equal(h.paint["text-color"],"#aac3d6");
 assert.equal(h.uploads.length,uploads,"Panning within the selection or changing theme must not re-upload text");
+for (const zoom of [17,16]) {
+  await h.move({zoom,bounds:street});
+  assert.equal(JSON.stringify(h.latest()),JSON.stringify(h.api.forView(data.stops,{zoom,bounds:street}).features));
+}
+const reads = h.reads();
 h.labels.hideFor("line", true);
 h.labels.hideFor("journey", true);
 h.labels.hideFor("line", false);
+await h.move({zoom:18});
+assert.equal(h.reads(),reads,'Selected routes suppress city label queries');
 assert.equal(h.latest().length,0);
 assert.equal(h.layers[0].layout.visibility,"none");
 h.labels.hideFor("journey", false);

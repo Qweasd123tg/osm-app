@@ -100,14 +100,22 @@ function harness({ onReload = () => {}, online = true } = {}) {
 // times. Preserve silent 404 detection without sorting tiles on every event.
 {
   const h = harness();
-  let queries = 0;
+  let queries = 0, bounds = 0, copies = 0;
+  const getBounds = h.map.getBounds.bind(h.map);
+  h.map.getBounds = () => { bounds++; return getBounds(); };
+  const serialize = h.map.source.serialize.bind(h.map.source);
+  h.map.source.serialize = () => { copies++; return serialize(); };
   const renderable = h.cache.getRenderableIds;
   h.cache.getRenderableIds = function () { queries++; return renderable.call(this); };
   for (let i = 0; i < 300; i++) {
+    h.map.emit('movestart');
+    h.map.emit('moveend');
     h.map.emit('sourcedata', { sourceId: SOURCE, tile: h.cache._tiles.a });
     h.map.emit('idle');
   }
   assert.equal(queries, 0);
+  assert.equal(bounds, 0, 'A healthy map has no retry budget to track');
+  assert.equal(copies, 0, 'Camera events must not serialize unchanged source options');
   assert.equal(h.timers.size, 0);
   h.cache._tiles.a.state = h.cache._tiles.b.state = 'errored';
   h.map.emit('idle');

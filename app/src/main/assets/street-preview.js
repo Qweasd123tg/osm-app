@@ -50,7 +50,7 @@
       // however, can spill into an already rendered online tile and flash
       // with each peripheral request. Use local fills only while the whole
       // online view lacks renderable coverage, including cached parents.
-      const show = !map.style?.sourceCaches?.[MAIN]?.getRenderableIds().length;
+      const show = !root.SloiBasemap.hasRenderableTile(map.style?.sourceCaches?.[MAIN]);
       if (show === geographyVisible) return;
       geographyVisible = show;
       for (const { id, type, from } of layers) if (from !== "transportation") {
@@ -60,9 +60,14 @@
     function missing(id) {
       // isSourceLoaded alone is also true when some tiles failed.
       const cache = map.style?.sourceCaches?.[id];
-      const tiles = Object.values(cache?._tiles || {});
-      return !tiles.length || tiles.some(tile => !tile.aborted && !tile.hasData()
-        && !cache.hasRenderableParent(tile.tileID));
+      const tiles = cache?._tiles;
+      let any = false;
+      for (const id in tiles) {
+        const tile = tiles[id];
+        any = true;
+        if (!tile.aborted && !tile.hasData() && !cache.hasRenderableParent(tile.tileID)) return true;
+      }
+      return !any;
     }
     function update(event) {
       if (!revision || (event?.sourceId && event.sourceId !== MAIN && event.sourceId !== SOURCE)) return;

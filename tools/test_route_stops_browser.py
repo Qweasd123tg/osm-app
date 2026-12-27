@@ -94,14 +94,77 @@ def verify_preview(page):
     page.wait_for_function("!map.getSource('module-spb-bus:route-source')")
 
 
-def journey():
-    points = [("Начальная", [30.488, 59.9086]), ("Товарищеский пр.", OFFICIAL),
-              ("Без знака", [30.491, 59.9092]), ("Конечная", [30.493, 59.912])]
+METRO_POINTS = [("Ладожская", [30.4424369, 59.9315257]),
+                ("Проспект Большевиков", [30.4640063, 59.9210336]),
+                ("Улица Дыбенко", [30.481764, 59.9090092])]
+
+
+def journey(metro=False):
+    points = METRO_POINTS if metro else [
+        ("Начальная", [30.488, 59.9086]), ("Товарищеский пр.", OFFICIAL),
+        ("Без знака", [30.491, 59.9092]), ("Конечная", [30.493, 59.912])]
     return {"success": True, "result": [{"sumTime": 720, "sumDistance": 1100, "numTransfers": 0,
-        "stages": [{"type": "bus", "routeNumber": "11", "time": 720, "distance": 1100,
+        "stages": [{"type": "subway" if metro else "bus", "routeNumber": "4" if metro else "11",
+                    "time": 720, "distance": 1100,
                     "stops": [{"stopName": name, "stopLongitude": x, "stopLatitude": y}
                               for name, (x, y) in points],
                     "path": [{"longitude": x, "latitude": y} for _, (x, y) in points]}]}]}
+
+
+def verify_no_redundant_ring_checks(page):
+    checks = page.evaluate("""async () => {
+        const query = map.queryRenderedFeatures;
+        let calls = 0;
+        map.queryRenderedFeatures = function(...args) {
+            if (args[0]?.layers?.some(id => id === 'route-plan-stops' ||
+                id === 'route-plan-metro-stops')) calls++;
+            return query.apply(this, args);
+        };
+        try {
+            for (let frame = 0; frame < 20; frame++) {
+                map.fire('styledata', {});
+                map.triggerRepaint();
+                await new Promise(resolve => map.once('render', resolve));
+            }
+            return calls;
+        } finally {
+            map.queryRenderedFeatures = query;
+        }
+    }""")
+    assert checks == 0, f"{checks} redundant journey stop queries during 20 style updates"
+
+
+def verify_ring_visibility(page, rings):
+    # Stand in for a competing sign on the same platform. Visibility and
+    # zoom changes must reveal the journey ring without leaving stale state.
+    page.evaluate("""point => {
+        map.addSource('module-spb-bus:route-source', {type:'geojson', data:{
+            type:'FeatureCollection', features:[{type:'Feature',
+                properties:{kind:'stop',name:'Товарищеский пр.',transportType:'bus'},
+                geometry:{type:'Point',coordinates:point}}]
+        }});
+        map.addLayer({id:'module-spb-bus:route-point-icon',type:'circle',
+            source:'module-spb-bus:route-source',paint:{'circle-radius':4}});
+    }""", OFFICIAL)
+    covered = """() => map.queryRenderedFeatures({layers:['route-plan-stops']})
+        .some(f => f.properties.name.includes('Товарищеский') && f.state.covered)"""
+    page.wait_for_function(covered)
+    page.evaluate("map.setLayoutProperty('module-spb-bus:route-point-icon','visibility','none')")
+    page.wait_for_function(rings)
+    verify_no_redundant_ring_checks(page)
+    page.evaluate("map.setLayoutProperty('module-spb-bus:route-point-icon','visibility','visible')")
+    page.wait_for_function(covered)
+    page.evaluate("map.setLayerZoomRange('module-spb-bus:route-point-icon',18,24)")
+    page.wait_for_function(rings)
+    verify_no_redundant_ring_checks(page)
+    page.evaluate("map.setLayerZoomRange('module-spb-bus:route-point-icon',0,24)")
+    page.wait_for_function(covered)
+    page.evaluate("""() => {
+        map.removeLayer('module-spb-bus:route-point-icon');
+        map.removeSource('module-spb-bus:route-source');
+    }""")
+    page.wait_for_function(rings)
+    verify_no_redundant_ring_checks(page)
 
 
 def verify_journey(page):
@@ -122,6 +185,8 @@ def verify_journey(page):
     }"""
     page.wait_for_function(rings)
     wait_for_hidden_names(page)
+    verify_no_redundant_ring_checks(page)
+    verify_ring_visibility(page, rings)
     # Changing the camera and theme must preserve the planned stops and
     # keep the unrelated text labels hidden.
     page.evaluate("map.jumpTo({center:[30.4906,59.9089],zoom:17,pitch:20,bearing:11})")
@@ -155,6 +220,34 @@ def verify_journey(page):
     wait_for_names(page)
 
 
+def verify_metro_rings(page):
+    page.evaluate("distances.set('journey',0); moduleHost.enable('spb-metro')")
+    page.wait_for_function("moduleHost.get('spb-metro').status === 'ready'")
+    page.locator("#route-open").tap()
+    page.evaluate("""points => {
+        const place = ([name, [longitude, latitude]]) => ({name, longitude, latitude});
+        routingUI.openForPlace(place(points[0]), 'from');
+        routingUI.openForPlace(place(points.at(-1)), 'to');
+    }""", METRO_POINTS)
+    page.locator(".routing-option").first.wait_for()
+    page.wait_for_function("!map.isMoving()")
+    page.evaluate("point => map.jumpTo({center:point,zoom:13,pitch:0,bearing:0})", METRO_POINTS[1][1])
+    station = """() => map.queryRenderedFeatures({layers:['route-plan-metro-stops']})
+        .find(f => f.properties.name === 'Проспект Большевиков')"""
+    page.wait_for_function(f"Boolean(({station})()?.state?.covered)")
+    page.evaluate("map.jumpTo({zoom:9.25})")
+    page.wait_for_function(f"Boolean(({station})() && !({station})().state?.covered)")
+    verify_no_redundant_ring_checks(page)
+    page.evaluate("map.jumpTo({zoom:13})")
+    page.wait_for_function(f"Boolean(({station})()?.state?.covered)")
+    page.evaluate("moduleHost.disable('spb-metro')")
+    page.wait_for_function(f"Boolean(({station})() && !({station})().state?.covered)")
+    verify_no_redundant_ring_checks(page)
+    page.evaluate("moduleHost.enable('spb-metro')")
+    page.wait_for_function(f"Boolean(({station})()?.state?.covered)")
+    page.evaluate("moduleHost.disable('spb-metro'); routingUI.close(); routingUI.clear()")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--chromium")
@@ -164,13 +257,14 @@ def main():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     errors = []
+    metro_fixture = False
 
     def intercept(route):
         url = route.request.url
         if url.startswith(origin + "/"):
             route.continue_()
         elif "/transit-api-otp/routes" in url:
-            route.fulfill(json=journey())
+            route.fulfill(json=journey(metro_fixture))
         elif url.startswith(PORTAL + "stop/byRoute?"):
             route.fulfill(json=TRAM_LINE if url.endswith("routeId=9001") else LINE)
         else:
@@ -191,12 +285,14 @@ def main():
             verify_platforms(page)
             verify_preview(page)
             verify_journey(page)
+            metro_fixture = True
+            verify_metro_rings(page)
             assert not errors, errors
             browser.close()
     finally:
         server.shutdown()
         server.server_close()
-    print("Route stops OK: bus and tram endpoints, platform signs, labels, journey fallback, theme switch and focused stop")
+    print("Route stops OK: bus and tram endpoints, platform signs, labels, journey rings, metro collisions, theme and focus")
 
 
 if __name__ == "__main__":

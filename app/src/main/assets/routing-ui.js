@@ -1122,25 +1122,47 @@
     // including changes of zoom, metro entrances or disabled stop layers.
     const signLayers = ["module-spb-bus:route-point-icon",
       "module-spb-metro:stations-point-icon", "module-spb-metro:entrances-point-icon"];
+    const ringLayers = [LAYERS[3], LAYERS[5]];
     const ringSources = new Set([SOURCE, ...signLayers.map(id => id.replace(/-point-icon$/, "-source"))]);
-    let ringsPending = false;
+    let ringsPending = false, ringsMayBeCovered = false;
+    function visibleAtZoom(id, zoom) {
+      const layer = map.getLayer(id);
+      return layer && zoom >= (layer.minzoom ?? 0) && zoom < (layer.maxzoom ?? 24)
+        && map.getLayoutProperty(id, "visibility") !== "none";
+    }
     function queueStopRings(event) {
-      if (ringsPending || selectedRoute?.mode !== "transit" || (event.sourceId && !ringSources.has(event.sourceId))) return;
+      if (ringsPending || selectedRoute?.mode !== "transit" || map.isMoving()
+          || (event.sourceId && !ringSources.has(event.sourceId))) return;
+      const zoom = map.getZoom();
+      const signsVisible = signLayers.some(id => visibleAtZoom(id, zoom));
+      // Without any competing signs, style changes and tile arrivals cannot
+      // affect uncovered rings. A moveend will check the final camera.
+      if (signsVisible ? !ringLayers.some(id => visibleAtZoom(id, zoom)) : !ringsMayBeCovered) return;
       ringsPending = true;
       map.once("render", syncStopRings);
     }
     function syncStopRings() {
       ringsPending = false;
       if (disposed || selectedRoute?.mode !== "transit" || !source || map.getSource(SOURCE) !== source || map.isMoving()) return;
-      const stops = map.queryRenderedFeatures({ layers: [LAYERS[3], LAYERS[5]] });
-      if (!stops.length) return;
-      const layers = signLayers.filter(id => map.getLayer(id));
+      const zoom = map.getZoom();
+      const layers = signLayers.filter(id => visibleAtZoom(id, zoom));
       const signs = layers.length ? map.queryRenderedFeatures({ layers }) : [];
+      if (!signs.length) {
+        // Clear stale states even for rings outside the current viewport.
+        if (ringsMayBeCovered) map.removeFeatureState({ source: SOURCE });
+        ringsMayBeCovered = false;
+        return;
+      }
+      const visibleRings = ringLayers.filter(id => visibleAtZoom(id, zoom));
+      if (!visibleRings.length) return;
+      const stops = map.queryRenderedFeatures({ layers: visibleRings });
+      if (!stops.length) return;
       const matched = root.SloiStopRoutes.signedJourneyStops(signs, stops);
       const pixels = signs.map(f => map.project(f.geometry.coordinates));
       for (const stop of stops) {
         const point = map.project(stop.geometry.coordinates);
         const covered = matched.has(stop) || pixels.some(sign => point.dist(sign) <= 13);
+        if (covered) ringsMayBeCovered = true;
         if (covered !== !!stop.state?.covered) map.setFeatureState({ source: SOURCE, id: stop.id }, { covered });
       }
     }
@@ -1616,6 +1638,7 @@
       clearFocusedStop();
       const hadRoute = Boolean(selectedRoute);
       if (selectedRoute?.mode === "transit" && map.getSource(SOURCE) === source) map.removeFeatureState({ source: SOURCE });
+      ringsMayBeCovered = false;
       results.replaceChildren(); details.replaceChildren(); attribution.replaceChildren();
       selectedRoute = null; routePoints = null; chip.hidden = true; fit.hidden = true; panel.classList.remove("has-route");
       if (source && map.getSource(SOURCE) === source) source.setData(empty());

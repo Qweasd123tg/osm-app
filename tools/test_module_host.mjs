@@ -38,6 +38,9 @@ assert.equal(host.get('places').status,'ready');assert.equal(map.sources.size,1)
 assert.equal(contexts[0].getView().zoom,15);assert(Object.isFrozen(contexts[0].getView().bounds[0]));
 map.move();map.move();map.move();
 await new Promise(r=>setTimeout(r,limits.moveDebounceMs+20));assert.equal(moved,1);
+contexts[0].setGeoJson('points',JSON.stringify(data));
+assert.deepEqual(plain(map.sources.get('module-places:points-source').data), data);
+assert.throws(()=>contexts[0].setGeoJson('points','{'), /синтаксиса/);
 contexts[0].setGeoJson('points',data,{color:'#abcdef',opacity:.3});
 assert.equal(map.layers.get('module-places:points-point').paint['circle-color'],'#abcdef');
 const originalPaint = map.setPaintProperty;
@@ -378,7 +381,15 @@ assert.equal(preciseHost.get('precision').status,'error');assert.equal(preciseMa
   }))});
   const draw = (collection,source='stops') => ctx.setGeoJson(source,collection,{pointLabel:'name',pointIcon:'bus',pointIconBackground:'rounded'});
   const empty = stops('',0);
-  draw(stops('A'));
+  const callerData = structuredClone(stops('A'));
+  const callerSnapshot = structuredClone(callerData);
+  draw(callerData);
+  assert.deepEqual(callerData, callerSnapshot, 'Sprite decoration must not mutate caller data');
+  const rendered = busyMap.sources.get('module-spb-metro:stops-source').data.features[0];
+  callerData.features[0].geometry.coordinates[0] = 0;
+  callerData.features[0].properties.name = 'Changed';
+  assert.equal(rendered.properties.name, 'A0');
+  assert.deepEqual(plain(rendered.geometry.coordinates), callerSnapshot.features[0].geometry.coordinates);
   const first = [...images];
   assert.equal(first.length,2);
   draw(empty);

@@ -116,6 +116,17 @@ public final class OnDeviceSceneEngine {
 
     OnDeviceSceneEngine(File cacheDir, File generatedDir, File viewportDir, CityPackStore cityPackStore,
             OfflineBasemapStore offlineBasemapStore, ConnectionFactory connections) {
+        this(cacheDir, generatedDir, viewportDir, cityPackStore, offlineBasemapStore, connections, true);
+    }
+
+    OnDeviceSceneEngine(File cacheDir, File generatedDir, File viewportDir, CityPackStore cityPackStore,
+            OfflineBasemapStore offlineBasemapStore, boolean pruneOnConstruction) {
+        this(cacheDir, generatedDir, viewportDir, cityPackStore, offlineBasemapStore,
+            address -> (HttpsURLConnection) new URL(address).openConnection(), pruneOnConstruction);
+    }
+
+    private OnDeviceSceneEngine(File cacheDir, File generatedDir, File viewportDir, CityPackStore cityPackStore,
+            OfflineBasemapStore offlineBasemapStore, ConnectionFactory connections, boolean pruneOnConstruction) {
         this.cacheDir = requireDirectory(cacheDir, "cacheDir");
         this.generatedDir = requireDirectory(generatedDir, "generatedDir");
         this.viewportDir = requireDirectory(viewportDir, "viewportDir");
@@ -123,9 +134,16 @@ public final class OnDeviceSceneEngine {
         this.offlineBasemapStore = offlineBasemapStore;
         this.connections = connections;
         disconnectExecutor.allowCoreThreadTimeOut(true);
-        pruneDirectory(this.cacheDir, RAW_CACHE_BYTES);
-        pruneDirectory(this.generatedDir, GENERATED_CACHE_BYTES);
-        pruneDirectory(this.viewportDir, VIEWPORT_CACHE_BYTES);
+        if (pruneOnConstruction) {
+            prepareSceneCache();
+            prepareViewportBatch();
+        }
+    }
+
+    /** Run on the scene executor, before any scene or frame uses the disk cache. */
+    void prepareSceneCache() {
+        pruneDirectory(cacheDir, RAW_CACHE_BYTES);
+        pruneDirectory(generatedDir, GENERATED_CACHE_BYTES);
     }
 
     public SceneBuildResult buildScene(SceneRequest request, ProgressListener listener) throws IOException {
@@ -811,6 +829,7 @@ public final class OnDeviceSceneEngine {
         long staleBefore = System.currentTimeMillis() - STALE_TEMP_MS, size = 0;
         int count = 0;
         for (File file : files) {
+            if (Thread.currentThread().isInterrupted()) return;
             if (file.getName().endsWith(".tmp")) {
                 if (file.lastModified() < staleBefore) file.delete();
             } else {
@@ -822,9 +841,13 @@ public final class OnDeviceSceneEngine {
         // File.lastModified() is a filesystem call. Sample once per file, not
         // twice per comparison, and keep a stable ordering while readers hit.
         Map<File, Long> times = new HashMap<>();
-        for (int i = 0; i < count; i++) times.put(files[i], files[i].lastModified());
+        for (int i = 0; i < count; i++) {
+            if (Thread.currentThread().isInterrupted()) return;
+            times.put(files[i], files[i].lastModified());
+        }
         Arrays.sort(files, 0, count, Comparator.comparingLong(times::get));
         for (int i = 0; i < count && size > quotaBytes; i++) {
+            if (Thread.currentThread().isInterrupted()) return;
             File file = files[i];
             if (pinned != null && pinned.contains(file)) continue;
             long length = Math.max(0, file.length());

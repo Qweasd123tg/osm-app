@@ -247,7 +247,8 @@ assert.throws(() => validateGeoJson("🌲".repeat(524289)), /2 МиБ/);
 
 // Compare the module snapshot path with the original object validator.
 // A module owns its data even when every property and coordinate is valid.
-const { validateLabeledGeoJson } = context.window.SloiLayerRuntime;
+const { validateLabeledGeoJson, validateOwnedGeoJson } = context.window.SloiLayerRuntime;
+const privateCopy = input => vm.runInContext("JSON.parse", context)(JSON.stringify(input));
 const fixtures = [
   { label: "45", receivedAt: "1798233327549", __moduleLabelImage: "label-2", weight: .8 },
   { label: "🚎", name: "я".repeat(199) + "🚎", badTimestamp: 1798233327549, active: false },
@@ -261,12 +262,18 @@ const snapshot = { type: "FeatureCollection", features: fixtures.map((properties
 const encoded = JSON.stringify(snapshot);
 const reference = validateGeoJson(vm.runInContext("JSON.parse", context)(encoded));
 assert.deepEqual(validateLabeledGeoJson(snapshot), reference);
+assert.deepEqual(validateOwnedGeoJson(privateCopy(snapshot), true), reference);
+assert.deepEqual(validateOwnedGeoJson(privateCopy(snapshot), false), reference);
 assert.deepEqual(validateGeoJson(encoded), reference);
 assert.equal(JSON.stringify(snapshot), encoded);
 assert.throws(() => validateLabeledGeoJson({ ...snapshot, padding: "🚌".repeat(524288) }), /лимит/);
+assert.throws(() => validateOwnedGeoJson(privateCopy({ ...snapshot, padding: "🚌".repeat(524288) }), true), /лимит/);
 assert.throws(() => validateLabeledGeoJson({ ...snapshot, features: [
   { ...snapshot.features[0], geometry: { type: "Point", coordinates: [180, 86] } },
 ] }), /границ/);
+assert.throws(() => validateOwnedGeoJson(privateCopy({ ...snapshot, features: [
+  { ...snapshot.features[0], geometry: { type: "Point", coordinates: [180, 86] } },
+] }), true), /границ/);
 // Missing property bags expand during normalization. The decorated input
 // fits, but the normalized collection must still obey the same byte limit.
 const dense = { type: "FeatureCollection", features: Array.from({ length: 4000 }, () => ({
@@ -278,6 +285,14 @@ for (const item of dense.features.slice(0, 1000)) {
 const denseSize = Buffer.byteLength(JSON.stringify(dense));
 assert.ok(denseSize < 2 ** 21 && denseSize + 3000 * (',"properties":{}').length > 2 ** 21, denseSize);
 assert.throws(() => validateLabeledGeoJson(dense), /2 МиБ/);
+assert.throws(() => validateOwnedGeoJson(privateCopy(dense), true), /2 МиБ/);
+assert.throws(() => validateOwnedGeoJson(privateCopy(dense), false), /2 МиБ/);
+
+// Exercise the browser's native UTF-8 byte counter as well as the fallback.
+context.TextEncoder = TextEncoder;
+assert.deepEqual(validateOwnedGeoJson(privateCopy(snapshot), true), reference);
+assert.throws(() => validateOwnedGeoJson(privateCopy({ ...snapshot, padding: "🚌".repeat(524288) }), true), /лимит/);
+assert.throws(() => validateOwnedGeoJson(privateCopy(dense), true), /2 МиБ/);
 
 const denseCoordinates = Array.from({ length: 50001 }, (_, index) => [30, 59 + index / 1000000]);
 assert.throws(() => validateGeoJson(JSON.stringify({

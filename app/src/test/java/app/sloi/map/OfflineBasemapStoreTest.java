@@ -258,6 +258,94 @@ public final class OfflineBasemapStoreTest {
         assertTrue(packages(root).isEmpty()); assertFalse(new File(root, "staging-abandoned").exists());
     }
 
+    @Test public void deferredStartupWaitsForVerifiedMapsAndCleansStagingOnWorker() throws Exception {
+        File root = temporary.newFolder();
+        OfflineBasemapStore original = store(root, new Server());
+        String id = original.download(request("saved"), null).getString("id");
+        original.close();
+        File abandoned = new File(root, "staging-abandoned");
+        assertTrue(abandoned.mkdir());
+        List<Runnable> queued = new ArrayList<>();
+        OfflineBasemapStore restored = new OfflineBasemapStore(root, new Server(), OfflineBasemapStore.MAX_BYTES, queued::add);
+        ExecutorService readers = Executors.newFixedThreadPool(2);
+        try {
+            assertEquals(1, queued.size());
+            assertTrue("Construction must leave disk maintenance to the worker", abandoned.isDirectory());
+            Future<JSONObject> record = readers.submit(restored::record);
+            Future<OfflineBasemapStore.BuildingTiles> buildings = readers.submit(() -> restored.buildingTiles(SMALL, SMALL));
+            assertThrows(java.util.concurrent.TimeoutException.class, () -> record.get(100, TimeUnit.MILLISECONDS));
+            assertThrows(java.util.concurrent.TimeoutException.class, () -> buildings.get(100, TimeUnit.MILLISECONDS));
+            queued.remove(0).run();
+            assertEquals(id, record.get(2, TimeUnit.SECONDS).getString("id"));
+            assertEquals(id, buildings.get(2, TimeUnit.SECONDS).id);
+            assertFalse(abandoned.exists());
+            restored.deleteArea(id);
+            assertNull(restored.record());
+        } finally {
+            restored.close();
+            readers.shutdownNow();
+        }
+    }
+
+    @Test public void closedPendingRestorationCannotDeleteAnotherStoresFiles() throws Exception {
+        File root = temporary.newFolder();
+        List<Runnable> queued = new ArrayList<>();
+        OfflineBasemapStore pending = new OfflineBasemapStore(root, new Server(), OfflineBasemapStore.MAX_BYTES, queued::add);
+        ExecutorService bridge = Executors.newSingleThreadExecutor();
+        try {
+            Future<JSONObject> record = bridge.submit(pending::record);
+            assertThrows(java.util.concurrent.TimeoutException.class, () -> record.get(100, TimeUnit.MILLISECONDS));
+            pending.close();
+            assertThrows(java.util.concurrent.ExecutionException.class, () -> record.get(2, TimeUnit.SECONDS));
+            OfflineBasemapStore replacement = store(root, new Server());
+            try {
+                String id = replacement.download(request("replacement"), null).getString("id");
+                queued.remove(0).run();
+                assertAreas(replacement, id);
+                assertTrue(new File(root, id + "/tilejson.json").isFile());
+                assertAreas(store(root, new Server()), id);
+            } finally { replacement.close(); }
+        } finally {
+            pending.close();
+            bridge.shutdownNow();
+        }
+    }
+
+    @Test public void restorationDuringCancelledDownloadKeepsLiveStagingAndPublishedMap() throws Exception {
+        File root = temporary.newFolder();
+        Server server = new Server();
+        OfflineBasemapStore previous = store(root, server);
+        String id = previous.download(request("saved"), null).getString("id");
+        CountDownLatch reading = new CountDownLatch(1), release = new CountDownLatch(1);
+        server.onRead = () -> { reading.countDown(); await(release); };
+        ExecutorService transfer = Executors.newSingleThreadExecutor(), recovery = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> downloading = transfer.submit(() -> {
+                expectIOException("отменена", () -> previous.download(request("old-transfer"), null));
+                return null;
+            });
+            assertTrue(reading.await(2, TimeUnit.SECONDS));
+            previous.close();
+            OfflineBasemapStore replacement = new OfflineBasemapStore(root, new Server(), OfflineBasemapStore.MAX_BYTES, recovery);
+            try {
+                assertEquals(id, replacement.record().getString("id"));
+                File[] staging = root.listFiles(file -> file.getName().startsWith("staging-"));
+                assertNotNull(staging);
+                assertEquals("The previous worker still owns the unfinished transfer", 1, staging.length);
+                release.countDown();
+                downloading.get(2, TimeUnit.SECONDS);
+                assertFalse(staging[0].exists());
+                assertAreas(replacement, id);
+                assertTrue(new File(root, id + "/tilejson.json").isFile());
+            } finally { replacement.close(); }
+        } finally {
+            release.countDown();
+            previous.close();
+            transfer.shutdownNow();
+            recovery.shutdownNow();
+        }
+    }
+
     @Test public void requestValidationRejectsInvalidShapeCoordinatesAndIdentifiers() throws Exception {
         OfflineBasemapStore.Request parsed = OfflineBasemapStore.Request.parse("{\"requestId\":\"one\",\"bounds\":[[30.3,59.9],[30.4,60.0]]}");
         assertEquals("Область карты", parsed.name); assertEquals(30.3, parsed.bounds.west, 0);

@@ -3052,7 +3052,7 @@ function hasVectorRoofs(cache = map.style?.sourceCaches?.openmaptiles, retain = 
     if (retain && tile.state !== "errored") continue;
     if (!tile.aborted && !tile.hasData() && !cache.hasRenderableParent(tile.tileID)) return false;
   }
-  return cache.getRenderableIds().some(id => cache._tiles[id]?.buckets?.["basemap-volumes"]);
+  return window.SloiBasemap.hasRenderableTile(cache, tile => tile?.buckets?.["basemap-volumes"]);
 }
 
 function hasViewportBuildings(bounds) {
@@ -3097,8 +3097,8 @@ function viewportSourceReady(event) {
       const tiles = Object.values(cache._tiles);
       const settled = map.getSource(sourceId)?.loaded() && tiles.every(tile =>
         tile.aborted || tile.hasData() || cache.hasRenderableParent(tile.tileID));
-      const renderable = cache.getRenderableIds().some(id => {
-        const buckets = cache._tiles[id]?.buckets;
+      const renderable = window.SloiBasemap.hasRenderableTile(cache, tile => {
+        const buckets = tile?.buckets;
         return buckets?.[entry.layers.extrusion] || buckets?.[entry.layers.flat];
       });
       if (entry.renderable !== renderable || entry.settled !== settled) changed = true;

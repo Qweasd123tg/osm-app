@@ -20,7 +20,7 @@
       locationButton.classList.toggle("is-overview", far);
       // MapLibre 4.7 counts visible parent tiles as renderable. One such tile
       // is enough to give the real map priority over the temporary outline.
-      const show = far && !map.style?.sourceCaches?.openmaptiles?.getRenderableIds()?.length;
+      const show = far && !root.SloiBasemap.hasRenderableTile(map.style?.sourceCaches?.openmaptiles);
       if (show === visible) { if (show) setTheme(); return; }
       visible = show;
       if (!ready) {

@@ -85,13 +85,15 @@
     return indices.map(i => stops[i]);
   }
   function forView(stops, view) {
-    const rows = visibleStops(stops, view);
+    return captionsFor(visibleStops(stops, view), view?.zoom < 17);
+  }
+  function captionsFor(rows, groupPlatforms) {
     if (!rows?.length) return EMPTY();
     const features = [], captions = new Map();
     for (const [id, name, lon, lat] of rows) {
       const label = name.replace(/^станция метро\s+[«"]?(.+?)[»"]?$/iu, "м. $1");
       // Opposite platforms can share a single name at intermediate zooms.
-      if (view.zoom < 17) {
+      if (groupPlatforms) {
         const key = label.toLowerCase(), nearby = captions.get(key) || [];
         if (nearby.some(([x, y]) => Math.hypot((x - lon) * .5, y - lat) < .0012)) continue;
         nearby.push([lon, lat]);
@@ -107,7 +109,7 @@
   function install(map, theme) {
     const id = "stop-names";
     const hiddenBy = new Set();
-    let request, last = "", disposed = false;
+    let request, lastRows, lastGrouped, last = "", disposed = false;
     const colors = mode => ({
       "text-color": mode === "dark" ? "#aac3d6" : "#425f76",
       "text-halo-color": mode === "dark" ? "#1d232b" : "#f7f8fa",
@@ -124,17 +126,31 @@
       last = key;
       map.getSource(id).setData(data);
     }
+    function clear() {
+      request?.abort();
+      request = null;
+      lastRows = null;
+      if (last) render(EMPTY());
+    }
     async function update() {
       if (disposed) return;
-      const zoom = map.getZoom(), bounds = map.getBounds().toArray();
+      const zoom = map.getZoom();
+      if (hiddenBy.size || zoom < MIN_ZOOM) return clear();
+      const bounds = map.getBounds().toArray();
       const [[west, south], [east, north]] = bounds;
-      if (hiddenBy.size || zoom < MIN_ZOOM || east < 29 || west > 32 || north < 59 || south > 61) {
-        request?.abort();
-        request = null;
-        render(EMPTY());
+      if (east < 29 || west > 32 || north < 59 || south > 61) return clear();
+      if (cached) {
+        const rows = visibleStops(cached, { zoom, bounds }), grouped = zoom < 17;
+        if (!rows?.length) return clear();
+        // A pinch can emit moveend for each touch sample. The catalogue
+        // is immutable, so compare row identities before building GeoJSON.
+        if (grouped === lastGrouped && rows.length === lastRows?.length
+          && rows.every((row, i) => row === lastRows[i])) return;
+        lastRows = rows;
+        lastGrouped = grouped;
+        render(captionsFor(rows, grouped));
         return;
       }
-      if (cached) { render(forView(cached, { zoom, bounds })); return; }
       if (request) return;
       const controller = request = new AbortController();
       try {

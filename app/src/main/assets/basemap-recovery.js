@@ -34,7 +34,7 @@
     const isOnline = () => window.navigator?.onLine !== false;
     let wasOnline = isOnline();
     const viewportKey = () => JSON.stringify(map.getBounds().toArray());
-    let viewport = viewportKey();
+    let viewport;
 
     function cancel() {
       if (timer !== null) window.clearTimeout(timer);
@@ -62,6 +62,9 @@
     function syncSource() {
       if (disposed) return null;
       const current = map.getSource(SOURCE_ID);
+      // VectorTileSource.setUrl updates both url and the serialized options.
+      // Avoid cloning those options for each healthy tile and camera event.
+      if (current && current === source && current.url === sourceUrl) return source;
       const url = current?.serialize()?.url || "";
       const known = typeof current?.setUrl === "function" && (url === ONLINE_URL || OFFLINE_TILEJSON.test(url));
       if ((known ? current : null) !== source || (known ? url : "") !== sourceUrl) {
@@ -151,6 +154,8 @@
         timer = null;
         if (disposed || syncSource() !== current || sourceUrl !== ONLINE_URL || moving || document.hidden || !isOnline()) return;
         if (recovered()) { reset(); return; }
+        // A viewport only needs an identity once it consumes a retry.
+        if (!attempts) viewport = viewportKey();
         if (!hasNoUsableBasemap()) {
           const cache = sourceCache(), missing = missingTiles(cache);
           if (!missing.length) return;
@@ -220,11 +225,10 @@
     function onMoveStart() { moving = true; cancel(); cancelWarning(); }
     function onMoveEnd() {
       moving = false;
-      const next = viewportKey();
-      if (next !== viewport) { viewport = next; attempts = 0; }
+      if (attempts && viewportKey() !== viewport) attempts = 0;
       if (syncSource() && recovered()) reset();
       updateWarning();
-      schedule();
+      if (failed) schedule();
     }
 
     function onConnectivity() {

@@ -10,6 +10,29 @@ vm.createContext(context);
 new vm.Script(fs.readFileSync(path.join(root, 'app/src/main/assets/building-info.js'), 'utf8'), { filename: 'building-info.js' }).runInContext(context);
 new vm.Script(source, { filename: 'basemap.js' }).runInContext(context);
 const api = context.window.SloiBasemap;
+{
+  // Skip covered/fading tiles, stop at the first usable roof, and retain
+  // equivalent coverage when only the sorted API is available.
+  let probes = 0, sorts = 0;
+  const cache = {
+    _tiles: { hidden: { roof: true }, road: {}, house: { roof: true }, last: {} },
+    _isIdRenderable(id) { probes++; return id !== 'hidden'; },
+    getRenderableIds() { sorts++; return ['road', 'house', 'last']; },
+  };
+  const roof = tile => tile.roof;
+  assert.equal(api.hasRenderableTile(null), false);
+  assert.equal(api.hasRenderableTile(cache), true);
+  assert.equal(probes, 2);
+  probes = 0;
+  assert.equal(api.hasRenderableTile(cache, roof), true);
+  assert.equal(probes, 3);
+  assert.equal(sorts, 0);
+  delete cache._isIdRenderable;
+  assert.equal(api.hasRenderableTile(cache, roof), true);
+  delete cache._tiles.house.roof;
+  assert.equal(api.hasRenderableTile(cache, roof), false);
+  assert.equal(sorts, 2);
+}
 const plain = (value) => JSON.parse(JSON.stringify(value));
 const light = api.createStyle();
 const dark = api.createStyle('dark');
@@ -22,7 +45,7 @@ assert.equal(light.glyphs, 'https://tiles.openfreemap.org/fonts/{fontstack}/{ran
 const glyphUrl = (face, range) => light.glyphs.replace('{fontstack}', face).replace('{range}', range);
 const apkPage = context.window.location.href;
 const faces = ['Noto Sans Regular', 'Noto Sans Bold', 'Noto Sans Italic'];
-const ranges = ['0-255', '256-511', '1024-1279', '1280-1535', '8192-8447'];
+const ranges = ['0-255', '256-511', '1024-1279', '1280-1535', '8192-8447', '8448-8703'];
 for (const face of faces) for (const range of ranges) {
   const asset = `vendor/map-fonts/${face}/${range}.pbf`;
   assert.ok(fs.statSync(path.join(root, 'app/src/main/assets', asset)).size > 0);
@@ -35,6 +58,15 @@ for (const face of faces) for (const range of ranges) {
   }
 }
 context.window.location.href = apkPage;
+// A local stop name (for example «Трамвайный парк № 1») must not
+// make an otherwise offline map request another glyph range.
+const stopNames = JSON.parse(fs.readFileSync(path.join(root, 'app/src/main/assets/modules/bus-stops-spb.json'), 'utf8'));
+const stopChars = new Set(stopNames.stops.map(row => row[1]).join(''));
+for (const char of stopChars) {
+  const start = Math.floor(char.codePointAt(0) / 256) * 256;
+  const range = `${start}-${start + 255}`;
+  assert.ok(api.transformRequest(glyphUrl(faces[0], range), 'Glyphs'), `Missing local glyph block ${range} for ${char}`);
+}
 const known = glyphUrl('Noto%20Sans%20Bold', '0-255');
 for (const type of ['Tile', 'Source', 'SpriteImage', 'Glyph', undefined]) {
   assert.equal(api.transformRequest(known, type), undefined);

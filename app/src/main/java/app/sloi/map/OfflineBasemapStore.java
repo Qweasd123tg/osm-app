@@ -23,6 +23,10 @@ import java.util.List;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
@@ -42,6 +46,12 @@ final class OfflineBasemapStore {
     private static final int MAX_RESOURCE_BYTES = 4 * 1024 * 1024;
     interface ConnectionFactory { HttpURLConnection open(URL url) throws IOException; }
     interface Progress { void update(String phase, long current, long total); }
+    // Activity recreation can overlap the previous download's cancellation.
+    // Serialize recovery and publication across instances, while keeping
+    // network reads and socket cancellation outside this lock.
+    private static final Object DISK_LOCK = new Object();
+    private static final Set<File> ACTIVE_STAGING = new HashSet<>();
+    private final FutureTask<Void> restored;
     private final File root;
     private final ConnectionFactory connections;
     private final long byteLimit;
@@ -58,22 +68,68 @@ final class OfflineBasemapStore {
     private String retiredId;
 
     OfflineBasemapStore(File filesDir) {
-        this(new File(filesDir, "offline-basemap"), url -> (HttpURLConnection) url.openConnection(), MAX_BYTES);
+        this(filesDir, null);
+    }
+
+    OfflineBasemapStore(File filesDir, Executor executor) {
+        this(new File(filesDir, "offline-basemap"), url -> (HttpURLConnection) url.openConnection(), MAX_BYTES, executor);
     }
 
     OfflineBasemapStore(File root, ConnectionFactory connections, long byteLimit) {
-        this.root = root;
+        this(root, connections, byteLimit, null);
+    }
+
+    OfflineBasemapStore(File root, ConnectionFactory connections, long byteLimit, Executor executor) {
+        this.root = root.getAbsoluteFile();
         this.connections = connections;
         this.byteLimit = Math.min(MAX_BYTES, Math.max(1, byteLimit));
         disconnectExecutor.allowCoreThreadTimeOut(true);
-        if (!root.isDirectory() && !root.mkdirs()) throw new IllegalArgumentException("Cannot create offline basemap directory");
-        active = readActive();
-        // Previous process may have been killed during transfer or after publishing
-        // a complete directory but before switching the small atomic pointer.
-        for (File file : children(root)) {
-            if (file.isDirectory() && (file.getName().startsWith("staging-")
-                || (!unreadableIndex && file.getName().matches(PACKAGE_ID) && find(file.getName()) == null))) deleteTree(file);
+        if (!this.root.isDirectory() && !this.root.mkdirs() && !this.root.isDirectory())
+            throw new IllegalArgumentException("Cannot create offline basemap directory");
+        restored = new FutureTask<>(() -> { restore(); return null; });
+        if (executor == null) {
+            restored.run();
+            requireRestored();
+        } else {
+            executor.execute(restored);
         }
+    }
+
+    private void restore() {
+        synchronized (DISK_LOCK) {
+            checkRestoreInterrupted();
+            active = readActive();
+            // A previous process may have been killed before publishing its index.
+            // Another live store may still own a staging directory.
+            for (File file : children(root)) {
+                checkRestoreInterrupted();
+                if (file.isDirectory() && ((file.getName().startsWith("staging-") && !ACTIVE_STAGING.contains(file))
+                    || (!unreadableIndex && file.getName().matches(PACKAGE_ID) && find(file.getName()) == null))) {
+                    deleteTree(file, true);
+                }
+            }
+        }
+    }
+
+    private static void checkRestoreInterrupted() {
+        if (Thread.currentThread().isInterrupted()) throw new CancellationException("Загрузка карты отменена");
+    }
+
+    private void awaitRestored() throws IOException {
+        try { restored.get(); }
+        catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Загрузка карты отменена", error);
+        } catch (CancellationException error) {
+            throw new IOException("Загрузка карты отменена", error);
+        } catch (ExecutionException error) {
+            throw new IOException("Не удалось прочитать список сохранённых карт", error.getCause());
+        }
+    }
+
+    private void requireRestored() {
+        try { awaitRestored(); }
+        catch (IOException error) { throw new IllegalStateException(error); }
     }
 
     File directory() { return root; }
@@ -91,9 +147,15 @@ final class OfflineBasemapStore {
         }
     }
 
-    synchronized void close() { closed = true; cancel(); disconnectExecutor.shutdown(); }
+    synchronized void close() {
+        closed = true;
+        restored.cancel(true);
+        cancel();
+        disconnectExecutor.shutdown();
+    }
 
     JSONObject record() {
+        requireRestored();
         List<Snapshot> snapshots = active;
         if (snapshots.isEmpty()) return null;
         try {
@@ -109,6 +171,7 @@ final class OfflineBasemapStore {
      * The viewport must fit entirely. Only the extra shadow margin may be clipped.
      */
     BuildingTiles buildingTiles(Bounds display, Bounds query) throws IOException {
+        awaitRestored();
         List<Snapshot> snapshots = active;
         if (snapshots.isEmpty()) return null;
         display.validate();
@@ -154,6 +217,7 @@ final class OfflineBasemapStore {
     }
 
     JSONObject download(Request request, Progress listener) throws IOException {
+        awaitRestored();
         final long operation;
         final Snapshot replaced;
         synchronized (this) {
@@ -180,7 +244,11 @@ final class OfflineBasemapStore {
         check(operation);
         String id = "p-" + UUID.randomUUID().toString().replace("-", "");
         File staging = new File(root, "staging-" + id), installed = new File(root, id);
-        if (!staging.mkdirs()) throw new IOException("Не удалось создать каталог карты");
+        synchronized (DISK_LOCK) {
+            check(operation);
+            if (!staging.mkdirs()) throw new IOException("Не удалось создать каталог карты");
+            ACTIVE_STAGING.add(staging);
+        }
         Budget budget = new Budget(byteLimit, Math.min(3, MAX_TILES - tiles.size()));
         Throttle progress = new Throttle(listener);
         boolean committed = false;
@@ -235,23 +303,30 @@ final class OfflineBasemapStore {
                 budget.add(manifest.length);
                 write(new File(staging, "manifest.json"), manifest);
                 progress.send("install", budget.bytes, budget.bytes, true);
-                synchronized (this) {
-                    check(operation);
-                    if (!staging.renameTo(installed)) throw new IOException("Не удалось сохранить карту");
-                    List<Snapshot> next = new ArrayList<>(active);
-                    if (replaced != null) next.remove(replaced);
-                    next.add(0, new Snapshot(id, record, request.bounds));
-                    publish(next);
-                    committed = true;
-                    // Keep the replaced URL through the WebView source handover.
-                    if (retiredId != null) deleteTree(new File(root, retiredId));
-                    retiredId = replaced == null ? null : replaced.id;
+                synchronized (DISK_LOCK) {
+                    String oldRetired;
+                    synchronized (this) {
+                        check(operation);
+                        if (!staging.renameTo(installed)) throw new IOException("Не удалось сохранить карту");
+                        List<Snapshot> next = new ArrayList<>(active);
+                        if (replaced != null) next.remove(replaced);
+                        next.add(0, new Snapshot(id, record, request.bounds));
+                        publish(next);
+                        committed = true;
+                        // Keep the replaced URL through the WebView source handover.
+                        oldRetired = retiredId;
+                        retiredId = replaced == null ? null : replaced.id;
+                    }
+                    if (oldRetired != null) deleteTree(new File(root, oldRetired));
                 }
                 progress.send("ready", budget.bytes, budget.bytes, true);
                 return record();
             } catch (JSONException error) { throw new IOException("Не удалось сохранить описание карты", error); }
         } finally {
-            if (!committed) { deleteTree(staging); deleteTree(installed); }
+            synchronized (DISK_LOCK) {
+                ACTIVE_STAGING.remove(staging);
+                if (!committed) { deleteTree(staging); deleteTree(installed); }
+            }
         }
     }
 
@@ -288,25 +363,38 @@ final class OfflineBasemapStore {
         unreadableIndex = false;
     }
 
-    synchronized void deleteArea(String id) throws IOException {
-        check(generation);
-        Snapshot area = requireArea(id);
-        cancel();
-        List<Snapshot> next = new ArrayList<>(active);
-        next.remove(area);
-        publish(next);
-        deleteTree(new File(root, area.id));
-        if (retiredId != null) deleteTree(new File(root, retiredId));
-        retiredId = null;
+    void deleteArea(String id) throws IOException {
+        awaitRestored();
+        synchronized (DISK_LOCK) {
+            Snapshot area;
+            String oldRetired;
+            synchronized (this) {
+                check(generation);
+                area = requireArea(id);
+                cancel();
+                List<Snapshot> next = new ArrayList<>(active);
+                next.remove(area);
+                publish(next);
+                oldRetired = retiredId;
+                retiredId = null;
+            }
+            deleteTree(new File(root, area.id));
+            if (oldRetired != null) deleteTree(new File(root, oldRetired));
+        }
     }
 
-    synchronized void delete() throws IOException {
-        check(generation);
-        cancel();
-        publish(Collections.emptyList());
-        retiredId = null;
-        for (File file : children(root)) {
-            if (file.isDirectory() && file.getName().matches(PACKAGE_ID)) deleteTree(file);
+    void delete() throws IOException {
+        awaitRestored();
+        synchronized (DISK_LOCK) {
+            synchronized (this) {
+                check(generation);
+                cancel();
+                publish(Collections.emptyList());
+                retiredId = null;
+            }
+            for (File file : children(root)) {
+                if (file.isDirectory() && file.getName().matches(PACKAGE_ID)) deleteTree(file);
+            }
         }
     }
 
@@ -401,6 +489,7 @@ final class OfflineBasemapStore {
             List<Snapshot> snapshots = new ArrayList<>();
             Set<String> seen = new HashSet<>();
             for (int i = 0; i < ids.length(); i++) {
+                checkRestoreInterrupted();
                 String id = ids.optString(i);
                 if (!id.matches(PACKAGE_ID) || !seen.add(id)) continue;
                 Snapshot snapshot = readSnapshot(id);
@@ -425,9 +514,13 @@ final class OfflineBasemapStore {
             if (!id.equals(record.getString("id")) || !"installed".equals(record.getString("status"))
                 || record.getInt("tileCount") != tiles.size() || record.getLong("bytes") > MAX_BYTES
                 || !new File(directory, "tilejson.json").isFile()) return null;
-            for (Tile tile : tiles) if (!new File(directory, tile.path()).isFile()) return null;
+            for (Tile tile : tiles) {
+                checkRestoreInterrupted();
+                if (!new File(directory, tile.path()).isFile()) return null;
+            }
             return new Snapshot(id, record, bounds);
-        } catch (Exception error) { return null; }
+        } catch (CancellationException error) { throw error; }
+        catch (Exception error) { return null; }
     }
 
     static void validateTemplate(String template) throws IOException {
@@ -537,7 +630,12 @@ final class OfflineBasemapStore {
         try (FileOutputStream output = new FileOutputStream(file)) { output.write(bytes); output.getFD().sync(); }
     }
     private static File[] children(File directory) { File[] files = directory.listFiles(); return files == null ? new File[0] : files; }
-    private static void deleteTree(File file) { if (file.isDirectory()) for (File child : children(file)) deleteTree(child); file.delete(); }
+    private static void deleteTree(File file) { deleteTree(file, false); }
+    private static void deleteTree(File file, boolean interruptible) {
+        if (interruptible) checkRestoreInterrupted();
+        if (file.isDirectory()) for (File child : children(file)) deleteTree(child, interruptible);
+        file.delete();
+    }
     private interface Tick { void run(); }
     private static final class Snapshot {
         final String id; final JSONObject record;

@@ -200,7 +200,8 @@ public final class MainActivity extends Activity {
         transitPacks = new TransitPackController(this, savedInstanceState != null
             && savedInstanceState.getBoolean("choosingTransitZip"), state ->
             dispatchJavascript("window.SloiApp?.onTransitPack?.(" + state + ")"));
-        offlineBasemapStore = new OfflineBasemapStore(getFilesDir());
+        offlineBasemapExecutor = Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "sloi-offline-basemap"));
+        offlineBasemapStore = new OfflineBasemapStore(getFilesDir(), offlineBasemapExecutor);
         offlinePlaceStore = new OfflinePlaceStore(getFilesDir());
         cityStreetStore = new CityStreetStore(getFilesDir(), () -> getAssets().open("vendor/neva.gpb"));
         offlineRouteStore = new OfflineRouteStore(getFilesDir());
@@ -214,13 +215,15 @@ public final class MainActivity extends Activity {
             generatedDir,
             viewportDir,
             cityPackStore,
-            offlineBasemapStore
+            offlineBasemapStore,
+            false
         );
         engineExecutor = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "sloi-on-device-engine");
             thread.setPriority(Thread.NORM_PRIORITY - 1);
             return thread;
         });
+        engineExecutor.submit(sceneEngine::prepareSceneCache);
         packExecutor = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "sloi-city-pack-store");
             thread.setPriority(Thread.NORM_PRIORITY - 1);
@@ -233,6 +236,8 @@ public final class MainActivity extends Activity {
             thread.setPriority(Thread.NORM_PRIORITY - 1);
             return thread;
         });
+        // The viewport and shadow caches have different writers.
+        viewportExecutor.submit(() -> { sceneEngine.prepareViewportBatch(); });
         importExecutor = Executors.newSingleThreadExecutor(runnable -> {
             Thread thread = new Thread(runnable, "sloi-geojson-import");
             thread.setPriority(Thread.NORM_PRIORITY - 1);
@@ -252,7 +257,6 @@ public final class MainActivity extends Activity {
                 thread.setPriority(Thread.NORM_PRIORITY - 1);
                 return thread;
             }, new java.util.concurrent.ThreadPoolExecutor.DiscardOldestPolicy());
-        offlineBasemapExecutor = Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "sloi-offline-basemap"));
         WebViewAssetLoader.InternalStoragePathHandler basemapFiles =
             new WebViewAssetLoader.InternalStoragePathHandler(this, offlineBasemapStore.directory());
         installedExtensions = new InstalledExtensions(this);

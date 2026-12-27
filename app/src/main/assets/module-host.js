@@ -618,8 +618,7 @@
           // their stricter validator, while modules can clear an owned source.
           const checked = safe && safe.type === "FeatureCollection" && Array.isArray(safe.features) && safe.features.length === 0
             ? { data: safe, bounds: null, featureCount: 0 }
-            : rasterLabels && points
-              ? runtime.validateLabeledGeoJson(safe) : runtime.validateGeoJson(safe);
+            : runtime.validateOwnedGeoJson(safe, rasterLabels && points !== null);
           if (pointIcons) {
             const points = checked.data.features.filter(feature => ["Point", "MultiPoint"].includes(feature.geometry.type));
             const colors = points.map(featureColor);

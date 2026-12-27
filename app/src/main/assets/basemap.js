@@ -12,7 +12,7 @@
   // but only redirect exact style URLs for the glyphs bundled with the app.
   const localGlyphs = new Map();
   for (const face of ["Noto Sans Regular", "Noto Sans Bold", "Noto Sans Italic"]) {
-    for (const range of ["0-255", "256-511", "1024-1279", "1280-1535", "8192-8447"]) {
+    for (const range of ["0-255", "256-511", "1024-1279", "1280-1535", "8192-8447", "8448-8703"]) {
       const remote = templates.light.glyphs.replace("{fontstack}", face).replace("{range}", range);
       localGlyphs.set(remote, `vendor/map-fonts/${face}/${range}.pbf`);
     }
@@ -261,5 +261,19 @@
     }
   }
 
-  root.SloiBasemap = Object.freeze({ createStyle, applyTheme, transformRequest, buildingPalette, vegetationFilter });
+  // MapLibre 4.7.1 sorts the full list from getRenderableIds() into draw
+  // order. Coverage checks need only one matching tile, in any order.
+  // Keep the SDK's parent, fade and coverage rules in both paths.
+  function hasRenderableTile(cache, matches) {
+    if (!cache) return false;
+    if (typeof cache._isIdRenderable !== "function" || !cache._tiles) {
+      return cache.getRenderableIds().some(id => !matches || matches(cache._tiles?.[id]));
+    }
+    for (const id in cache._tiles) {
+      if (cache._isIdRenderable(id) && (!matches || matches(cache._tiles[id]))) return true;
+    }
+    return false;
+  }
+
+  root.SloiBasemap = Object.freeze({ createStyle, applyTheme, transformRequest, buildingPalette, vegetationFilter, hasRenderableTile });
 })(typeof window !== "undefined" ? window : globalThis);

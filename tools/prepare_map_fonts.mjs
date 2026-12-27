@@ -16,8 +16,8 @@ const fonts = {
   Bold: 'c976e4b1b99edc88775377fcc21692ca4bfa46b6d6ca6522bfda505b28ff9d6a',
   Italic: '36cff144df01309dab648bea71baff9bb074026914afe63aeacc8bc90b67a28b',
 };
-const starts = [0, 256, 1024, 1280, 8192]; // Keep in sync with basemap.js transformRequest.
-const checksum = '5374526abffb9ae4775bd64f71c01cc7831ecb4ee13c55ed100ea0dc1ba72f83';
+const starts = [0, 256, 1024, 1280, 8192, 8448]; // Keep in sync with basemap.js transformRequest.
+const checksum = 'fe90a03255bf80c3846020e1cfc3f4141096c3fefb6b7e770214faeaf55f9dd8';
 
 function source(path, sha256) {
   const url = `https://raw.githubusercontent.com/notofonts/noto-fonts/${revision}/${path}`;

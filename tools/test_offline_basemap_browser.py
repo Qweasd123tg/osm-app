@@ -244,6 +244,8 @@ def main():
             page.wait_for_function("offlineBasemap.isUsingOffline() && map.isSourceLoaded('openmaptiles')")
             assert local + "tilejson.json" in local_requests, local_requests
             assert local_b + "tilejson.json" not in local_requests, local_requests
+            page.wait_for_function("""map.getSource('stop-names')._data.features.some(
+                stop => stop.properties.label.includes('№')) && map.loaded()""")
             assert not external, external
             page.evaluate("map.jumpTo({center:[31.5,60],zoom:16})")
             page.wait_for_function("map.isSourceLoaded('openmaptiles') && map.getSource('openmaptiles').serialize().url.includes('p-bb')")
