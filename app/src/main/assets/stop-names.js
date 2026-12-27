@@ -87,11 +87,17 @@
   function forView(stops, view) {
     return captionsFor(visibleStops(stops, view), view?.zoom < 17);
   }
+  const stopLabel = name => name.replace(/^станция метро\s+[«"]?(.+?)[»"]?$/iu, "м. $1");
+  const stopFeature = ([id, name, lon, lat], label) => ({
+    type: "Feature", id: "osm-" + id, properties: { kind: "bus_stop", name, label },
+    geometry: { type: "Point", coordinates: [lon, lat] },
+  });
   function captionsFor(rows, groupPlatforms) {
     if (!rows?.length) return EMPTY();
     const features = [], captions = new Map();
-    for (const [id, name, lon, lat] of rows) {
-      const label = name.replace(/^станция метро\s+[«"]?(.+?)[»"]?$/iu, "м. $1");
+    for (const row of rows) {
+      const [, name, lon, lat] = row;
+      const label = stopLabel(name);
       // Opposite platforms can share a single name at intermediate zooms.
       if (groupPlatforms) {
         const key = label.toLowerCase(), nearby = captions.get(key) || [];
@@ -99,17 +105,55 @@
         nearby.push([lon, lat]);
         captions.set(key, nearby);
       }
-      features.push({ type: "Feature", id: "osm-" + id, properties: { kind: "bus_stop", name, label },
-        geometry: { type: "Point", coordinates: [lon, lat] } });
+      features.push(stopFeature(row, label));
       if (features.length === MAX_VISIBLE) break;
     }
     return { type: "FeatureCollection", features };
   }
 
-  function install(map, theme) {
+  // Share numeric rows once. Rust returns catalogue indices in draw order
+  // so camera events need neither Android IPC nor JSON serialization.
+  function createIndex(wasm, rows) {
+    const offset = wasm.input(rows.length);
+    if (!offset) throw new Error("Некорректный размер каталога остановок");
+    const points = new Float64Array(wasm.memory.buffer, offset, rows.length * 3);
+    const groups = new Map(), features = new Array(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i], key = stopLabel(row[1]).toLowerCase();
+      if (!groups.has(key)) groups.set(key, groups.size);
+      points[3 * i] = row[2];
+      points[3 * i + 1] = row[3];
+      points[3 * i + 2] = groups.get(key);
+    }
+    if (!wasm.initialize()) throw new Error("Не удалось подготовить индекс остановок");
+    return function query(zoom, west, south, east, north) {
+      const count = wasm.query(zoom, west, south, east, north);
+      if (!count) return EMPTY();
+      const ids = new Uint32Array(wasm.memory.buffer, wasm.result(), count);
+      const visible = new Array(count);
+      for (let i = 0; i < count; i++) {
+        const id = ids[i];
+        visible[i] = features[id] ??= stopFeature(rows[id], stopLabel(rows[id][1]));
+      }
+      return { type: "FeatureCollection", features: visible };
+    };
+  }
+
+  async function loadIndex(signal) {
+    try {
+      const response = await root.fetch("stop-index.wasm", {signal, credentials:"omit", redirect:"error"});
+      if (!response.ok) return null;
+      const bytes = await response.arrayBuffer();
+      if (signal.aborted || bytes.byteLength > 256 * 1024) return null;
+      return (await root.WebAssembly.instantiate(bytes)).instance.exports;
+    } catch (_) { return null; }
+  }
+
+  function install(map, theme, touching = () => false) {
     const id = "stop-names";
     const hiddenBy = new Set();
     let request, lastRows, lastGrouped, last = "", disposed = false;
+    let deferred = false, query;
     const colors = mode => ({
       "text-color": mode === "dark" ? "#aac3d6" : "#425f76",
       "text-halo-color": mode === "dark" ? "#1d232b" : "#f7f8fa",
@@ -129,6 +173,7 @@
     function clear() {
       request?.abort();
       request = null;
+      deferred = false;
       lastRows = null;
       if (last) render(EMPTY());
     }
@@ -136,10 +181,22 @@
       if (disposed) return;
       const zoom = map.getZoom();
       if (hiddenBy.size || zoom < MIN_ZOOM) return clear();
+      // MapLibre emits moveend on every jumpTo in a two-finger gesture.
+      // Keep existing labels until the final camera can be queried once.
+      if (touching()) {
+        deferred = true;
+        return;
+      }
+      deferred = false;
       const bounds = map.getBounds().toArray();
       const [[west, south], [east, north]] = bounds;
       if (east < 29 || west > 32 || north < 59 || south > 61) return clear();
-      if (cached) {
+      if (query) {
+        try { render(query(zoom, west, south, east, north)); return; }
+        catch (error) { query = null; console.warn("Falling back to JS stop names", error); }
+      }
+      if (request) return;
+      if (cached && (query === null || !root.WebAssembly)) {
         const rows = visibleStops(cached, { zoom, bounds }), grouped = zoom < 17;
         if (!rows?.length) return clear();
         // A pinch can emit moveend for each touch sample. The catalogue
@@ -151,11 +208,18 @@
         render(captionsFor(rows, grouped));
         return;
       }
-      if (request) return;
       const controller = request = new AbortController();
       try {
-        await load(controller.signal);
-        if (request === controller) update();
+        const [rows, wasm] = await Promise.all([load(controller.signal),
+          root.WebAssembly ? loadIndex(controller.signal) : null]);
+        if (disposed || request !== controller) return;
+        request = null;
+        query = null;
+        if (wasm && rows.length) {
+          try { query = createIndex(wasm, rows); }
+          catch (error) { console.warn("Stop index unavailable", error); }
+        }
+        update();
       } catch (error) {
         if (!controller.signal.aborted) console.warn("Stop names unavailable", error);
       } finally {
@@ -166,6 +230,7 @@
     map.once("remove", () => { disposed = true; request?.abort(); map.off("moveend", update); });
     update();
     return {
+      settle() { if (deferred) return update(); },
       setTheme(mode) {
         if (mode === theme || disposed) return;
         theme = mode;
@@ -181,5 +246,5 @@
       },
     };
   }
-  root.SloiBusStops = Object.freeze({ install, validate, forView, catalog: ({ signal }) => load(signal) });
+  root.SloiBusStops = Object.freeze({ install, validate, forView, createIndex, catalog: ({ signal }) => load(signal) });
 })(typeof window !== "undefined" ? window : globalThis);

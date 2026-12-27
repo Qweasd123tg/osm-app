@@ -99,6 +99,7 @@ for (const relative of [
   "modules/metro.js",
   "modules/metro-spb.json",
   "stop-names.js",
+  "stop-index.wasm",
   "modules/bus-stops-spb.json",
   "transport-presets.js",
   "transport-ui.js",
@@ -213,7 +214,6 @@ for (const marker of [
   "viewport.reads.get(expectedTile.id) !== controller",
   'readLocalJson(url, "/viewport/", "viewport-тайлу",',
   'map.on("moveend", () => { if (!mapTouchActive) finishCameraChange(); })',
-  "if (!active && touchMoved) { touchMoved = false; finishCameraChange(); }",
   "elements.dataStatus.textContent = sceneDataStatus",
 ]) {
   if (!webSource.includes(marker)) {
@@ -223,6 +223,11 @@ for (const marker of [
 
 if (!/zoom:\s*Math\.min\(map\.getMaxZoom\(\),\s*Math\.max\(14\.5,\s*camera\.zoom\)\)/.test(webSource)) {
   throw new Error("3D fitRegion no longer preserves the minimum building zoom");
+}
+
+if (!/if \(active\) return;\s*if \(touchMoved\) \{\s*touchMoved = false;\s*finishCameraChange\(\);\s*\}/.test(webSource)
+  || !webSource.includes("stopNames?.settle();")) {
+  throw new Error("A completed touch pair must settle the camera and stop names once");
 }
 
 if (!/responsePack\.revision !== viewport\.packRevision/.test(webSource)

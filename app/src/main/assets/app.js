@@ -4888,7 +4888,13 @@ try {
   }
   window.SloiMapGestures.install(map, { onActiveChange(active) {
     mapTouchActive = active;
-    if (!active && touchMoved) { touchMoved = false; finishCameraChange(); }
+    if (active) return;
+    if (touchMoved) {
+      touchMoved = false;
+      finishCameraChange();
+    }
+    // An index can finish loading even if both fingers stayed still.
+    stopNames?.settle();
   } });
   const updateCompass = () => {
     const bearing = map.getBearing();
@@ -5019,7 +5025,7 @@ try {
     for (const id of buildingInfo.baseNumberLayers) map.moveLayer(id, "building-numbers");
     mapReady = true;
     streetPreview = window.SloiStreetPreview.install(map, state.basemap);
-    stopNames = window.SloiBusStops.install(map, state.basemap);
+    stopNames = window.SloiBusStops.install(map, state.basemap, () => mapTouchActive);
     refreshWorldTheme = window.SloiWorldOverview.install(map, () => state.basemap, elements.locate);
     offlineBasemap.refresh();
     initializeLayerRuntime();

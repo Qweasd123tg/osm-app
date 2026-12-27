@@ -260,7 +260,17 @@ public final class MainActivity extends Activity {
         WebViewAssetLoader.InternalStoragePathHandler basemapFiles =
             new WebViewAssetLoader.InternalStoragePathHandler(this, offlineBasemapStore.directory());
         installedExtensions = new InstalledExtensions(this);
-        WebViewAssetLoader assetLoader = new WebViewAssetLoader.Builder()
+        WebViewAssetLoader.Builder loader = new WebViewAssetLoader.Builder();
+        if (BuildConfig.DEBUG && BuildConfig.NATIVE_LAYER_BENCHMARK) {
+            loader.addPathHandler("/layers/stops/", path -> {
+                byte[] labels = StopNameLayer.read(getAssets(), path);
+                return new WebResourceResponse("application/json", "UTF-8",
+                    labels == null ? 204 : 200, labels == null ? "No Content" : "OK",
+                    java.util.Collections.singletonMap("Cache-Control", "no-store"),
+                    labels == null ? null : new java.io.ByteArrayInputStream(labels));
+            });
+        }
+        WebViewAssetLoader assetLoader = loader
             .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this))
             .addPathHandler(InstalledExtensions.PATH_PREFIX, installedExtensions::serve)
             .addPathHandler("/transit-pack/", path -> {
