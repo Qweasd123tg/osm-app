@@ -5,12 +5,14 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.List;
 import java.util.function.IntConsumer;
 
 /** Model and action IDs for the complete Slint settings/layers window. */
 final class SlintSheetModel {
     private final List<IntConsumer> actions = new ArrayList<>();
+    private final BitSet navigationActions = new BitSet();
     private final List<Row> rows = new ArrayList<>();
     private final String title;
     private final boolean page, layers;
@@ -23,7 +25,15 @@ final class SlintSheetModel {
         this.title = title;
         this.page = page;
         this.layers = layers;
-        backAction = action(value -> close.run());
+        backAction = navigation(close);
+    }
+
+    static String transportFilterCaption(boolean[] types,java.util.Set<String> numbers) {
+        if (!numbers.isEmpty()) return "Маршрутов в фильтре · "+numbers.size();
+        List<String> labels=new java.util.ArrayList<>();
+        String[] names={"Автобусы","Трамваи","Троллейбусы"};
+        for(int i=0;i<Math.min(types.length,names.length);i++) if(types[i]) labels.add(names[i]);
+        return labels.isEmpty() || labels.size()==names.length ? "" : String.join(" · ",labels);
     }
 
     void section(String title) {
@@ -36,20 +46,28 @@ final class SlintSheetModel {
         row.glyph = glyph;
         row.first = first;
         row.last = last;
-        row.action = action(value -> callback.run());
+        row.action = navigation(callback);
     }
 
     void item(String title, String detail, String icon, Boolean checked, Runnable callback,
               java.util.function.Consumer<Boolean> changed) {
+        item(title,detail,icon,0,checked,callback,changed);
+    }
+
+    void item(String title, String detail, String icon, int tint, Boolean checked, Runnable callback,
+              java.util.function.Consumer<Boolean> changed) {
         Row row = row(2, title);
         row.detail = detail;
         row.glyph = icon;
-        if (callback != null) row.action = action(value -> callback.run());
+        row.tint = tint;
+        if (callback != null) row.action = navigation(callback);
         if (checked != null) toggle(row, checked, changed);
     }
 
-    void setting(String title, boolean checked, java.util.function.Consumer<Boolean> changed) {
-        toggle(row(3, title), checked, changed);
+    java.util.function.Consumer<Boolean> setting(String title, boolean checked, java.util.function.Consumer<Boolean> changed) {
+        Row row=row(3, title);
+        toggle(row, checked, changed);
+        return next->row.value=next?1:0;
     }
 
     private void toggle(Row row, boolean checked, java.util.function.Consumer<Boolean> changed) {
@@ -72,19 +90,46 @@ final class SlintSheetModel {
         });
     }
 
-    void note(String title) {
-        row(5, title);
+    void choices(String[] values, int selected, IntConsumer changed) {
+        for (int i = 0; i < values.length; i++) {
+            int index = i;
+            Row row = row(9, values[i]);
+            row.first = i == 0;
+            row.last = i == values.length - 1;
+            row.value = i == selected ? 1 : 0;
+            row.action = navigation(() -> changed.accept(index));
+        }
+    }
+
+    java.util.function.Consumer<String> valueLink(String title, String value, boolean first, boolean last, Runnable callback) {
+        Row row = row(10, title);
+        row.detail = value;
+        row.first = first;
+        row.last = last;
+        row.action = navigation(callback);
+        return next->row.detail=next;
+    }
+
+    void action(String title,String icon,Runnable callback) {
+        Row row=row(11,title);
+        row.glyph=icon;
+        row.action=action(value->callback.run());
+    }
+
+    java.util.function.Consumer<String> note(String title) {
+        Row row = row(5, title);
+        return next -> row.title = next;
     }
 
     void install(String title, String detail, Runnable callback) {
         Row row = row(6, title);
         row.detail = detail;
-        row.action = action(value -> callback.run());
+        row.action = navigation(callback);
     }
 
     void version(String title, Runnable callback) {
         Row row = row(7, title);
-        row.action = action(value -> callback.run());
+        row.action = navigation(callback);
     }
 
     void range(String title, int min, int max, int initial, IntConsumer changed) {
@@ -102,13 +147,19 @@ final class SlintSheetModel {
 
     void header(String title, Runnable callback) {
         headerTitle = title;
-        headerAction = action(value -> callback.run());
+        headerAction = navigation(callback);
     }
 
     void scrollStart(int offset) {scrollStart=Math.max(0,offset);}
 
     int headerButtonWidth() {
-        return headerAction == 0 ? 44 : "Настройки".equals(headerTitle) ? 92 : 124;
+        return headerAction == 0 ? 48 : "Настройки".equals(headerTitle) ? 100 : 144;
+    }
+
+    // Navigation carries the current scroll offset in the lower word. This
+    // is separate from the state payload of switches, segments and sliders.
+    boolean opensPage(int packed) {
+        return navigationActions.get(packed >>> 16);
     }
 
     void dispatch(int packed) {
@@ -122,32 +173,65 @@ final class SlintSheetModel {
         return row;
     }
 
+    private int navigation(Runnable callback) {
+        int id = action(value -> callback.run());
+        navigationActions.set(id);
+        return id;
+    }
+
     private int action(IntConsumer callback) {
         if (actions.size() >= 32766) throw new IllegalStateException("Too many sheet actions");
         actions.add(callback);
         return actions.size();
     }
 
-    // The layer sheet is a fixed-height panel in 0.7.26. Other bottom sheets
-    // use the size of their initial contents up to the available viewport.
+    // Size the sheet to its contents within the map's visible height.
+    // On a typical portrait screen the layer directory fits before scrolling.
     int heightDp(int widthDp, int availableDp, int navigationDp) {
-        int limit = Math.min(566, Math.round(availableDp * .82f));
-        if (layers) return Math.max(96,limit-navigationDp);
-        int height = 83;
+        return heightDp(widthDp, availableDp, navigationDp, 1f);
+    }
+
+    int heightDp(int widthDp, int availableDp, int navigationDp, float fontScale) {
+        int limit=Math.max(96,Math.min(layers?650:566,Math.round(availableDp*(layers?.84f:.82f)))-navigationDp);
+        int contentWidth = Math.max(120, widthDp - 36);
+        int height = layers?95:83;
         for (Row row : rows) {
+            int titleWidth = contentWidth - switch (row.kind) {
+                case 1 -> 90;
+                case 2 -> row.alternate == 0 ? 82 : 118;
+                case 3 -> 80;
+                case 6 -> 142;
+                case 9 -> 68;
+                case 10 -> 68 + Math.min(contentWidth * 2 / 5, Math.round(row.detail.length() * 7 * fontScale));
+                default -> 8;
+            };
+            int titleLines = lines(row.title, titleWidth, 16 * fontScale);
+            int detailLines = lines(row.detail, titleWidth, 13 * fontScale);
+            int titleHeight = Math.round(titleLines * 20 * fontScale);
+            int copyHeight = titleHeight + (detailLines == 0 ? 0 : Math.round(detailLines * 16 * fontScale) + 3);
             height += switch (row.kind) {
-                case 0 -> row.first ? 24 : 43;
-                case 1 -> row.first ? 56 : 59;
-                case 2 -> row.detail.isEmpty() ? 53 : 62;
-                case 3 -> 66;
-                case 4 -> 52;
-                case 5 -> 20 + 17 * Math.max(1,(int)Math.ceil(row.title.length()*7.0/Math.max(1,widthDp-40)));
-                case 6 -> 70;
-                case 7 -> 62;
-                default -> 48;
+                case 0 -> Math.round(20 * fontScale) + (row.first ? 6 : 20);
+                case 1 -> Math.max(56, titleHeight + 20) + (row.first ? 0 : 3);
+                case 2 -> Math.max(56, copyHeight + 16);
+                case 3 -> Math.max(64, titleHeight + 20);
+                case 4 -> Math.max(48, Math.round(38 * fontScale + 4));
+                case 5 -> row.title.isEmpty()?0:20 + Math.round(lines(row.title, contentWidth - 8, 13 * fontScale) * 16 * fontScale);
+                case 6 -> Math.max(72, copyHeight + 24);
+                case 7 -> Math.max(56, titleHeight + 24);
+                case 9, 10 -> Math.max(56, titleHeight + 16) + (row.first ? 0 : 3);
+                case 11 -> Math.max(56,titleHeight + 16);
+                default -> 56;
             };
         }
-        return Math.min(limit,height);
+        return Math.min(limit, height);
+    }
+
+    private static int lines(String value, int width, float fontSize) {
+        if (value.isEmpty()) return 0;
+        int columns = Math.max(1, (int)(width / Math.max(1f, fontSize * .58f)));
+        int total = 0;
+        for (String line : value.split("\n", -1)) total += Math.max(1, (line.length() + columns - 1) / columns);
+        return total;
     }
 
     String encode() {
@@ -166,9 +250,9 @@ final class SlintSheetModel {
 
     private static final class Row {
         final int kind;
-        final String title;
+        String title;
         String detail = "", glyph = "";
-        int action, alternate, value, minimum, maximum;
+        int tint, action, alternate, value, minimum, maximum;
         boolean first, last;
         String[] options = new String[0];
 
@@ -179,7 +263,7 @@ final class SlintSheetModel {
 
         JSONObject json() throws JSONException {
             JSONObject json = new JSONObject();
-            json.put("kind", kind).put("title",title).put("detail",detail).put("glyph",glyph)
+            json.put("kind", kind).put("title",title).put("detail",detail).put("glyph",glyph).put("tint",tint)
                 .put("action",action).put("alternate",alternate).put("value",value)
                 .put("minimum",minimum).put("maximum",maximum).put("first",first).put("last",last);
             JSONArray labels = new JSONArray();

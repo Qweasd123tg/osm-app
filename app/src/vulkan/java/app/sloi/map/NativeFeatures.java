@@ -37,6 +37,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     private final NativeVehicleCard vehicleCard;
     private final NativeOffline offline;
     private final NativeTripOptions options;
+    private SlintOptionsView.SearchState alternativeSearch;
     private final NativeShadows shadows;
     private final NativeOutdoor outdoor;
     private final NativeImports imports;
@@ -67,7 +68,8 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     };
     private static final int[] LIMITS = {0,50,100,150,200,250,300,500,750,1000,1500,2000,3000,5000,10000,20000,-1};
     private static final String[] PATH = {"trip-background",LabPath.RIDE,LabPath.WALK,"trip-stops",
-        "trip-names",LabPath.STOP_ICON,LabPath.NAVIGATION_STOP_NAMES,"trip-ends","trip-letters"};
+        "trip-names",LabPath.STOP_ICON,LabPath.NAVIGATION_STOP_NAMES,LabPath.LINE_START,LabPath.LINE_FINISH,
+        LabPath.ENDS,"trip-letters"};
 
     NativeFeatures(NativeMapActivity screen, FrameLayout root, MapLibreMap map, LabMobility mobility) {
         this.screen = screen;
@@ -82,12 +84,17 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         offline = new NativeOffline(screen,map);
         offline.setMapChanged(screen::refreshMap);
         places = new NativePlaces(screen,map,this);
+        // Older native builds also kept a per-renderer visibility bit.
+        // Preserve its effective hidden state while moving to shared bookmarks.
+        if(prefs.contains("show-places") &&
+            (prefs.getBoolean("show-places",true) || places.mapEnabled(false)))
+            prefs.edit().remove("show-places").apply();
         offline.setPlacesReady(places::setOffline);
         guidance = new NativeGuidance(screen,map,root);
         vehicleCard = new NativeVehicleCard(screen,map,mobility,guidance,this);
         guidance.setOnNavigationEnded(mobility::navigationEnded);
         guidance.navigationActions(mobility::fitNavigation,mobility::finishNavigation);
-        options = new NativeTripOptions(screen,offline,mobility::routeOptionsChanged);
+        options = new NativeTripOptions(screen,offline,mobility::routeOptionsChanged,mobility::routeOrderingChanged);
         outdoor = new NativeOutdoor(screen,map);
         shadows = new NativeShadows(screen,map,offline);
         metro = new NativeMetroLayer(screen,map,places);
@@ -100,6 +107,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         restoreTransport();
         transportPanel=new NativeTransportPanel(screen,map,places,metro,presets,mobility,this::updateLayers);
         transportPanel.setWatches(this::watches);
+        transportPanel.setFilterAction(()->liveOptions(null));
         gestures=new NativeMapGestures(screen,map);
         gestures.setOnTouchDown(mobility::remember);
         gestures.setOnManualInput(()->{overview(false);guidance.manualMove();vehicleCard.manualMove();});
@@ -194,6 +202,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     public void resume() {
         if (closed || resumed) return;
         resumed = true;
+        imports.resume();
         if (testing) return;
         gestures.resume();
         guidance.resume();
@@ -203,6 +212,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     }
     public void pause() {
         resumed = false;
+        imports.pause();
         gestures.pause();
         guidance.pause();
         shadows.pause();
@@ -301,13 +311,17 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         return places.tap(point) || metro.tap(point) || imports.tap(point) || shadows.tap(point);
     }
     public void stop(LatLng point,String name,String type) { cancelMapLocate(); places.stop(point,name,type); }
+    @Override public void stop(LabTransit.Stop stop,String type) {
+        cancelMapLocate();
+        places.stop(new LatLng(stop.lat(),stop.lon()),stop.name(),null,false,type,stop.id());
+    }
     public void place(LatLng point) { cancelMapLocate(); places.place(point); }
     public void search() { beforeTrip(); places.search(); }
-    public void pickPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected) {
+    public void pickPoint(boolean origin,LabPlatform.PointResult selected) {
         beforeTrip();
         places.pickPoint(origin,selected);
     }
-    public void searchPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected) {
+    public void searchPoint(boolean origin,LabPlatform.PointResult selected) {
         beforeTrip();
         places.searchPoint(origin,selected);
     }
@@ -324,17 +338,35 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     public void origin(Consumer<LatLng> action) { guidance.origin(action); }
     public void origin(LatLng point) { origin(point,null); }
     public void origin(LatLng point,Runnable returnTo) { beforeTrip(); mobility.origin(point,returnTo); }
+    @Override public void origin(LatLng point,String label,Runnable returnTo) {
+        beforeTrip();
+        mobility.origin(point,label,returnTo);
+    }
     public void destination(LatLng point) { destination(point,null); }
     public void destination(LatLng point,Runnable returnTo) { beforeTrip(); mobility.destination(point,returnTo); }
+    @Override public void destination(LatLng point,String label,Runnable returnTo) {
+        beforeTrip();
+        mobility.destination(point,label,returnTo);
+    }
     public void journey(LatLng a,LatLng b,String mode) { journey(a,b,mode,null); }
     public void journey(LatLng a,LatLng b,String mode,Runnable returnTo) { beforeTrip(); mobility.journey(a,b,mode,returnTo); }
+    @Override public void journey(LatLng a,String fromName,LatLng b,String toName,String mode,Runnable returnTo) {
+        beforeTrip();
+        mobility.journey(a,fromName,b,toName,mode,returnTo);
+    }
     public void journeyPreferences(JSONObject value) { options.load(value); }
     public JSONObject preferences() { return options.json(); }
     public void line(String id,String name) { line(id,name,null); }
     public void line(String id,String name,Runnable returnTo) { beforeTrip(); mobility.openLine(id,name,returnTo); }
+    @Override public void line(String id,String name,Runnable returnTo,String stopId,int direction) {
+        beforeTrip();
+        mobility.openLine(id,name,returnTo,stopId,direction);
+    }
     public void bookmarks() { places.bookmarks(); }
     public List<LabControls.QuickChoice> quick() { return places.quick(); }
-    public void saveJourney(LatLng a,LatLng b,String mode) { places.saveJourney(a,b,mode); }
+    public void saveJourney(LatLng a,String fromName,LatLng b,String toName,String mode) {
+        places.saveJourney(a,fromName,b,toName,mode);
+    }
     public boolean journeySaved(LatLng a,LatLng b,String mode) { return places.journeySaved(a,b,mode); }
     public void journeysChanged() { mobility.journeysChanged(); }
     public void navigate(LabRouter.Route route,LatLng destination) { guidance.navigate(route,destination); }
@@ -344,10 +376,14 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     public void options() { options.menu(); }
     public void sortOptions() { options.sortMenu(); }
     public float buildingOpacity() {return buildingOpacity;}
-    public void alternatives(List<LabRouter.Route> routes,int selected,java.util.function.IntConsumer select) {
+    public void alternatives(long plan,List<LabRouter.Route> routes,int selected,
+                             java.util.function.IntConsumer select,Runnable reopen) {
         NativeSheet choices=new NativeSheet(screen,"Все варианты");
-        choices.headerAction("Фильтры",this::options);
-        choices.routes(routes,selected,select);
+        choices.headerAction("Фильтры",()->options.menu(reopen));
+        if(alternativeSearch==null||!alternativeSearch.isFor(plan))
+            alternativeSearch=new SlintOptionsView.SearchState(plan,routes);
+        else alternativeSearch.updateOrder(routes);
+        choices.routes(routes,selected,alternativeSearch,select);
         choices.show();
     }
     public void presets() { presets.menu(); }
@@ -357,6 +393,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     public List<LabRouter.Route> plan(LabRouter router,String mode,LatLng a,LatLng b) throws IOException {
         return options.plan(router,mode,a,b);
     }
+    public List<LabRouter.Route> orderRoutes(List<LabRouter.Route> original){return options.order(original);}
     public LabTransit.Line line(LabTransit source,String id) throws IOException {
         if (id.matches("[0-9]{1,18}")) {
             NativeOfflineTransit local = new NativeOfflineTransit(offline.transit(),offline.routes());
@@ -375,14 +412,21 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         for (LabTransit.Stop stop:line.stops()) sheet.item(stop.name(),"",()->{
             LatLng point=new LatLng(stop.lat(),stop.lon());
             map.animateCamera(NativeMapActivity.centerPoint(map,point,17));
-            stop(point,stop.name(),line.type());
+            stop(stop,line.type());
         });
         sheet.show();
     }
 
-    public void layers() {
-        beforeTrip();
-        NativeSheet sheet=new NativeSheet(screen,"Слои карты");
+    public void layers() { layers(false); }
+    private void layers(boolean reverse) {
+        cancelMapLocate();
+        metro.cancelStationSearch();
+        vehicleCard.dismiss();
+        places.closePlace();
+        // Layer/settings dialogs temporarily cover the map. Keep the current
+        // route and metro selection intact until a deliberate map action.
+        if(reverse)transportPanel.layersChanged();
+        NativeSheet sheet=new NativeSheet(screen,"Слои карты",null,reverse);
         sheet.headerAction("Настройки",this::settings);
         sheet.section("Расширения");
         sheet.item("Маршруты Петербурга","",mobility.lineSelected(),places::transportSearch,on->{
@@ -390,31 +434,78 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
                 sheet.dismiss();
                 places.transportSearch();
             } else mobility.hideLine();
-            updateLayers();
+            layerSettingsChanged();
         });
-        sheet.item("Транспорт сейчас","",mobility.liveEnabled(),mobility::openFilterOptions,on->{
+        sheet.item("Транспорт сейчас",SlintSheetModel.transportFilterCaption(mobility.types(),mobility.numbers()),
+            mobility.liveEnabled(),()->liveOptions(()->layers(true)),on->{
             mobility.toggleLive(on);
-            updateLayers();
+            layerSettingsChanged();
         });
-        sheet.item("Метро Петербурга","",metro.enabled(),metro::menu,on->{metro.enable(on);updateLayers();});
-        sheet.item("Тени","",shadows.enabled(),shadows::menu,on->{shadows.enable(on);updateLayers();});
-        if (outdoor.windAvailable()) sheet.item("Ветер","",outdoor.windEnabled(),outdoor::wind,on->{outdoor.windEnabled(on);updateLayers();});
-        if (outdoor.skateAvailable()) sheet.item("Покрытие для скейта","",outdoor.skateEnabled(),outdoor::skate,on->{outdoor.skateEnabled(on);updateLayers();});
+        sheet.item("Метро Петербурга","",metro.enabled(),()->metro.menu(()->layers(true),this::layerSettingsChanged),
+            on->{metro.enable(on);layerSettingsChanged();});
+        sheet.item("Тени","",shadows.enabled(),()->shadowOptions(()->layers(true),false),
+            on->{shadows.enable(on);layerSettingsChanged();});
+        if (outdoor.windAvailable()) sheet.item("Ветер","",outdoor.windEnabled(),()->outdoor.wind(()->layers(true)),
+            on->{outdoor.windEnabled(on);layerSettingsChanged();});
+        if (outdoor.skateAvailable()) sheet.item("Покрытие для скейта","",outdoor.skateEnabled(),()->outdoor.skate(()->layers(true)),
+            on->{outdoor.skateEnabled(on);layerSettingsChanged();});
         sheet.section("На карте");
-        sheet.item("Закладки","",prefs.getBoolean("show-places",true),places::categories,on->{
-            prefs.edit().putBoolean("show-places",on).apply(); updateLayers();
+        sheet.item("Закладки","",bookmarksVisible(),()->places.categories(()->layers(true)),on->{
+            if(places.mapEnabled(on)) {
+                prefs.edit().remove("show-places").apply();
+                layerSettingsChanged();
+            } else {
+                sheet.dismiss();
+                layers(true);
+            }
         });
-        sheet.item("Здания","",buildingLimit>0,this::buildingOptions,on->{
-            prefs.edit().putBoolean("buildings",on).apply();
-            readDistances(); applyBuildings(); updateLayers();
-        });
+        sheet.item("Здания","",buildingLimit>0,this::buildingOptions,this::buildingsVisible);
         sheet.section("Свои данные");
-        sheet.item("Слои GeoJSON","Добавить или настроить",imports::menu);
+        sheet.item("Слои GeoJSON","Добавить или настроить",()->imports.menu(()->layers(true)));
         sheet.show();
     }
 
-    private void settings(){
-        NativeSheet sheet=new NativeSheet(screen,"Настройки",this::layers);
+    private void liveOptions(Runnable back) {
+        if(closed||screen.isFinishing()||screen.isDestroyed())return;
+        // Cover the current view, including a selected metro line or trip.
+        // Replacing that view with the lab filter card used to hide both.
+        NativeSheet sheet=new NativeSheet(screen,"Транспорт сейчас",back);
+        boolean[] types=mobility.types();
+        if(!mobility.liveEnabled())java.util.Arrays.fill(types,false);
+        sheet.section("Показывать на карте");
+        String[] names={"Автобусы","Трамваи","Троллейбусы"};
+        for(int i=0;i<names.length;i++){
+            int index=i;
+            sheet.item(names[i],"",types[i],null,value->{
+                types[index]=value;
+                if(!presets.selectTypes(types)){
+                    sheet.dismiss();
+                    liveOptions(back);
+                    return;
+                }
+                layerSettingsChanged();
+            });
+        }
+        if(!mobility.numbers().isEmpty())
+            sheet.note("При выборе видов транспорта будут видны все их маршруты, включая те, что вне набора.");
+        sheet.note("Позиции могут запаздывать. Не все машины передают данные.");
+        sheet.section("Маршруты и уведомления");
+        sheet.item("Наборы маршрутов","",()->presets.menu(()->{
+            layerSettingsChanged();
+            liveOptions(back);
+        }));
+        sheet.item("Слежение","",this::watches);
+        sheet.show();
+    }
+
+    private void layerSettingsChanged() {
+        updateLayers();
+        transportPanel.layersChanged();
+    }
+
+    private void settings(){ settings(false); }
+    private void settings(boolean reverse){
+        NativeSheet sheet=new NativeSheet(screen,"Настройки",()->layers(true),reverse);
         sheet.group(new String[]{"Офлайн-карты","Расширения","Дальность показа"},
             new String[]{"DOWNLOAD","LAYERS","RULER"},this::offlinePage,this::extensions,this::distances);
         sheet.section("Вид карты");
@@ -423,8 +514,13 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         sheet.section("Оформление");
         int choice=prefs.getInt("appearance",prefs.contains("dark")?(prefs.getBoolean("dark",false)?2:1):0);
         sheet.segment(new String[]{"Системная","Светлая","Тёмная"},choice,i->{
+            boolean wasDark=screen.night();
             screen.appearance(i);
-            settings();
+            if (screen.night()!=wasDark) {
+                transportPanel.layersChanged();
+                sheet.dismiss();
+                settings(false);
+            }
         });
         sheet.setting("Режим экономии",prefs.getBoolean("economy",false),on->{
             prefs.edit().putBoolean("economy",on).apply(); frameLimit();
@@ -432,9 +528,9 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         sheet.version(this::interfacePage);
         sheet.show();
     }
-    private void offlinePage(){offline.menu(this::settings);}
+    private void offlinePage(){offline.menu(()->settings(true));}
     private void interfacePage(){
-        NativeSheet sheet=new NativeSheet(screen,"Интерфейс и карта",this::settings);
+        NativeSheet sheet=new NativeSheet(screen,"Интерфейс и карта",()->settings(true));
         if (BuildConfig.SLOI_SLINT) sheet.setting("Интерфейс Slint",screen.controls().useDock(),on->{
             prefs.edit().putBoolean("slint",on).apply();
             screen.controls().configureDock();
@@ -449,28 +545,42 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         sheet.note("Слои "+BuildConfig.VERSION_NAME+" · MapLibre Native Vulkan");
         sheet.show();
     }
-    private void extensions(){
-        NativeSheet sheet=new NativeSheet(screen,"Расширения",this::settings);
+    private void extensions(){ extensions(false); }
+    private void extensions(boolean reverse){
+        NativeSheet sheet=new NativeSheet(screen,"Расширения",()->settings(true),reverse);
         sheet.section("Установлены");
         List<String> titles=new java.util.ArrayList<>(),marks=new java.util.ArrayList<>();
         List<Runnable> actions=new java.util.ArrayList<>();
         java.util.Collections.addAll(titles,"Маршруты Петербурга","Транспорт сейчас","Метро Петербурга","Тени");
         java.util.Collections.addAll(marks,"ROUTE","CITYBUS","METRO","SHADOW");
-        actions.add(places::transportSearch);actions.add(mobility::openFilterOptions);
-        actions.add(metro::menu);actions.add(shadows::menu);
-        if (outdoor.windAvailable()) { titles.add("Ветер");marks.add("WIND");actions.add(outdoor::wind); }
-        if (outdoor.skateAvailable()) { titles.add("Покрытие для скейта");marks.add("SKATE");actions.add(outdoor::skate); }
-        if (imports.waterInstalled()) { titles.add("Питьевая вода · Петербург");marks.add("WATER");actions.add(imports::menu); }
+        actions.add(places::transportSearch);actions.add(()->liveOptions(()->extensions(true)));
+        actions.add(()->metro.menu(()->extensions(true),this::layerSettingsChanged));
+        actions.add(()->shadowOptions(()->extensions(true),false));
+        if (outdoor.windAvailable()) { titles.add("Ветер");marks.add("WIND");actions.add(()->outdoor.wind(()->extensions(true))); }
+        if (outdoor.skateAvailable()) { titles.add("Покрытие для скейта");marks.add("SKATE");actions.add(()->outdoor.skate(()->extensions(true))); }
+        if (imports.waterInstalled()) { titles.add("Питьевая вода · Петербург");marks.add("WATER");actions.add(()->imports.menu(()->extensions(true))); }
         sheet.group(titles.toArray(new String[0]),marks.toArray(new String[0]),actions.toArray(new Runnable[0]));
         if (!imports.waterInstalled()) {
             sheet.section("Доступно");
-            sheet.install("Питьевая вода · Петербург","179 точек из OpenStreetMap",imports::importCatalog);
+            sheet.install("Питьевая вода · Петербург","179 точек из OpenStreetMap",()->imports.importCatalog(()->extensions(true)));
         }
         sheet.show();
     }
 
-    private void buildingOptions(){
-        NativeSheet sheet=new NativeSheet(screen,"Здания");
+    private void shadowOptions(Runnable back,boolean reverse) {
+        shadows.menu(back,this::updateLayers,label(ranges.optInt("shadows")),
+            ()->distance("shadows","Тени",()->shadowOptions(back,true)),reverse);
+    }
+    private void buildingsVisible(boolean on) {
+        prefs.edit().putBoolean("buildings",on).apply();
+        readDistances(); applyBuildings(); updateLayers();
+    }
+    private void buildingOptions(){ buildingOptions(false); }
+    private void buildingOptions(boolean reverse){
+        NativeSheet sheet=new NativeSheet(screen,"Здания",()->layers(true),reverse);
+        sheet.setting("Показывать на карте",buildingLimit>0,this::buildingsVisible);
+        sheet.valueLink("Скрывать объём при отдалении",label(ranges.optInt("buildings")),true,true,
+            ()->distance("buildings","3D-здания",()->buildingOptions(true)));
         sheet.range("Прозрачность зданий",10,100,Math.round(buildingOpacity*100),percent->{
             buildingOpacity=percent/100f;
             prefs.edit().putInt("building-opacity",percent).apply();
@@ -528,35 +638,59 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         if (meters<1000) return meters+" м";
         return (meters%1000==0 ? String.valueOf(meters/1000) : String.valueOf(meters/1000.0).replace('.',','))+" км";
     }
-    private void distances() {
-        NativeSheet sheet=new NativeSheet(screen,"Дальность показа",this::settings);
-        sheet.note("Слой виден, пока расстояние на шкале карты не превышает выбранное.");
+    private void distances() { distances(false); }
+    private void distances(boolean reverse) {
+        NativeSheet sheet=new NativeSheet(screen,"Дальность показа",()->settings(true),reverse);
+        sheet.section("Скрывать при отдалении");
+        List<String[]> available=new java.util.ArrayList<>();
         for (String[] row:OVERLAYS) {
-            sheet.item(row[1],label(ranges.optInt(row[0])),()->distance(row[0],row[1]));
+            if ("wind".equals(row[0]) && !outdoor.windAvailable()) continue;
+            if ("skate".equals(row[0]) && !outdoor.skateAvailable()) continue;
+            available.add(row);
         }
+        for (int i=0;i<available.size();i++) {
+            String[] row=available.get(i);
+            sheet.valueLink(row[1],label(ranges.optInt(row[0])),i==0,i==available.size()-1,
+                ()->distance(row[0],row[1],()->distances(true)));
+        }
+        sheet.note("Слой виден, пока расстояние на шкале карты не превышает выбранное.");
         sheet.show();
     }
-    private void distance(String key,String title) {
-        NativeSheet sheet=new NativeSheet(screen,title);
-        int cap=switch (key) { case "wind"->2000; case "buildings"->250; case "shadows"->500; default->0; };
+    private void distance(String key,String title,Runnable back) {
+        // A single layer's choices are a separate page. It always returns to
+        // the opener, including Android Back without any selection.
+        NativeSheet sheet=new NativeSheet(screen,title,back,false,null);
+        int cap=switch(key) { case "wind"->2000; case "buildings"->250; case "shadows"->500; default->0; };
+        List<Integer> allowed=new java.util.ArrayList<>();
         for (int meters:LIMITS) {
             if (cap>0 && (meters>cap || meters<0)) continue;
-            sheet.item(label(meters),meters==ranges.optInt(key)?"Выбрано":"",()->{
-                String raw=state.read(DISTANCES);
-                try {
-                    JSONObject value=raw==null ? new JSONObject().put("version",1).put("ranges",new JSONObject())
-                        : new JSONObject(raw);
-                    JSONObject current=value.getJSONObject("ranges");
-                    if (meters==0) current.remove(key); else current.put(key,meters);
-                    if (state.compareAndSet(DISTANCES,raw,value.toString())!=1) throw new JSONException("write");
-                } catch (JSONException err) {
-                    Toast.makeText(screen,"Не удалось сохранить дальность",Toast.LENGTH_SHORT).show();
-                }
-                readDistances(); screen.updateBuildings(); updateLayers(); distances();
-            });
+            allowed.add(meters);
         }
+        String[] values=allowed.stream().map(NativeFeatures::label).toArray(String[]::new);
+        int current=ranges.optInt(key);
+        int selected=allowed.indexOf(current);
+        sheet.startScrollDp(Math.max(0,selected*59-screen.getResources().getConfiguration().screenHeightDp/3));
+        sheet.choices(values,selected,index->{
+            int meters=allowed.get(index);
+            if(meters!=current) updateDistance(key,meters);
+            back.run();
+        });
         sheet.show();
     }
+    private void updateDistance(String key,int meters) {
+        String raw=state.read(DISTANCES);
+        try {
+            JSONObject value=raw==null ? new JSONObject().put("version",1).put("ranges",new JSONObject())
+                : new JSONObject(raw);
+            JSONObject current=value.getJSONObject("ranges");
+            if (meters==0) current.remove(key); else current.put(key,meters);
+            if (state.compareAndSet(DISTANCES,raw,value.toString())!=1) throw new JSONException("write");
+        } catch (JSONException err) {
+            Toast.makeText(screen,"Не удалось сохранить дальность",Toast.LENGTH_SHORT).show();
+        }
+        readDistances(); screen.updateBuildings(); updateLayers();
+    }
+
     private boolean inRange(String key,double meters) {
         int max=ranges.optInt(key);
         return max<=0 || meters<=max;
@@ -571,12 +705,19 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         saveTransport();
         if (style!=null) updateLayers();
     }
+    @Override public void markersChanged() {
+        if (!closed && style!=null) updateLayers();
+    }
+    private boolean bookmarksVisible() {
+        // Keep the legacy bit as a fallback only when migration could not be saved.
+        return prefs.getBoolean("show-places",true)&&places.mapEnabled();
+    }
     private void updateLayers() {
         screen.controls().skateAction(outdoor.skateEnabled(),outdoor.skateEditing());
-        boolean saved=prefs.getBoolean("show-places",true);
+        boolean saved=bookmarksVisible();
         screen.controls().updateCount((mobility.liveEnabled()?1:0)+(mobility.lineSelected()?1:0)+(shadows.enabled()?1:0)
             +(metro.enabled()?1:0)+(outdoor.windEnabled()?1:0)+(outdoor.skateEnabled()?1:0)
-            +imports.count());
+            +(saved&&places.hasMarkers()?1:0)+imports.count());
         if (style==null || testing) return;
         CameraPosition camera=map.getCameraPosition();
         if (camera.target==null) return;

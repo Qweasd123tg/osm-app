@@ -1,7 +1,7 @@
 package app.sloi.map;
 
 import android.app.Activity;
-import android.widget.CheckBox;
+import android.app.Dialog;
 import android.app.DatePickerDialog;
 import android.app.TimePickerDialog;
 import android.content.SharedPreferences;
@@ -9,11 +9,6 @@ import android.graphics.PointF;
 import android.graphics.RectF;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.View;
-import android.widget.Button;
-import android.widget.LinearLayout;
-import android.widget.SeekBar;
-import android.widget.TextView;
 import android.widget.Toast;
 
 import org.json.JSONArray;
@@ -38,6 +33,8 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.time.*;
+import java.time.format.DateTimeFormatter;
+import java.util.function.Consumer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -86,19 +83,17 @@ final class NativeShadows {
     private Future<?> job;
     private Request pending, applied, failed;
     private String status = "";
-    private SlintAlert menu;
-    private TextView summary, timeLabel, statusLabel;
-    private Button dateButton, timeButton;
-    private SeekBar alpha;
+    private NativeSheet menu;
+    private Dialog picker;
+    private Consumer<String> summary, dateValue, timeValue, statusValue;
+    private Consumer<Boolean> liveValue;
     private final Runnable refresh = this::update;
-    private final float density;
 
     NativeShadows(Activity activity, MapLibreMap map, NativeOffline offline) {
         this.activity = activity;
         this.map = map;
         this.offline = offline;
         preferences = activity.getSharedPreferences("native-shadows",Activity.MODE_PRIVATE);
-        density = activity.getResources().getDisplayMetrics().density;
         enabled = preferences.getBoolean("enabled",false);
         sun = preferences.getBoolean("sun",false);
         distanceLimit=preferences.getInt("distance",0);
@@ -161,9 +156,9 @@ final class NativeShadows {
         style=null;
         applied=null;
         failed=null;
-        if(menu!=null){menu.dismiss();menu=null;}
+        closeMenu();
     }
-    void pause(){paused=true;cancel();main.removeCallbacks(refresh);if(menu!=null){menu.dismiss();menu=null;}}
+    void pause(){paused=true;cancel();main.removeCallbacks(refresh);closeMenu();}
     void resume(){paused=false;idle();}
     void close(){
         closed=true;detach();
@@ -326,64 +321,104 @@ final class NativeShadows {
         main.removeCallbacks(refresh);
         update();
     }
-    private void setStatus(String value){status=value;if(statusLabel!=null)statusLabel.setText(value);}
-    private void updateLabels(Moment time,double[] angle){
-        if(summary==null)return;
-        String timeText=String.format(Locale.ROOT,"%02d:%02d",time.minute()/60,time.minute()%60);
-        timeLabel.setText(automatic?"Текущее время": "Выбранное время");
-        timeButton.setText(timeText);
-        dateButton.setText(time.date().toString());
-        summary.setText(angle[0]<=.5?"Солнце ниже горизонта":String.format(Locale.forLanguageTag("ru-RU"),
-            "Высота солнца %.0f° · азимут %.0f°",angle[0],angle[1]));
+    private void setStatus(String value) {
+        status=value;
+        if(menu!=null&&menu.isShowing()&&statusValue!=null)statusValue.accept(value);
     }
-    void menu(){
-        if(closed)return;
-        if(menu!=null)menu.dismiss();
-        LinearLayout content=new LinearLayout(activity);content.setOrientation(LinearLayout.VERTICAL);
-        int edge=Math.round(density*22);content.setPadding(edge,Math.round(density*8),edge,edge);
-        CheckBox cast=SlintRender.toggle(activity);cast.setText("Тени от зданий");cast.setChecked(enabled);content.addView(cast);
-        CheckBox arrow=SlintRender.toggle(activity);arrow.setText("Направление на солнце");arrow.setChecked(sun);content.addView(arrow);
-        CheckBox live=SlintRender.toggle(activity);live.setText("Сейчас");live.setChecked(automatic);content.addView(live);
-        timeLabel=SlintRender.text(activity);content.addView(timeLabel);
-        dateButton=SlintRender.button(activity);content.addView(dateButton);
-        timeButton=SlintRender.button(activity);content.addView(timeButton);
-        summary=SlintRender.text(activity);summary.setPadding(0,edge/2,0,edge/2);content.addView(summary);
-        TextView opacityLabel=SlintRender.text(activity);content.addView(opacityLabel);
-        alpha=SlintRender.slider(activity);alpha.setMax(67);alpha.setProgress(Math.round(opacity*100)-8);content.addView(alpha);
-        opacityLabel.setText("Прозрачность · "+Math.round(opacity*100)+"%");
-        statusLabel=SlintRender.text(activity);statusLabel.setPadding(0,edge/2,0,edge/2);statusLabel.setText(status);content.addView(statusLabel);
-        Button retry=SlintRender.button(activity);retry.setText("Обновить расчёт");content.addView(retry);
-        dateButton.setOnClickListener(v -> {
-            LatLng p=map.getCameraPosition().target;
-            Moment now=moment(p==null?30.3:p.getLongitude(),p==null?59.93:p.getLatitude());
-            new DatePickerDialog(activity,(dialog,y,m,d)->{
-                manualDate=LocalDate.of(y,m+1,d);manualMinutes=now.minute();automatic=false;live.setChecked(false);apply();
-            },now.date().getYear(),now.date().getMonthValue()-1,now.date().getDayOfMonth()).show();
+    private static String dayText(Moment time) {
+        return time.date().format(DateTimeFormatter.ofPattern("dd.MM.yyyy"));
+    }
+    private static String clockText(Moment time) {
+        return String.format(Locale.ROOT,"%02d:%02d",time.minute()/60,time.minute()%60);
+    }
+    private static String angleText(double[] angle) {
+        return angle[0]<=.5?"Солнце ниже горизонта":String.format(Locale.forLanguageTag("ru-RU"),
+            "Высота солнца %.0f° · азимут %.0f°",angle[0],angle[1]);
+    }
+    private void updateLabels(Moment time,double[] angle) {
+        if(menu==null||!menu.isShowing()||summary==null)return;
+        dateValue.accept(dayText(time));
+        timeValue.accept(clockText(time));
+        summary.accept(angleText(angle));
+    }
+    private Moment currentMoment() {
+        LatLng p=map.getCameraPosition().target;
+        return moment(p==null?30.3:p.getLongitude(),p==null?59.93:p.getLatitude());
+    }
+    private String currentSummary(Moment time) {
+        LatLng p=map.getCameraPosition().target;
+        if(p==null)return "";
+        return angleText(OnDeviceSceneEngine.sunPosition(time.date().atStartOfDay()
+            .atOffset(ZoneOffset.ofTotalSeconds(time.offset()*60)).plusMinutes(time.minute()),
+            p.getLatitude(),p.getLongitude()));
+    }
+    private boolean editable(NativeSheet owner) {
+        return !closed&&!paused&&menu==owner&&owner.isShowing();
+    }
+    private void showDatePicker(NativeSheet owner,Runnable changed) {
+        if(!editable(owner)||picker!=null)return;
+        Moment now=currentMoment();
+        DatePickerDialog selected=new DatePickerDialog(activity,(dialog,y,m,d)->{
+            if(!editable(owner))return;
+            manualDate=LocalDate.of(y,m+1,d);
+            manualMinutes=now.minute();
+            automatic=false;liveValue.accept(false);
+            apply();changed.run();
+        },now.date().getYear(),now.date().getMonthValue()-1,now.date().getDayOfMonth());
+        openPicker(selected);
+    }
+    private void showTimePicker(NativeSheet owner,Runnable changed) {
+        if(!editable(owner)||picker!=null)return;
+        Moment now=currentMoment();
+        TimePickerDialog selected=new TimePickerDialog(activity,(dialog,h,m)->{
+            if(!editable(owner))return;
+            manualDate=now.date();manualMinutes=h*60+m;
+            automatic=false;liveValue.accept(false);
+            apply();changed.run();
+        },now.minute()/60,now.minute()%60,true);
+        openPicker(selected);
+    }
+    private void openPicker(Dialog selected) {
+        picker=selected;
+        selected.setOnDismissListener(d->{if(picker==selected)picker=null;});
+        selected.show();
+    }
+    private void clearMenuFields() {
+        if(picker!=null){picker.dismiss();picker=null;}
+        summary=dateValue=timeValue=statusValue=null;
+        liveValue=null;
+    }
+    private void closeMenu() {
+        NativeSheet previous=menu;
+        menu=null;
+        clearMenuFields();
+        if(previous!=null)previous.dismiss();
+    }
+    void menu(Runnable back,Runnable changed,String distance,Runnable distancePicker,boolean reverse) {
+        if(closed||paused||activity.isFinishing()||activity.isDestroyed()||
+                !(activity instanceof NativeMapActivity screen)) return;
+        closeMenu();
+        NativeSheet sheet=new NativeSheet(screen,"Солнце и тени",back,reverse);
+        menu=sheet;
+        sheet.onDismiss(()->{if(menu==sheet){menu=null;clearMenuFields();}});
+        sheet.setting("Тени от зданий",enabled,next->{enabled=next;apply();changed.run();});
+        sheet.setting("Направление на солнце",sun,next->{sun=next;apply();changed.run();});
+        sheet.valueLink("Скрывать при отдалении",distance,true,true,distancePicker);
+        sheet.section("Время");
+        liveValue=sheet.setting("Сейчас",automatic,next->{automatic=next;apply();});
+        Moment now=currentMoment();
+        dateValue=sheet.valueControl("Дата",dayText(now),true,false,()->showDatePicker(sheet,changed));
+        timeValue=sheet.valueControl("Время",clockText(now),false,true,()->showTimePicker(sheet,changed));
+        summary=sheet.note(currentSummary(now));
+        sheet.range("Прозрачность",8,75,Math.round(opacity*100),percent->{
+            opacity=percent/100f;
+            if(shadows!=null)shadows.setProperties(fillOpacity(opacity));
+            // The opacity does not change any module or geometry settings.
+            preferences.edit().putFloat("opacity",opacity).apply();
         });
-        timeButton.setOnClickListener(v -> {
-            LatLng p=map.getCameraPosition().target;
-            Moment now=moment(p==null?30.3:p.getLongitude(),p==null?59.93:p.getLatitude());
-            new TimePickerDialog(activity,(dialog,h,m)->{
-                manualDate=now.date();manualMinutes=h*60+m;automatic=false;live.setChecked(false);apply();
-            },now.minute()/60,now.minute()%60,true).show();
-        });
-        cast.setOnCheckedChangeListener((v,checked)->{enabled=checked;apply();});
-        arrow.setOnCheckedChangeListener((v,checked)->{sun=checked;apply();});
-        live.setOnCheckedChangeListener((v,checked)->{if(automatic==checked)return;automatic=checked;apply();});
-        alpha.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
-            public void onProgressChanged(SeekBar bar,int progress,boolean fromUser){
-                opacity=(progress+8)/100f;opacityLabel.setText("Прозрачность · "+(progress+8)+"%");
-                if(shadows!=null)shadows.setProperties(fillOpacity(opacity));
-            }
-            public void onStartTrackingTouch(SeekBar bar){}
-            public void onStopTrackingTouch(SeekBar bar){persist();}
-        });
-        retry.setOnClickListener(v->{cancel();clearShadows();failed=null;apply();});
-        SlintAlert current=new SlintAlert.Builder(activity, dark)
-            .setTitle("Солнце и тени").setView(content).setNegativeButton("Готово",(d,w)->{}).create();
-        menu=current;
-        current.setOnDismissListener(v->{if(menu==current){menu=null;summary=timeLabel=statusLabel=null;dateButton=timeButton=null;alpha=null;}});
-        current.show();
+        statusValue=sheet.note(status);
+        sheet.action("Обновить расчёт","REFRESH",()->{cancel();clearShadows();failed=null;apply();});
+        sheet.show();
         update();
     }
     boolean tap(LatLng point){

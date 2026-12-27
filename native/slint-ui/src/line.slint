@@ -1,0 +1,154 @@
+import { Glyph } from "icons.slint";
+import { Material, MaterialColors } from "material.slint";
+
+export struct LineDirection { label: string, destination: string }
+export struct LineStop { label: string, top: float, extent: float }
+
+// The Android host owns the sheet and its header drag. Everything below the
+// heading, including connected buttons, nested scroll and selection, is Slint.
+export component LinePanel inherits Window {
+    in property <bool> dark;
+    in property <float> font-scale: 1;
+    in property <[LineDirection]> directions;
+    in property <[LineStop]> stops;
+    in property <int> direction;
+    in-out property <int> current: -1;
+    in property <color> route-color;
+    in property <float> header: 64;
+    in property <float> content-extent;
+    in property <int> revision;
+    in property <bool> reveal;
+    in property <float> initial-scroll;
+    callback chosen(int);
+    background: transparent;
+    default-font-family: "Roboto";
+    private property <MaterialColors> colors: Material.colors(dark);
+    private property <length> header-height: header * 1px;
+    private property <length> limit: max(0px, list.content-height - list.height);
+    private property <bool> switching;
+    private property <bool> scrolling;
+    private property <length> scroll-offset <=> list.content-y;
+    out property <int> viewport-offset: round(clamp(-list.content-y / 1px,0,65535));
+    private property <color> route: dark ? route-color.mix(white, 0.72) : route-color;
+    changed scroll-offset => {
+        if (root.limit > 1px) {
+            root.scrolling = true;
+            fade.restart();
+        }
+    }
+    fade := Timer { interval: 600ms; running: root.scrolling; triggered => { root.scrolling=false; } }
+    changed direction => {
+        if (root.revision > 0 && !Material.reduced) { root.switching = true; }
+    }
+    Timer { interval: 16ms; running: root.switching; triggered => { root.switching=false; } }
+    changed revision => {
+        if (root.reveal && root.current >= 0 && root.current < root.stops.length) {
+            list.content-y = -clamp(root.stops[root.current].top*1px +
+                (root.stops[root.current].extent*1px - list.height)/2,0px,root.limit);
+        } else {
+            list.content-y = -clamp(root.initial-scroll*1px,0px,root.limit);
+        }
+    }
+    for dir[i] in root.directions: segment := Rectangle {
+        private property <bool> selected: root.direction==i;
+        private property <length> outer: min(28px,self.height/2);
+        private property <length> joint: press.pressed ? 4px : self.selected ? self.outer : 8px;
+        x: i * (self.width + 2px); y: 0;
+        height: root.header-height;
+        width: max(1px,(root.width + 2px)/max(1,root.directions.length) - 2px);
+        border-top-left-radius: i==0 ? self.outer : self.joint;
+        border-bottom-left-radius: self.border-top-left-radius;
+        border-top-right-radius: i+1==root.directions.length ? self.outer : self.joint;
+        border-bottom-right-radius: self.border-top-right-radius;
+        private property <color> content: self.selected ? root.colors.on-selected : root.colors.ink;
+        private property <color> fill: self.selected ? root.colors.selected : root.colors.high;
+        background: press.pressed ? self.fill.mix(self.content,0.9) : self.fill;
+        animate background { duration: Material.fast; }
+        animate border-top-left-radius, border-bottom-left-radius, border-top-right-radius, border-bottom-right-radius {
+            duration: Material.standard; easing: cubic-bezier(0.2,0,0,1);
+        }
+        VerticalLayout {
+            x: 16px; width: max(1px,parent.width - 32px); height: parent.height;
+            alignment: center; spacing: 2px;
+            Rectangle {
+                height: 20px * root.font-scale;
+                Text {
+                    x: 0px; width: max(1px,parent.width - (segment.selected ? 22px : 0px));
+                    text: dir.label; font-size: 14px * root.font-scale; font-weight: 550;
+                    overflow: elide; color: segment.content; vertical-alignment: center;
+                }
+                if segment.selected: Glyph {
+                    x: parent.width - 18px; width: 18px; height: 18px;
+                    name: "CHECK"; ink: segment.content;
+                }
+            }
+            Text {
+                text: dir.destination; color: segment.selected ? root.colors.on-selected : root.colors.muted;
+                font-size: 13px * root.font-scale; wrap: word-wrap; overflow: elide;
+                max-height: 36px * root.font-scale;
+            }
+        }
+        press := TouchArea {
+            clicked => {
+                if (!segment.selected) {
+                    // Package the previous list's actual scroll with the click.
+                    root.chosen((i + 1)*65536 + root.viewport-offset);
+                }
+            }
+        }
+    }
+    list := Flickable {
+        x: root.switching ? (root.direction==0 ? -12px : 12px) : 0px;
+        opacity: root.switching ? 0.4 : 1;
+        animate opacity, x { duration: root.switching ? 0ms : Material.standard; easing: cubic-bezier(0.2,0,0,1); }
+        y: root.header-height + 8px; width: root.width;
+        height: max(1px,root.height - self.y);
+        content-width: self.width;
+        content-height: max(self.height,root.content-extent*1px);
+        mouse-drag-pan-enabled: true;
+        for stop[i] in root.stops: Rectangle {
+            y: stop.top*1px; height: stop.extent*1px; width: root.width;
+            if self.y + self.height >= -list.content-y - 72px && self.y <= -list.content-y + list.height + 72px: item := Rectangle {
+                private property <bool> selected: root.current==i;
+                private property <bool> first: i==0;
+                private property <bool> last: i+1==root.stops.length;
+                border-top-left-radius: self.first || self.selected ? 16px : 4px;
+                border-top-right-radius: self.border-top-left-radius;
+                border-bottom-left-radius: self.last || self.selected ? 16px : 4px;
+                border-bottom-right-radius: self.border-bottom-left-radius;
+                background: hit.pressed ? root.colors.high : self.selected ? root.colors.selected : root.colors.surface;
+                animate background { duration: Material.fast; }
+                if !item.first || !item.last: Rectangle {
+                    x: 21px; width: 2px;
+                    y: item.first ? item.height/2 : 0px;
+                    height: item.first || item.last ? item.height/2 : item.height;
+                    background: root.route.transparentize(0.3);
+                }
+                Rectangle {
+                    x: 22px - self.width/2;
+                    width: item.selected ? 18px : 12px; height: self.width;
+                    border-radius: self.width/2; border-width: 2px; border-color: root.route;
+                    background: item.first || item.last || item.selected ? root.route : root.colors.surface;
+                    animate width { duration: Material.fast; }
+                    if item.selected: Rectangle {
+                        width: 6px; height: 6px; border-radius: 3px; background: root.colors.surface;
+                    }
+                }
+                Text {
+                    x: 44px; width: max(1px,parent.width - 60px); height: parent.height - 8px;
+                    text: stop.label; font-size: 16px * root.font-scale; font-weight: item.selected ? 550 : 400;
+                    color: item.selected ? root.colors.on-selected : root.colors.ink;
+                    wrap: word-wrap; overflow: elide; vertical-alignment: center;
+                }
+                hit := TouchArea { clicked => { root.current=i; root.chosen(i+1); } }
+            }
+        }
+    }
+    if root.limit>1px: Rectangle {
+        x: root.width - 5px; width: 3px;
+        height: max(12px,list.height*list.height/list.content-height);
+        y: list.y+(list.height - self.height)*clamp(-list.content-y/root.limit,0,1);
+        opacity: root.scrolling ? 0.45 : 0; background: root.colors.muted; border-radius: 2px;
+        animate opacity { duration: Material.fast; }
+    }
+}

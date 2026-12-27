@@ -45,6 +45,10 @@ final class LabRouter {
     record Bounds(double west, double south, double east, double north) {}
 
     static Route route(String title, String description, JSONArray features) throws JSONException {
+        return route(title,description,features,Double.NaN);
+    }
+
+    private static Route route(String title,String description,JSONArray features,double providerSeconds) throws JSONException {
         // Extract fit bounds and vehicle filters on the planner thread, once per itinerary.
         java.util.Set<String> services = new java.util.HashSet<>();
         double west = 180, east = -180, south = 90, north = -90;
@@ -65,7 +69,17 @@ final class LabRouter {
             }
         }
         String json = collection(features);
-        return new Route(title, description, json, LabTimeline.parse(json), services,
+        List<LabTimeline.Segment> timeline=LabTimeline.parse(json);
+        double accounted=timeline.stream().mapToDouble(LabTimeline.Segment::seconds).sum();
+        // Provider totals may include time with no named stage. Preserve the
+        // known leg/wait durations and show only the positive residual separately.
+        double residual=providerSeconds-accounted;
+        if(!timeline.isEmpty()&&Double.isFinite(residual)&&residual>1){
+            List<LabTimeline.Segment> complete=new ArrayList<>(timeline);
+            complete.add(new LabTimeline.Segment("other","","",residual));
+            timeline=List.copyOf(complete);
+        }
+        return new Route(title, description, json, timeline, services,
             new Bounds(west, south, east, north),LabJourneyDetails.fromFeatures(features));
     }
     record Point(double lon, double lat) {}
@@ -449,7 +463,7 @@ final class LabRouter {
         if(start>=0&&arrival>=start&&arrival-start<=7*24*3600_000L)
             features.getJSONObject(features.length()-1).getJSONObject("properties").put("arrivalTime",arrival);
         String description = String.join(" → ", segments) + "\nПо расписанию · возможны отклонения";
-        return new Candidate(route(title(seconds + initialWait, meters), description, features),
+        return new Candidate(route(title(seconds + initialWait, meters),description,features,seconds + initialWait),
             seconds + initialWait);
     }
 

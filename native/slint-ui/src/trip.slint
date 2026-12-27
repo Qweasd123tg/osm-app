@@ -1,6 +1,7 @@
 import { Glyph } from "icons.slint";
 import { Stage, Timeline } from "components.slint";
-import { RouteRide } from "options.slint";
+import { RouteRide, RideChain } from "options.slint";
+import { ActionSurface, Material, MaterialColors } from "material.slint";
 
 export component TripScene inherits Window {
     in property <bool> dark;
@@ -12,6 +13,7 @@ export component TripScene inherits Window {
     in property <string> distance;
     in property <string> arrival;
     in property <string> summary;
+    in property <length> summary-height;
     in property <string> page;
     in property <[RouteRide]> rides;
     in property <[Stage]> stages;
@@ -19,93 +21,96 @@ export component TripScene inherits Window {
 
     background: transparent;
     default-font-family: "Roboto";
-    private property <color> ink: dark ? #e7e9ed : #1e2430;
-    private property <color> muted: dark ? #c3c7d4 : #454c5c;
-    private property <color> primary: dark ? #9abbf5 : #305fbc;
-    private property <color> on-primary: dark ? #142d54 : white;
+    private property <MaterialColors> colors: Material.colors(dark);
+    private property <color> ink: active ? colors.on-selected : colors.ink;
     private property <length> margin: 16px;
-    private property <length> rides-height: root.rides.length > 0 ? 29px * root.font-scale : 0px;
-    private property <length> summary-height: root.summary != "" ? 34px * root.font-scale : 0px;
-    private property <length> start-width: root.width > 288px ? 86px : 76px;
+    private property <bool> stacked-start: can-start && root.width < 248px*font-scale;
+    private property <length> copy-height: max(44px,44px*font-scale)
+        + (arrival!="" && root.width<280px*max(1,font-scale) ? 17px*max(1,font-scale) : 0px);
+    private property <length> start-height: max(40px,38px*font-scale);
+    private property <length> header-height: copy-height + (stacked-start ? start-height + 6px : 0px);
+    private property <length> start-width: stacked-start ? root.width - 2*margin :
+        min((root.width - 2*margin)*0.45,max(84px,78px*font-scale));
+    private property <bool> show-start-icon: !stacked-start && root.width > 288px && root.font-scale <= 1.25;
+    private property <length> page-width: root.page != "" ? 48px*max(1,root.font-scale) : 0px;
 
     Rectangle {
         border-radius: 16px;
-        background: root.dark
-            ? (root.active ? #334a70 : #232730)
-            : (root.active ? #d7e3ff : white);
-        Rectangle {
-            x: root.margin; y: 6px; width: parent.width - root.margin*2;
-            height: parent.height - 43px;
-            Text {
-                x: 0px; y: 0px;
-                width: parent.width - (root.can-start ? root.start-width + 6px : 0px);
-                height: 26px * root.font-scale;
-                color: root.ink;
-                text: root.duration;
-                font-size: (root.width > 328px ? 22px : 19px) * root.font-scale;
-                font-weight: 600;
-                overflow: elide;
-                vertical-alignment: center;
-            }
-            Text {
-                x: 0px; y: 26px*root.font-scale;
-                width: parent.width - (root.can-start ? root.start-width + 6px : 0px);
-                height: 17px * root.font-scale; text: root.distance + (root.arrival == "" ? "" : " · К " + root.arrival);
-                color: root.muted;
-                font-size: 12px*root.font-scale;
-                vertical-alignment: center; overflow: elide;
-            }
-            if root.can-start: Rectangle {
-                x: parent.width - root.start-width;
-                y: 2px; width: root.start-width; height: 36px;
-                border-radius: 24px;
-                background: trip-touch.pressed ? root.primary.darker(10%) : root.primary;
-                animate background { duration: 160ms; easing: ease-out; }
-                if root.width > 288px: Glyph {
-                    x: 10px; width: 17px; height: 17px;
-                    ink: root.on-primary; name: "START";
+        background: root.active ? root.colors.selected : root.colors.surface;
+        clip: true;
+        VerticalLayout {
+            x: root.margin; y: 8px; width: parent.width - 2*root.margin;
+            height: self.preferred-height;
+            spacing: 6px;
+            Rectangle {
+                height: root.header-height;
+                private property <length> copy-width:
+                    max(1px,self.width - (root.can-start && !root.stacked-start ? root.start-width + 8px : 0px));
+                Text {
+                    x: 0px; y: 0px; width: parent.copy-width;
+                    height: 26px*max(1,root.font-scale);
+                    color: root.ink; text: root.duration;
+                    font-size: (root.width > 328px ? 22px : 19px)*root.font-scale;
+                    font-weight: 600; overflow: elide; vertical-alignment: center;
                 }
                 Text {
-                    x: root.width > 288px ? 28px : 0px;
-                    width: parent.width - self.x - (root.width > 288px ? 6px : 0px);
-                    height: parent.height;
-                    text: "В путь"; color: root.on-primary;
-                    font-size: 13px * root.font-scale; font-weight: 600;
-                    horizontal-alignment: center; vertical-alignment: center;
-                    overflow: elide;
+                    x: 0px; y: 26px*max(1,root.font-scale);
+                    width: parent.copy-width; height: root.copy-height - self.y;
+                    text: root.distance + (root.arrival == "" ? "" : (root.distance == "" ? "" : " · ") + "К " + root.arrival);
+                    color: root.colors.muted; font-size: 13px*root.font-scale;
+                    vertical-alignment: center; wrap: word-wrap; overflow: elide;
+                }
+                if root.can-start: ActionSurface {
+                    x: parent.width - root.start-width;
+                    y: root.stacked-start ? root.copy-height + 6px : (root.copy-height - root.start-height)/2;
+                    width: root.start-width; height: root.start-height;
+                    fill-color: root.colors.primary;
+                    content-color: root.colors.on-primary;
+                    down: trip-touch.pressed;
+                    if root.show-start-icon: Glyph {
+                        x: 10px; width: 17px; height: 17px;
+                        ink: root.colors.on-primary; name: "START";
+                    }
+                    Text {
+                        x: root.show-start-icon ? 28px : 0px;
+                        width: parent.width - self.x - (root.show-start-icon ? 6px : 0px);
+                        height: parent.height; text: "В путь"; color: root.colors.on-primary;
+                        font-size: 13px*root.font-scale; font-weight: 600;
+                        horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                    }
+                }
+            }
+            if root.stages.length > 0 : Timeline {
+                width: parent.width;
+                height: root.simple ? 6px : max(28px,20px*root.font-scale+8px);
+                font-size: 12px*root.font-scale; stages: root.stages;
+            }
+            if root.summary != "": Text {
+                width: parent.width; height: max(root.summary-height,self.preferred-height);
+                text: root.summary; color: root.colors.muted; font-size: 13px*root.font-scale;
+                wrap: word-wrap; vertical-alignment: center;
+            }
+            if root.rides.length>0 || root.page!="": Rectangle {
+                width: parent.width;
+                height: max(root.rides.length>0 ? chain.height : 0px,
+                    root.page!="" ? 24px*max(1,root.font-scale) : 0px);
+                chain := RideChain {
+                    x: 0px; y: 0px; width: max(1px,parent.width - root.page-width);
+                    rides: root.rides; font-scale: root.font-scale;
+                    show-boarding: false; ink: root.colors.ink; muted: root.colors.muted;
+                    background-color: root.colors.container; primary: root.colors.primary; dark: root.dark;
+                }
+                if root.page != "": Text {
+                    x: parent.width - root.page-width; width: root.page-width;
+                    y: 0px; height: max(28px,22px*root.font-scale+8px);
+                    color: root.colors.muted; text: root.page; font-size: 12px*root.font-scale;
+                    horizontal-alignment: right; vertical-alignment: center; overflow: elide;
                 }
             }
         }
-        if root.summary != "": Text {
-            x: root.margin; y: parent.height - 37px - root.rides-height - root.summary-height;
-            height: root.summary-height; width: parent.width - 2*root.margin;
-            text:root.summary; color:root.muted; font-size:12px*root.font-scale;
-            vertical-alignment:center; wrap:word-wrap; overflow:elide;
-        }
-        Timeline {
-            x: root.margin;
-            y: root.simple ? parent.height - 15px : parent.height - 37px - root.rides-height; width: parent.width - root.margin*2; height: root.simple ? 6px : 24px;
-            font-size: 12px*root.font-scale; stages: root.stages;
-        }
-        if root.rides.length > 0: Rectangle {
-            x:root.margin; y:parent.height - root.rides-height - 5px;
-            width:parent.width - 2*root.margin - (root.page!="" ? 46px : 0px); height:root.rides-height;
-            private property <length> slot: min(73px,max(1px,(self.width - (root.rides.length - 1)*3px)/max(1,root.rides.length)));
-            for ride[i] in root.rides: Rectangle {
-                x:i*(parent.slot+3px); width:parent.slot; height: 24px;
-                background:root.dark?#e0eaff20:#ffffff8a; border-radius:7px;
-                if ride.mark!="": Glyph {x:4px;width:16px;height:16px;name:ride.mark;
-                    ink: ride.tint.mix(root.dark?white:#0f182a,root.dark?0.72:0.78);}
-                Text {x:ride.mark!=""?23px:2px;width:max(1px,parent.width - self.x - 2px);
-                    height:parent.height; text:ride.number;color:root.ink;
-                    font-size:12px*root.font-scale;font-weight:600;
-                    vertical-alignment:center;horizontal-alignment:center;overflow:elide;}
-            }
-        }
-        if root.page != "" && root.rides.length>0: Text {
-            x:parent.width - root.margin - 43px; y:parent.height - root.rides-height - 5px;
-            width:43px;height:root.rides-height;color:root.muted;text:root.page;
-            font-size:11px*root.font-scale;horizontal-alignment:right;vertical-alignment:center;
+        Rectangle {
+            background: root.ink.transparentize(trip-touch.pressed ? 0.95 : 1);
+            animate background { duration: Material.fast; easing: ease-out; }
         }
         trip-touch := TouchArea {
             enabled: root.can-start && root.active;

@@ -16,7 +16,7 @@ import java.util.function.IntConsumer;
  * The bitmap belongs to this view. The UI thread borrows it only during frame(). */
 final class SlintScene extends View {
     static final int SHEET=1, PLACES=2, TRANSPORT=3, MENU=4, TRIP=5, OPTIONS=6, OFFLINE=7;
-    static final int POINT=9, POPUP=10, GUIDE=11, WATCH_PICKER=12;
+    static final int POINT=9, POPUP=10, GUIDE=11, WATCH_PICKER=12, LINE=13;
     static final int BOOKMARK_EDITOR=8;
     private static native long frame(int id, int kind, Bitmap target, int width, int height,
         float density, float fontScale, int flags, String model, int event, float x, float y);
@@ -117,7 +117,8 @@ final class SlintScene extends View {
             }
             allocated=true;
             result=frame(handle,kind,target,w,h,getResources().getDisplayMetrics().density,
-                getResources().getConfiguration().fontScale,(dark?1:0)|(wheel<<8),
+                getResources().getConfiguration().fontScale,
+                (dark?1:0)|(android.animation.ValueAnimator.areAnimatorsEnabled()?0:4)|(wheel<<8),
                 changed?model:null,event,x,y);
         } catch(LinkageError|OutOfMemoryError unavailable) {
             Log.w("SloiScene","Unable to open Slint scene "+kind,unavailable);
@@ -137,7 +138,9 @@ final class SlintScene extends View {
         }
         int command=(int)(result>>32);
         if(command!=0 && isEnabled() && event!=MotionEvent.ACTION_CANCEL){
-            if(event==MotionEvent.ACTION_UP)playSoundEffect(android.view.SoundEffectConstants.CLICK);
+            // Scroll-position reports are bookkeeping, not clicks.
+            if(event==MotionEvent.ACTION_UP && command>>>16!=0x7fff)
+                playSoundEffect(android.view.SoundEffectConstants.CLICK);
             action.accept(command);
         }
     }

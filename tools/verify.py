@@ -311,6 +311,7 @@ def main():
         ["node", "tools/patch_maplibre_placement.mjs", "--check"],
         ["node", "tools/prepare_map_fonts.mjs", "--check"],
         [sys.executable, "tools/prepare_slint_icons.py", "--check"],
+        [sys.executable, "tools/prepare_material_palette.py", "--check"],
     ]
     commands = asset_checks + [
         [sys.executable, "tools/test_surface_frames.py"],

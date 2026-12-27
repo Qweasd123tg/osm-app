@@ -117,7 +117,19 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         releasedSurvivorAndCancellation();
         panAndInertia();
         tapAndQuickZoom();
-        if(verifyScenes){ classicSymbols(); sceneInteraction(); }
+        if(verifyScenes){
+            classicSymbols();
+            NativeTransportPanelChecks.run();
+            report.append("Transport symbol contrast on M3 surfaces and metro badges OK\n");
+            sceneInteraction();
+            NativeSearchPageChecks.run(this,activity);
+            report.append("Native search focus, accessible actions and scroll restoration OK\n");
+            NativeLinePanelChecks.run(this,activity);
+            report.append("Slint line scrolling, cancellation, direction offsets and selection OK\n");
+            nestedEditorSheet();
+            NativeWatchPickerChecks.run(this,activity);
+            report.append("Watch picker direction, filtered platform, compact layout and Back OK\n");
+        }
         pointSelection();
         if(verifyScenes){ stopFocusAndRecenter(); guideInteraction(); }
     }
@@ -135,6 +147,40 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         close(centered.x,cx,3*density,"Recenter horizontal");
         close(centered.y,cy,3*density,"Recenter vertical");
         report.append("Station focus above sheet and recenter after closing OK\n");
+    }
+
+    private void nestedEditorSheet() throws Exception {
+        SlintAlert page=ui(()->{
+            SlintAlert dialog=new SlintAlert.Builder(activity,false).setFullScreen(true)
+                .setView(new View(activity)).setScrollContent(false).create();
+            dialog.show();
+            return dialog;
+        });
+        AtomicReference<SlintAlert> modal=new AtomicReference<>();
+        try{
+            waitForIdleSync();
+            ViewGroup host=ui(()->(ViewGroup)((ViewGroup)page.findViewById(android.R.id.content)).getChildAt(0));
+            int initial=ui(host::getChildCount);
+            ui(()->{
+                SlintAlert dialog=new SlintAlert.Builder(activity,false).setTitle("Цвет маршрута")
+                    .setNegativeButton("Отмена",null).create();
+                modal.set(dialog);
+                dialog.show();
+                return null;
+            });
+            waitForIdleSync();
+            require(ui(host::getChildCount)==initial+1,"Sheet shade was hidden behind the full-screen editor");
+            ui(()->{modal.get().dismiss();return null;});
+            waitForIdleSync();
+            require(ui(host::getChildCount)==initial,"Editor retained a shade after closing its sheet");
+            report.append("Modal shade and dismissal above the active full-screen editor OK\n");
+        }finally{
+            ui(()->{
+                if(modal.get()!=null&&modal.get().isShowing())modal.get().dismiss();
+                page.dismiss();
+                return null;
+            });
+        }
     }
 
     private void guideInteraction() throws Exception {
@@ -173,6 +219,61 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
             require(command.get()==4,"Finish journey");
             report.append("Guide cue, itinerary expansion, Back, variants and finish OK\n");
         } finally {ui(()->{guide.close();return null;});}
+
+        // Use the same accessible panel as a large system font or touch
+        // exploration without modifying Android settings in the test.
+        AtomicReference<NativeGuidePanel> alternate=new AtomicReference<>();
+        try {
+            var nativeSheet=ui(()->{
+                NativeGuidePanel card=new NativeGuidePanel(screen,map,root,command::set,()->command.set(-1));
+                alternate.set(card);
+                card.update(route,true,true,"Трамвай 45",snapshot);
+                card.useAndroidHeader();
+                return (ViewGroup)root.getChildAt(root.getChildCount()-1);
+            });
+            waitForIdleSync();
+            ui(()->{
+                View header=nativeSheet.getChildAt(0);
+                require(header instanceof android.widget.LinearLayout,"Missing accessible guidance panel");
+                java.util.List<View> clickable=new java.util.ArrayList<>();
+                collectActions(header,clickable);
+                require(clickable.size()>=5,"Guidance fallback lost an action");
+                int flags=0;
+                for(View control:clickable){
+                    CharSequence name=control.getContentDescription();
+                    if(name==null || name.length()==0)continue;
+                    if(control instanceof android.widget.ImageButton){
+                        require(control.getWidth()>=Math.round(48*density)&&control.getHeight()>=Math.round(48*density),
+                            "Small guidance action "+name);
+                        command.set(0);
+                        require(control.performClick(),"Unavailable guidance control");
+                        int selected=command.get();
+                        require(selected>=1 && selected<=4,"Invalid guidance action");
+                        flags|=1<<selected;
+                    }else if(name.toString().contains("Развернуть этапы")){
+                        require(control.performClick(),"Unable to open accessible steps");
+                        flags|=1<<5;
+                    }
+                }
+                require(flags==62,"Accessible cue, back, fit, locate or finish missing "+flags);
+                require(nativeSheet.getChildAt(1).getVisibility()==View.VISIBLE,"Accessible steps invisible");
+                require(alternate.get().collapse(),"Accessible steps ignored Back");
+                return null;
+            });
+            report.append("Android guidance fallback, touch bounds, labeled actions and steps OK\n");
+        } finally {
+            ui(()->{
+                if(alternate.get()!=null)alternate.get().close();
+                return null;
+            });
+        }
+    }
+
+    private static void collectActions(View view,java.util.List<View> actions){
+        if(view.getVisibility()!=View.VISIBLE)return;
+        if(view.isClickable())actions.add(view);
+        if(view instanceof ViewGroup group)for(int i=0;i<group.getChildCount();i++)
+            collectActions(group.getChildAt(i),actions);
     }
 
     private void classicSymbols() throws Exception {
@@ -223,7 +324,9 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
             int start=ui(()->{scene.update(metro,false);return scene.generation();});
             SystemClock.sleep(650);
             int end=ui(scene::generation);
-            require(start!=end,"The Slint animation did not advance");
+            if(android.animation.ValueAnimator.areAnimatorsEnabled())
+                require(start!=end,"The Slint animation did not advance");
+            else require(start==end,"Slint animated despite reduced motion");
             SystemClock.sleep(220);
             require(!ui(scene::pendingFrame)&&ui(scene::generation)==end,"Idle panel still rendering");
             ui(()->{scene.update(metro,false);return null;});

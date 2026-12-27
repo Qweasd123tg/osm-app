@@ -84,7 +84,7 @@ final class SlintRender {
     private static int dp(Context context,float value) {
         return Math.round(context.getResources().getDisplayMetrics().density * value);
     }
-    private static int foreground(Context context) { return night(context)?0xffe5e9f1:0xff1e2531; }
+    private static int foreground(Context context) { return MaterialPalette.of(night(context)).ink; }
 
     /** Equal fields imply an identical texture, even when Android invalidates a parent. */
     private record Model(int width,int height,float density,int role,int flags,float size,
@@ -103,7 +103,7 @@ final class SlintRender {
             if (night(host.getContext())) flags|=NIGHT;
             // Passive labels inherit the Android parent's pressed state. Only the
             // interactive control owns the feedback, including when it grows on tap.
-            if (host.isPressed() && host.isClickable()) flags|=PRESSED;
+            if (role!=LABEL && role!=BUTTON && host.isPressed() && host.isClickable()) flags|=PRESSED;
             Model model=new Model(width,height,d,role,flags,size,ink,iconColor,fill,radius,mark,iconSize,
                 copy,detail,value);
             if (!model.equals(rendered)) {
@@ -133,7 +133,34 @@ final class SlintRender {
             c.drawBitmap(bitmap,x,y,null);
             return true;
         }
+        private android.graphics.Paint statePaint;
+        private android.graphics.Path stateShape;
+
+        private void drawPress(TextView host,Canvas canvas) {
+            if(!host.isPressed() || !host.isClickable() || !host.isEnabled())return;
+            Drawable fill=host.getBackground();
+            // Ripples, selectors and custom drawables own their own state.
+            if(!(fill instanceof GradientDrawable) && !(fill instanceof ColorDrawable))return;
+            if(statePaint==null)statePaint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            statePaint.setColor((host.getCurrentTextColor() & 0xffffff) | 0x1a000000);
+            int w=host.getWidth(),h=host.getHeight();
+            int save=canvas.save();
+            canvas.translate(host.getScrollX(),host.getScrollY());
+            if(fill instanceof GradientDrawable shape){
+                float[] corners=shape.getCornerRadii();
+                if(corners!=null) {
+                    if(stateShape==null)stateShape=new android.graphics.Path();
+                    stateShape.rewind();
+                    stateShape.addRoundRect(0,0,w,h,corners,android.graphics.Path.Direction.CW);
+                    canvas.drawPath(stateShape,statePaint);
+                }else if(shape.getShape()==GradientDrawable.OVAL)canvas.drawOval(0,0,w,h,statePaint);
+                else canvas.drawRoundRect(0,0,w,h,shape.getCornerRadius(),shape.getCornerRadius(),statePaint);
+            }else canvas.drawRoundRect(0,0,w,h,h*.5f,h*.5f,statePaint);
+            canvas.restoreToCount(save);
+        }
+
         boolean text(TextView host,Canvas c,boolean button) {
+            drawPress(host,c);
             String value=host.getText().toString();
             if (value.isEmpty() && mark.isEmpty()) return false;
             int gravity=Gravity.getAbsoluteGravity(host.getGravity(),host.getLayoutDirection());
@@ -174,15 +201,15 @@ final class SlintRender {
         Action(Context context) {
             super(context);
             setAllCaps(false);
-            setTextColor(night(context)?0xffabc7ff:0xff2454ad);
-            setMinHeight(dp(context,44));
+            setTextColor(MaterialPalette.of(night(context)).accent);
+            setMinHeight(dp(context,48));
             setMinWidth(0);
             setMinimumWidth(0);
             setStateListAnimator(null);
             setPadding(dp(context,12),dp(context,6),dp(context,12),dp(context,6));
             GradientDrawable bg=new GradientDrawable();
-            bg.setCornerRadius(dp(context,18));
-            bg.setColor(night(context)?0xff2c333f:0xffedf1f8);
+            bg.setCornerRadius(dp(context,24));
+            bg.setColor(MaterialPalette.of(night(context)).container);
             setBackground(bg);
         }
         @Override protected void onDraw(Canvas c) { if(!layer.text(this,c,true)) super.onDraw(c); }
@@ -217,17 +244,22 @@ final class SlintRender {
                 setTextSize(15);
                 setTextColor(foreground(c));
                 setGravity(Gravity.CENTER_VERTICAL);
-                setMinHeight(dp(c,44));
-                setPadding(0,0,dp(c,54),0);
+                setMinHeight(dp(c,48));
+                setPadding(0,0,dp(c,64),0);
             }
             @Override public CharSequence getAccessibilityClassName(){return "android.widget.Switch";}
             @Override public void setChecked(boolean on){
                 boolean previous=isChecked();
                 super.setChecked(on);
                 if (animator!=null) animator.cancel();
-                if (previous==on || !isLaidOut()) {progress=on?1:0;return;}
+                if (previous==on || !isLaidOut() || !android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                    progress=on?1:0;
+                    invalidate();
+                    return;
+                }
                 animator=android.animation.ValueAnimator.ofFloat(progress,on?1:0);
-                animator.setDuration(155);
+                animator.setDuration(200);
+                animator.setInterpolator(MaterialMotion.EFFECTS);
                 animator.addUpdateListener(a->{progress=(float)a.getAnimatedValue();invalidate();});
                 animator.start();
             }
@@ -237,11 +269,16 @@ final class SlintRender {
                 super.onDraw(canvas);
                 float d=getResources().getDisplayMetrics().density;
                 android.graphics.Paint p=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-                p.setColor(isChecked()?0xff2e60c6:0xffb1bac8);
-                float mid=getHeight()/2f;
-                canvas.drawRoundRect(getWidth()-45*d,mid-13*d,getWidth()-3*d,mid+13*d,13*d,13*d,p);
-                p.setColor(Color.WHITE);
-                canvas.drawCircle(getWidth()-(32-16*progress)*d,mid,10*d,p);
+                MaterialPalette colors=MaterialPalette.of(night(c));
+                float mid=getHeight()/2f, right=getWidth()-2*d;
+                p.setColor(isChecked()?colors.primary:colors.outline);
+                canvas.drawRoundRect(right-52*d,mid-16*d,right,mid+16*d,16*d,16*d,p);
+                if(!isChecked()){
+                    p.setColor(colors.highest);
+                    canvas.drawRoundRect(right-50*d,mid-14*d,right-2*d,mid+14*d,14*d,14*d,p);
+                }
+                p.setColor(isChecked()?colors.onPrimary:colors.outline);
+                canvas.drawCircle(right-(36-20*progress)*d,mid,(isPressed()?14:8+4*progress)*d,p);
             }
             @Override protected void onDetachedFromWindow(){if(animator!=null)animator.end();layer.reset();super.onDetachedFromWindow();}
         };
@@ -249,7 +286,7 @@ final class SlintRender {
     static SeekBar slider(Context c) {
         return new SeekBar(c) {
             final Texture layer=new Texture();
-            {setMinHeight(dp(c,42));setPadding(dp(c,10),0,dp(c,10),0);}
+            {setMinHeight(dp(c,48));setPadding(dp(c,10),0,dp(c,10),0);}
             @Override protected synchronized void onDraw(Canvas canvas) {
                 float value=(getProgress()-getMin())/(float)Math.max(1,getMax()-getMin());
                 if(!layer.paint(this,canvas,0,0,getWidth(),getHeight(),SLIDER,0,0,0,"","",value,0,0))
@@ -260,24 +297,56 @@ final class SlintRender {
     static Spinner spinner(Context c) {
         return new Spinner(c,Spinner.MODE_DIALOG) {
             final Texture layer=new Texture();
-            { setBackground(null);setMinimumHeight(dp(c,48));setPadding(dp(c,13),0,dp(c,38),0); }
+            final MaterialPalette colors=MaterialPalette.of(night(c));
+            final LabIcon arrow=new LabIcon("DOWN",dp(c,20),colors.muted);
+            private TextView prepared;
+            {
+                GradientDrawable surface=new GradientDrawable();
+                surface.setColor(colors.container);
+                surface.setCornerRadius(dp(c,14));
+                setBackground(surface);
+                setMinimumHeight(dp(c,48));
+                setPadding(dp(c,16),0,dp(c,44),0);
+            }
+            @Override protected void onLayout(boolean changed,int left,int top,int right,int bottom){
+                super.onLayout(changed,left,top,right,bottom);
+                // The base activity uses Theme.Material.Light for both themes.
+                // A framework spinner otherwise renders black on a dark field
+                // when large text or touch exploration activates the fallback.
+                if(getSelectedView() instanceof TextView selected && selected!=prepared) {
+                    prepared=selected;
+                    selected.setTextColor(colors.ink);
+                    selected.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
+                    selected.setPadding(0,0,0,0);
+                    selected.setSingleLine(true);
+                    selected.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    if(selected instanceof android.widget.CheckedTextView check)
+                        check.setCheckMarkDrawable((Drawable)null);
+                }
+            }
             @Override protected void dispatchDraw(Canvas canvas) {
                 String text=getSelectedItem()==null?"":getSelectedItem().toString();
-                if(!layer.paint(this,canvas,0,0,getWidth(),getHeight(),SELECT,0,dp(c,15),foreground(c),text,"",0,0,0))
-                    super.dispatchDraw(canvas);
+                float scale=getResources().getConfiguration().fontScale;
+                if(layer.paint(this,canvas,0,0,getWidth(),getHeight(),SELECT,0,dp(c,16*scale),
+                        foreground(c),text,"",0,0,0))return;
+                super.dispatchDraw(canvas);
+                int size=dp(c,20),x=getWidth()-dp(c,34),y=(getHeight()-size)/2;
+                arrow.setBounds(x,y,x+size,y+size);
+                arrow.draw(canvas);
             }
             @Override public boolean performClick(){
                 Activity host=screen(c);
-                if (host==null || getAdapter()==null || !available(c)) return super.performClick();
+                if (host==null || getAdapter()==null) return super.performClick();
                 CharSequence[] values=new CharSequence[getAdapter().getCount()];
                 for (int i=0;i<values.length;i++) values[i]=String.valueOf(getAdapter().getItem(i));
-                new SlintAlert.Builder(host).setTitle(getPrompt()==null?"Выберите вариант":getPrompt())
+                new SlintAlert.Builder(host,night(c)).setTitle(getPrompt()==null?"Выберите вариант":getPrompt())
                     .setSingleChoiceItems(values,getSelectedItemPosition(),(dialog,which)->{
                         setSelection(which);
                         dialog.dismiss();
                     }).setNegativeButton("Отмена",null).show();
                 return true;
             }
+            @Override protected void onDetachedFromWindow(){layer.reset();super.onDetachedFromWindow();}
         };
     }
     static EditText edit(Context c) {
@@ -285,13 +354,13 @@ final class SlintRender {
             final Texture layer=new Texture();
             {
                 GradientDrawable bg=new GradientDrawable();
-                bg.setColor(night(c)?0xff303741:0xffedf1f8);
+                bg.setColor(MaterialPalette.of(night(c)).container);
                 bg.setCornerRadius(dp(c,14));
                 setBackground(bg);
                 setMinHeight(dp(c,48));
                 setPadding(dp(c,13),dp(c,9),dp(c,13),dp(c,9));
                 setTextColor(foreground(c));
-                setHintTextColor(night(c)?0xffaebacf:0xff5e6980);
+                setHintTextColor(MaterialPalette.of(night(c)).muted);
             }
             // IME owns composition, handles, selection and the caret during editing.
             @Override protected void onDraw(Canvas canvas){

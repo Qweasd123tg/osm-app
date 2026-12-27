@@ -11,6 +11,18 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class LabRouterTest {
+    @Test public void shortWaitNeverCombinesTwoApproximationSigns() {
+        assertEquals("Без ожидания",LabJourneyDetails.waiting(0));
+        assertEquals("Ждать меньше минуты",LabJourneyDetails.waiting(59));
+        assertEquals("Ждать ≈ 1 мин",LabJourneyDetails.waiting(60));
+        assertEquals("Ждать ≈ 17 мин",LabJourneyDetails.waiting(1020));
+        assertEquals("Ожидание неизвестно",LabJourneyDetails.waiting(Double.NaN));
+        assertEquals("Интервал <1 мин",LabJourneyDetails.interval(48));
+        assertEquals("≈ 1 ч",LabJourneyDetails.estimate(3600));
+        assertEquals("≈ 1 ч 3 мин",LabJourneyDetails.estimate(3780));
+        assertEquals("",LabJourneyDetails.estimate(-1));
+    }
+
     @Test public void roadUsesProviderGeometryAndAlternatives() throws Exception {
         JSONObject route = new JSONObject("""
             {"distance":1400,"duration":600,"geometry":{"type":"LineString",
@@ -42,6 +54,8 @@ public class LabRouterTest {
         Instant requestedAt = Instant.parse("2026-12-27T08:00:00Z");
         LabRouter.Candidate candidate = LabRouter.parseTrip(trip, requestedAt, null, "bus,tram,trolley,subway");
         assertEquals(3825, candidate.duration(), 0);
+        assertEquals(3825,candidate.route().timeline().stream().mapToDouble(LabTimeline.Segment::seconds).sum(),0);
+        assertFalse(candidate.route().timeline().stream().anyMatch(part->part.mode().equals("other")));
         LabJourneyDetails.Leg first=candidate.route().legs().get(1),second=candidate.route().legs().get(3);
         assertEquals("11:19",LabJourneyDetails.clock(first.boardingTime()));
         assertEquals("11:58",LabJourneyDetails.clock(second.boardingTime()));
@@ -59,14 +73,24 @@ public class LabRouterTest {
         assertEquals("walk", feature(candidate.route(), 0).getJSONObject("properties").getString("mode"));
         assertEquals("#eb5a2b", feature(candidate.route(), 3).getJSONObject("properties").getString("color"));
         assertNull(LabRouter.parseTrip(trip, requestedAt, null, "bus"));
-        trip.put("sumTime",2806.5);
-        assertEquals(-1,LabRouter.parseTrip(trip,requestedAt,null,"bus,tram").route().legs().get(1).boardingTime());
+        trip.put("sumTime",3105);
+        LabRouter.Candidate residual=LabRouter.parseTrip(trip,requestedAt,null,"bus,tram");
+        assertEquals(4125,residual.duration(),0);
+        assertEquals(-1,residual.route().legs().get(1).boardingTime());
+        assertEquals(4125,residual.route().timeline().stream().mapToDouble(LabTimeline.Segment::seconds).sum(),0);
+        LabTimeline.Segment other=residual.route().timeline().get(residual.route().timeline().size()-1);
+        assertEquals("other",other.mode());
+        assertEquals(300,other.seconds(),0);
+        assertTrue(LabJourneyDetails.summary(residual.route()).contains("Прочее 5 мин"));
         trip.put("sumTime",2805);
         trip.remove("startTime");
         LabRouter.Route partial=LabRouter.parseTrip(trip,requestedAt,null,"bus,tram").route();
         assertTrue(Double.isNaN(partial.legs().get(1).waitSeconds()));
         assertEquals(-1,partial.legs().get(1).boardingTime());
-        assertTrue(LabJourneyDetails.summary(partial).contains("Ожидание неизвестно"));
+        assertTrue(LabJourneyDetails.summary(partial).contains("неполные данные"));
+        assertTrue(LabJourneyDetails.summary(partial).contains("21 мин"));
+        assertEquals(2805,partial.timeline().stream().mapToDouble(LabTimeline.Segment::seconds).sum(),0);
+        assertFalse(partial.timeline().stream().anyMatch(part->part.mode().equals("other")));
         assertFalse(LabRouter.parseTrip(trip, requestedAt, null, "bus,tram").route().description().contains("Ожидание 17 мин"));
     }
 

@@ -63,8 +63,9 @@ class LabTimeline extends View {
             String minute = minutes(segment.seconds());
             String number = segment.number();
             boolean numbered = !number.isEmpty();
-            String full = numbered ? number + " · " + minute + " мин" : minute + " мин";
-            String compact = numbered ? number + " · " + minute + "′" : minute + "′";
+            String label=numbered?number:segment.mode().equals("other")?"Прочее":"";
+            String full = label.isEmpty()?minute+" мин":label+" · "+minute+" мин";
+            String compact = label.isEmpty()?minute+"′":label+" · "+minute+"′";
             rows.add(new Part(segment, fill, segment.mode().equals("wait")?(dark?0xfff3f6ff:0xff354061):ink(fill), full, compact, numbered ? number : minute + "′"));
             total += segment.seconds();
             spoken.add(name(segment.mode()) + (numbered ? " " + number : "") + ", " + minute + " мин");
@@ -195,6 +196,7 @@ class LabTimeline extends View {
             case "tram" -> "Трамвай";
             case "trolley" -> "Троллейбус";
             case "metro","subway" -> "Метро";
+            case "other" -> "Прочее время";
             default -> "Участок пути";
         };
     }

@@ -47,4 +47,44 @@ public class NativeGuidanceProgressTest {
         assertEquals(1, arrived.progress(), .0001);
         assertEquals(0, arrived.seconds(), .0001);
     }
+
+    @Test public void preservesFeatureIndexWhenAZeroLengthLegIsSkipped() throws Exception {
+        String json=ROUTE.replace("[30.002,59]","[30,59]");
+        NativeGuidanceProgress progress=new NativeGuidanceProgress(json);
+        var ride=progress.update(30,59.002,5);
+        assertEquals(1,ride.legIndex());
+        assertTrue(ride.legRemaining()>100);
+    }
+
+    @Test public void findsTheNextIntermediateStopOnTheOrderedLine() throws Exception {
+        var a=new LabJourneyDetails.Stop("a","A",30.002,59);
+        var b=new LabJourneyDetails.Stop("b","B",30.002,59.0015);
+        var c=new LabJourneyDetails.Stop("c","C",30.002,59.004);
+        var walking=new LabJourneyDetails.Leg("walk","","","","",100,120,0,-1,-1,
+                Double.NaN,java.util.List.of(),0,0,false);
+        var bus=new LabJourneyDetails.Leg("bus","45","","#1a73f0","",300,450,600,-1,-1,
+                Double.NaN,java.util.List.of(a,b,c),0,0,false);
+        var p=new NativeGuidanceProgress(ROUTE,java.util.List.of(walking,bus));
+        var before=p.update(30.002,59.0005,5);
+        assertEquals(1,before.nextStopIndex());
+        assertEquals(111,before.nextStopRemaining(),3);
+        assertFalse(before.atStart());
+        var after=p.update(30.002,59.0025,5);
+        assertEquals(2,after.nextStopIndex());
+        assertEquals(167,after.nextStopRemaining(),3);
+    }
+
+    @Test public void incompatibleStopGeometryLeavesIntermediateCueUnavailable() throws Exception {
+        var a=new LabJourneyDetails.Stop("a","A",30.002,59);
+        var b=new LabJourneyDetails.Stop("b","B",30.01,59.0015);
+        var c=new LabJourneyDetails.Stop("c","C",30.002,59.004);
+        var walking=new LabJourneyDetails.Leg("walk","","","","",100,120,0,-1,-1,
+                Double.NaN,java.util.List.of(),0,0,false);
+        var bus=new LabJourneyDetails.Leg("bus","45","","#1a73f0","",300,450,600,-1,-1,
+                Double.NaN,java.util.List.of(a,b,c),0,0,false);
+        var p=new NativeGuidanceProgress(ROUTE,java.util.List.of(walking,bus));
+        var fix=p.update(30.002,59.0005,5);
+        assertEquals(-1,fix.nextStopIndex());
+        assertTrue(Double.isNaN(fix.nextStopRemaining()));
+    }
 }

@@ -1,13 +1,14 @@
+import { Material, MaterialColors, ActionSurface, DragHandle } from "material.slint";
 import { Glyph } from "icons.slint";
 
 export struct TransitChip { label:string, mark:string, tint:color, x:float, y:float, width:float }
 
 export struct TransitEntry {
     label: string, detail: string, number: string, mark: string, tint: color,
-    command: int, selected: bool, start: float, extent: float, chips: [TransitChip],
+    command: int, selected: bool, number-ink: color, start: float, extent: float, chips: [TransitChip],
 }
 
-component Control inherits Rectangle {
+component Control inherits ActionSurface {
     in property <string> label;
     in property <string> mark;
     in property <length> size: 14px;
@@ -16,19 +17,21 @@ component Control inherits Rectangle {
     in property <color> fill;
     in property <color> symbol: ink;
     callback activate();
-    border-radius: 14px;
-    background: press.pressed ? fill.mix(ink, 0.92) : fill;
-    animate background {duration: 130ms;}
+    fill-color: root.fill;
+    content-color: root.ink;
+    down: press.pressed;
     private property <length> before: root.mark == "" ? 0px : root.mark-size + (root.label == "" ? 0px : 7px);
-    private property <length> begin: max(3px, (self.width - copy.preferred-width - self.before)/2);
+    private property <length> begin: root.mark == "" ? 6px :
+        max(4px, (self.width - copy.preferred-width - self.before)/2);
     if root.mark != "": Glyph {
         name: root.mark; ink: root.symbol; width: root.mark-size; height: self.width;
         x: root.label == "" ? (parent.width - self.width)/2 : root.begin;
     }
     copy := Text {
-        x: root.begin + root.before; width: max(0px,parent.width - self.x - 2px);
-        text: root.label; font-size: root.size; font-weight: 550; color: root.ink;
-        vertical-alignment: center; overflow: elide;
+        x: root.begin + root.before; width: max(0px,parent.width - self.x - 6px);
+        height: parent.height; text: root.label; font-size: root.size; font-weight: 550; color: root.ink;
+        horizontal-alignment: root.mark == "" ? center : left;
+        vertical-alignment: center; wrap: word-wrap; overflow: elide;
     }
     press := TouchArea { clicked => { root.activate(); } }
 }
@@ -50,164 +53,192 @@ export component TransitPanel inherits Window {
     callback chosen(int);
     default-font-family: "Roboto";
     background: transparent;
-    private property <color> ink: dark ? #e7e9ed : #1e2430;
-    private property <color> muted: dark ? #a6adb9 : #606a7b;
-    private property <color> accent: dark ? #bdd2f8 : #224f9e;
-    private property <color> primary: dark ? #9abbf5 : #305fbc;
-    private property <color> container: dark ? #2a2f38 : #f0f3f8;
-    private property <color> strong: dark ? #343a45 : #e7ebf2;
-    private property <color> soft: dark ? #2c3b54 : #e4edff;
-    private property <color> line: dark ? #373e49 : #dde2eb;
-    private property <color> paper: dark ? #1e2127 : #fff;
+    private property <MaterialColors> colors: Material.colors(dark);
+    private property <color> ink: colors.ink;
+    private property <color> muted: colors.muted;
+    private property <color> accent: colors.accent;
+    private property <color> primary: colors.primary;
+    private property <color> container: colors.container;
+    private property <color> paper: colors.surface;
     private property <length> pad: self.width < 340px ? 10px : 14px;
     private property <length> full: root.width - 2*pad;
     private property <bool> entering;
     private property <bool> stops: route-name != "";
-    private property <length> recent-space: recent.length > 0 ? 52px : 0px;
-    private property <length> recent-y: 106px + root.preset-length * 1px;
+    private property <length> recent-space: recent.length > 0 ? 56px : 0px;
+    private property <length> recent-label-width: 69px*root.font-scale;
+    private property <length> recent-y: 120px + root.preset-length * 1px;
     private property <length> tools-y: root.recent-y + recent-space;
     property <length> metro-scroll: 0px;
-    changed metro => { root.entering = true; root.metro-scroll = 0px; }
-    changed route-name => { root.entering = true; root.metro-scroll = 0px; }
+    changed metro => { root.entering = !Material.reduced; root.metro-scroll = 0px; }
+    changed route-name => { root.entering = !Material.reduced; root.metro-scroll = 0px; }
     Timer { interval: 16ms; running: root.entering; triggered => { root.entering = false; } }
 
-    Rectangle { background: root.paper; border-radius: 24px; }
-    Rectangle { width: 36px; height: 4px; y: 9px; background: root.line; border-radius: 2px; }
+    Rectangle { background: root.paper; border-radius: 28px; }
+    DragHandle { y: 10px; ink: root.muted; }
     tabs := Rectangle {
-        x: root.pad; y: 21px; width: root.full - 47px - (root.live ? 74px : 0px);
-        height: 44px; background: root.container; border-radius: 17px;
-        Rectangle {
-            x: 3px + (root.metro ? self.width : 0px); y: 3px;
-            width: (parent.width - 6px) / 2; height: 38px;
-            background: root.paper; border-radius: 14px;
-            drop-shadow-blur: 4px; drop-shadow-color: #16264118; drop-shadow-offset-y: 1px;
-            animate x { duration: 210ms; easing: cubic-bezier(0.18,0.82,0.22,1.0); }
-        }
+        x: root.pad; y: 22px; width: root.full - 48px - (root.live ? 74px : 0px);
+        height: 48px;
         for title[i] in ["Наборы","Метро"]: Control {
-            width: (parent.width - 6px)/2; height: 38px; x: 3px + i*self.width;
-            mark: self.width >= 88px ? (i==0 ? "CITYBUS" : "METROTAB") : "";
-            label: title; size: min(15px,14px*root.font-scale);
-            ink: root.metro == (i==1) ? root.accent : root.muted;
-            activate => {root.chosen(i+1);}
+            width: parent.width / 2; height: 48px; x: i * self.width;
+            mark: self.width >= (92px * root.font-scale) ? (i==0 ? "CITYBUS" : "METROTAB") : "";
+            label: title; size: min(16px,14px*root.font-scale);
+            mark-size: 20px;
+            rest-radius: 8px;
+            ink: root.metro == (i==1) ? root.primary : root.muted;
+            activate => { root.chosen(i+1); }
+        }
+        Rectangle {
+            y: parent.height - self.height;
+            height: 3px; width: min(74px,parent.width/2 - 12px);
+            x: (root.metro ? 0.75 : 0.25)*parent.width - self.width/2;
+            background: root.primary;
+            border-top-left-radius: 3px; border-top-right-radius: 3px;
+            animate x, width { duration: Material.standard; easing: cubic-bezier(0.2,0,0,1); }
         }
     }
     if root.live: Control {
-        x: tabs.x + tabs.width + 7px; y: tabs.y; width: 68px; height: 44px;
-        fill: root.container; label: "Скрыть"; size: 13px; ink: root.ink;
+        x: tabs.x + tabs.width + 3px; y: tabs.y; width: 70px; height: 48px;
+        label: "Скрыть"; size: 14px; ink: root.primary;
         activate => { root.chosen(4); }
     }
     Control {
-        x: root.width - root.pad - 39px; y: 21px; width: 44px; height: 44px;
-        mark: "CLOSE"; mark-size: 22px; ink: root.muted; activate => { root.chosen(3); }
+        x: root.width - root.pad - 46px; y: tabs.y; width: 48px; height: 48px;
+        mark: "CLOSE"; mark-size: 24px; ink: root.muted; activate => { root.chosen(3); }
     }
     body := Rectangle {
         x: root.pad + (root.entering ? (root.metro ? 12px : -12px) : 0px);
-        y: 73px; width: root.full; height: max(0px,root.height - 79px); clip: true;
+        y: 82px; width: root.full; height: max(0px,root.height - 94px); clip: true;
         opacity: root.entering ? 0.45 : 1;
-        animate x, opacity { duration: root.entering ? 0ms : 180ms; easing: cubic-bezier(0.18,0.82,0.22,1.0); }
+        animate x, opacity { duration: root.entering ? 0ms : Material.standard; easing: cubic-bezier(0.18,0.82,0.22,1.0); }
         if !root.metro: Flickable {
+            mouse-drag-pan-enabled: true;
             content-width: self.width;
-            content-height: max(self.height,root.tools-y + (root.live ? 52px : 6px));
-            Rectangle {
-                x: 0px; y: 0px; height: 46px; width: root.full;
-                background: search.pressed ? root.container : root.dark ? #15191f : #f7f9fd;
-                border-radius: 14px; border-width: 1px; border-color: root.line;
-                Glyph { x: 12px; width: 20px; height: 20px; name: "SEARCH"; ink: root.muted; }
-                Text { x: 42px; width: parent.width - 50px; font-size: 14px*root.font-scale;
-                    color: root.muted; text: "Номер маршрута или остановка"; overflow: elide; }
+            content-height: max(self.height,root.tools-y + (root.live ? 48px : 0px));
+            ActionSurface {
+                x: 0px; y: 0px; height: 56px; width: root.full;
+                down: search.pressed; fill-color: root.container; content-color: root.colors.ink;
+                pressed-radius: 20px;
+                Glyph { x: 16px; width: 24px; height: 24px; name: "SEARCH"; ink: root.muted; }
+                Text { x: 52px; width: parent.width - 66px; height: parent.height; font-size: 16px*root.font-scale;
+                    color: root.muted; text: "Номер маршрута или остановка";
+                    vertical-alignment: center; wrap: word-wrap; overflow: elide; }
                 search := TouchArea {clicked => { root.chosen(5); }}
             }
             for title[i] in ["Все маршруты",root.entries.length==0 ? "Создать набор" : "Изменить наборы"]: Control {
-                x: i*(self.width+8px); y: 54px; width: (root.full - 8px)/2; height: 44px;
-                label: title; mark: root.width < 360px ? "" : i==0 ? "ROUTE" : root.entries.length==0 ? "PLUS" : "EDIT"; mark-size: 19px;
-                size: 13px*root.font-scale;
-                ink: i==1 ? root.accent : root.all ? (root.dark ? #142d54 : white) : root.ink;
-                fill: i==1 ? root.soft : root.all ? root.primary : root.container;
+                x: i*(self.width+8px); y: 64px; width: (root.full - 8px)/2; height: 48px;
+                label: title; mark: root.width < 375px * root.font-scale ? "" : i==0 ? "ROUTE" : root.entries.length==0 ? "PLUS" : "EDIT"; mark-size: 20px;
+                size: 14px*root.font-scale;
+                ink: i==1 ? root.colors.on-selected : root.all ? root.colors.on-primary : root.ink;
+                fill: i==1 ? root.colors.selected : root.all ? root.primary : root.container;
                 activate => { root.chosen(6+i); }
             }
             if root.recent.length>0: Flickable {
-                x: 0px; y: root.recent-y; height: 44px; width: root.full;
-                content-height: self.height; content-width: max(self.width, 69px + root.recent-length*1px);
-                Text { x: 0px; text: "Недавние"; color: root.muted; font-size: 12px; }
+                x: 0px; y: root.recent-y; height: 48px; width: root.full;
+                mouse-drag-pan-enabled: true;
+                content-height: self.height; content-width: max(self.width, root.recent-label-width + root.recent-length*1px);
+                Text { x: 0px; text: "Недавние"; color: root.muted; font-size: 12px*root.font-scale; }
                 for item in root.recent: Control {
-                    x: 69px + item.start*1px; width: item.extent*1px; height: 44px;
+                    x: root.recent-label-width + item.start*1px; width: item.extent*1px; height: 48px;
+                    rest-radius: 14px;
                     mark: item.mark; symbol: item.tint; ink: root.ink; fill: root.container;
-                    label: item.label; activate => { root.chosen(item.command); }
+                    label: item.label; size: 14px*root.font-scale;
+                    activate => { root.chosen(item.command); }
                 }
             }
-            for item[i] in root.entries: Rectangle {
-                x: 0px; y: 106px + item.start*1px; width: root.full; height: item.extent*1px;
-                border-radius: 14px;
-                background: preset.pressed ? root.strong : item.selected ? root.soft : transparent;
-                animate background { duration: 140ms; }
-                Text { x: 10px; y: 10px; height: 18px; width: parent.width - 20px; overflow: elide;
-                    font-size: 14px; font-weight: 600; text: item.label; color: root.ink; }
+            for item[i] in root.entries: ActionSurface {
+                x: 0px; y: 120px + item.start*1px; width: root.full; height: item.extent*1px;
+                rest-radius: 14px; pressed-radius: 8px; down: preset.pressed;
+                fill-color: item.selected ? root.colors.selected : transparent;
+                content-color: item.selected ? root.colors.on-selected : root.ink;
+                Text { x: 10px; y: 8px; height: 22px*root.font-scale;
+                    width: parent.width - (item.selected ? 48px : 20px); overflow: elide;
+                    font-size: 14px*root.font-scale; font-weight: 600; text: item.label;
+                    vertical-alignment: center; color: parent.content-color; }
+                if item.selected: Glyph { x: parent.width - 34px; y: 8px;
+                    width: 22px; height: 22px; name: "CHECK"; ink: parent.content-color; }
                 for chip in item.chips: Rectangle {
-                    x: 10px + chip.x*1px; y: 34px + chip.y*1px;
-                    width: chip.width*1px; height: 28px; border-radius: 8px;
+                    x: 10px + chip.x*1px; y: 12px + 22px*root.font-scale + chip.y*1px;
+                    width: chip.width*1px; height: max(28px,24px*root.font-scale); border-radius: 8px;
                     background: item.selected ? root.paper : root.container;
                     Glyph { x: 7px; name: chip.mark; ink: chip.tint; width:18px; height:18px; }
                     Text { x: 30px; width: parent.width - 37px; height: parent.height; text: chip.label;
-                           font-size: 14px; font-weight: 650; vertical-alignment:center; overflow:elide; color:root.ink; }
+                           font-size: 14px*root.font-scale; font-weight: 650; vertical-alignment:center; overflow:elide; color:root.ink; }
                 }
                 preset := TouchArea { clicked => {root.chosen(item.command);} }
             }
             if root.live: Control {
                 x: 0px; y: root.tools-y; width: root.watching ? root.full / 2 : root.full;
-                height: 44px; label: "Виды транспорта"; ink: root.accent; activate => {root.chosen(8);}
+                height: 48px; label: "Виды транспорта"; size: 14px*root.font-scale; ink: root.accent; activate => {root.chosen(8);}
             }
             if root.live && root.watching: Control {
                 x: root.full/2; y: root.tools-y; width: root.full/2;
-                height: 44px; label: "Слежение"; ink: root.accent; activate => {root.chosen(9);}
+                height: 48px; label: "Слежение"; size: 14px*root.font-scale; ink: root.accent; activate => {root.chosen(9);}
             }
         }
         if root.metro && root.lines.length==0: Control {
-            y: 0px; height: 46px; width: parent.width; ink: root.muted;
+            y: 0px; height: 48px; width: parent.width; ink: root.muted;
             label: root.loading ? "Загрузка станций…" : "Повторить загрузку метро";
             activate => { if !root.loading { root.chosen(10); } }
         }
         if root.metro && root.lines.length>0: Rectangle {
-            for item[i] in root.lines: Rectangle {
-                width: (root.full + 3px) / root.lines.length - 3px;
-                x: (self.width+3px)*i; y: 0px; height: 44px; border-radius: 14px;
-                background: pick.pressed ? root.strong : item.selected ? (i==0 ? root.container : root.strong) : transparent;
-                if i == 0: Text {text: "Все"; font-size: 13px; color: root.ink; horizontal-alignment: center;}
-                if i != 0: Rectangle {
-                    width: 28px; height: 28px; border-radius: 9px; background: item.tint;
-                    Text { text: item.number; font-size: 14px; font-weight: 600; color: #fff; horizontal-alignment: center; }
+            Flickable {
+                x: 0px; y: 0px; width: root.full; height: 48px;
+                content-height: self.height; content-width: max(root.full,root.lines.length * 48px);
+                mouse-drag-pan-enabled: true;
+                for item[i] in root.lines: ActionSurface {
+                    width: max(48px, root.full/max(1,root.lines.length));
+                    x: self.width*i; y: 0px; height: 48px;
+                    down: pick.pressed; fill-color: item.selected ? root.colors.selected : transparent;
+                    content-color: item.selected ? root.colors.on-selected : root.ink;
+                    if i == 0: Text {
+                        text: "Все"; font-size: 14px*root.font-scale; font-weight: 500;
+                        color: item.selected ? root.colors.on-selected : root.ink; horizontal-alignment: center;
+                    }
+                    if i != 0: Rectangle {
+                        width: 30px; height: 30px; border-radius: item.selected ? 15px : 8px;
+                        background: item.tint;
+                        animate border-radius { duration: Material.standard; }
+                        Text {
+                            text: item.number; font-size: 15px*root.font-scale; font-weight: 600;
+                            color: item.number-ink; horizontal-alignment: center;
+                        }
+                    }
+                    pick := TouchArea { clicked => { root.chosen(item.command); } }
                 }
-                pick := TouchArea { clicked => { root.chosen(item.command); } }
             }
             if root.stops: Text {
-                x: 0px; y: 48px; width: parent.width; height: 27px;
-                color: root.ink; font-weight: 550; text: root.route-name; font-size: 14px; overflow: elide;
+                x: 0px; y: 51px; width: parent.width; height: 32px;
+                color: root.ink; font-weight: 550; text: root.route-name; font-size: 14px*root.font-scale; overflow: elide;
             }
             list := Flickable {
-                x: 0px; y: root.stops ? 75px : 48px; height: max(0px,parent.height - self.y);
-                width: root.full; content-width: self.width; content-height: max(self.height,root.entries.length*44px);
+                mouse-drag-pan-enabled: true;
+                x: 0px; y: root.stops ? 86px : 54px; height: max(0px,parent.height - self.y);
+                width: root.full; content-width: self.width; content-height: max(self.height,root.entries.length*52px);
                 content-y <=> root.metro-scroll;
                 for item[i] in root.entries: Rectangle {
-                    width: root.full; height: 44px; y: i*44px;
-                    if self.y + self.height >= -list.content-y - 60px && self.y <= -list.content-y + list.height + 60px: Rectangle {
-                        background: select.pressed ? root.container : item.selected && root.stops ? root.soft : transparent;
-                        border-radius: 14px;
+                    width: root.full; height: 52px; y: i*52px;
+                    if self.y + self.height >= -list.content-y - 60px && self.y <= -list.content-y + list.height + 60px: ActionSurface {
+                        down: select.pressed;
+                        rest-radius: 14px; pressed-radius: 8px;
+                        fill-color: item.selected && root.stops ? root.colors.selected : transparent;
+                        content-color: item.selected && root.stops ? root.colors.on-selected : root.ink;
                         if !root.stops: Rectangle {
-                            x: 7px; width: 28px; height: 28px; border-radius: 9px; background: item.tint;
-                            Text {text: item.number; color: white; font-size: 14px; font-weight: 600; horizontal-alignment: center;}
+                            x: 7px; width: 30px; height: 30px; border-radius: 8px; background: item.tint;
+                            Text {text: item.number; color: item.number-ink; font-size: 15px*root.font-scale; font-weight: 600; horizontal-alignment: center;}
                         }
                         if !root.stops: Glyph { name: "CHEVRON"; ink: root.muted; x: parent.width - 24px; width: 18px; height: 18px; }
                         if root.stops: Rectangle {
-                            x: 15px; width: 2px; background: item.tint.mix(root.paper,0.46);
-                            y: i==0 ? 22px : 0px;
-                            height: i==0 || i==root.entries.length - 1 ? 22px : 44px;
+                            x: 15px; width: 2px; background: item.tint;
+                            y: i==0 ? 26px : 0px;
+                            height: root.entries.length==1 ? 0px : i==0 || i==root.entries.length - 1 ? 26px : 52px;
                         }
                         if root.stops: Rectangle {
                             x: 11px; width: 10px; height: 10px; border-radius: 5px;
                             border-width: 2px; border-color: item.tint; background: item.selected ? item.tint : root.paper;
                         }
                         Text {
-                            x: root.stops ? 40px : 47px; width: parent.width - self.x - (root.stops ? 4px : 26px);
-                            text: item.label; font-size: 14px*root.font-scale; color: item.selected && root.stops ? root.accent : root.ink; overflow: elide;
+                            x: root.stops ? 40px : 53px; width: parent.width - self.x - (root.stops ? 4px : 26px);
+                            text: item.label; font-size: 15px*root.font-scale; wrap: word-wrap; height: parent.height; vertical-alignment: center; color: parent.content-color; overflow: elide;
                         }
                         select := TouchArea { clicked => {root.chosen(item.command);} }
                     }

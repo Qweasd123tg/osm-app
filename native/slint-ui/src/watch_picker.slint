@@ -1,6 +1,86 @@
+import { Material, MaterialColors, ActionSurface, DragHandle } from "material.slint";
 import { Glyph } from "icons.slint";
 
-export struct WatchPickerRow { label: string, command: int }
+export struct WatchPickerRow {
+    label: string, command: int, top: float, extent: float,
+    first: bool, last: bool, before: bool, after: bool,
+}
+
+component DirectionRow inherits Rectangle {
+    in property <WatchPickerRow> item;
+    in property <MaterialColors> colors;
+    in property <float> font-scale;
+    in property <bool> active;
+    callback chosen(int);
+    background: active ? colors.selected : colors.container;
+    border-top-left-radius: item.first ? 16px : 4px;
+    border-top-right-radius: self.border-top-left-radius;
+    border-bottom-left-radius: item.last ? 16px : 4px;
+    border-bottom-right-radius: self.border-bottom-left-radius;
+    animate background { duration: Material.fast; }
+    Rectangle {
+        border-top-left-radius: parent.border-top-left-radius;
+        border-top-right-radius: parent.border-top-right-radius;
+        border-bottom-left-radius: parent.border-bottom-left-radius;
+        border-bottom-right-radius: parent.border-bottom-right-radius;
+        background: root.active ? colors.on-selected : colors.ink;
+        opacity: press.pressed ? 0.10 : 0;
+        animate opacity { duration: Material.fast; }
+    }
+    Glyph {
+        x: 12px; width: 24px; height: 24px; name: "DIRECTIONS";
+        ink: root.active ? colors.on-selected : colors.muted;
+    }
+    Text {
+        x: 48px; width: max(1px,parent.width - 84px); height: parent.height;
+        text: item.label; color: root.active ? colors.on-selected : colors.ink;
+        font-size: 14px * root.font-scale; font-weight: root.active ? 500 : 400;
+        wrap: word-wrap; overflow: elide; vertical-alignment: center;
+    }
+    if root.active: Glyph {
+        x: parent.width - 28px; name: "CHECK"; width: 20px; height: 20px;
+        ink: colors.on-selected;
+    }
+    press := TouchArea { clicked => { root.chosen(item.command); } }
+}
+
+component DirectionGroup inherits Rectangle {
+    in property <[WatchPickerRow]> directions;
+    in property <int> selected;
+    in property <MaterialColors> colors;
+    in property <float> font-scale;
+    callback chosen(int);
+    Text {
+        x: 0px; y: 0px; width: parent.width; height: 24px;
+        text: "Направление"; color: colors.muted; font-size: 13px * root.font-scale;
+        font-weight: 500; vertical-alignment: center;
+    }
+    for direction[i] in root.directions: DirectionRow {
+        x: 0px; y: 28px + direction.top * 1px; width: parent.width; height: direction.extent * 1px;
+        item: direction; colors: root.colors; font-scale: root.font-scale; active: root.selected == i;
+        chosen(id) => { root.chosen(id); }
+    }
+}
+
+component MapChoice inherits ActionSurface {
+    in property <MaterialColors> colors;
+    in property <float> font-scale;
+    callback chosen();
+    content-color: colors.accent; fill-color: colors.soft; down: press.pressed;
+    rest-radius: min(self.height/2,28px); pressed-radius: 12px;
+    HorizontalLayout {
+        alignment: center; spacing: 8px; padding-left: 12px; padding-right: 12px;
+        Rectangle {
+            width: 24px;
+            Glyph { name: "MAP"; ink: colors.accent; width: 24px; height: 24px; }
+        }
+        Text {
+            text: "Выбрать точку на карте"; color: colors.accent; font-size: 14px * root.font-scale;
+            font-weight: 500; vertical-alignment: center; wrap: word-wrap;
+        }
+    }
+    press := TouchArea { clicked => { root.chosen(); } }
+}
 
 export component WatchPickerPanel inherits Window {
     in property <bool> dark;
@@ -15,151 +95,175 @@ export component WatchPickerPanel inherits Window {
     in property <bool> focused;
     in property <bool> available;
     in property <int> revision;
-    in property <float> header-height: 88;
-    in property <float> direction-height: 44;
+    in property <float> header-height: 100;
+    in property <float> directions-height;
+    in property <float> stops-height;
     in property <float> search-y;
-    in property <float> footer-height: 74;
+    in property <float> search-height: 56;
+    in property <float> footer-height: 76;
     in property <bool> compact;
+    in property <bool> tiny;
+    in property <bool> mobile;
     callback chosen(int);
 
     default-font-family: "Roboto";
     background: transparent;
-    private property <color> paper: dark ? #1e2127 : white;
-    private property <color> ink: dark ? #e7e9ed : #1e2430;
-    private property <color> muted: dark ? #a6adb9 : #606a7b;
-    private property <color> accent: dark ? #9abbf5 : #305fbc;
-    private property <color> strong: dark ? #bdd2f8 : #224f9e;
-    private property <color> container: dark ? #2a2f38 : #eef1f6;
-    private property <color> soft: dark ? #2c3b54 : #e4edff;
-    private property <color> rule: dark ? #373e49 : #dde2eb;
+    private property <MaterialColors> colors: Material.colors(dark);
     private property <length> header: root.header-height * 1px;
-    private property <length> button-height: root.direction-height * 1px;
-    private property <length> directions-y: root.header + (root.compact ? 30px : 40px);
-    private property <length> rail-y: root.search-y * 1px + 52px;
+    private property <length> search-size: root.search-height * 1px;
+    private property <length> direction-size: root.directions.length > 0 ? root.directions-height * 1px + 28px : 0px;
     private property <length> footer-y: root.height - root.footer-height * 1px;
+    private property <length> compact-direction-space: root.compact && root.directions.length > 0 ? root.direction-size + 12px : 0px;
+    private property <length> stop-start: root.compact ? root.compact-direction-space + 28px : 0px;
+    private property <length> stop-content: (root.stops.length == 0 ? 56px : root.stops-height * 1px);
+    private property <length> floating-action: root.footer-height == 0 ? 68px : 0px;
+    private property <length> scroll-range: max(0px,list.content-height - list.height);
+    private property <bool> badge: !root.compact && root.width >= 320px;
+    private property <length> leading: root.badge ? 64px : 16px;
+    private property <length> heading-top: root.mobile && !root.compact ? 18px : 8px;
 
-    Rectangle { background: root.paper; border-radius: 24px; }
-    Rectangle {
-        x: 16px; y: (root.header - 42px)/2; width: 42px; height: 42px; border-radius: 14px;
-        background: root.soft;
-        Glyph {name: root.mark; ink: root.strong; width: 24px; height: 24px;}
+    Rectangle { background: colors.surface; border-radius: 28px; }
+    if root.mobile && !root.compact: DragHandle { y: 6px; ink: colors.muted; }
+    if root.badge: Rectangle {
+        x: 16px; y: root.heading-top + (root.header - root.heading-top - 40px) / 2;
+        width: 40px; height: 40px; border-radius: 20px;
+        background: colors.soft;
+        Glyph { name: root.mark; ink: colors.accent; width: 24px; height: 24px; }
     }
     VerticalLayout {
-        x: 70px; y: 8px; width: max(1px,root.width - 126px); height: root.header - 16px;
+        x: root.leading; y: root.heading-top; width: max(1px,root.width - self.x - 60px);
+        height: max(1px,root.header - self.y - 8px);
         alignment: center; spacing: 3px;
         Text {
-            text: "Куда должна подъехать машина?";
-            color: root.ink; font-size: 17px * root.font-scale; font-weight: 650;
-            wrap: word-wrap; overflow: elide; max-height: 44px * root.font-scale;
+            text: root.compact ? "Выбор остановки" : "Куда должна подъехать машина?";
+            color: colors.ink; font-size: (root.compact ? 18px : 20px) * root.font-scale;
+            font-weight: 500; wrap: word-wrap; overflow: elide;
         }
-        Text {
-            text: root.identity; color: root.muted; font-size: 12px * root.font-scale;
-            wrap: word-wrap; overflow: elide; max-height: 32px * root.font-scale;
+        if !root.tiny: Text {
+            text: root.identity; color: colors.muted; font-size: (root.compact ? 12px : 14px) * root.font-scale;
+            wrap: word-wrap; overflow: elide;
+            max-height: (root.compact ? 32px : 64px) * root.font-scale;
         }
     }
-    Rectangle {
-        x: root.width - 56px; y: (root.header - 44px)/2; width: 44px; height: 44px;
-        border-radius: 14px; background: close.pressed ? root.container : transparent;
-        Glyph {name: "CLOSE"; ink: root.muted; width: 22px; height: 22px;}
-        close := TouchArea {clicked => {root.chosen(1);} }
+    ActionSurface {
+        x: root.width - 56px; y: max(0px,(root.header - 48px) / 2);
+        width: 48px; height: 48px; fill-color: transparent; content-color: colors.muted; down: close.pressed;
+        Glyph { name: "CLOSE"; ink: colors.muted; width: 24px; height: 24px; }
+        close := TouchArea { clicked => { root.chosen(1); } }
     }
-    Rectangle { y: root.header; height: 1px; background: root.rule; }
-
+    if !root.compact && root.available && root.directions.length > 0: DirectionGroup {
+        x: 16px; y: root.header + 12px; width: root.width - 32px; height: root.direction-size;
+        directions: root.directions; selected: root.selected; colors: root.colors; font-scale: root.font-scale;
+        chosen(id) => { root.chosen(id); }
+    }
     if root.available: Rectangle {
-        x: 16px; y: 0px; width: root.width - 32px; height: root.height;
-        if root.directions.length>0: Text {
-            x: 0px; width: parent.width; horizontal-alignment: left; y: root.header + (root.compact ? 8px : 16px);
-            height: 16px; text: "Направление"; color: root.ink; font-size: 13px * root.font-scale;
-            font-weight: 650;
-        }
-        if root.directions.length>0: Rectangle {
-            y: root.directions-y; width: parent.width;
-            height: root.directions.length * (root.button-height + 4px) + 4px;
-            border-radius: 13px; background: root.container;
-            for direction[i] in root.directions: Rectangle {
-                x: 4px; y: 4px + i*(root.button-height+4px);
-                width: parent.width - 8px; height: root.button-height; border-radius: 10px;
-                background: dir.pressed || root.selected==i ? root.soft : transparent;
-                animate background {duration: 140ms;}
-                Glyph {x: 10px; width: 18px; height: 18px; name: "DIRECTIONS"; ink: root.selected==i ? root.strong : root.ink;}
-                Text {
-                    x: 36px; width: parent.width - 46px; text: direction.label;
-                    color: root.selected==i ? root.strong : root.ink;
-                    font-size: 13px * root.font-scale; font-weight: root.selected==i ? 600 : 400;
-                    wrap: word-wrap; overflow: elide; vertical-alignment: center;
-                }
-                dir := TouchArea {clicked => {root.chosen(direction.command);} }
-            }
-        }
-        Text {
-            x: 0px; width: parent.width; horizontal-alignment: left; y: root.search-y * 1px - 24px; height: 16px;
-            text: "Остановки маршрута"; color: root.ink; font-size: 13px * root.font-scale;
-            font-weight: 650;
+        x: 16px; y: root.search-y * 1px; width: root.width - 32px; height: root.search-size;
+        if !root.compact: Text {
+            x: 0px; y: -24px; width: parent.width; height: 20px;
+            text: "Остановки маршрута"; color: colors.muted; font-size: 13px * root.font-scale;
+            font-weight: 500; vertical-alignment: center;
         }
         Rectangle {
-            y: root.search-y * 1px; width: parent.width; height: 44px;
-            border-radius: 12px; background: root.container;
-            border-width: root.focused ? 2px : 0px; border-color: root.accent;
-            Glyph {x: 12px; width: 18px; height: 18px; name: "SEARCH"; ink: root.muted;}
-            if root.filtered: Rectangle {
-                x: parent.width - 40px; width: 40px; height: parent.height; border-radius: 12px;
-                background: clear.pressed ? root.soft : transparent;
-                Glyph {name: "CLOSE"; ink: root.muted; width: 18px; height: 18px;}
-                clear := TouchArea {clicked => {root.chosen(3);} }
+            border-radius: self.height / 2; background: colors.high;
+            // The outline is the keyboard-focus indicator and disappears
+            // when the field loses focus.
+            border-width: root.focused ? 2px : 0px; border-color: colors.primary;
+            Glyph {
+                x: 14px; width: 24px; height: 24px; name: "SEARCH"; ink: colors.muted;
+            }
+            if root.filtered: ActionSurface {
+                x: parent.width - 48px; width: 48px; height: parent.height;
+                fill-color: transparent; content-color: colors.muted; down: clear.pressed;
+                Glyph { name: "CLOSE"; ink: colors.muted; width: 22px; height: 22px; }
+                clear := TouchArea { clicked => { root.chosen(3); } }
             }
         }
     }
     list := Flickable {
-        x: 16px; y: root.rail-y; width: root.width - 32px;
-        height: root.available ? max(1px,root.footer-y - self.y - 16px) : 1px;
-        visible: root.available;
-        content-width: self.width; content-height: max(self.height,root.stops.length*44px);
+        x: 16px; y: root.available ? root.search-y * 1px + root.search-size + 6px : root.header;
+        width: root.width - 32px; height: max(1px,root.footer-y - self.y - 8px);
+        content-width: self.width;
+        content-height: max(self.height,(root.available ? root.stop-start + root.stop-content : 78px) + root.floating-action);
         mouse-drag-pan-enabled: true;
-        for stop[i] in root.stops: Rectangle {
-            width: parent.width; y: i*44px; height: 44px;
-            border-radius: 12px; background: select.pressed ? root.container : transparent;
-            if !root.filtered && i<root.stops.length - 1: Rectangle {
-                x: 14px; y: 22px; width: 2px; height: 44px; background: root.route-color.with-alpha(0.52);
-            }
-            Rectangle {
-                x: 10px; y: 17px; width: 10px; height: 10px; border-radius: 5px;
-                background: i==0 || i==root.stops.length - 1 ? root.route-color : root.paper;
-                border-color: root.route-color; border-width: 2px;
-            }
-            Text {
-                x: 31px; width: parent.width - 36px; height: parent.height;
-                text: stop.label; color: root.ink; font-size: 14px * root.font-scale;
-                vertical-alignment: center; wrap: word-wrap; overflow: elide;
-            }
-            select := TouchArea {clicked => {root.chosen(stop.command);} }
+        if root.available && root.compact && root.directions.length > 0: DirectionGroup {
+            x: 0px; y: 0px; width: parent.width; height: root.direction-size;
+            directions: root.directions; selected: root.selected; colors: root.colors; font-scale: root.font-scale;
+            chosen(id) => { root.chosen(id); }
         }
-        if root.stops.length==0: Text {
-            y: 12px; width: parent.width; height: 44px; color: root.muted; font-size: 13px * root.font-scale;
-            text: "Остановки не найдены"; vertical-alignment: center;
+        if root.available && root.compact: Text {
+            x: 0px; y: root.compact-direction-space; width: parent.width; height: 24px;
+            text: "Остановки маршрута"; color: colors.muted; font-size: 13px * root.font-scale;
+            font-weight: 500; vertical-alignment: center;
         }
-    }
-    changed revision => { list.content-y = 0px; }
-    if !root.available: Text {
-        x: 16px; y: root.header + 16px; width: root.width - 32px;
-        height: 80px; text: "Выберите точку на карте, куда должна подъехать машина.";
-        color: root.muted; font-size: 14px * root.font-scale; wrap: word-wrap;
-    }
-    Rectangle {
-        y: root.footer-y; width: root.width; height: root.footer-height * 1px;
-        background: root.paper;
-        Rectangle {y: 0px; height: 1px; background: root.rule;}
-        Rectangle {
-            x: 16px; width: parent.width - 32px; y: root.compact ? 6px : 12px;
-            height: 46px; border-radius: 13px; background: map.pressed ? root.soft : root.container;
-            HorizontalLayout {
-                alignment: center; spacing: 9px;
-                Rectangle {width: 20px; Glyph {name: "MAP"; ink: root.ink; width: 20px; height: 20px;}}
-                Text {
-                    text: "Выбрать точку на карте"; color: root.ink; font-size: 14px * root.font-scale;
-                    font-weight: 600; vertical-alignment: center; overflow: elide;
+        if root.available: Rectangle {
+            x: 0px; y: root.stop-start; width: parent.width; height: root.stop-content;
+            for stop in root.stops: ActionSurface {
+                x: 0px; y: stop.top * 1px; width: parent.width; height: stop.extent * 1px;
+                fill-color: transparent; content-color: colors.ink; down: select.pressed;
+                rest-radius: 12px; pressed-radius: 8px;
+                if !root.filtered && stop.before: Rectangle {
+                    x: 16px; y: 0px; width: 2px; height: parent.height / 2;
+                    background: root.route-color.with-alpha(0.65);
                 }
+                if !root.filtered && stop.after: Rectangle {
+                    x: 16px; y: parent.height / 2; width: 2px; height: parent.height / 2;
+                    background: root.route-color.with-alpha(0.65);
+                }
+                Rectangle {
+                    x: 11px; width: 12px; height: 12px; border-radius: 6px;
+                    background: stop.first || stop.last ? root.route-color : colors.surface;
+                    border-color: root.route-color; border-width: 2px;
+                }
+                Text {
+                    x: 36px; width: max(1px,parent.width - 68px); height: parent.height;
+                    text: stop.label; color: colors.ink; font-size: 16px * root.font-scale;
+                    vertical-alignment: center; wrap: word-wrap; overflow: elide;
+                }
+                Glyph {
+                    x: parent.width - 24px; width: 20px; height: 20px;
+                    name: "CHEVRON"; ink: colors.muted;
+                }
+                select := TouchArea { clicked => { root.chosen(stop.command); } }
             }
-            map := TouchArea {clicked => {root.chosen(2);} }
+            if root.stops.length == 0: Text {
+                x: 12px; width: parent.width - 24px; height: 56px; color: colors.muted;
+                font-size: 14px * root.font-scale; text: "Остановки не найдены";
+                vertical-alignment: center; wrap: word-wrap;
+            }
+        }
+        if !root.available: Text {
+            x: 0px; y: 8px; width: parent.width; height: 64px;
+            text: "Выберите точку на карте, куда должна подъехать машина.";
+            color: colors.muted; font-size: 14px * root.font-scale; wrap: word-wrap;
+        }
+        if root.footer-height == 0: MapChoice {
+            x: 0px; y: root.available ? root.stop-start + root.stop-content + 8px : 86px;
+            width: parent.width; height: 56px; colors: root.colors; font-scale: root.font-scale;
+            chosen => { root.chosen(2); }
+        }
+    }
+    changed revision => {
+        // The search stays fixed above the compact scroll while the
+        // directions and results move together.
+        list.content-y = root.compact && (root.filtered || root.focused) ?
+            -min(root.stop-start,root.scroll-range) : 0px;
+    }
+    if root.scroll-range > 1px: Rectangle {
+        x: root.width - 7px;
+        y: list.y + max(0px,list.height - self.height) * clamp(-list.content-y / root.scroll-range,0,1);
+        height: max(12px,list.height * list.height / list.content-height);
+        width: 2px; border-radius: 1px; background: colors.outline.transparentize(0.4);
+    }
+    if root.footer-height > 0: Rectangle {
+        y: root.footer-y; width: root.width; height: root.footer-height * 1px;
+        background: colors.surface;
+        border-bottom-left-radius: 28px; border-bottom-right-radius: 28px;
+        if root.scroll-range > 1px: Rectangle { y: 0px; height: 1px; background: colors.line; }
+        MapChoice {
+            x: 16px; width: parent.width - 32px;
+            height: parent.height - 20px;
+            colors: root.colors; font-scale: root.font-scale;
+            chosen => { root.chosen(2); }
         }
     }
 }

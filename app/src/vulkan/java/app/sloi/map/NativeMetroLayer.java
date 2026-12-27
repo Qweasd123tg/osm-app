@@ -73,6 +73,7 @@ final class NativeMetroLayer {
     private int limit,generation;
     private Future<?> pending;
     private SlintAlert dialog;
+    private NativeSheet settingsSheet;
 
     NativeMetroLayer(Activity activity,MapLibreMap map,NativePlaces places){
         this.activity=activity;this.map=map;this.places=places;
@@ -95,7 +96,7 @@ final class NativeMetroLayer {
     void enable(boolean value){
         if(on==value)return;
         on=value;persist();updateVisibility();
-        if(on)rebuild(false);
+        if(on)rebuild();
         else cancel();
     }
     void distance(int meters){
@@ -138,7 +139,7 @@ final class NativeMetroLayer {
         currentlyVisible=false;
         configureZoom();
         updateVisibility();
-        if(on)rebuild(false);
+        if(on)rebuild();
     }
     private Bitmap icon(){
         int px=48;
@@ -176,6 +177,7 @@ final class NativeMetroLayer {
         cancelStationSearch();
         cancel();
         if(dialog!=null){dialog.dismiss();dialog=null;}
+        if(settingsSheet!=null){settingsSheet.dismiss();settingsSheet=null;}
         layers.clear();rails=stops=doors=null;style=null;groups=Collections.emptyMap();
     }
     void close(){closed=true;detach();map.removeOnCameraMoveListener(movement);worker.shutdownNow();main.removeCallbacksAndMessages(null);}
@@ -184,7 +186,7 @@ final class NativeMetroLayer {
             .putString("line",chosen).putInt("distance",limit).apply();
         modules.save("spb-metro",on,NativePlacesStore.object("entrances",showEntrances,"selectedLine",chosen));
     }
-    private void rebuild(boolean openMenu){
+    private void rebuild(){
         cancel();
         final int version=generation;
         final String selected=chosen;
@@ -207,7 +209,6 @@ final class NativeMetroLayer {
                         rails.setGeoJson(sources.lines());stops.setGeoJson(sources.stations());doors.setGeoJson(sources.entrances());
                         groups=sources.groups();updateVisibility();
                     }
-                    if(openMenu)menu();
                 });
             }catch(Exception error){
                 main.post(()->{
@@ -283,7 +284,7 @@ final class NativeMetroLayer {
         if(chosen.isEmpty())return;
         chosen="";
         persist();
-        if(on)rebuild(false);
+        if(on)rebuild();
     }
 
     void panelFocusStation(Station station,int bottomPadding){
@@ -320,40 +321,119 @@ final class NativeMetroLayer {
         on=true;
         persist();
         updateVisibility();
-        rebuild(false);
+        rebuild();
         if(fit) {
             LatLngBounds.Builder bounds=new LatLngBounds.Builder();
             for(Line line:catalog.lines.values()) if(id.isEmpty()||id.equals(line.id())) {
                 bounds.include(latLng(line.sw())).include(latLng(line.ne()));
             }
-            map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(),
-                dp(20),dp(87),dp(20),Math.max(dp(64),bottomPadding)),450);
+            int height=activity instanceof NativeMapActivity screen ? screen.mapView().getHeight()
+                : activity.getResources().getDisplayMetrics().heightPixels;
+            int top=Math.min(dp(87),height/4);
+            int bottom=Math.min(Math.max(dp(64),bottomPadding),Math.max(0,height-top-dp(80)));
+            var camera=map.getCameraPosition();
+            var update=CameraUpdateFactory.newLatLngBounds(bounds.build(),camera.bearing,camera.tilt,
+                dp(32),top,dp(32),bottom);
+            if(android.animation.ValueAnimator.areAnimatorsEnabled())map.animateCamera(update,450);
+            else map.moveCamera(update);
         }
     }
-    void menu(){
-        if(closed)return;
-        if(catalog==null){
-            rebuild(true);
-            Toast.makeText(activity,"Загружаю схему метро…",Toast.LENGTH_SHORT).show();
+    void menu(Runnable back,Runnable changed) { menu(back,changed,false); }
+    private void menu(Runnable back,Runnable changed,boolean reverse) {
+        if(closed || activity.isFinishing() || activity.isDestroyed()) return;
+        if(!(activity instanceof NativeMapActivity screen))return;
+        NativeSheet sheet=settingsPage(screen,"Метро Петербурга",back,reverse);
+        sheet.setting("Показывать на карте",on,next->{enable(next);changed.run();});
+        sheet.setting("Показывать входы",showEntrances,next->{
+            showEntrances=next;
+            persist();configureZoom();rebuild();changed.run();
+        });
+        NativeMetroLayerData loaded=catalog;
+        if(loaded!=null) {
+            sheet.note("Схема, станции и входы доступны без сети.");
+            addSettingsLines(sheet,screen,new ArrayList<>(loaded.lines.values()),back,changed);
+            sheet.show();
             return;
         }
-        LinearLayout list=content();
-        CheckBox toggle=SlintRender.toggle(activity);toggle.setText("Метро Петербурга");toggle.setChecked(on);list.addView(toggle);
-        toggle.setOnCheckedChangeListener((v,checked)->enable(checked));
-        CheckBox accesses=SlintRender.toggle(activity);accesses.setText("Показывать входы");accesses.setChecked(showEntrances);list.addView(accesses);
-        accesses.setOnCheckedChangeListener((v,checked)->{showEntrances=checked;persist();configureZoom();rebuild(false);});
-        hint(list,"Схема, станции и входы доступны без сети.");
-        row(list,"Все линии",chosen.isEmpty()?"Выбрано":"Показать всю схему",null,()->{
-            chosen="";enable(true);persist();rebuild(false);menu();
+
+        Consumer<String> status=sheet.note("Загружаю схему метро…");
+        sheet.show();
+        // Keep the loading page visible and update that same page. A queued
+        // data request must never reopen settings after Android Back.
+        final boolean[] completed={false};
+        Consumer<List<Line>> complete=lines->{
+            if(completed[0]) return;
+            completed[0]=true;
+            if(closed || settingsSheet!=sheet || !sheet.isShowing())return;
+            if(lines.isEmpty()) {
+                sheet.item("Повторить загрузку","",()->menu(back,changed,true));
+                status.accept("Не удалось загрузить схему метро.");
+            } else {
+                addSettingsLines(sheet,screen,lines,back,changed);
+                status.accept("Схема, станции и входы доступны без сети.");
+            }
+        };
+        panelLines(complete);
+        // The bounded worker queue can replace a waiting catalog request
+        // with a rebuild. That rebuild may still have populated the catalog.
+        main.postDelayed(()->{
+            if(completed[0] || settingsSheet!=sheet || !sheet.isShowing())return;
+            NativeMetroLayerData available=catalog;
+            complete.accept(available==null?Collections.emptyList():new ArrayList<>(available.lines.values()));
+        },3500);
+    }
+    private NativeSheet settingsPage(NativeMapActivity screen,String title,Runnable back,boolean reverse) {
+        dismiss();
+        if(settingsSheet!=null)settingsSheet.dismiss();
+        NativeSheet sheet=new NativeSheet(screen,title,back,reverse);
+        settingsSheet=sheet;
+        sheet.onDismiss(()->{if(settingsSheet==sheet)settingsSheet=null;});
+        return sheet;
+    }
+    private void addSettingsLines(NativeSheet sheet,NativeMapActivity screen,List<Line> lines,Runnable back,Runnable changed) {
+        sheet.section("Линии метро");
+        sheet.tintedItem("Все линии",chosen.isEmpty()?"Выбрано":"Показать всю схему","METROTAB",0,()->{
+            panelChoose("",0,false);changed.run();
+            menu(back,changed,true);
         });
-        for(Line line:catalog.lines.values())row(list,line.id()+" · "+line.name(),chosen.equals(line.id())?"Выбрано · "+line.stations().size()+" станций":line.stations().size()+" станций",line.color(),()->line(line));
-        hint(list,"© OpenStreetMap contributors · ODbL");
-        show("Метро",list);
+        for(Line line:lines) {
+            String detail=(chosen.equals(line.id())?"Выбрано · ":"")+line.stations().size()+" станций";
+            sheet.tintedItem(line.id()+" · "+line.name(),detail,"SUBWAY",colorText(line.color()),
+                ()->settingsLine(screen,line,back,changed,false));
+        }
+        sheet.note("© OpenStreetMap contributors · ODbL");
+    }
+    private void settingsLine(NativeMapActivity screen,Line line,Runnable back,Runnable changed,boolean reverse) {
+        NativeSheet page=settingsPage(screen,line.id()+" · "+line.name(),()->menu(back,changed,true),reverse);
+        int tint=colorText(line.color());
+        page.tintedItem("Вся линия на карте","","MAP",tint,()->{
+            panelChoose(line.id(),0,true);changed.run();
+        });
+        page.section("Станции");
+        for(Station stop:line.stations()) {
+            String detail=stop.closed()?("Закрыта"+(stop.note().isEmpty()?"":" · "+stop.note())):stop.note();
+            page.tintedItem(stop.name(),detail,"SUBWAY",tint,
+                ()->settingsStation(screen,line,stop,()->settingsLine(screen,line,back,changed,true)));
+        }
+        page.show();
+    }
+    private void settingsStation(NativeMapActivity screen,Line line,Station stop,Runnable back) {
+        NativeSheet page=settingsPage(screen,stop.name(),back,false);
+        int tint=colorText(line.color());
+        page.note("Линия "+line.id()+" · "+line.name()+(stop.closed()?" · Закрыта":""));
+        if(!stop.note().isEmpty())page.note(stop.note());
+        page.tintedItem("К станции","Маршрут к станции или сохранение точки","MAP",tint,()->go(stop.point()));
+        List<Entrance> entrances=catalog.entrances(stop);
+        page.section("Входы и выходы");
+        if(entrances.isEmpty())page.note("Входы не отмечены в данных OpenStreetMap.");
+        else for(Entrance entrance:entrances)
+            page.tintedItem(entrance.label(),"Показать точку входа","METROTAB",tint,()->go(entrance.point()));
+        page.show();
     }
     private void line(Line line){
         LinearLayout list=content();
         row(list,"Вся линия на карте","",line.color(),()->{
-            chosen=line.id();enable(true);persist();rebuild(false);dismiss();
+            chosen=line.id();enable(true);persist();rebuild();dismiss();
             map.animateCamera(CameraUpdateFactory.newLatLngBounds(new LatLngBounds.Builder().include(latLng(line.sw()))
                 .include(latLng(line.ne())).build(),dp(55)),450);
         });

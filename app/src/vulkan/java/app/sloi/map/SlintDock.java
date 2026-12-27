@@ -14,7 +14,7 @@ import java.util.function.IntConsumer;
 /** Small event-driven Slint surface. The map, IME, and Android lifecycle stay independent. */
 final class SlintDock extends View implements LabPlatform.Dock {
     private static native int frame(int id,ByteBuffer pixels,int width,int height,float density,
-                                    float fontScale,int flags,int event,float x,float y);
+                                    float fontScale,int flags,int event,float x,float y,String place);
     private static native void release(int id);
     private final IntConsumer action;
     private final Runnable fallback;
@@ -24,6 +24,8 @@ final class SlintDock extends View implements LabPlatform.Dock {
         if (enabled) fail();
     };
     private int flags=-1;
+    private String place="";
+    private boolean labelChanged=true;
     private boolean failed, tracking, pendingFrame;
     private final Runnable drawFrame=()->{
         pendingFrame=false;
@@ -56,7 +58,13 @@ final class SlintDock extends View implements LabPlatform.Dock {
         setElevation(4*getResources().getDisplayMetrics().density);
     }
     public View view() { return this; }
-    public void update(boolean dark,boolean watching,boolean trip,boolean enabled) {
+    public void update(boolean dark,boolean watching,String label,boolean enabled) {
+        if(!place.equals(label)) {
+            place=label;
+            labelChanged=true;
+            setContentDescription(place.isEmpty()?"Поиск, маршрут и транспорт":
+                    "Поиск · "+place+", маршрут и транспорт");
+        }
         setEnabled(enabled);
         if(!enabled&&tracking){
             tracking=false;
@@ -64,7 +72,7 @@ final class SlintDock extends View implements LabPlatform.Dock {
         }
         int next=(dark ? 1:0) | (watching ? 2:0)
             | (android.animation.ValueAnimator.areAnimatorsEnabled()?0:4);
-        if (flags!=next) {
+        if (flags!=next || labelChanged) {
             flags=next;
             submit(-1,0,0);
         }
@@ -72,6 +80,8 @@ final class SlintDock extends View implements LabPlatform.Dock {
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         if (accessibility!=null) accessibility.addTouchExplorationStateChangeListener(exploration);
+        // Reattaching a dock of unchanged size does not trigger onSizeChanged.
+        if(bitmap==null && getWidth()>0 && getHeight()>0) allocate(getWidth(),getHeight());
     }
     @Override protected void onDetachedFromWindow() {
         if (accessibility!=null) accessibility.removeTouchExplorationStateChangeListener(exploration);
@@ -84,6 +94,10 @@ final class SlintDock extends View implements LabPlatform.Dock {
         super.onDetachedFromWindow();
     }
     @Override protected void onSizeChanged(int w,int h,int oldW,int oldH) {
+        allocate(w,h);
+    }
+    private void allocate(int w,int h) {
+        labelChanged=true;
         bitmap=null;
         pixels=null;
         if (w<=0 || h<=0) return;
@@ -105,7 +119,8 @@ final class SlintDock extends View implements LabPlatform.Dock {
         try {
             result=frame(handle,pixels,bitmap.getWidth(),bitmap.getHeight(),
                 getResources().getDisplayMetrics().density,getResources().getConfiguration().fontScale,
-                flags,event,x,y);
+                flags,event,x,y,labelChanged?place:null);
+            labelChanged=false;
         } catch (LinkageError unavailable) { fail(); return; }
         if (result<0) { fail(); return; }
         if ((result&8)!=0) {

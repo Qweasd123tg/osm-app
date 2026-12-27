@@ -1,3 +1,4 @@
+import { Material, MaterialColors, ActionSurface } from "material.slint";
 import { Glyph } from "icons.slint";
 
 export struct OfflineButton { title: string, action: int, tone: int }
@@ -9,175 +10,253 @@ export struct OfflineGroup { title: string, card: bool, rows: [OfflineRow] }
 
 component OfflineAction inherits Rectangle {
     in property <OfflineButton> data;
-    in property <color> ink;
-    in property <color> muted;
-    in property <color> accent;
-    in property <color> on-accent;
-    in property <color> surface;
-    in property <color> high;
-    in property <color> danger;
+    in property <MaterialColors> colors;
     in property <float> font-scale;
     callback chosen(int);
-    border-radius: 16px;
-    private property <color> fill: root.data.tone == 1 ? root.accent :
-        root.data.tone == 2 || (root.data.tone == 4 && root.data.title != "") ? root.high :
-        root.data.tone == 0 ? root.surface : transparent;
-    private property <color> foreground: root.data.tone == 1 ? root.on-accent :
-        root.data.tone == 2 || root.data.tone == 4 ? root.danger :
-        root.data.tone == 3 ? root.muted : root.ink;
-    background: hit.pressed ? root.fill.darker(12%) : root.fill;
-    opacity: root.data.action == 0 ? 0.48 : 1;
-    animate background { duration: 120ms; easing: ease-out; }
-    if root.data.tone == 3: Glyph {
-        name: "REFRESH"; ink: root.foreground; width: 20px; height: 20px;
+    private property <bool> icon-only: root.data.tone == 3 || root.data.tone == 4;
+    private property <color> fill: root.data.tone == 1 ? colors.primary :
+        root.data.tone == 2 ? colors.error-container :
+        root.data.tone == 0 ? colors.selected : transparent;
+    private property <color> foreground: root.data.tone == 1 ? colors.on-primary :
+        root.data.tone == 2 ? colors.on-error-container :
+        root.data.tone == 0 ? colors.on-selected :
+        root.data.tone == 4 ? colors.error : colors.muted;
+    private property <int> pressed-action;
+    private property <string> pressed-title;
+    height: root.icon-only ? 48px : max(48px,label-measure.preferred-height + 16px);
+    vertical-stretch: 0;
+    label-measure := Text {
+        visible: false; width: max(1px,root.width - 24px);
+        text: root.data.title; font-size: 14px * root.font-scale; font-weight: 500;
+        wrap: word-wrap;
     }
-    if root.data.tone == 4 && root.data.title == "": Path {
-        width: 20px; height: 20px; viewbox-width: 24; viewbox-height: 24;
-        commands: "M5 5H19M9 5V3H15V5M7 7L8 21H16L17 7M10 10V17M14 10V17";
-        stroke: root.foreground; stroke-width: 1.8px;
+    ActionSurface {
+        down: hit.pressed; fill-color: root.fill; content-color: root.foreground;
+        opacity: root.data.action == 0 ? 0.48 : 1;
+        if root.icon-only: Glyph {
+            name: root.data.tone == 3 ? "REFRESH" : "DELETE";
+            ink: root.foreground; width: 22px; height: 22px;
+        }
+        if !root.icon-only: Text {
+            width: max(1px,parent.width - 24px); height: parent.height;
+            text: root.data.title; font-size: 14px * root.font-scale; font-weight: 500;
+            color: root.foreground; wrap: word-wrap;
+            horizontal-alignment: center; vertical-alignment: center;
+        }
     }
-    if root.data.tone != 3 && !(root.data.tone == 4 && root.data.title == ""): Text {
-        width: max(0px,parent.width - 12px); height: parent.height;
-        text: root.data.title; font-size: 13px * root.font-scale; font-weight: 550;
-        color: root.foreground; overflow: elide; wrap: word-wrap;
-        horizontal-alignment: center; vertical-alignment: center;
+    hit := TouchArea {
+        enabled: root.data.action != 0;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down {
+                root.pressed-action = root.data.action;
+                root.pressed-title = root.data.title;
+            }
+        }
+        clicked => {
+            // An asynchronous progress update can change Download into Cancel
+            // while the finger is down. Only execute the original action.
+            if root.pressed-action == root.data.action && root.pressed-title == root.data.title {
+                root.chosen(root.data.action);
+            }
+        }
     }
-    hit := TouchArea { enabled: root.data.action != 0; clicked => { root.chosen(root.data.action); } }
 }
 
 component OfflineRowView inherits Rectangle {
     in property <OfflineRow> data;
-    in property <color> ink;
-    in property <color> muted;
-    in property <color> accent;
-    in property <color> accent-strong;
-    in property <color> on-accent;
-    in property <color> surface;
-    in property <color> high;
-    in property <color> rule;
-    in property <color> danger;
+    in property <MaterialColors> colors;
     in property <float> font-scale;
     callback chosen(int);
     private property <int> phase;
-    private property <length> label-height: label-measure.preferred-height;
-    private property <length> row-label-width: max(0px,root.width - 146px);
-    height: root.data.kind == 0 || root.data.kind == 1 ? max(20px,root.label-height) :
-        root.data.kind == 2 ? 48px : root.data.kind == 3 ? 44px :
-        root.data.kind == 4 ? 5px : max(58px,row-label.preferred-height+28px);
+    private property <length> button-width: (root.width - max(0,root.data.buttons.length - 1) * 8px) / max(1,root.data.buttons.length);
+    private property <bool> stack-buttons: root.data.buttons.length > 1 && root.button-width < 104px * max(1,root.font-scale);
+    private property <bool> split-buttons: root.stack-buttons && root.data.buttons.length == 3 &&
+        (root.width - 8px) / 2 >= 104px * max(1,root.font-scale);
+    private property <length> controls-width: root.data.buttons.length * 48px;
+    private property <bool> stack-area: root.width - root.controls-width < 164px * root.font-scale;
+    private property <length> open-width: root.stack-area ? root.width : root.width - root.controls-width;
+    private property <length> row-label-width: max(1px,root.open-width - 56px);
+    private property <length> area-height: max(72px,row-label.preferred-height + row-detail.preferred-height + 19px);
+    private property <int> pressed-area;
+    vertical-stretch: 0;
+    height: root.data.kind == 0 || root.data.kind == 1 ? max(20px,label-measure.preferred-height) :
+        root.data.kind == 2 ? max(56px,input-label.preferred-height + (root.data.title == "" ? 0px : input-value.preferred-height + 2px) + 20px) :
+        root.data.kind == 3 ? (root.stack-buttons ? vertical-actions.preferred-height : horizontal-actions.preferred-height) :
+        root.data.kind == 4 ? 8px : root.area-height + (root.stack-area ? 48px : 0px) + 1px;
 
     label-measure := Text {
-        x: -10000px; y: 0px; width: root.width;
+        visible: false; width: root.width;
         text: root.data.title; wrap: word-wrap;
-        font-size: (root.data.kind == 1 ? 16px : 13px) * root.font-scale;
-        font-weight: root.data.kind == 1 ? 600 : 400;
+        font-size: (root.data.kind == 1 ? 16px : 14px) * root.font-scale;
+        font-weight: root.data.kind == 1 ? 500 : 400;
+    }
+    input-label := Text {
+        visible: false; width: max(1px,root.width - 32px); text: "Название области";
+        font-size: (root.data.title == "" ? 16px : 12px) * root.font-scale; wrap: word-wrap;
+    }
+    input-value := Text {
+        visible: false; width: max(1px,root.width - 32px); text: root.data.title;
+        font-size: 16px * root.font-scale; wrap: word-wrap;
     }
     row-label := Text {
-        x: -10000px; y: 0px; width: root.row-label-width;
-        text: root.data.title; wrap: word-wrap; font-size: 15px * root.font-scale;
+        visible: false; width: root.row-label-width; text: root.data.title;
+        wrap: word-wrap; font-size: 16px * root.font-scale;
+    }
+    row-detail := Text {
+        visible: false; width: root.row-label-width; text: root.data.detail;
+        wrap: word-wrap; font-size: 13px * root.font-scale;
     }
 
     if root.data.kind == 0 || root.data.kind == 1: Text {
         width: root.width; height: root.height;
         text: root.data.title;
-        color: root.data.kind == 1 ? root.ink : root.muted;
-        font-size: (root.data.kind == 1 ? 16px : 13px) * root.font-scale;
-        font-weight: root.data.kind == 1 ? 600 : 400;
+        color: root.data.kind == 1 ? colors.ink : colors.muted;
+        font-size: (root.data.kind == 1 ? 16px : 14px) * root.font-scale;
+        font-weight: root.data.kind == 1 ? 500 : 400;
         vertical-alignment: center; wrap: word-wrap;
     }
-    if root.data.kind == 2: Rectangle {
-        border-radius: 16px; background: root.surface;
-        opacity: root.data.action == 0 ? 0.5 : 1;
-        Text {
-            x: 14px; width: parent.width - 28px; height: parent.height;
-            text: root.data.title == "" ? "Название области" : root.data.title;
-            color: root.data.title == "" ? root.muted : root.ink;
-            font-size: 16px * root.font-scale; overflow: elide; vertical-alignment: center;
+    if root.data.kind == 2: ActionSurface {
+        fill-color: colors.surface; content-color: colors.ink;
+        rest-radius: 12px; down: edit.pressed;
+        opacity: root.data.action == 0 ? 0.48 : 1;
+        VerticalLayout {
+            padding-left: 16px; padding-right: 16px;
+            padding-top: 10px; padding-bottom: 10px;
+            spacing: 2px; alignment: center;
+            Text {
+                text: "Название области"; font-size: (root.data.title == "" ? 16px : 12px) * root.font-scale;
+                color: colors.muted; wrap: word-wrap;
+            }
+            if root.data.title != "": Text {
+                text: root.data.title; font-size: 16px * root.font-scale;
+                color: colors.ink; wrap: word-wrap;
+            }
         }
-        TouchArea { enabled: root.data.action > 0; clicked => { root.chosen(root.data.action); } }
+        edit := TouchArea { enabled: root.data.action > 0; clicked => { root.chosen(root.data.action); } }
     }
-    if root.data.kind == 3: HorizontalLayout {
-        spacing: 5px;
-        for value in root.data.buttons: OfflineAction {
-            data: value; ink: root.ink; muted: root.muted; accent: root.accent;
-            on-accent: root.on-accent; surface: root.surface; high: root.high; danger: root.danger;
-            font-scale: root.font-scale;
-            chosen(action) => { root.chosen(action); }
+    // Each row has its own width. The optional actions can disappear while
+    // downloading and narrow layouts reflow without clipping the labels.
+    vertical-actions := VerticalLayout {
+        width: root.width; height: self.preferred-height; spacing: 8px;
+        if root.data.kind == 3 && root.stack-buttons: Rectangle {
+            vertical-stretch: 0; height: stack.preferred-height;
+            stack := VerticalLayout {
+                width: parent.width; height: self.preferred-height; spacing: 8px;
+                if root.split-buttons: OfflineAction {
+                    width: parent.width; data: root.data.buttons[0]; colors: root.colors; font-scale: root.font-scale;
+                    chosen(action) => { root.chosen(action); }
+                }
+                if root.split-buttons: Rectangle {
+                    width: parent.width; height: secondary-actions.preferred-height;
+                    secondary-actions := HorizontalLayout {
+                        width: parent.width; height: self.preferred-height; spacing: 8px;
+                        OfflineAction {
+                            width: (parent.width - 8px) / 2; data: root.data.buttons[1];
+                            colors: root.colors; font-scale: root.font-scale;
+                            chosen(action) => { root.chosen(action); }
+                        }
+                        OfflineAction {
+                            width: (parent.width - 8px) / 2; data: root.data.buttons[2];
+                            colors: root.colors; font-scale: root.font-scale;
+                            chosen(action) => { root.chosen(action); }
+                        }
+                    }
+                }
+                if !root.split-buttons: Rectangle {
+                    width: parent.width; height: all-actions.preferred-height;
+                    all-actions := VerticalLayout {
+                        width: parent.width; height: self.preferred-height; spacing: 8px;
+                        for value in root.data.buttons: OfflineAction {
+                            width: parent.width; data: value; colors: root.colors; font-scale: root.font-scale;
+                            chosen(action) => { root.chosen(action); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    horizontal-actions := HorizontalLayout {
+        width: root.width; height: self.preferred-height; spacing: 8px;
+        if root.data.kind == 3 && !root.stack-buttons: Rectangle {
+            width: parent.width; height: buttons.preferred-height;
+            buttons := HorizontalLayout {
+                width: parent.width; height: self.preferred-height; spacing: 8px;
+                for value in root.data.buttons: OfflineAction {
+                    width: root.button-width;
+                    data: value; colors: root.colors; font-scale: root.font-scale;
+                    chosen(action) => { root.chosen(action); }
+                }
+            }
         }
     }
     if root.data.kind == 4: Rectangle {
-        y: 1px; height: 4px; border-radius: 3px; background: root.high;
+        y: 2px; height: 4px; border-radius: 2px; background: colors.selected;
         Rectangle {
-            height: parent.height; border-radius: 3px; background: root.accent;
+            height: parent.height; border-radius: 2px; background: colors.primary;
             width: parent.width * (root.data.progress < 0 ? 0.32 : clamp(root.data.progress,0,1));
             x: root.data.progress < 0 ? (parent.width - self.width) * (root.phase <= 12 ? root.phase : 24 - root.phase) / 12 : 0px;
-            animate x { duration: 66ms; easing: linear; }
+            animate x { duration: Material.reduced ? 0ms : 66ms; easing: linear; }
         }
         Timer {
-            interval: 66ms; running: root.data.progress < 0;
+            interval: 66ms; running: !Material.reduced && root.data.progress < 0;
             triggered => { root.phase = root.phase == 23 ? 0 : root.phase + 1; }
         }
     }
     if root.data.kind == 5: Rectangle {
-        private property <length> controls-width: root.data.buttons.length > 1 && root.data.buttons[1].title != "" ? 128px : 88px;
-        Rectangle {
-            width: parent.width - parent.controls-width; height: parent.height - 1px;
-            border-radius: 16px; background: open.pressed ? root.high : transparent;
-            Glyph { x: 10px; width: 22px; height: 22px; name: "MAP"; ink: root.accent-strong; }
+        ActionSurface {
+            x: 0px; y: 0px; width: root.open-width; height: root.area-height;
+            rest-radius: 16px; fill-color: transparent; content-color: colors.ink;
+            down: open.pressed;
+            Glyph { x: 12px; width: 24px; height: 24px; name: "MAP"; ink: colors.accent; }
             VerticalLayout {
-                x: 42px; width: parent.width - 42px; height: parent.height;
-                alignment: center; spacing: 2px;
-                Text { text: root.data.title; color: root.ink; font-size: 15px * root.font-scale; wrap: word-wrap; overflow: elide; }
-                Text { text: root.data.detail; color: root.muted; font-size: 12px * root.font-scale; overflow: elide; }
+                x: 48px; width: root.row-label-width; height: parent.height;
+                alignment: center; spacing: 3px;
+                Text { text: root.data.title; color: colors.ink; font-size: 16px * root.font-scale; wrap: word-wrap; }
+                Text { text: root.data.detail; color: colors.muted; font-size: 13px * root.font-scale; wrap: word-wrap; }
             }
-            open := TouchArea { clicked => { root.chosen(root.data.action); } }
+            open := TouchArea {
+                enabled: root.data.action != 0;
+                pointer-event(e) => { if e.kind == PointerEventKind.down { root.pressed-area = root.data.action; } }
+                clicked => { if root.pressed-area == root.data.action { root.chosen(root.data.action); } }
+            }
         }
         HorizontalLayout {
-            x: parent.width - parent.controls-width; width: parent.controls-width; height: parent.height;
+            x: parent.width - root.controls-width; width: root.controls-width;
+            y: root.stack-area ? root.area-height : 0px;
+            height: root.stack-area ? 48px : root.area-height;
             alignment: end;
             for value in root.data.buttons: OfflineAction {
-                data: value; width: value.title == "" ? 44px : 84px;
-                height: 44px; ink: root.ink; muted: root.muted; accent: root.accent;
-                on-accent: root.on-accent; surface: root.surface; high: root.high; danger: root.danger;
-                font-scale: root.font-scale;
+                width: 48px; data: value; colors: root.colors; font-scale: root.font-scale;
                 chosen(action) => { root.chosen(action); }
             }
         }
-        Rectangle { y: parent.height - 1px; height: 1px; background: root.rule; }
+        Rectangle { y: parent.height - 1px; height: 1px; background: colors.line; }
     }
 }
 
 component OfflineGroupView inherits Rectangle {
     in property <OfflineGroup> data;
-    in property <color> ink;
-    in property <color> muted;
-    in property <color> accent;
-    in property <color> accent-strong;
-    in property <color> on-accent;
-    in property <color> surface;
-    in property <color> container;
-    in property <color> high;
-    in property <color> rule;
-    in property <color> danger;
+    in property <MaterialColors> colors;
     in property <float> font-scale;
     callback chosen(int);
     height: layout.preferred-height;
+    vertical-stretch: 0;
     layout := VerticalLayout {
         width: root.width; height: self.preferred-height; spacing: 8px;
         if root.data.title != "": Text {
-            text: root.data.title; color: root.accent-strong; font-size: 13px * root.font-scale;
-            font-weight: 550; height: 20px;
+            text: root.data.title; color: colors.accent; font-size: 14px * root.font-scale;
+            font-weight: 500; wrap: word-wrap;
         }
-        layout-inner := Rectangle {
-            background: root.data.card ? root.container : transparent;
-            border-radius: 20px;
-            height: controls.preferred-height + (root.data.card ? 28px : 0px);
+        Rectangle {
+            background: root.data.card ? colors.container : transparent;
+            border-radius: 24px;
+            height: controls.preferred-height + (root.data.card ? 32px : 0px);
             controls := VerticalLayout {
-                x: root.data.card ? 14px : 0px; y: self.x;
-                width: parent.width - 2*self.x; height: self.preferred-height; spacing: 6px;
+                x: root.data.card ? 16px : 0px; y: self.x;
+                width: parent.width - 2*self.x; height: self.preferred-height; spacing: 8px;
                 for item in root.data.rows: OfflineRowView {
-                    data: item; ink: root.ink; muted: root.muted; accent: root.accent; accent-strong: root.accent-strong;
-                    on-accent: root.on-accent; surface: root.surface; high: root.high; rule: root.rule; danger: root.danger;
-                    font-scale: root.font-scale;
+                    width: parent.width;
+                    data: item; colors: root.colors; font-scale: root.font-scale;
                     chosen(action) => { root.chosen(action); }
                 }
             }
@@ -191,43 +270,42 @@ export component OfflineScene inherits Window {
     in property <[OfflineGroup]> groups;
     callback chosen(int);
     default-font-family: "Roboto";
-    private property <color> surface: dark ? #1e2127 : white;
-    private property <color> ink: dark ? #e7e9ed : #1e2430;
-    private property <color> muted: dark ? #a6adb9 : #606a7b;
-    private property <color> accent: dark ? #9abbf5 : #305fbc;
-    private property <color> accent-strong: dark ? #bdd2f8 : #224f9e;
-    private property <color> on-accent: dark ? #142d54 : white;
-    private property <color> container: dark ? #2a2f38 : #f0f3f8;
-    private property <color> high: dark ? #343a45 : #e7ebf2;
-    private property <color> rule: dark ? #373e49 : #dde2eb;
-    private property <color> danger: dark ? #ffb4aa : #a4372d;
-    background: root.surface;
+    private property <MaterialColors> colors: Material.colors(dark);
+    private property <length> inset: max(2px,(root.width - 640px)/2);
+    private property <length> title-width: max(1px,root.width - 2*root.inset - 60px);
+    private property <length> header-height: max(56px,header-measure.preferred-height + 16px);
+    background: colors.surface;
 
+    header-measure := Text {
+        visible: false; width: root.title-width;
+        text: "Офлайн-карты"; font-size: 22px * root.font-scale; font-weight: 500; wrap: word-wrap;
+    }
     Rectangle {
-        x: 0px; y: 0px; height: 56px; width: root.width;
-        Rectangle {
-            x: 2px; width: 42px; height: 44px; border-radius: 22px;
-            background: back-hit.pressed ? root.container : transparent;
-            Glyph { name: "BACK"; ink: root.ink; width: 22px; height: 22px; }
+        x: root.inset; y: 0px; height: root.header-height; width: root.width - 2*self.x;
+        ActionSurface {
+            x: 0px; width: 48px; height: 48px;
+            fill-color: transparent; content-color: colors.ink; down: back-hit.pressed;
+            Glyph { name: "BACK"; ink: colors.ink; width: 24px; height: 24px; }
             back-hit := TouchArea { clicked => { root.chosen(1); } }
         }
         Text {
-            x: 55px; width: parent.width - 57px; height: parent.height; vertical-alignment: center;
-            text: "Офлайн-карты"; font-size: 21px * root.font-scale; font-weight: 550; color: root.ink;
+            x: 58px; width: root.title-width; height: parent.height; vertical-alignment: center;
+            text: "Офлайн-карты"; font-size: 22px * root.font-scale; font-weight: 500;
+            color: colors.ink; wrap: word-wrap;
         }
-        Rectangle { y: parent.height - 1px; height: 1px; background: root.rule; }
     }
+    Rectangle { y: root.header-height - 1px; height: 1px; background: colors.line; }
     scroll := Flickable {
-        y: 56px; width: parent.width; height: parent.height - self.y;
-        content-width: root.width;
+        x: root.inset; y: root.header-height;
+        width: root.width - 2*self.x; height: max(1px,root.height - self.y);
+        content-width: self.width;
         content-height: max(self.height,list.preferred-height + 32px);
+        mouse-drag-pan-enabled: true;
         list := VerticalLayout {
-            // The full-screen dialog already supplies 14dp of side padding.
-            x: 2px; y: 12px; width: root.width - 4px; height: self.preferred-height; spacing: 18px;
+            y: 12px; width: parent.width; height: self.preferred-height; spacing: 18px;
             for group in root.groups: OfflineGroupView {
-                data: group; ink: root.ink; muted: root.muted; accent: root.accent; accent-strong: root.accent-strong;
-                on-accent: root.on-accent; container: root.container; high: root.high; surface: root.surface;
-                rule: root.rule; danger: root.danger; font-scale: root.font-scale;
+                width: parent.width;
+                data: group; colors: root.colors; font-scale: root.font-scale;
                 chosen(action) => { root.chosen(action); }
             }
         }

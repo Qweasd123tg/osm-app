@@ -1,4 +1,6 @@
 import { Glyph } from "icons.slint";
+import { Material, MaterialColors, ActionSurface, DragHandle } from "material.slint";
+
 export component PointPanel inherits Window {
     in property <bool> dark;
     in property <float> font-scale;
@@ -11,66 +13,72 @@ export component PointPanel inherits Window {
     Timer { interval: 1600ms; running: root.copied; triggered => { root.copied = false; } }
     background: transparent;
     default-font-family: "Roboto";
-    private property <color> paper: dark ? #1e2127 : white;
-    private property <color> ink: dark ? #e7e9ed : #1e2430;
-    private property <color> muted: dark ? #a6adb9 : #606a7b;
-    private property <color> accent: dark ? #9abbf5 : #305fbc;
-    private property <color> strong: dark ? #bdd2f8 : #224f9e;
-    private property <color> surface: dark ? #2a2f38 : #f0f3f8;
-    private property <color> soft: dark ? #2c3b54 : #e4edff;
-    private property <length> caption-width: root.width - 76px;
-    Rectangle { background: root.paper; border-radius: 26px; }
+    private property <MaterialColors> colors: Material.colors(dark);
+    private property <bool> narrow: root.width < 352px || root.font-scale > 1.12;
+    private property <length> side: root.width < 320px ? 12px : 16px;
+
+    Rectangle { background: root.colors.surface; border-radius: 28px; }
+    DragHandle { y: 8px; ink: root.colors.muted; }
     VerticalLayout {
-        x: 17px; y: 12px; width: root.caption-width; height: root.height - 109px;
-        alignment: center; spacing: 3px;
+        x: root.side + 4px; y: 17px; width: max(1px,root.width - 78px);
+        height: max(1px,root.height - 128px);
+        alignment: center; spacing: 2px;
         Text {
-            text: root.heading; color: root.ink; font-size: 19px * root.font-scale; font-weight: 600;
-            wrap: word-wrap; overflow: elide; max-height: 48px * root.font-scale;
+            text: root.heading; color: root.colors.ink; font-size: 20px * root.font-scale; font-weight: 550;
+            wrap: word-wrap; overflow: elide; max-height: 54px * root.font-scale;
         }
         if root.detail != "": Text {
-            text: root.detail; color: root.muted; font-size: 13px * root.font-scale;
-            wrap: word-wrap; overflow: elide; max-height: 36px * root.font-scale;
+            text: root.detail; color: root.colors.muted; font-size: 14px * root.font-scale;
+            wrap: word-wrap; overflow: elide; max-height: 40px * root.font-scale;
         }
     }
-    Rectangle {
-        x: root.width - 54px; y: 9px; width: 44px; height: 44px;
-        background: close.pressed ? root.surface : transparent; border-radius: 22px;
-        Glyph { width: 22px; height: 22px; name: "CLOSE"; ink: root.muted; }
+    ActionSurface {
+        x: root.width - 56px; y: 10px; width: 48px; height: 48px;
+        down: close.pressed; content-color: root.colors.ink;
+        Glyph { width: 24px; height: 24px; name: "CLOSE"; ink: root.colors.muted; }
         close := TouchArea { clicked => { root.chosen(1); } }
     }
-    Rectangle {
-        x: 17px; y: root.height - 97px; width: root.width - 34px; height: 34px;
-        Glyph { x: 0px; width: 16px; height: 16px; name: root.copied ? "CHECK" : "COPY"; ink: root.copied ? root.strong : root.muted; }
-        Text {
-            x: 23px; width: parent.width - self.x; text: root.copied ? "Координаты скопированы" : root.coordinates;
-            font-size: 13px * root.font-scale; color: root.copied || copy.pressed ? root.strong : root.muted;
+    ActionSurface {
+        x: root.side; y: root.height - 112px; width: root.width - 2 * root.side; height: 48px;
+        down: copy.pressed; content-color: root.colors.primary; rest-radius: 12px;
+        coordinates-label := Text {
+            x: 4px; width: max(1px,parent.width - 36px);
+            text: root.copied ? "Координаты скопированы" : root.coordinates;
+            font-size: 14px * root.font-scale;
+            color: root.copied || copy.pressed ? root.colors.primary : root.colors.muted;
+            overflow: elide;
         }
-        copy := TouchArea { clicked => {root.copied = true; root.chosen(2);} }
+        Glyph {
+            x: min(parent.width - 24px,coordinates-label.preferred-width + 12px);
+            width: 18px; height: 18px; name: root.copied ? "CHECK" : "COPY";
+            ink: root.copied ? root.colors.primary : root.colors.muted;
+        }
+        copy := TouchArea { clicked => { root.copied = true; root.chosen(2); } }
     }
     HorizontalLayout {
-        x: 15px; y: root.height - 57px; height: 44px; width: root.width - 30px; spacing: 7px;
-        for mark[i] in ["DIRECTIONS","FROM",root.saved ? "BOOKMARK" : "BOOKMARK_ADD","SHARE"]: action-box := Rectangle {
-            min-width: 44px; max-width: i<2 ? 300px : 44px; horizontal-stretch: i<2 ? 1 : 0;
-            border-radius: 17px;
-            background: pressed.pressed ? root.soft : i==0 ? root.accent : i==2 && root.saved ? root.soft : root.surface;
-            animate background {duration: 125ms;}
-            private property <color> fg: i==0 && !pressed.pressed ? (root.dark ? #142d54 : white) : root.strong;
+        x: root.side; y: root.height - 64px; height: 48px; width: root.width - 2 * root.side;
+        spacing: root.narrow ? 4px : 8px;
+        for mark[i] in ["DIRECTIONS","FROM",root.saved ? "BOOKMARK" : "BOOKMARK_ADD","SHARE"]: action-box := ActionSurface {
+            min-width: 48px; max-width: i<2 ? 300px : 48px; horizontal-stretch: i<2 ? 1 : 0;
+            down: pressed.pressed;
+            fill-color: i==0 ? root.colors.primary : i==2 && root.saved ? root.colors.selected : root.colors.container;
+            content-color: i==0 ? root.colors.on-primary : i==2 && root.saved ? root.colors.on-selected : root.colors.ink;
             HorizontalLayout {
                 alignment: center;
-                spacing: root.width < 339px ? 4px : 6px;
-                padding: 3px;
-                if i!=1 || root.width>=339px: Rectangle {
-                    width: 20px;
-                    Glyph { name: mark; ink: action-box.fg; width: 20px; height: 20px; }
+                spacing: 6px;
+                padding: 2px;
+                if i>=2 || !root.narrow: Rectangle {
+                    width: i>=2 ? 24px : 20px;
+                    Glyph { name: mark; ink: action-box.content-color; width: parent.width; height: self.width; }
                 }
                 if i<2: Text {
                     text: i==0 ? "Сюда" : "Отсюда";
-                    font-size: (root.width<339px ? 13px : 14px)*root.font-scale;
-                    color: action-box.fg; font-weight: 500;
+                    font-size: 14px * root.font-scale;
+                    color: action-box.content-color; font-weight: 500;
                     vertical-alignment: center; overflow: elide;
                 }
             }
-            pressed := TouchArea { clicked => {root.chosen(3+i);} }
+            pressed := TouchArea { clicked => { root.chosen(3+i); } }
         }
     }
 }

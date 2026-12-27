@@ -46,8 +46,16 @@ final class LabTransit {
             this(id,routeId,type,number,fleet,plate,lon,lat,bearing,observedAt,observedAt,true,0);
         }
     }
-    record Stop(String name, double lon, double lat) {
+    record Stop(String name, double lon, double lat, String id) {
+        Stop(String name, double lon, double lat) { this(name, lon, lat, ""); }
         String displayName() { return LabTransit.displayName(name); }
+    }
+
+    static String numberCaption(String name) {
+        for(String mode:List.of("Автобус ","Троллейбус ","Трамвай ")){
+            if(name.startsWith(mode) && name.length()>mode.length())return name.substring(mode.length()).trim();
+        }
+        return name;
     }
 
     // Match stop-routes.js without changing the raw name used for stop lookups.
@@ -74,9 +82,9 @@ final class LabTransit {
             .replaceAll("\"([^\"]+)(?:\"|$)", "«$1»");
     }
     record Direction(int id, String terminal, String geoJson, List<Stop> stops) {}
-    record Line(String name, String geoJson, List<Stop> stops, List<Direction> directions, String type, String number) {
+    record Line(String name, String geoJson, List<Stop> stops, List<Direction> directions, String type, String number, boolean circular) {
         Line(String name,String geoJson,List<Stop> stops,List<Direction> directions) {
-            this(name,geoJson,stops,directions,"bus","");
+            this(name,geoJson,stops,directions,"bus","",false);
         }
         Line(String name,String geoJson,List<Stop> stops) {
             this(name,geoJson,stops,Collections.emptyList());
@@ -462,7 +470,7 @@ final class LabTransit {
             if (features.length() == 0) throw new IOException("Геометрия маршрута недоступна");
             paths.sort(Comparator.comparingInt(Direction::id));
             return new Line(name, collection(features), Collections.unmodifiableList(new ArrayList<>(stops.values())),
-                Collections.unmodifiableList(paths),type,number);
+                Collections.unmodifiableList(paths),type,number,payload.optBoolean("Circular",false));
         } catch (JSONException invalid) {
             throw new IOException("Геометрия маршрута повреждена", invalid);
         }
@@ -492,7 +500,7 @@ final class LabTransit {
         String id = text(item.opt(prefix + "Id"), 128);
         String name = text(item.opt(prefix + "Name"), 240);
         if (name.isEmpty()) name = "Остановка";
-        Stop stop=new Stop(name,position.lon,position.lat);
+        Stop stop=new Stop(name,position.lon,position.lat,id);
         String key=id.isEmpty()?position.lon+","+position.lat:id;
         Stop previous=stops.putIfAbsent(key,stop);
         return previous==null?stop:previous;

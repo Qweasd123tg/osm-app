@@ -12,6 +12,13 @@ import java.util.HashMap;
 import java.util.List;
 
 public class LabTransitTest {
+    @Test public void shortLineCaptionPreservesTheWholeServiceNumber() {
+        assertEquals("45",LabTransit.numberCaption("Трамвай 45"));
+        assertEquals("К-12А",LabTransit.numberCaption("Автобус К-12А"));
+        assertEquals("9Б",LabTransit.numberCaption("Троллейбус 9Б"));
+        assertEquals("Линия М1",LabTransit.numberCaption("Линия М1"));
+    }
+
     private static final long NOW = Instant.parse("2026-12-27T07:59:00Z").toEpochMilli();
     private static final LabTransit.Bounds CENTER = new LabTransit.Bounds(30.30, 59.90, 30.40, 60.00);
 
@@ -124,6 +131,25 @@ public class LabTransitTest {
             .put("TransportType", "tram").put("Directions", rows);
     }
 
+    @Test public void historyRestoresPlatformEvenWithSameNameInTheOtherDirection() throws Exception {
+        JSONObject a=item(1,"30.30 59.95, 30.31 59.95",1,2,30.30,59.95,30.31,59.95);
+        JSONObject b=item(1,"30.31 59.95, 30.30 59.95",2,3,30.31,59.95,30.30,59.95)
+            .put("FinishStopName","Остановка 1");
+        LabTransit.Line line=LabTransit.parseLine(route(direction(1,a),direction(2,b)),"1105");
+        LabMobility.LineFocus focus=LabMobility.lineFocus(line,"3",0);
+        assertEquals(1,focus.directionIndex());
+        assertEquals("3",focus.stop().id());
+        assertEquals("Остановка 1",focus.stop().name());
+        assertEquals(1,LabMobility.lineFocus(line,"2",2).directionIndex());
+        assertEquals(0,LabMobility.lineFocus(line,"2",1).directionIndex());
+        assertEquals(1,LabMobility.lineFocus(line,"404",2).directionIndex());
+        assertNull(LabMobility.lineFocus(line,"404",2).stop());
+        assertNull(LabMobility.lineFocus(line,"",0).stop());
+        assertNull(LabMobility.lineFocus(null,"3",0).stop());
+        assertEquals(focus.stop(),LabMobility.lineFocus(
+            new LabTransit.Line("Линия","",line.stops()),"3",0).stop());
+    }
+
     @Test public void routeOrdersSegmentsJoinsCommonEndpointsAndKeepsGaps() throws Exception {
         JSONObject first = item(1, "30.30 59.95, 30.31 59.95, 30.32 59.95", 1, 2, 30.30, 59.95, 30.32, 59.95);
         JSONObject second = item(2, "30.320001 59.95, 30.33 59.95", 2, 3, 30.320001, 59.95, 30.33, 59.95);
@@ -170,7 +196,8 @@ public class LabTransitTest {
     @Test public void directionKeepsRepeatVisitOnLoop() throws Exception {
         JSONObject there=item(1,"30.30 59.95, 30.31 59.95",1,2,30.30,59.95,30.31,59.95);
         JSONObject back=item(2,"30.31 59.95, 30.30 59.95",2,1,30.31,59.95,30.30,59.95);
-        LabTransit.Line line=LabTransit.parseLine(route(direction(1,there,back)),"1105");
+        LabTransit.Line line=LabTransit.parseLine(route(direction(1,there,back)).put("Circular",true),"1105");
+        assertTrue(line.circular());
         assertEquals(2,line.stops().size());
         assertEquals(3,line.directions().get(0).stops().size());
         assertEquals(line.directions().get(0).stops().get(0),line.directions().get(0).stops().get(2));

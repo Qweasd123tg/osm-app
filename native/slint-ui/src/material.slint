@@ -1,0 +1,123 @@
+// The map keeps its blue seed and neutral surfaces in both renderers. Use
+// roles, not the night-mode flag, when choosing a pair of foreground/fill.
+export struct MaterialColors {
+    ink: color, muted: color, primary: color, on-primary: color,
+    accent: color, soft: color, selected: color, on-selected: color,
+    surface: color, low: color, container: color, high: color, highest: color,
+    line: color, outline: color, error: color, on-error: color,
+    error-container: color, on-error-container: color, scrim: color,
+}
+
+export global Material {
+    in-out property <bool> reduced;
+    out property <duration> fast: reduced ? 0ms : 120ms;
+    out property <duration> standard: reduced ? 0ms : 200ms;
+    out property <duration> slow: reduced ? 0ms : 300ms;
+
+    pure public function colors(dark: bool) -> MaterialColors {
+        return {
+            ink: dark ? #e7e9ed : #1e2430,
+            muted: dark ? #b4bdcc : #566174,
+            primary: dark ? #aac7ff : #305fbc,
+            on-primary: dark ? #112f60 : #ffffff,
+            accent: dark ? #cadcff : #18458f,
+            soft: dark ? #263e64 : #e4edff,
+            selected: dark ? #354866 : #d7e4ff,
+            on-selected: dark ? #deebff : #172f56,
+            surface: dark ? #1e2127 : #ffffff,
+            low: dark ? #171a20 : #f7f9fd,
+            container: dark ? #2a2f38 : #f0f3f8,
+            high: dark ? #343a45 : #e7ebf2,
+            highest: dark ? #404754 : #dfe4ed,
+            line: dark ? #474f5e : #d6dce6,
+            outline: dark ? #939dad : #727c8c,
+            error: dark ? #ffb4ab : #ba1a1a,
+            on-error: dark ? #690005 : #ffffff,
+            error-container: dark ? #93000a : #ffdad6,
+            on-error-container: dark ? #ffdad6 : #410002,
+            scrim: dark ? #00000094 : #14181f47,
+        };
+    }
+}
+
+// Keep the hit target fixed. Shape and state layer communicate the press,
+// so the content never shrinks, shifts baseline or changes contrast polarity.
+export component ActionSurface inherits Rectangle {
+    in property <bool> down;
+    in property <color> fill-color;
+    in property <color> content-color;
+    in property <length> rest-radius: self.height / 2;
+    in property <length> pressed-radius: 8px;
+    border-radius: down ? pressed-radius : rest-radius;
+    background: fill-color;
+    animate border-radius { duration: Material.fast; easing: cubic-bezier(0.2,0,0,1); }
+    Rectangle {
+        border-radius: root.border-radius;
+        background: root.content-color;
+        opacity: root.down ? 0.10 : 0;
+        animate opacity { duration: Material.fast; easing: ease-out; }
+    }
+    @children
+}
+
+export component DragHandle inherits Rectangle {
+    in property <color> ink;
+    width: 32px; height: 4px;
+    border-radius: 2px;
+    background: ink.transparentize(0.6);
+}
+
+// The caller owns the 48dp hit target. A single progress value also allows
+// Android's animated CheckBox to draw through the same Slint component.
+export component MaterialSwitch inherits Rectangle {
+    in property <MaterialColors> colors;
+    in property <bool> pressed;
+    in property <float> progress;
+    width: 52px; height: 32px;
+    border-radius: 16px;
+    background: colors.primary.mix(colors.highest, progress);
+    border-width: 2px;
+    border-color: colors.primary.mix(colors.outline, progress);
+    private property <length> center-x: 16px + 20px * progress;
+    Rectangle {
+        width: root.pressed ? 40px : 0px; height: self.width;
+        x: root.center-x - self.width / 2;
+        border-radius: self.width/2;
+        background: (root.progress >= 0.5 ? root.colors.primary : root.colors.ink).transparentize(0.90);
+    }
+    Rectangle {
+        width: root.pressed ? 28px : 16px + root.progress * 8px;
+        height: self.width;
+        x: root.center-x - self.width / 2;
+        border-radius: self.width/2;
+        background: root.colors.on-primary.mix(root.colors.outline, root.progress);
+    }
+}
+
+export component MaterialSlider inherits Rectangle {
+    in property <MaterialColors> colors;
+    in property <float> progress;
+    in property <bool> pressed;
+    private property <length> thumb: 10px + max(0px,self.width - 20px) * progress;
+    private property <length> gap: pressed ? 7px : 8px;
+    Rectangle {
+        x: 4px; width: max(0px,root.thumb - root.gap - self.x);
+        height: 16px; background: root.colors.primary;
+        border-top-left-radius: 8px; border-bottom-left-radius: 8px;
+        border-top-right-radius: 2px; border-bottom-right-radius: 2px;
+    }
+    Rectangle {
+        x: root.thumb + root.gap; width: max(0px,parent.width - 4px - self.x);
+        height: 16px; background: root.colors.selected;
+        border-top-right-radius: 8px; border-bottom-right-radius: 8px;
+        border-top-left-radius: 2px; border-bottom-left-radius: 2px;
+        if self.width > 12px: Rectangle {
+            x: parent.width - 10px; width: 4px; height: 4px; border-radius: 2px;
+            background: root.colors.primary;
+        }
+    }
+    Rectangle {
+        x: root.thumb - self.width / 2; width: root.pressed ? 2px : 4px;
+        height: min(44px,parent.height); background: root.colors.primary; border-radius: 2px;
+    }
+}

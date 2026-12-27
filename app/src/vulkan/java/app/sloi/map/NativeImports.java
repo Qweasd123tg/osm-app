@@ -3,6 +3,7 @@ package app.sloi.map;
 import android.app.Activity;
 import android.widget.CheckBox;
 import android.content.Intent;
+import android.content.DialogInterface;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.RectF;
@@ -43,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 import static org.maplibre.android.style.layers.PropertyFactory.*;
 
@@ -59,8 +61,15 @@ final class NativeImports {
     private List<Entry> entries = Collections.emptyList();
     private Map<String, Entry> workerEntries = Collections.emptyMap();
     private boolean closed, dark, migrated, loading = true;
+    private String loadError="";
     private Style style;
     private SlintAlert dialog;
+    private SlintAlert nestedDialog;
+    private NativeSheet menuSheet;
+    private Runnable menuBack;
+    private Consumer<String> menuStatus;
+    private boolean adding, resumed, pickerOpen, refreshPending;
+    private Runnable pendingDetail;
     private Runnable changed;
     private NativePlaces places;
     private SlintMapPopup popup;
@@ -95,12 +104,25 @@ final class NativeImports {
         style = null;
     }
 
+    void resume() {
+        if(closed)return;
+        resumed=true;
+        Runnable complete=pendingDetail;
+        pendingDetail=null;
+        if(complete!=null)complete.run();
+        if(refreshPending)refreshOpenMenu();
+    }
+    void pause(){resumed=false;}
+
     void close() {
         map.removeOnCameraIdleListener(popupZoom);
         dismissPopup();
         closed = true;
+        resumed=false;pendingDetail=null;refreshPending=false;pickerOpen=false;
         changed = null;
-        if (dialog != null) dialog.dismiss();
+        closeDialog();
+        if(menuSheet!=null){menuSheet.dismiss();menuSheet=null;}
+        menuBack=null;menuStatus=null;
         style = null;
         visible.clear();
         worker.shutdownNow();
@@ -195,28 +217,60 @@ final class NativeImports {
         visible.remove(id);
     }
 
-    void menu() {
-        LinearLayout body = column();
-        if (loading) label(body,"Загрузка слоёв…");
-        else if (entries.isEmpty()) label(body,"Добавьте точки, линии или области из файла GeoJSON.");
-        for (Entry entry : entries) {
-            button(body,entry.name() + "\n"+entry.record.optInt("featureCount")+" объектов  ·  "+(entry.enabled() ? "На карте" : "Скрыт"),
-                () -> details(entry));
+    void menu(Runnable back) { menu(back,false); }
+    private void menu(Runnable back,boolean reverse) {
+        if(closed||activity.isFinishing()||activity.isDestroyed()||
+                !(activity instanceof NativeMapActivity screen))return;
+        closeDialog();
+        if(menuSheet!=null)menuSheet.dismiss();
+        NativeSheet sheet=new NativeSheet(screen,"Мои слои",back,reverse);
+        menuSheet=sheet;menuBack=back;
+        sheet.onDismiss(()->{
+            if(menuSheet==sheet){menuSheet=null;menuBack=null;menuStatus=null;}
+        });
+        menuStatus=sheet.note(loading?"Загрузка слоёв…":adding?"Добавляю слой…":loadError);
+        if(!loading&&!loadError.isEmpty())sheet.action("Повторить загрузку","REFRESH",()->{
+            if(loading||adding)return;
+            loading=true;menuStatus.accept("Загрузка слоёв…");work(()->{},null);
+        });
+        if(!loading&&loadError.isEmpty()&&entries.isEmpty())
+            sheet.note("Добавьте точки, линии или области из файла GeoJSON.");
+        for(Entry entry:entries) {
+            String detail=entry.record.optInt("featureCount")+" объектов · "+(entry.enabled()?"Включён":"Скрыт");
+            sheet.tintedItem(entry.name(),detail,"LAYERS",layerTint(entry),()->details(entry,()->menu(back,true)));
         }
-        if (entries.size() < NativeImportsStore.MAX_LAYERS) {
-            button(body,"Импорт GeoJSON или .sloi.json",this::picker);
-            if (!waterInstalled()) {
-                button(body,"Каталог · Питьевая вода Петербурга",() -> importCatalog());
-            }
+        if(entries.size()<NativeImportsStore.MAX_LAYERS) {
+            sheet.action("Импорт GeoJSON или .sloi.json","DOWNLOAD",this::picker);
+            if(!waterInstalled())sheet.action("Питьевая вода Петербурга","WATER",this::importCatalog);
         }
-        if (!migrated && activity instanceof NativeMapActivity nativeMap) {
-            label(body,"Ранее добавленные GeoJSON появятся после первого открытия классической карты.");
-            button(body,"Открыть классическую карту",nativeMap::classic);
+        if(!migrated){
+            sheet.note("Ранее добавленные GeoJSON появятся после первого открытия классической карты.");
+            sheet.item("Открыть классическую карту","",screen::classic);
         }
-        show("Мои слои",body);
+        sheet.show();
     }
-
-    private void details(Entry entry) {
+    private int layerTint(Entry entry) {
+        try{
+            int tint=Color.parseColor(entry.record.optString("color"));
+            // Preserve the layer color while keeping an adequate contrast on the sheet.
+            return androidx.core.graphics.ColorUtils.blendARGB(tint,dark?Color.WHITE:Color.BLACK,.24f);
+        }catch(IllegalArgumentException invalid){return 0;}
+    }
+    private void refreshOpenMenu() {
+        if(menuSheet==null||!menuSheet.isShowing()){refreshPending=false;return;}
+        if(!resumed||pickerOpen){refreshPending=true;return;}
+        refreshPending=false;
+        menu(menuBack,true);
+    }
+    private void completeDetail(SlintAlert owner,Runnable completion) {
+        if(!current(owner)){refreshOpenMenu();return;}
+        if(!resumed){pendingDetail=()->completeDetail(owner,completion);return;}
+        completion.run();
+    }
+    private boolean current(SlintAlert owner) {
+        return !closed&&dialog==owner&&owner!=null&&owner.isShowing()&&!activity.isFinishing()&&!activity.isDestroyed();
+    }
+    private void details(Entry entry,Runnable back) {
         JSONObject record = entry.record;
         JSONObject metadata = record.optJSONObject("extension");
         LinearLayout body = column();
@@ -235,14 +289,9 @@ final class NativeImports {
         color.setContentDescription("Цвет");
         label(body,"Цвет");
         body.addView(color);
-        Button palette = SlintRender.button(activity);
-        palette.setText("Выбрать цвет");
-        palette.setAllCaps(false);
-        body.addView(palette);
+        Button palette = button(body,"Выбрать цвет");
         String[] colors = {"#7856bd","#0984a4","#206d3b","#dd6f36","#c53646","#326ad9","#424b59"};
         String[] names = {"Фиолетовый","Бирюзовый","Зелёный","Оранжевый","Красный","Синий","Серый"};
-        palette.setOnClickListener(v->new SlintAlert.Builder(activity, dark)
-            .setTitle("Цвет").setSingleChoiceItems(names,-1,(d,i)->{color.setText(colors[i]);d.dismiss();}).show());
         SeekBar minZoom;
         CheckBox filtered;
         if (metadata != null) {
@@ -251,31 +300,60 @@ final class NativeImports {
             JSONObject rule = metadata.optJSONObject("filter");
             filtered = rule == null ? null : toggle(body,rule.optString("label"),metadata.optBoolean("filterEnabled"));
         } else { minZoom = null; filtered = null; }
-        button(body,"Сохранить",()-> {
+
+        Button save=button(body,"Сохранить");
+        Button area=button(body,"Показать область");
+        Button delete=button(body,"Удалить слой");
+        SlintAlert owner=show(entry.name(),body,back);
+        if(owner==null)return;
+        palette.setOnClickListener(v->{
+            if(!current(owner))return;
+            showNested(new SlintAlert.Builder(activity,dark).setTitle("Цвет")
+                .setSingleChoiceItems(names,-1,(d,i)->{if(current(owner))color.setText(colors[i]);d.dismiss();})
+                .setNegativeButton("Отмена",null));
+        });
+        save.setOnClickListener(v->{
+            if(!current(owner))return;
             String selected = color.getText().toString().trim();
             if (!selected.matches("#[0-9a-fA-F]{6}")) {
-                toast("Укажите цвет в формате #rrggbb");
-                details(entry);
+                color.setError("Укажите цвет в формате #rrggbb");
+                color.requestFocus();
                 return;
             }
-            boolean show = enabled.isChecked();
-            double opacity = alpha.getProgress()/100d;
-            int zoom = minZoom == null ? 0 : minZoom.getProgress();
-            boolean filterEnabled = filtered != null && filtered.isChecked();
-            work(()-> {
-                JSONObject updated = new JSONObject(record.toString()).put("enabled",show)
+            boolean visibleLayer=enabled.isChecked();
+            double opacity=alpha.getProgress()/100d;
+            int zoom=minZoom==null?0:minZoom.getProgress();
+            boolean filterEnabled=filtered!=null&&filtered.isChecked();
+            save.setEnabled(false);save.setText("Сохранение…");
+            delete.setEnabled(false);
+            work(()->{
+                JSONObject updated=new JSONObject(record.toString()).put("enabled",visibleLayer)
                     .put("opacity",opacity).put("color",selected);
-                if (metadata != null) {
-                    JSONObject extension = updated.getJSONObject("extension");
+                if(metadata!=null){
+                    JSONObject extension=updated.getJSONObject("extension");
                     extension.put("minZoom",zoom);
-                    if (filtered != null) extension.put("filterEnabled",filterEnabled);
+                    if(filtered!=null)extension.put("filterEnabled",filterEnabled);
                 }
                 store.put(updated.toString(),true);
-            }, this::menu);
+            }, success->completeDetail(owner,()->{
+                if(success)returnFrom(owner,back);
+                else {save.setEnabled(true);save.setText("Сохранить");delete.setEnabled(true);}
+            }));
         });
-        button(body,"Показать область",()->focus(entry));
-        button(body,"Удалить слой",()->confirmDelete(entry));
-        show(entry.name(),body);
+        area.setOnClickListener(v->{if(current(owner)){closeDialog();focus(entry);}});
+        delete.setOnClickListener(v->{
+            if(!current(owner))return;
+            showNested(new SlintAlert.Builder(activity,dark).setTitle("Удалить слой?")
+                .setMessage(entry.name()).setNegativeButton("Отмена",null)
+                .setPositiveButton("Удалить",(d,w)->{
+                    if(!current(owner))return;
+                    save.setEnabled(false);delete.setEnabled(false);
+                    work(()->store.delete(entry.id),success->completeDetail(owner,()->{
+                        if(success)returnFrom(owner,back);
+                        else {save.setEnabled(true);delete.setEnabled(true);}
+                    }));
+                }));
+        });
     }
 
     private void focus(Entry entry) {
@@ -294,43 +372,58 @@ final class NativeImports {
         } catch (Exception invalid) { toast("Не удалось показать область"); }
     }
 
-    private void confirmDelete(Entry entry) {
-        dialog = new SlintAlert.Builder(activity, dark).setTitle("Удалить слой?")
-            .setMessage(entry.name()).setNegativeButton("Отмена",null)
-            .setPositiveButton("Удалить",(d,w)->work(()->store.delete(entry.id),this::menu)).create();
-        dialog.show();
-    }
-
     private void picker() {
+        if(adding){toast("Дождитесь завершения добавления слоя");return;}
+        if(pickerOpen)return;
         try {
-            Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            Intent pick=new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                 .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            pickerOpen=true;
             activity.startActivityForResult(pick,REQUEST_IMPORT);
-        } catch (RuntimeException unavailable) { toast("Не удалось открыть выбор файла"); }
+        }catch(RuntimeException unavailable){pickerOpen=false;toast("Не удалось открыть выбор файла");}
     }
 
-    void result(int request, int result, Intent data) {
-        if (request != REQUEST_IMPORT || result != Activity.RESULT_OK || data == null || data.getData() == null) return;
-        Uri uri = data.getData();
-        if (!"content".equals(uri.getScheme())) { toast("Выберите локальный файл"); return; }
-        work(()-> {
-            String filename = "Мой слой.geojson";
-            try (Cursor cursor = activity.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)) {
-                if (cursor!=null && cursor.moveToFirst() && !cursor.isNull(0)) filename=cursor.getString(0);
-            }
-            try (InputStream input = activity.getContentResolver().openInputStream(uri)) {
-                if (input == null) throw new IOException("Файл не найден");
-                store.put(NativeImportsStore.importFile(filename,NativeImportsStore.readText(input,NativeImportsStore.MAX_BYTES)).toString());
-            }
-        },this::menu);
+    private void beginAdd(Job job) {
+        if(closed || adding)return;
+        adding=true;
+        if(menuStatus!=null)menuStatus.accept("Добавляю слой…");
+        work(job,success->{adding=false;refreshOpenMenu();});
     }
 
-    void importCatalog() {
-        work(()-> {
-            try (InputStream input = activity.getAssets().open(CATALOG_FILE)) {
-                store.put(NativeImportsStore.importFile(CATALOG_FILE,NativeImportsStore.readText(input,NativeImportsStore.MAX_BYTES)).toString());
+    void result(int request,int result,Intent data) {
+        if(request!=REQUEST_IMPORT)return;
+        pickerOpen=false;
+        if(result!=Activity.RESULT_OK||data==null||data.getData()==null){refreshOpenMenu();return;}
+        Uri uri=data.getData();
+        if(!"content".equals(uri.getScheme())){toast("Выберите локальный файл");refreshOpenMenu();return;}
+        beginAdd(()->{
+            String filename="Мой слой.geojson";
+            try(Cursor cursor=activity.getContentResolver().query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
+                if(cursor!=null&&cursor.moveToFirst()&&!cursor.isNull(0))filename=cursor.getString(0);
             }
-        },this::menu);
+            try(InputStream input=activity.getContentResolver().openInputStream(uri)){
+                if(input==null)throw new IOException("Файл не найден");
+                store.put(NativeImportsStore.importFile(filename,
+                    NativeImportsStore.readText(input,NativeImportsStore.MAX_BYTES)).toString());
+            }
+        });
+    }
+
+    void importCatalog(Runnable back) {
+        menu(back,false);
+        importCatalog();
+    }
+    private void importCatalog() {
+        beginAdd(()->{
+            try(InputStream input=activity.getAssets().open(CATALOG_FILE)){
+                JSONObject record=NativeImportsStore.importFile(CATALOG_FILE,
+                    NativeImportsStore.readText(input,NativeImportsStore.MAX_BYTES));
+                JSONArray installed=new JSONObject(store.list()).getJSONArray("entries");
+                for(int i=0;i<installed.length();i++)
+                    if(record.getString("id").equals(installed.getJSONObject(i).getString("id")))return;
+                store.put(record.toString());
+            }
+        });
     }
 
     boolean tap(LatLng point) {
@@ -420,7 +513,7 @@ final class NativeImports {
 
     @FunctionalInterface private interface Job { void run() throws Exception; }
 
-    private void work(Job job,Runnable done) {
+    private void work(Job job,Consumer<Boolean> done) {
         if (closed) return;
         worker.execute(()-> {
             try {
@@ -442,18 +535,21 @@ final class NativeImports {
                     int previousCount = count();
                     entries=Collections.unmodifiableList(new ArrayList<>(next));
                     migrated=state.optBoolean("migrated");
-                    loading=false;
+                    loading=false;loadError="";
                     reconcile();
                     if (previousCount != count() && changed != null) changed.run();
-                    if (done!=null) done.run();
-                    else if (dialog!=null && dialog.isShowing()) menu();
+                    if(done!=null)done.accept(true);
+                    else refreshOpenMenu();
                 });
             } catch (Exception failure) {
                 activity.runOnUiThread(()-> {
                     if (closed) return;
+                    String message=failure.getMessage()==null?"Не удалось прочитать слой":failure.getMessage();
+                    if(loading)loadError=message;
                     loading=false;
-                    toast(failure.getMessage() == null ? "Не удалось прочитать слой" : failure.getMessage());
-                    if (done!=null) menu();
+                    toast(message);
+                    if(done!=null)done.accept(false);
+                    else refreshOpenMenu();
                 });
             }
         });
@@ -470,10 +566,10 @@ final class NativeImports {
         label.setPadding(0,dp(7),0,dp(7));
         body.addView(label);
     }
-    private void button(LinearLayout body,String text,Runnable action){
+    private Button button(LinearLayout body,String text){
         Button btn=SlintRender.button(activity);btn.setText(text);btn.setAllCaps(false);
-        btn.setOnClickListener(v->{if(dialog!=null)dialog.dismiss();action.run();});
         body.addView(btn);
+        return btn;
     }
     private CheckBox toggle(LinearLayout body,String title,boolean checked){
         CheckBox sw=SlintRender.toggle(activity);sw.setText(title);sw.setChecked(checked);sw.setMinHeight(dp(48));
@@ -482,17 +578,42 @@ final class NativeImports {
     private SeekBar seek(LinearLayout body,int max,int value) {
         SeekBar slider=SlintRender.slider(activity);slider.setMax(max);slider.setProgress(value);body.addView(slider);return slider;
     }
-    private void show(String title,LinearLayout body){
-        if(closed)return;
-        if(dialog!=null)dialog.dismiss();
+    private void show(String title,LinearLayout body){show(title,body,null);}
+    private SlintAlert show(String title,LinearLayout body,Runnable back) {
+        if(closed||activity.isFinishing()||activity.isDestroyed())return null;
+        closeDialog();
         ScrollView scroll=new ScrollView(activity){@Override protected void onMeasure(int width,int height){
             int max=Math.round(activity.getResources().getDisplayMetrics().heightPixels*.69f);
             super.onMeasure(width,MeasureSpec.makeMeasureSpec(Math.min(max,MeasureSpec.getSize(height)),MeasureSpec.AT_MOST));
         }};
         scroll.addView(body);
-        dialog=new SlintAlert.Builder(activity, dark).setTitle(title).setView(scroll)
-            .setPositiveButton("Закрыть",null).create();
-        dialog.show();
+        SlintAlert.Builder builder=new SlintAlert.Builder(activity,dark).setTitle(title).setView(scroll);
+        if(back==null)builder.setPositiveButton("Закрыть",null);
+        else builder.setNegativeButton("Назад",(d,w)->returnFrom(d,back)).setOnCancelListener(d->returnFrom(d,back));
+        SlintAlert next=builder.create();
+        dialog=next;
+        next.setOnDismissListener(d->{if(dialog==next){dialog=null;closeNested();}});
+        next.show();
+        return next;
+    }
+    private void showNested(SlintAlert.Builder builder) {
+        closeNested();
+        SlintAlert next=builder.create();
+        nestedDialog=next;
+        next.setOnDismissListener(d->{if(nestedDialog==next)nestedDialog=null;});
+        next.show();
+    }
+    private void closeNested() {
+        if(nestedDialog!=null){SlintAlert old=nestedDialog;nestedDialog=null;old.dismiss();}
+    }
+    private void closeDialog() {
+        closeNested();
+        if(dialog!=null){SlintAlert old=dialog;dialog=null;SlintMotion.replace(old);}
+    }
+    private void returnFrom(DialogInterface expected,Runnable back) {
+        if(dialog!=expected)return;
+        closeDialog();
+        if(!closed&&resumed&&!activity.isFinishing()&&!activity.isDestroyed())back.run();
     }
     private void toast(String message){Toast.makeText(activity,message,Toast.LENGTH_LONG).show();}
 }

@@ -14,7 +14,12 @@ final class NativeGuidanceProgress {
     private static final int MAX_POINTS = 80_000;
     enum State { ON_ROUTE, OFF_ROUTE, UNCERTAIN, ARRIVED }
     record Snapshot(State state, double progress, double remaining, double seconds,
-                    String mode, String number) {}
+                    String mode, String number, int legIndex, double legRemaining, boolean atStart,
+                    int nextStopIndex, double nextStopRemaining) {
+        Snapshot(State state, double progress, double remaining, double seconds, String mode, String number) {
+            this(state,progress,remaining,seconds,mode,number,-1,Double.NaN,false,-1,Double.NaN);
+        }
+    }
 
     private record Block(int first, int end, double west, double south, double east, double north) {
         double gapSquared(double x, double y) {
@@ -24,7 +29,8 @@ final class NativeGuidanceProgress {
         }
     }
     private record Leg(double[] x, double[] y, double[] along, List<Block> blocks, double start,
-                       double duration, double waitBefore, String mode, String number) {
+                       double duration, double waitBefore, String mode, String number, int featureIndex,
+                       double[] stopOffsets) {
         double length() { return along[along.length - 1]; }
     }
     private final List<Leg> legs = new ArrayList<>();
@@ -37,6 +43,10 @@ final class NativeGuidanceProgress {
     }
 
     NativeGuidanceProgress(String json) throws JSONException {
+        this(json,List.of());
+    }
+
+    NativeGuidanceProgress(String json,List<LabJourneyDetails.Leg> itinerary) throws JSONException {
         JSONArray features = new JSONObject(json).getJSONArray("features");
         if (features.length() == 0) throw new JSONException("Маршрут пуст");
         JSONArray first = features.getJSONObject(0).getJSONObject("geometry")
@@ -73,8 +83,9 @@ final class NativeGuidanceProgress {
                 blocks.add(new Block(start, end, west, south, east, north));
             }
             JSONObject p = feature.getJSONObject("properties");
+            double[] stopOffsets=f<itinerary.size()?stopOffsets(x,y,along,blocks,itinerary.get(f).stops()):new double[0];
             Leg leg = new Leg(x, y, along, blocks, total, seconds(p.optDouble("duration")),
-                seconds(p.optDouble("waitBefore")), p.optString("mode"), p.optString("number"));
+                seconds(p.optDouble("waitBefore")), p.optString("mode"), p.optString("number"), f,stopOffsets);
             legs.add(leg);
             total += leg.length();
         }
@@ -87,6 +98,69 @@ final class NativeGuidanceProgress {
         return Double.isFinite(lon) && Double.isFinite(lat) && Math.abs(lon) <= 180 && Math.abs(lat) <= 90;
     }
     private static double seconds(double value) { return Double.isFinite(value) && value > 0 ? value : 0; }
+
+    /**
+     * Precompute the position of every stop on its own ordered line. On a
+     * looping line the closest geometric point alone is ambiguous. The
+     * monotonic constraint uses the already visited stops, and a failed match
+     * disables intermediate cues for this leg instead of guessing their order.
+     */
+    private double[] stopOffsets(double[] x,double[] y,double[] along,List<Block> blocks,
+                                 List<LabJourneyDetails.Stop> stops) {
+        if(stops.size()<2)return new double[0];
+        double[] offsets=new double[stops.size()];
+        for(int n=0;n<offsets.length;n++){
+            LabJourneyDetails.Stop stop=stops.get(n);
+            if(!valid(stop.lon(),stop.lat()))return new double[0];
+            double px=wrap(stop.lon()-lonOrigin)*lonScale, py=(stop.lat()-latOrigin)*LAT;
+            // Boarding and alighting refer to the two endpoints of this leg.
+            // If the provider path does not reach them there is no reliable
+            // correspondence with the interior stops.
+            if(n==0 || n==offsets.length-1){
+                int end=n==0?0:x.length-1;
+                if(Math.hypot(px-x[end],py-y[end])>50)return new double[0];
+                offsets[n]=along[end];
+            }else{
+                offsets[n]=orderedOffset(x,y,along,blocks,px,py,offsets[n-1]);
+                if(!Double.isFinite(offsets[n]))return new double[0];
+            }
+            // Two platforms at essentially the same point offer no stable
+            // distinction from the available position data.
+            if(n>0 && offsets[n]-offsets[n-1]<3)return new double[0];
+        }
+        return offsets;
+    }
+
+    private static double orderedOffset(double[] x,double[] y,double[] along,List<Block> blocks,
+                                        double px,double py,double minimum) {
+        double best=Double.NaN,score=50;
+        // First determine the closest valid projection after the last stop;
+        // then reject another comparably close projection far along the route.
+        // A repeated crossing or loop cannot identify the intermediate stop
+        // from GPS geometry alone.
+        for(int pass=0;pass<2;pass++){
+            double radius=pass==0?50:Math.min(50,score+8);
+            for(Block block:blocks){
+                if(along[block.end]<minimum || block.gapSquared(px,py)>radius*radius)continue;
+                for(int i=block.first+1;i<=block.end;i++){
+                    double span=along[i]-along[i-1];
+                    if(span<=0 || along[i]<minimum)continue;
+                    double dx=x[i]-x[i-1],dy=y[i]-y[i-1];
+                    double fraction=((px-x[i-1])*dx+(py-y[i-1])*dy)/(span*span);
+                    double t=Math.max(Math.max(0,(minimum-along[i-1])/span),Math.min(1,fraction));
+                    double gap=Math.hypot(px-(x[i-1]+dx*t),py-(y[i-1]+dy*t));
+                    if(gap>radius)continue;
+                    double at=along[i-1]+t*span;
+                    if(pass==0 && gap<score){
+                        best=at;
+                        score=gap;
+                    }else if(pass==1 && Math.abs(at-best)>80)return Double.NaN;
+                }
+            }
+            if(!Double.isFinite(best))return Double.NaN;
+        }
+        return best;
+    }
 
     Snapshot update(double lon, double lat, double accuracy) {
         if (!valid(lon, lat) || !Double.isFinite(accuracy) || accuracy < 0 || accuracy > 50)
@@ -145,7 +219,18 @@ final class NativeGuidanceProgress {
             Leg next = legs.get(i);
             remainingSeconds += next.waitBefore + next.duration;
         }
+        int next=-1;
+        double toStop=Double.NaN;
+        for(int i=1;i<leg.stopOffsets.length;i++){
+            double gap=leg.stopOffsets[i]-offset;
+            if(gap>4){
+                next=i;
+                toStop=gap;
+                break;
+            }
+        }
         return new Snapshot(state, at / length, length - at,
-            state == State.ARRIVED ? 0 : remainingSeconds, leg.mode, leg.number);
+            state == State.ARRIVED ? 0 : remainingSeconds, leg.mode, leg.number,
+            leg.featureIndex, Math.max(0,leg.length() - offset), offset < 10,next,toStop);
     }
 }

@@ -87,6 +87,7 @@ final class NativeGuidance {
     private GeoJsonSource source;
     private boolean dark, resumed, closed, locating, following, guidance, permissionPending;
     private boolean locationRequested, firstCenter;
+    private boolean paddedGuideCamera;
     private Consumer<LatLng> pointCallback;
     private LabTransit.Vehicle draft;
     private VehicleWatchFeed.Request notificationPending;
@@ -102,7 +103,6 @@ final class NativeGuidance {
     private LabRouter.Route currentRoute;
     private NativeGuidanceProgress.Snapshot snapshot;
     private Runnable fitNavigation,finishNavigation;
-    private boolean useGuideFallback;
     private android.app.Dialog dialog;
 
     NativeGuidance(Activity activity, MapLibreMap map, FrameLayout container) {
@@ -165,6 +165,7 @@ final class NativeGuidance {
         rendered = EMPTY;
         appearance();
         draw();
+        updatePanel();
     }
 
     void detach() { source = null; rendered = EMPTY; }
@@ -266,14 +267,13 @@ final class NativeGuidance {
     }
 
     private void drawGuide() {
-        if(!guidance||currentRoute==null||closed||useGuideFallback)return;
+        if(!guidance||currentRoute==null||closed)return;
         if(guidePanel==null && activity instanceof NativeMapActivity screen){
-            guidePanel=new NativeGuidePanel(screen,map,guideContainer,this::guideAction,()->{
-                useGuideFallback=true;
-                guidePanel=null;
-                updatePanel();
+            guidePanel=new NativeGuidePanel(screen,map,guideContainer,this::guideAction,null);
+            guidePanel.onViewportChanged(()->{
+                if(guidance && resumed && following && fresh(last,FIX_AGE) && last.getAccuracy()<=50)
+                    center(last);
             });
-            if(!guidePanel.available()){guidePanel=null;useGuideFallback=true;}
         }
         if(guidePanel!=null)guidePanel.update(currentRoute,dark,following,navMessage,snapshot);
     }
@@ -286,14 +286,13 @@ final class NativeGuidance {
         guidance = true;
         currentRoute=route;
         snapshot=null;
-        useGuideFallback=false;
         following = true;
         firstCenter = true;
         navMessage = "Подготовка маршрута";
         updatePanel();
         preparing = worker.submit(() -> {
             try {
-                NativeGuidanceProgress result = new NativeGuidanceProgress(route.geoJson());
+                NativeGuidanceProgress result = new NativeGuidanceProgress(route.geoJson(),route.legs());
                 main.post(() -> {
                     if (closed || generation != token || !guidance) return;
                     progress = result;
@@ -323,6 +322,7 @@ final class NativeGuidance {
         if (preparing != null) preparing.cancel(true);
         preparing = null;
         guidance = following = firstCenter = false;
+        releaseGuidePadding();
         removeGuide();
         progress = null;
         navMessage = "";
@@ -488,10 +488,31 @@ final class NativeGuidance {
 
     private void center(Location point) {
         LatLng position = new LatLng(point);
-        if (firstCenter) {
-            firstCenter = false;
-            map.easeCamera(NativeMapActivity.centerPoint(map,position, Math.max(16, map.getCameraPosition().zoom)), 300);
-        } else map.easeCamera(NativeMapActivity.centerPoint(map,position,map.getZoom()), 280);
+        double zoom=firstCenter?Math.max(16,map.getZoom()):map.getZoom();
+        int duration=firstCenter?300:280;
+        firstCenter=false;
+        int bottom=0;
+        if(guidePanel!=null && activity instanceof NativeMapActivity screen){
+            bottom=Math.min(guidePanel.coveredHeight(),Math.max(0,screen.mapView().getHeight()-dp(96)));
+        }
+        if(bottom>0)paddedGuideCamera=true;
+        var placed=new org.maplibre.android.camera.CameraPosition.Builder(map.getCameraPosition())
+            .padding(0,0,0,bottom).target(position).zoom(zoom).build();
+        var camera=org.maplibre.android.camera.CameraUpdateFactory.newCameraPosition(placed);
+        if(android.animation.ValueAnimator.areAnimatorsEnabled())map.easeCamera(camera,duration);
+        else map.moveCamera(camera);
+    }
+
+    private void releaseGuidePadding() {
+        if(!paddedGuideCamera)return;
+        paddedGuideCamera=false;
+        if(!(activity instanceof NativeMapActivity screen))return;
+        int width=screen.mapView().getWidth(),height=screen.mapView().getHeight();
+        if(width<=0||height<=0)return;
+        // Preserve the coordinate at the unpadded viewport center. Removing
+        // the insets should not visibly recenter the map when the route ends.
+        LatLng center=map.getProjection().fromScreenLocation(new android.graphics.PointF(width*.5f,height*.5f));
+        map.moveCamera(NativeMapActivity.centerPoint(map,center,map.getZoom()));
     }
 
     private void updateProgress(Location location) {
@@ -506,7 +527,7 @@ final class NativeGuidance {
                 return;
             }
             case ON_ROUTE -> navMessage = step(s.mode(), s.number()) + "\nОсталось " + distance(s.remaining())
-                + " · ≈ " + Math.max(1, Math.round(s.seconds() / 60)) + " мин";
+                + (Double.isFinite(s.seconds())&&s.seconds()>=0 ? " · "+LabJourneyDetails.estimate(s.seconds()) : "");
         }
         updatePanel();
     }
@@ -824,8 +845,9 @@ final class NativeGuidance {
     }
 
     private void appearance() {
-        int foreground = dark ? 0xffe8efff : 0xff183358;
-        int surface = dark ? 0xff203049 : Color.WHITE;
+        MaterialPalette colors=MaterialPalette.of(dark);
+        int foreground = colors.ink;
+        int surface = colors.container;
         for (LinearLayout card : new LinearLayout[]{navigation, observation}) {
             GradientDrawable shape = new GradientDrawable();
             shape.setColor(surface);
@@ -835,11 +857,15 @@ final class NativeGuidance {
         navText.setTextColor(foreground);
         watchText.setTextColor(foreground);
         for (Button button : new Button[]{followButton, stopButton, watchButton, cancelWatchButton}) {
-            button.setTextColor(foreground);
+            button.setTextColor(colors.accent);
             GradientDrawable shape = new GradientDrawable();
-            shape.setColor(dark ? 0xff344962 : 0xffeaf0fb);
-            shape.setCornerRadius(dp(19));
-            button.setBackground(shape);
+            shape.setColor(colors.high);
+            shape.setCornerRadius(dp(24));
+            GradientDrawable mask=new GradientDrawable();
+            mask.setColor(Color.WHITE);
+            mask.setCornerRadius(dp(24));
+            button.setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf((colors.accent&0x00ffffff)|0x1a000000),shape,mask));
         }
     }
 
@@ -866,16 +892,16 @@ final class NativeGuidance {
         result.setText(label);
         result.setTextSize(12);
         result.setAllCaps(false);
-        result.setMinWidth(dp(40));
-        result.setMinimumWidth(dp(40));
-        result.setMinHeight(dp(40));
-        result.setMinimumHeight(dp(40));
+        result.setMinWidth(dp(48));
+        result.setMinimumWidth(dp(48));
+        result.setMinHeight(dp(48));
+        result.setMinimumHeight(dp(48));
         result.setPadding(dp(10), 0, dp(10), 0);
         result.setElevation(0);
         result.setStateListAnimator(null);
         result.setOnClickListener(listener);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, dp(40));
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(48));
         params.setMargins(dp(4), 0, 0, 0);
         result.setLayoutParams(params);
         return result;

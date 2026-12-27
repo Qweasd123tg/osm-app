@@ -128,6 +128,12 @@ final class NativePlacesSearch {
             .replace('P', 'Р').replace('T', 'Т').replace('X', 'Х').replace('Y', 'У');
     }
     record RouteQuery(String number, String type) {}
+    // An endpoint or bookmark picker uses the address catalogue even when
+    // its query happens to look like a public transport line number.
+    static RouteQuery routeQuery(String text, boolean includeRoutes) {
+        return includeRoutes ? routeQuery(text) : null;
+    }
+
     static RouteQuery routeQuery(String text) {
         Matcher query = Pattern.compile("(?iu)^(?:(автобус|трамвай|троллейбус|авт|тб|bus|tram|trolley|маршрут)\\s*[: ]*)?№?\\s*([\\p{L}0-9./-]{1,10})$").matcher(text.trim());
         if (!query.matches()) return null;
@@ -167,6 +173,17 @@ final class NativePlacesSearch {
             recent.add(Hit.route(vehicleLabel(type)+" "+num,"Из истории",id,type,num));
         }
         return rankRoutes(recent,query);
+    }
+
+    /** Keep recent matching lines available when a partial catalogue omits
+     * them, without duplicating a line supplied by the active source. */
+    static List<Hit> mergeRecentRoutes(RouteQuery query,List<Hit> found,List<Hit> recent) {
+        if(query==null)return found;
+        List<Hit> merged=new ArrayList<>(found);
+        Set<String> seen=new HashSet<>();
+        for(Hit hit:found)seen.add(hit.type()+":"+hit.id());
+        for(Hit hit:recent)if(seen.add(hit.type()+":"+hit.id()))merged.add(hit);
+        return rankRoutes(merged,query);
     }
 
     private List<Hit> localRoutes(RouteQuery query) throws Exception {
@@ -283,13 +300,21 @@ final class NativePlacesSearch {
             boolean match = Arrays.stream(tokens).allMatch(token -> Arrays.stream(title.split(" ")).anyMatch(word -> word.startsWith(token)));
             if (match) result.add(hit);
         }
+        Hit exactMetro=result.stream().filter(hit->"metro_station".equals(hit.kind)&&fold(hit.title).equals(q))
+            .min(Comparator.comparingDouble(hit->Math.hypot(hit.latitude-latitude,(hit.longitude-longitude)*.5))).orElse(null);
+        double referenceLat=exactMetro==null?latitude:exactMetro.latitude;
+        double referenceLon=exactMetro==null?longitude:exactMetro.longitude;
         result.sort(Comparator.comparing((Hit hit) -> !fold(hit.title).equals(q))
             .thenComparing(hit -> !fold(hit.title).startsWith(q))
             .thenComparing(hit -> !"metro_station".equals(hit.kind))
-            .thenComparingDouble(hit -> Math.hypot(hit.latitude - latitude, (hit.longitude - longitude) * .5)));
+            .thenComparingDouble(hit -> Math.hypot(hit.latitude - referenceLat, (hit.longitude - referenceLon) * .5)));
         List<Hit> ranked = new ArrayList<>();
         for (Hit hit : result) {
-            String key = fold(hit.title) + hit.kind + Math.round(hit.latitude * 1000) + ":" + Math.round(hit.longitude * 1000);
+            // Adjacent platforms can share a name and even the same 0.001°
+            // bucket. Preserve distinct coordinates while removing identical
+            // catalogue entries.
+            String key = fold(hit.title) + hit.kind + Math.round(hit.latitude * 1_000_000)
+                + ":" + Math.round(hit.longitude * 1_000_000);
             if (seen.add(key)) ranked.add(hit);
             if (ranked.size() == 8) break;
         }
@@ -313,21 +338,25 @@ final class NativePlacesSearch {
     }
 
     List<Hit> search(String query,double latitude,double longitude,double zoom) throws Exception {
-        return search(query,latitude,longitude,zoom,null);
+        return query(query,latitude,longitude,zoom,true,generation(),null).hits();
     }
 
-    List<Hit> search(String query,double latitude,double longitude,double zoom,
-                     java.util.function.Consumer<List<Hit>> interim) throws Exception {
-        final long version;
-        synchronized (this) { version = generation; check(version); }
+    synchronized long generation() { return generation; }
+
+    record Answer(List<Hit> hits, boolean partial) {}
+
+    Answer query(String query,double latitude,double longitude,double zoom,
+                 boolean includeRoutes,long version,java.util.function.Consumer<List<Hit>> interim) throws Exception {
+        check(version);
         Hit coordinates = coordinate(query);
-        if (coordinates != null) return Collections.singletonList(coordinates);
-        RouteQuery route = routeQuery(query);
-        if (route != null) return routes(route, version);
+        if (coordinates != null) return new Answer(Collections.singletonList(coordinates),false);
+        RouteQuery route = routeQuery(query,includeRoutes);
+        if (route != null) return new Answer(routes(route, version),false);
         List<Hit> result = new ArrayList<>();
         try { result.addAll(local(query, latitude, longitude)); } catch (Exception ignored) {}
         check(version);
-        if (!result.isEmpty() && fold(query).matches("^(?:станция метро|ст м|метро|м|остановка|ост) .*")) return result;
+        if (!result.isEmpty() && fold(query).matches("^(?:станция метро|ст м|метро|м|остановка|ост) .*"))
+            return new Answer(result,false);
         // An exact local transport hit is actionable without a successful network request.
         // Only publish early when these rows will keep their position in the final list.
         if (interim != null && !result.isEmpty() && prioritiseTransit(query,result))
@@ -344,7 +373,8 @@ final class NativePlacesSearch {
         } catch (Exception problem) {
             check(version);
             if (result.isEmpty()) throw problem;
+            return new Answer(result,true);
         }
-        return result;
+        return new Answer(result,false);
     }
 }

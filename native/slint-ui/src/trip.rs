@@ -40,6 +40,7 @@ impl super::scene::Panel for Trip {
             .set_distance(data["distance"].as_str().unwrap_or_default().into());
         self.component.set_arrival(data["arrival"].as_str().unwrap_or_default().into());
         self.component.set_summary(data["summary"].as_str().unwrap_or_default().into());
+        self.component.set_summary_height(data["summaryHeight"].as_f64().unwrap_or(0.) as f32);
         self.component.set_page(data["page"].as_str().unwrap_or_default().into());
         self.component.set_rides(super::options::rides(&data));
         let stages: Vec<Stage> =
@@ -51,6 +52,10 @@ impl super::scene::Panel for Trip {
     fn action(&self) -> i32 {
         self.action.take()
     }
+    fn reduce_motion(&self, reduced: bool) {
+        self.component.global::<super::ui::Material>().set_reduced(reduced);
+    }
+
     fn hide(&self) {
         let _ = self.component.hide();
     }
@@ -67,17 +72,17 @@ mod tests {
         let trip = new_trip().unwrap();
         let window = ALLOCATED.take().unwrap();
         window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 1. });
-        window.set_size(PhysicalSize::new(340, 89));
+        window.set_size(PhysicalSize::new(340, 94));
         let model = r#"{"duration":"44 мин","distance":"15,2 км","active":true,
             "start":true,"timeline":"60\t-16711936\t-16777216\tWALK\t1 мин\t1′\n180\t-16776961\t-1\tBUS\t45 · 3 мин\t45"}"#;
         trip.update(model, false, 1.);
-        let mut pixels = vec![Pixel::default(); 340 * 89];
+        let mut pixels = vec![Pixel::default(); 340 * 94];
         assert!(window.draw_if_needed(|renderer| {
             renderer.render(&mut pixels, 340);
         }));
-        let walk = pixels[56 * 340 + 42];
+        let walk = pixels[60 * 340 + 42];
         assert!(walk.green > 210 && walk.red < 32 && walk.blue < 32);
-        let bus = pixels[56 * 340 + 250];
+        let bus = pixels[60 * 340 + 250];
         assert!(bus.blue > 210 && bus.red < 32 && bus.green < 32);
         let button = PointerEventButton::Left;
         let start = LogicalPosition::new(285., 23.);

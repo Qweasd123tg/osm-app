@@ -104,7 +104,7 @@ final class LabVehicles {
     private void applyZoom() {
         for (String id : LAYERS) {
             SymbolLayer layer = style.getLayerAs(id);
-            if (layer != null) layer.setMinZoom(BADGES.equals(id) ? (preview ? 10f : 13f) : (preview ? 8f : 12f));
+            if (layer != null) layer.setMinZoom(BADGES.equals(id) ? (preview ? 8f : 13f) : (preview ? 8f : 12f));
         }
     }
 

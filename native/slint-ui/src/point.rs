@@ -31,6 +31,10 @@ impl scene::Panel for PointCard {
     fn action(&self) -> i32 {
         self.command.take()
     }
+    fn reduce_motion(&self, reduced: bool) {
+        self.view.global::<super::ui::Material>().set_reduced(reduced);
+    }
+
     fn hide(&self) {
         let _ = self.view.hide();
     }

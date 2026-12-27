@@ -3,7 +3,6 @@ package app.sloi.map;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.text.TextPaint;
 import android.view.Gravity;
@@ -69,7 +68,10 @@ final class SlintPointCard {
             screen.mapView().getLocationOnScreen(origin);
             int offset=origin[1]-base[1];
             top=Math.max(top,offset+padding);
-            bottom=Math.min(bottom,offset+screen.mapView().getHeight()-screen.controls().coveredHeight()-padding);
+            bottom=Math.min(bottom,offset+screen.mapView().getHeight()-screen.controls().popupCoveredHeight()-padding);
+            // Keep the layers button reachable when a line panel is open.
+            int belowTools=offset+screen.controls().popupToolbarBottom()+padding;
+            if(bottom-belowTools>=Math.round(192*density))top=Math.max(top,belowTools);
         }
         // A very tall editor or a short split-screen window may leave a tiny map strip.
         // Retain enough space for the accessible close and route controls.
@@ -100,10 +102,10 @@ final class SlintPointCard {
         int width=Math.min(Math.round(300*d),Math.round(root.getWidth()*.9f));
         if(width<=0)return false;
 
-        int paper=dark?0xff1e2127:Color.WHITE;
+        int paper=MaterialPalette.of(dark).surface;
         GradientDrawable background=new GradientDrawable();
         background.setColor(paper);
-        background.setCornerRadius(20*d);
+        background.setCornerRadius(24*d);
         body.setBackground(background);
         body.setElevation(6*d);
         body.setClipToOutline(true);
@@ -116,10 +118,10 @@ final class SlintPointCard {
             private final android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
             private final android.graphics.Path path=new android.graphics.Path();
             @Override protected void onDraw(android.graphics.Canvas canvas){
-                int tip=getTag() instanceof Integer side?side:0;
-                if(tip==0)return;
+                if(!(getTag() instanceof NativePopupPosition position) || position.side()==0)return;
+                int tip=position.side();
                 int y=tip>0?getHeight()-pointer:pointer;
-                float cx=getWidth()/2f;
+                float cx=position.pointerX();
                 paint.setColor(paper);
                 path.reset();
                 path.moveTo(cx-pointer,y);
@@ -155,18 +157,12 @@ final class SlintPointCard {
                 target.offset(origin[0]-base[0],origin[1]-base[1]);
             }
             android.graphics.Rect room=popupRoom(host,root);
-            int left=Math.round(target.x-body.getWidth()/2f);
-            int above=Math.round(target.y-body.getHeight()-12*d);
-            boolean useAbove=above>=room.top || target.y+12*d+body.getHeight()>room.bottom;
-            int top=useAbove?above:Math.round(target.y+12*d);
-            int x=Math.max(room.left,Math.min(room.right-body.getWidth(),left));
-            int y=Math.max(room.top,Math.min(room.bottom-body.getHeight(),top));
-            // Hide the tip if the controls forced the popup away from the point.
-            anchor.setTranslationX(x);
-            anchor.setTranslationY(y-pointer);
-            int side=Math.abs(left-x)+Math.abs(top-y)<=8*d?(useAbove?1:-1):0;
-            if(!Integer.valueOf(side).equals(anchor.getTag())){
-                anchor.setTag(side);
+            NativePopupPosition next=NativePopupPosition.place(room.left,room.top,room.right,room.bottom,
+                body.getWidth(),body.getHeight(),target.x,target.y,d);
+            anchor.setTranslationX(next.x());
+            anchor.setTranslationY(next.y()-pointer);
+            if(!next.equals(anchor.getTag())){
+                anchor.setTag(next);
                 anchor.invalidate();
             }
         };
@@ -254,20 +250,20 @@ final class SlintPointCard {
         int available=root.getWidth()>0?root.getWidth():host.getResources().getDisplayMetrics().widthPixels;
         int width=Math.max(1,Math.min(Math.round(480*d),available-Math.round(20*d)));
         TextPaint measure=new TextPaint();
-        measure.setTextSize(19*d*font);
+        measure.setTextSize(20*d*font);
         measure.setFakeBoldText(true);
-        int titleLines=measure.measureText(name)>width-76*d?2:1;
-        measure.setTextSize(13*d*font);
+        int titleLines=measure.measureText(name)>width-78*d?2:1;
+        measure.setTextSize(14*d*font);
         measure.setFakeBoldText(false);
-        int extra=detail.isEmpty()?0:measure.measureText(detail)>width-76*d?35:20;
-        int height=Math.round(d*(109+Math.max(44,(24*titleLines+extra)*font)));
+        int extra=detail.isEmpty()?0:measure.measureText(detail)>width-78*d?40:20;
+        int height=Math.round(d*(128+Math.max(34,(27*titleLines+extra+2)*font)));
         int bottom=root.getRootWindowInsets()==null?Math.round(24*d):
             root.getRootWindowInsets().getSystemWindowInsetBottom();
         FrameLayout.LayoutParams layout=new FrameLayout.LayoutParams(width,height,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
         layout.bottomMargin=Math.max(bottom,Math.round(12*d));
         GradientDrawable background=new GradientDrawable();
-        background.setColor(dark?0xff1e2127:Color.WHITE);
-        background.setCornerRadius(26*d);
+        background.setColor(MaterialPalette.of(dark).surface);
+        background.setCornerRadius(28*d);
         scene.setBackground(background);
         scene.setElevation(5*d);
         scene.setClipToOutline(true);
@@ -283,10 +279,29 @@ final class SlintPointCard {
         scene.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
             if(host instanceof NativeMapActivity screen)screen.placeCardHeight(b-t);
         });
-        scene.setTranslationY(14*d);
-        scene.setAlpha(.35f);
+        // Only the handle and title are draggable. Copy, bookmark and share
+        // keep their own pointer stream even when the finger drifts upward.
+        View.OnTouchListener drag=SlintMotion.drag(scene,()->{
+            if(current(host)==card)back(host);
+        });
+        scene.setOnTouchListener(new View.OnTouchListener(){
+            boolean dragging;
+            public boolean onTouch(View view,android.view.MotionEvent event) {
+                int type=event.getActionMasked();
+                if(type==android.view.MotionEvent.ACTION_DOWN)
+                    dragging=event.getY()<view.getHeight()-112*d && event.getX()<view.getWidth()-56*d;
+                if(!dragging)return false;
+                boolean handled=drag.onTouch(view,event);
+                if(type==android.view.MotionEvent.ACTION_UP||type==android.view.MotionEvent.ACTION_CANCEL)dragging=false;
+                return handled;
+            }
+        });
         root.addView(scene,layout);
-        scene.animate().translationY(0).alpha(1).setDuration(240).setInterpolator(SlintMotion.SPATIAL).start();
+        if(android.animation.ValueAnimator.areAnimatorsEnabled()){
+            scene.setTranslationY(24*d);
+            scene.setAlpha(.35f);
+            scene.animate().translationY(0).alpha(1).setDuration(240).setInterpolator(MaterialMotion.EFFECTS).start();
+        }
         return true;
     }
 }

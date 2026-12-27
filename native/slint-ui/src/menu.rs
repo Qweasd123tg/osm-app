@@ -54,6 +54,10 @@ impl scene::Panel for Menu {
     fn action(&self) -> i32 {
         self.chosen.take()
     }
+    fn reduce_motion(&self, reduced: bool) {
+        self.component.global::<super::ui::Material>().set_reduced(reduced);
+    }
+
     fn hide(&self) {
         let _ = self.component.hide();
     }

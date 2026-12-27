@@ -24,12 +24,7 @@ final class LabJourneyDetails {
     record Leg(String mode,String number,String routeId,String color,String label,double seconds,
                double metres,double waitSeconds,long boardingTime,long arrivalTime,
                double headwaySeconds,List<Stop> stops,double startGap,double endGap,boolean drawbridge) {
-        boolean transit() {
-            return switch(mode){
-                case "bus","tram","trolley","trolleybus","metro","subway","train","rail","ferry" -> true;
-                default -> false;
-            };
-        }
+        boolean transit() {return isTransitMode(mode);}
         boolean canLoadHeadway(){
             return boardingTime>=0 && ("bus".equals(mode)||"tram".equals(mode)||"trolley".equals(mode))
                 && !stops.isEmpty() && stops.get(0).id.matches("[1-9]\\d{0,15}") && routeId.matches("[1-9]\\d{0,15}")
@@ -96,7 +91,17 @@ final class LabJourneyDetails {
         if(!Double.isFinite(seconds)||seconds<0)return "";
         if(seconds>0&&seconds<60)return "<1 мин";
         long minutes=Math.round(seconds/60);
-        return minutes<60?minutes+" мин":minutes/60+" ч "+minutes%60+" мин";
+        if(minutes<60)return minutes+" мин";
+        return minutes/60+" ч"+(minutes%60==0?"":" "+minutes%60+" мин");
+    }
+    static String estimate(double seconds){
+        if(!Double.isFinite(seconds)||seconds<0)return "";
+        return seconds>=60?"≈ "+duration(seconds):duration(seconds);
+    }
+    static String waiting(double seconds){
+        if(!Double.isFinite(seconds)||seconds<0)return "Ожидание неизвестно";
+        if(seconds==0)return "Без ожидания";
+        return seconds<60?"Ждать меньше минуты":"Ждать "+estimate(seconds);
     }
     static String distance(double metres){
         if(!Double.isFinite(metres)||metres<=0)return "";
@@ -108,10 +113,23 @@ final class LabJourneyDetails {
         List<Leg> legs=route.legs();
         return legs.isEmpty()?"":clock(legs.get(legs.size()-1).arrivalTime);
     }
-    static String summary(LabRouter.Route route){
+    static boolean isTransitMode(String mode){
+        return switch(mode){
+            case "bus","tram","trolley","trolleybus","metro","subway","train","rail","ferry" -> true;
+            default -> false;
+        };
+    }
+
+    record Summary(String metrics,String waiting){
+        String text(){
+            return metrics.isEmpty()?waiting:waiting.isEmpty()?metrics:metrics+" · "+waiting;
+        }
+    }
+
+    static Summary summaryParts(LabRouter.Route route){
         double walk=0,walkTime=0,wait=0;
         int rides=0;
-        boolean allMetres=true,completeWait=true;
+        boolean allMetres=true,completeWait=!route.legs().isEmpty();
         for(Leg leg:route.legs()){
             if(leg.transit()){
                 rides++;
@@ -123,22 +141,50 @@ final class LabJourneyDetails {
                 if(Double.isFinite(leg.seconds)&&leg.seconds>0)walkTime+=leg.seconds;
             }
         }
-        if(rides==0)return "";
+        // Older cached paths have timeline metadata but no timetable details.
+        if(route.legs().isEmpty()){
+            allMetres=false;
+            for(LabTimeline.Segment part:route.timeline()){
+                if(isTransitMode(part.mode()))rides++;
+                if(!Double.isFinite(part.seconds())||part.seconds()<=0)continue;
+                switch(part.mode()){
+                    case "walk","transfer" -> walkTime+=part.seconds();
+                    case "wait" -> wait+=part.seconds();
+                }
+            }
+        }
+        if(rides==0)return new Summary("","");
         String walking=walk>0&&allMetres?distance(walk)+" пешком":walkTime>0?"Пешком "+duration(walkTime):"Без подхода";
         int transfers=rides-1;
         String change=transfers==0?"Без пересадок":transfers+" "+(transfers%100>=11&&transfers%100<=14?"пересадок":
             transfers%10==1?"пересадка":transfers%10>=2&&transfers%10<=4?"пересадки":"пересадок");
-        String waiting=completeWait?wait>0?"Ждать "+duration(wait):"Без ожидания":
-            route.description().contains("По расписанию")?"Ожидание неизвестно":"Без расписания";
-        return walking+" · "+change+" · "+waiting;
+        // Keep unexplained provider time separate from a forecast for a stop.
+        double other=route.timeline().stream().filter(part->part.mode().equals("other"))
+            .mapToDouble(LabTimeline.Segment::seconds).sum();
+        completeWait &= other<=1;
+        boolean offline=route.description().contains("По сохранённой схеме")||route.description().contains("Офлайн");
+        String waiting;
+        if(completeWait)waiting=waiting(wait);
+        else if(wait>0)waiting=waiting(wait)+" (неполные данные)";
+        else waiting=offline?"Без расписания":"Ожидание неизвестно";
+
+        String metrics=walking+" · "+change+(other>=60?" · Прочее "+duration(other):"");
+        return new Summary(metrics,waiting);
+    }
+
+    static String summary(LabRouter.Route route){return summaryParts(route).text();}
+    // Only the visual card keeps the waiting time on the same line.
+    // Preserve ordinary spaces in the searchable and spoken descriptions.
+    static String cardSummary(LabRouter.Route route){
+        return summary(route).replace("Ждать ≈ ","Ждать\u00a0≈\u00a0").replace(" мин","\u00a0мин");
     }
     static String boarding(Leg leg){
         String time=leg.boardingTime>=0?"Посадка в "+clock(leg.boardingTime):"";
         String wait=Double.isFinite(leg.waitSeconds)&&leg.waitSeconds>=0
-            ?leg.waitSeconds==0?"Без ожидания":"Ждать ≈ "+duration(leg.waitSeconds):"";
+            ?waiting(leg.waitSeconds):"";
         return time.isEmpty()?wait.isEmpty()?"Время посадки неизвестно":wait:wait.isEmpty()?time:time+" · "+wait;
     }
     static String interval(double seconds){
-        return Double.isFinite(seconds)&&seconds>0?"Интервал ≈ "+duration(seconds):"Интервал неизвестен";
+        return Double.isFinite(seconds)&&seconds>0?"Интервал "+estimate(seconds):"Интервал неизвестен";
     }
 }

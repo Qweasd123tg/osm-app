@@ -22,8 +22,9 @@ import static app.sloi.map.SlintMapPopup.Action;
 
 /** Inspecting a vehicle is independent from the currently displayed route and navigation. */
 final class NativeVehicleCard {
-    private static final DateTimeFormatter CLOCK=DateTimeFormatter.ofPattern("HH:mm:ss",Locale.ROOT)
-        .withZone(ZoneOffset.ofHours(3));
+    private static final ZoneOffset MOSCOW=ZoneOffset.ofHours(3);
+    private static final DateTimeFormatter CLOCK=DateTimeFormatter.ofPattern("HH:mm:ss",Locale.ROOT).withZone(MOSCOW);
+    private static final DateTimeFormatter DATED_CLOCK=DateTimeFormatter.ofPattern("dd.MM HH:mm:ss",Locale.ROOT).withZone(MOSCOW);
     private final NativeMapActivity screen;
     private final MapLibreMap map;
     private final LabMobility mobility;
@@ -56,7 +57,7 @@ final class NativeVehicleCard {
         guiding=navigating;
         displayed=shown;
         missing=false;
-        popup=SlintMapPopup.create(screen,screen.night(),this::position,map,()->{},this::showFallback,260);
+        popup=SlintMapPopup.create(screen,screen.night(),this::position,map,()->{},this::showFallback,288);
         if(popup==null){showFallback();return;}
         popup.onDismiss(this::forget);
         render();
@@ -67,11 +68,11 @@ final class NativeVehicleCard {
     }
 
     void update(List<LabTransit.Vehicle> rows) {
-        if(current==null || popup==null || !popup.isShowing())return;
+        if(current==null || !inspectionVisible())return;
         LabTransit.Vehicle previous=current;
         boolean lost=missing;
         missing=true;
-        for(var row:rows)if(LabLivePreview.sameVehicle(current,row)){
+        for(var row:rows)if(LabLivePreview.sameVehicle(current,row)&&row.observedAt()>=current.observedAt()){
             current=LabLivePreview.mergeSelected(current,row);
             missing=false;
             break;
@@ -90,13 +91,22 @@ final class NativeVehicleCard {
         return "ID машины "+NativeGuidance.rawId(v);
     }
 
+    private static String clock(long time,long now){
+        Instant fix=Instant.ofEpochMilli(time);
+        boolean sameDay=fix.atOffset(MOSCOW).toLocalDate().equals(Instant.ofEpochMilli(now).atOffset(MOSCOW).toLocalDate());
+        return (sameDay?CLOCK:DATED_CLOCK).format(fix)+" МСК";
+    }
+
     static String status(LabTransit.Vehicle v,boolean missing,long now) {
-        String fix=v.confirmed()?"Позиция от "+CLOCK.format(Instant.ofEpochMilli(v.observedAt()))
-            :"Время позиции не подтверждено";
-        String received=" · Получено "+CLOCK.format(Instant.ofEpochMilli(v.receivedAt()));
-        String age=now-v.observedAt()>60_000L?" · Позиция могла устареть":"";
+        String fix=v.confirmed()?"Позиция от "+clock(v.observedAt(),now):"Время позиции не подтверждено";
+        String received="Получено "+clock(v.receivedAt(),now);
+        String age=now-v.observedAt()>60_000L||now-v.receivedAt()>60_000L?"\nПозиция могла устареть":"";
         String course=LabVehicleMotion.hasBearing(v.bearing())?" · Курс "+Math.round(v.bearing())+"°":"";
-        return (missing?"Последняя позиция · ":"")+fix+received+age+course;
+        return (missing?"Последняя известная позиция\n":"")+fix+"\n"+received+age+course;
+    }
+
+    private boolean inspectionVisible(){
+        return popup!=null&&popup.isShowing() || fallback!=null&&fallback.isShowing();
     }
 
     private String title() {
@@ -114,30 +124,59 @@ final class NativeVehicleCard {
         if(current==null || popup==null)return;
         long now=System.currentTimeMillis();
         main.removeCallbacks(ageChanged);
-        long until=current.observedAt()+60_001L-now;
+        long until=Math.min(current.observedAt(),current.receivedAt())+60_001L-now;
         if(until>0)main.postDelayed(ageChanged,until);
         String symbol=switch(current.type()){
             case "tram" -> "TRAM_ROUTE"; case "trolley" -> "TROLLEY_ROUTE"; default -> "BUS";
         };
-        int primary=screen.night()?0xff9abbf5:0xff305cc1;
+        int primary=MaterialPalette.of(screen.night()).primary;
         List<Action> buttons=new ArrayList<>();
-        buttons.add(new Action(watchTitle(),"",primary,this::watch,true));
+        buttons.add(new Action(watchTitle(),loading?"CLOCK":"",primary,this::watch,true,false,watchTitle(),!loading));
+        if(loading)buttons.add(new Action("Выбрать точку на карте","MAP",primary,()->chooseStop(null)));
         if(!guiding&&!current.routeId().isEmpty())
-            buttons.add(new Action("Маршрут "+current.number(),"",primary,this::route));
+            buttons.add(new Action("Маршрут "+current.number(),"ROUTE",primary,this::route));
         popup.update(title(),symbol,Color.parseColor(LabTransit.color(current.type())),
             identity(current),status(current,missing,now),List.of(),List.of(),false,buttons);
     }
 
     private void showFallback() {
         popup=null;
-        if(current==null || screen.isFinishing() || screen.isDestroyed())return;
+        if(current==null)return;
+        if(screen.isFinishing() || screen.isDestroyed()){
+            dismiss();
+            return;
+        }
+        if(loading){
+            showLoadingFallback();
+            return;
+        }
         SlintAlert.Builder builder=new SlintAlert.Builder(screen,screen.night()).setTitle(title())
-            .setMessage(identity(current)+"\n"+status(current,missing,System.currentTimeMillis()))
-            .setPositiveButton(watchTitle(),(d,i)->watch()).setNegativeButton("Закрыть",(d,i)->dismiss())
-            .setOnCancelListener(d->dismiss());
+            .setMessage(identity(current)+"\n\nНа момент открытия\n"+status(current,missing,System.currentTimeMillis()))
+            .setPositiveButton(watchTitle(),(d,i)->watch()).setNegativeButton("Закрыть",(d,i)->dismiss());
         if(!guiding&&!current.routeId().isEmpty())
             builder.setNeutralButton("Маршрут "+current.number(),(d,i)->route());
-        fallback=builder.create();
+        showFallbackDialog(builder);
+    }
+
+    private void showLoadingFallback(){
+        showFallbackDialog(new SlintAlert.Builder(screen,screen.night())
+            .setTitle("Загрузка остановок")
+            .setMessage(title()+" · "+identity(current))
+            .setPositiveButton("Выбрать точку на карте",(d,i)->chooseStop(null))
+            .setNegativeButton("Отмена",(d,i)->dismiss()));
+    }
+
+    private void showFallbackDialog(SlintAlert.Builder builder){
+        SlintAlert previous=fallback;
+        fallback=builder.setOnDismissListener(dialog->{
+            // A replaced or explicitly closed alert no longer owns the
+            // pending request. A system dismissal still cancels it.
+            if(fallback==dialog){
+                fallback=null;
+                forget();
+            }
+        }).create();
+        if(previous!=null)previous.dismiss();
         fallback.show();
     }
 
@@ -157,7 +196,7 @@ final class NativeVehicleCard {
         }else if(displayed!=null || current.routeId().isEmpty())chooseStop(displayed);
         else {
             loading=true;
-            render();
+            if(popup!=null)render();else showLoadingFallback();
             int expected=++ticket;
             String id=current.routeId();
             // Loading the stop list must never cancel a planner request or a position refresh.
@@ -168,7 +207,9 @@ final class NativeVehicleCard {
                 if(Thread.currentThread().isInterrupted())return;
                 LabTransit.Line chosen=result;
                 main.post(()->{
-                    if(expected==ticket&&current!=null&&id.equals(current.routeId()))chooseStop(chosen);
+                    if(expected!=ticket||current==null||!id.equals(current.routeId()))return;
+                    if(!inspectionVisible()||screen.isFinishing()||screen.isDestroyed())dismiss();
+                    else chooseStop(chosen);
                 });
             });
         }
@@ -176,6 +217,7 @@ final class NativeVehicleCard {
 
     private void chooseStop(LabTransit.Line line) {
         LabTransit.Vehicle selected=current;
+        if(selected==null)return;
         dismiss();
         guidance.watch(selected,line,LabMobility.directionIndex(line,selected.direction()));
     }
@@ -193,7 +235,11 @@ final class NativeVehicleCard {
     boolean dismiss() {
         if(current==null)return false;
         if(popup!=null)popup.dismiss();
-        if(fallback!=null){fallback.dismiss();fallback=null;}
+        if(fallback!=null){
+            SlintAlert closed=fallback;
+            fallback=null;
+            closed.dismiss();
+        }
         forget();
         return true;
     }

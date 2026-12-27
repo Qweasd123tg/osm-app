@@ -16,6 +16,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -27,10 +28,32 @@ import java.util.function.IntConsumer;
 final class SlintOptionsView extends FrameLayout {
     private record Entry(JSONObject row, List<List<String>> labels) {
         boolean matches(List<String> terms){
-            return terms.isEmpty()||labels.stream().anyMatch(leg->terms.stream().allMatch(term->leg.stream().anyMatch(word->word.startsWith(term))));
+            return matchesLabels(labels,terms);
         }
     }
-    private record Ride(String type,String mark,String number) {}
+    /** A plan's query survives reordering. Its scroll offset belongs to one
+     * ordering. A different plan, including a cache hit, gets fresh state. */
+    static final class SearchState {
+        private final long plan;
+        private WeakReference<List<LabRouter.Route>> order;
+        String query="";
+        int scroll;
+
+        SearchState(long plan,List<LabRouter.Route> routes){
+            this.plan=plan;
+            order=new WeakReference<>(routes);
+        }
+
+        boolean isFor(long plan){return this.plan==plan;}
+
+        void updateOrder(List<LabRouter.Route> routes){
+            if(order.get()!=routes){
+                scroll=0;
+                order=new WeakReference<>(routes);
+            }
+        }
+    }
+    private final SearchState state;
     private final List<Entry> entries;
     private final boolean dark, filters, mobile;
     private final EditText field;
@@ -44,16 +67,17 @@ final class SlintOptionsView extends FrameLayout {
     private boolean failed;
 
     static SlintOptionsView create(Context context,List<LabRouter.Route> routes,int selected,boolean dark,
-                                   Runnable close,Runnable filters,IntConsumer select,Consumer<String> fallback) {
+                                   SearchState state,Runnable close,Runnable filters,IntConsumer select,Consumer<String> fallback) {
         if(!SlintRender.available(context)) return null;
-        SlintOptionsView view=new SlintOptionsView(context,routes,selected,dark,close,filters,select,fallback);
+        SlintOptionsView view=new SlintOptionsView(context,routes,selected,dark,state,close,filters,select,fallback);
         return view.scene==null ? null : view;
     }
 
     private SlintOptionsView(Context context,List<LabRouter.Route> routes,int selected,boolean dark,
-                             Runnable close,Runnable openFilters,IntConsumer select,Consumer<String> fallback) {
+                             SearchState state,Runnable close,Runnable openFilters,IntConsumer select,Consumer<String> fallback) {
         super(context);
         this.dark=dark;
+        this.state=state;
         mobile=context.getResources().getConfiguration().screenWidthDp<=600;
         this.close=close;
         this.openFilters=openFilters;
@@ -67,8 +91,9 @@ final class SlintOptionsView extends FrameLayout {
         for(int i=0;i<routes.size();i++) entries.add(entry(context,routes.get(i),i,selected==i));
         addView(scene,new LayoutParams(LayoutParams.MATCH_PARENT,LayoutParams.MATCH_PARENT));
 
-        field.setTextColor(dark?0xffe7e9ed:0xff1e2430);
-        field.setHintTextColor(dark?0xffa6adb9:0xff606a7b);
+        MaterialPalette colors=MaterialPalette.of(dark);
+        field.setTextColor(colors.ink);
+        field.setHintTextColor(colors.muted);
         field.setHint("Номер или вид транспорта");
         field.setTextSize(14);
         field.setBackgroundColor(Color.TRANSPARENT);
@@ -77,8 +102,12 @@ final class SlintOptionsView extends FrameLayout {
         field.setInputType(InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(160)});
         field.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
-        LayoutParams input=new LayoutParams(LayoutParams.MATCH_PARENT,dp(56),Gravity.TOP);
-        input.setMargins(dp(68),dp(76),dp(68),0);
+        field.setText(state.query);
+        field.setSelection(field.length());
+        float fontScale=getResources().getConfiguration().fontScale;
+        LayoutParams input=new LayoutParams(LayoutParams.MATCH_PARENT,dp(Math.max(56,40*fontScale)),Gravity.TOP);
+        input.setMargins(dp(64),dp(28+headerHeightDp(context.getResources().getConfiguration().screenWidthDp,fontScale)),
+            dp(field.length()==0?24:68),0);
         addView(field,input);
         setFocusableInTouchMode(true);
         requestFocus();
@@ -96,6 +125,35 @@ final class SlintOptionsView extends FrameLayout {
         publish();
     }
 
+    @Override protected void onSizeChanged(int width,int height,int oldWidth,int oldHeight){
+        super.onSizeChanged(width,height,oldWidth,oldHeight);
+        if(scene==null||height<=0)return;
+        boolean compact=height<dp(430);
+        LayoutParams input=(LayoutParams)field.getLayoutParams();
+        float fontScale=getResources().getConfiguration().fontScale;
+        int top=dp((compact?16:28)+headerHeightDp(width/getResources().getDisplayMetrics().density,fontScale));
+        int size=dp(Math.max(compact?48:56,40*fontScale));
+        if(input.topMargin!=top||input.height!=size){
+            input.topMargin=top;
+            input.height=size;
+            field.setLayoutParams(input);
+        }
+    }
+
+    private float headerHeightDp(float width,float fontScale){
+        boolean caption=width>=352&&fontScale<=1.25f;
+        float titleWidth=Math.max(1,width-(filters?(caption?158:136):86));
+        return Math.max(48,(titleWidth<170*fontScale?64:40)*fontScale);
+    }
+
+    private void showInput(){
+        field.requestFocus();
+        field.post(()->{
+            InputMethodManager ime=getContext().getSystemService(InputMethodManager.class);
+            if(ime!=null&&field.hasFocus())ime.showSoftInput(field,InputMethodManager.SHOW_IMPLICIT);
+        });
+    }
+
     private void hideInput(){
         InputMethodManager ime=getContext().getSystemService(InputMethodManager.class);
         if(ime!=null)ime.hideSoftInputFromWindow(field.getWindowToken(),0);
@@ -104,9 +162,13 @@ final class SlintOptionsView extends FrameLayout {
     }
 
     private void action(int command) {
-        if(command==3){
-            field.setText("");
-            field.requestFocus();
+        if((command>>>16)==32767){
+            state.scroll=command&0xffff;
+            return;
+        }
+        if(command==3||command==4){
+            if(command==3)field.setText("");
+            showInput();
             return;
         }
         hideInput();
@@ -124,7 +186,9 @@ final class SlintOptionsView extends FrameLayout {
             layout.rightMargin=right;
             field.setLayoutParams(layout);
         }
+        state.query=field.getText().toString();
         if(!query.equals(previousQuery)){
+            if(previousQuery!=null)state.scroll=0;
             previousQuery=query;
             revision++;
             visible=new JSONArray();
@@ -134,7 +198,8 @@ final class SlintOptionsView extends FrameLayout {
         try {
             JSONObject model=new JSONObject().put("total",entries.size())
                 .put("query",field.length()>0).put("focused",field.hasFocus())
-                .put("filters",filters).put("mobile",mobile).put("revision",revision).put("rows",visible);
+                .put("filters",filters).put("mobile",mobile).put("revision",revision)
+                .put("scrollStart",state.scroll).put("rows",visible);
             scene.update(model.toString(),dark);
         }catch(JSONException error){fail();}
     }
@@ -148,59 +213,33 @@ final class SlintOptionsView extends FrameLayout {
 
     private Entry entry(Context context,LabRouter.Route route,int index,boolean selected){
         String[] title=route.title().split(" · ",2);
-        String description=route.description().split("\\n",2)[0];
-
-        List<Ride> rides=new ArrayList<>();
-        double walk=0,wait=0;
-        for(LabTimeline.Segment segment:route.timeline()){
-
-            switch(segment.mode()){
-                case "walk","transfer" -> walk+=segment.seconds();
-                case "wait" -> wait+=segment.seconds();
-                case "bus","tram","trolley","metro","train","subway","ferry" -> {
-                    String type=switch(segment.mode()){
-                        case "tram" -> "Трамвай";
-                        case "trolley" -> "Троллейбус";
-                        case "metro","subway" -> "Метро";
-                        case "train" -> "Поезд";
-                        case "ferry" -> "Паром";
-                        default -> "Автобус";
-                    };
-                    String mark=LabTimeline.mark(segment.mode());
-                    rides.add(new Ride(type,mark,segment.number().isEmpty()?type:segment.number()));
-                }
-            }
-        }
-        List<String> labels=new ArrayList<>(rides.size());
-        for(Ride ride:rides) labels.add(ride.type+" "+ride.number);
-        String lines=String.join(" › ",labels);
-        String metrics=description;
-        String summary=LabJourneyDetails.summary(route);
-        if(!rides.isEmpty()){
-            String walking=walk>0?"Пешком "+Math.max(1,Math.round(walk/60))+" мин":"Без подхода";
-            String waiting=wait>0?"Ждать "+LabTimeline.minutes(wait)+" мин":
-                route.description().contains("По расписанию")?"Без ожидания":
-                route.description().contains("По сохранённой схеме")?"Без расписания":"Ожидание неизвестно";
-            int changes=rides.size()-1;
-            String transfer=changes==0?"Без пересадок":changes+" "+(changes%100>=11&&changes%100<=14?"пересадок":
-                changes%10==1?"пересадка":changes%10>=2&&changes%10<=4?"пересадки":"пересадок");
-            metrics=walking+" · "+transfer+" · "+waiting;
-        }
-        if(!summary.isEmpty())metrics=summary;
+        LabJourneyDetails.Summary details=LabJourneyDetails.summaryParts(route);
+        String metrics=details.metrics().isEmpty()?route.description().split("\\n",2)[0]:details.metrics();
         try{
-            JSONArray chips=SlintTripCard.encodeRides(route,100);
-            if(chips.length()==0)for(Ride ride:rides)chips.put(new JSONObject().put("mark",ride.mark).put("number",ride.number));
-            JSONObject row=new JSONObject().put("id",100+index).put("duration",route.description().contains("Офлайн")||route.description().contains("По сохранённой схеме")?"≈ "+title[0]:title[0])
-                .put("distance",title.length>1?title[1]:"").put("arrival",LabJourneyDetails.arrival(route)).put("lines",lines).put("metrics",metrics)
-                .put("rides",chips).put("selected",selected).put("simple",LabTimeline.simple(route.timeline()))
+            JSONObject row=new JSONObject().put("id",100+index)
+                .put("duration",SlintTripCard.estimated(route)?"≈ "+title[0]:title[0])
+                .put("distance",title.length>1?title[1]:"")
+                .put("arrival",LabJourneyDetails.arrival(route)).put("metrics",metrics).put("waiting",details.waiting())
+                .put("rides",SlintTripCard.encodeRides(route,Integer.MAX_VALUE))
+                .put("selected",selected).put("simple",LabTimeline.simple(route.timeline()))
                 .put("timeline",SlintTripCard.encodeTimeline(context,route.timeline(),dark));
-            List<List<String>> labelsByRide=new ArrayList<>();
-            for(Ride ride:rides)labelsByRide.add(words(ride.type+" "+ride.number));
-            return new Entry(row,labelsByRide);
+            return new Entry(row,routeLabels(route));
         }catch(JSONException impossible){throw new IllegalStateException(impossible);}
     }
 
-    private static List<String> words(String text){
+    static List<List<String>> routeLabels(LabRouter.Route route){
+        List<List<String>> labels=new ArrayList<>();
+        for(SlintTripCard.TransitRide ride:SlintTripCard.transitRides(route))
+            labels.add(words(ride.type()+" "+ride.number()));
+        return labels;
+    }
+
+    static boolean matchesLabels(List<List<String>> labels,List<String> terms){
+        return terms.isEmpty()||labels.stream().anyMatch(leg->terms.stream().allMatch(term->
+            leg.stream().anyMatch(word->word.startsWith(term))));
+    }
+
+    static List<String> words(String text){
         String normalized=text.toLowerCase(Locale.ROOT).replace('ё','е').trim();
         List<String> terms=new ArrayList<>();
         for(String word:normalized.split("[^\\p{L}\\p{N}]+"))if(!word.isEmpty())terms.add(word);

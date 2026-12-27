@@ -23,6 +23,11 @@ public final class VulkanApplication extends Application implements LabPlatform.
                 java.util.function.Supplier<android.view.View> fallback) {
         return SlintTripCard.create(c,route,position,total,active,dark,start,fallback);
     }
+    @Override public LabWidgets.LinePanel linePanel(android.content.Context context,
+            java.util.function.BiConsumer<Integer,Integer> change, java.util.function.IntConsumer pick,
+            Runnable failed) {
+        return SlintLinePanel.create(context,change,pick,failed);
+    }
     @Override public LabScale scale(android.content.Context c) { return SlintRender.scale(c); }
     @Override public void icon(android.widget.TextView v,String name,int color,int sizePx) {
         SlintRender.icon(v,name,color,sizePx);

@@ -69,6 +69,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
     private FillExtrusionLayer volumes;
     private float opacity = -1;
     private LatLng mapPlace;
+    private View startupProgress;
     private org.maplibre.android.style.sources.GeoJsonSource selectedPlaceSource;
 
     @Override protected void onCreate(Bundle saved) {
@@ -85,19 +86,33 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         android.content.SharedPreferences prefs = getSharedPreferences("vulkan-map", MODE_PRIVATE);
         dark = systemTheme(prefs);
         FrameLayout root = new FrameLayout(this);
+        applyWindowTheme(root);
         view = new MapView(this, new MapLibreMapOptions().textureMode(false)
             .camera(new CameraPosition.Builder().target(new org.maplibre.android.geometry.LatLng(
                 prefs.getFloat("lat", getApplication() instanceof LabPlatform.Provider ? 20f : 59.9344f),
                 prefs.getFloat("lon", getApplication() instanceof LabPlatform.Provider ? 0f : 30.334f)))
                 .zoom(prefs.getFloat("zoom", getApplication() instanceof LabPlatform.Provider ? 2f : 14.5f)).tilt(prefs.getFloat("tilt", 0))
                 .bearing(prefs.getFloat("bearing", 0)).build()).minZoomPreference(1).maxZoomPreference(19)
-            .maxPitchPreference(60).foregroundLoadColor(Color.rgb(237, 240, 244)));
+            .maxPitchPreference(60).foregroundLoadColor(MaterialPalette.of(dark).container));
         view.onCreate(saved);
         stops = new LabStops(getAssets());
         root.addView(view);
         controls = new LabControls(this, backend.equals("vulkan") ? "Vulkan" : "OpenGL ES", this);
-        integrated = "app.sloi.map".equals(getPackageName());
+        integrated = getApplication() instanceof LabPlatform.Provider;
+        // getMapAsync can take a few frames. Never expose the renderer
+        // comparison buttons before the application dock is connected.
+        if(integrated)controls.setVisibility(View.INVISIBLE);
         root.addView(controls);
+        if(integrated) {
+            android.widget.ProgressBar loading=new android.widget.ProgressBar(this,null,
+                    android.R.attr.progressBarStyleHorizontal);
+            loading.setContentDescription("Загрузка карты");
+            loading.setIndeterminate(true);
+            loading.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(MaterialPalette.of(dark).primary));
+            root.addView(loading,new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
+                    Math.round(4*getResources().getDisplayMetrics().density),android.view.Gravity.TOP));
+            startupProgress=loading;
+        }
         setContentView(root);
         root.setOnApplyWindowInsetsListener((parent, insets) -> {
             int bottom = insets.getSystemWindowInsetBottom();
@@ -128,6 +143,9 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
             if (getApplication() instanceof LabPlatform.Provider provider) {
                 platform = provider.create(this, root, map, mobility);
                 controls.integrate(platform);
+                controls.setVisibility(View.VISIBLE);
+                root.removeView(startupProgress);
+                startupProgress=null;
                 controls.mapCameraActions(this::resetBearing,this::recenterPlace);
                 mobility.connect(platform);
                 if (resumed) platform.resume();
@@ -203,6 +221,14 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         map.getUiSettings().setAttributionMargins(edge * 12, edge, edge, bottom);
     }
 
+    private void applyWindowTheme(View root) {
+        root.setBackgroundColor(MaterialPalette.of(dark).low);
+        View decor=getWindow().getDecorView();
+        int light=View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        decor.setSystemUiVisibility(dark ? decor.getSystemUiVisibility() & ~light
+                : decor.getSystemUiVisibility() | light);
+    }
+
     private void loadTheme() {
         pendingReload = failed = false;
         ready = full = false;
@@ -212,16 +238,13 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         selectedPlaceSource=null;
         opacity = -1;
         int token = ++revision;
-        String name = dark ? "dark" : "light";
         if(integrated) dark=systemTheme(getSharedPreferences("vulkan-map",MODE_PRIVATE));
+        String name = dark ? "dark" : "light";
         controls.setTheme(dark);
         positionAttribution();
         controls.setReady(false);
         controls.setStatus("Загрузка карты");
-        getWindow().getDecorView().setSystemUiVisibility(dark
-            ? getWindow().getDecorView().getSystemUiVisibility() & ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-            : getWindow().getDecorView().getSystemUiVisibility() | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
-        ((View) view.getParent()).setBackgroundColor(dark ? 0xff1d232b : 0xfff7f8fa);
+        applyWindowTheme((View)view.getParent());
         String source = platform == null ? null : platform.sourceUrl();
         io.execute(() -> {
             try (BufferedReader input = new BufferedReader(new InputStreamReader(
@@ -281,8 +304,11 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
     LabControls controls() { return controls; }
     MapView mapView() { return view; }
 
-    void selectMapPlace(LatLng point) {
+    void selectMapPlace(LatLng point) { selectMapPlace(point,"Точка на карте"); }
+
+    void selectMapPlace(LatLng point, String name) {
         mapPlace=point;
+        controls.placeName(point == null ? "" : name);
         drawSelectedPlace();
         updateMapControls();
     }

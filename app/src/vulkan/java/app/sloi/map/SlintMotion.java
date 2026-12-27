@@ -6,16 +6,17 @@ import android.content.Context;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
+import android.view.animation.Interpolator;
 import android.view.animation.PathInterpolator;
 
 import java.util.WeakHashMap;
 
-/** Android composites one texture per Slint page. Match the curves in app.css
- * and sheet-motion.js without asking Slint to rasterize every translated row. */
+/** Move the page as a whole. Spatial motion belongs to the panel, while
+ * fades and edge-anchored transitions must never overshoot their bounds. */
 final class SlintMotion {
-    static final PathInterpolator ENTER=new PathInterpolator(.18f,.82f,.22f,1f);
+    static final Interpolator ENTER=MaterialMotion.SLOW_EFFECTS;
     static final PathInterpolator EXIT=new PathInterpolator(.4f,0,.72f,1);
-    static final PathInterpolator SPATIAL=new PathInterpolator(.2f,.85f,.25f,1);
+    static final Interpolator SPATIAL=MaterialMotion.SPATIAL;
     private static final WeakHashMap<View,View> shades=new WeakHashMap<>();
     private SlintMotion(){}
 
@@ -35,11 +36,26 @@ final class SlintMotion {
 
     static void shade(View sheet,View shade){ shades.put(sheet,shade); }
     static void show(Dialog dialog,View root,boolean page){
+        show(dialog,root,page,false);
+    }
+    static void show(Dialog dialog,View root,boolean page,boolean reverse){
         if(dialog.getWindow()!=null)dialog.getWindow().setWindowAnimations(0);
         dialog.show();
-        enter(dialog,root,page,false);
+        enter(dialog,root,page,false,reverse);
+    }
+    static void replace(Dialog dialog){
+        if(dialog instanceof PanelDialog owner && owner.page!=null) {
+            owner.page.animate().cancel();
+            View shade=shades.get(owner.page);
+            if(shade!=null)shade.animate().cancel();
+            owner.closing=false;
+        }
+        dialog.dismiss();
     }
     static void enter(Dialog dialog,View root,boolean page,boolean search){
+        enter(dialog,root,page,search,false);
+    }
+    private static void enter(Dialog dialog,View root,boolean page,boolean search,boolean reverse){
         if(dialog instanceof PanelDialog owner) {
             owner.page=root;
             owner.full=page;
@@ -47,6 +63,13 @@ final class SlintMotion {
             owner.closing=false;
         }
         if(!ValueAnimator.areAnimatorsEnabled())return;
+        // A parent sheet is already underneath the detail conceptually.
+        // Replaying the full slide-up on Back makes the map flash through.
+        if(reverse && !page) {
+            root.setTranslationY(0);
+            root.setAlpha(1);
+            return;
+        }
         View shade=shades.get(root);
         if(shade!=null){
             shade.setAlpha(0);
@@ -54,10 +77,10 @@ final class SlintMotion {
         }
         if(page){
             float offset=24*root.getResources().getDisplayMetrics().density;
-            root.setTranslationX(search?0:offset);
+            root.setTranslationX(search?0:reverse?-offset:offset);
             root.setTranslationY(search?offset:0);
-            root.setAlpha(0);
-            root.animate().translationX(0).translationY(0).alpha(1).setDuration(230).setInterpolator(ENTER).start();
+            root.setAlpha(search?0:reverse?.84f:.9f);
+            root.animate().translationX(0).translationY(0).alpha(1).setDuration(reverse?200:240).setInterpolator(MaterialMotion.EFFECTS).start();
             return;
         }
         // The window is sized only after show(). Take the real height at
@@ -67,8 +90,8 @@ final class SlintMotion {
                 if(b<=t)return;
                 view.removeOnLayoutChangeListener(this);
                 if(dialog instanceof PanelDialog owner && owner.closing)return;
-                view.setTranslationY((b-t)*1.05f);
-                view.animate().translationY(0).setDuration(260).setInterpolator(ENTER).start();
+                view.setTranslationY(b-t);
+                view.animate().translationY(0).setDuration(300).setInterpolator(ENTER).start();
             }
         });
     }
@@ -132,7 +155,8 @@ final class SlintMotion {
                     float travelled=Math.max(0,root.getTranslationY()-initial)/d;
                     if(type==MotionEvent.ACTION_UP && moving &&
                         dismissDrag(travelled,root.getHeight()/d,e.getEventTime()-start))dismiss.run();
-                    else root.animate().translationY(0).alpha(1).setDuration(180).setInterpolator(SPATIAL).start();
+                    else if(!ValueAnimator.areAnimatorsEnabled())root.setTranslationY(0);
+                    else root.animate().translationY(0).alpha(1).setDuration(260).setInterpolator(SPATIAL).start();
                 }
                 return true;
             }

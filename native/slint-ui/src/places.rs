@@ -20,6 +20,11 @@ fn number(value: &Value, key: &str) -> i32 {
 fn color(value: &Value, key: &str) -> Color {
     Color::from_argb_encoded(number(value, key) as u32)
 }
+fn badge_count(value: &Value) -> i32 {
+    value["badgeCount"].as_i64()
+        .map(|n| n.clamp(0, 4) as i32)
+        .unwrap_or_else(|| text(value, "badge").chars().count().min(4) as i32)
+}
 // Same relative luminance threshold as bookmark-style.js and the map sprite
 // renderer. A custom symbol must keep its colour on every screen.
 pub(super) fn bookmark_ink(fill: Color) -> Color {
@@ -35,12 +40,47 @@ fn chip(value: &Value) -> PlaceChip {
         title: text(value, "title"),
         icon: text(value, "icon"),
         badge: text(value, "badge"),
+        badge_count: badge_count(value),
         color: color(value, "color"),
         marker_ink: bookmark_ink(color(value, "color")),
         action: number(value, "action"),
         plus: value["plus"].as_bool().unwrap_or_default(),
     }
 }
+
+// The viewport is virtualized, so row extents need to be known before
+// creating text components. Estimate word wrapping at the M3 body sizes
+// and reserve an entire second (or third) line when a label needs it.
+fn lines(text: &str, width: f32, size: f32, limit: u8) -> f32 {
+    if text.is_empty() { return 0.; }
+    let estimate = |word: &str| word.chars().map(|c| match c {
+        'i' | 'l' | 'I' | '1' | '.' | ',' | ':' | ';' | '!' | '|' => size * 0.30,
+        'm' | 'w' | 'M' | 'W' | 'Ж' | 'Ш' | 'Щ' | 'ж' | 'ш' | 'щ' | 'Ю' | 'ю' => size * 0.86,
+        c if c.is_ascii_uppercase() => size * 0.67,
+        c if c.is_ascii() || ('а'..='я').contains(&c) || c == 'ё' => size * 0.56,
+        _ => size * 0.66,
+    }).sum::<f32>();
+    let mut current = 0.;
+    let mut count = 1u8;
+    for word in text.split_whitespace() {
+        let word = estimate(word);
+        let space = if current > 0. { size * 0.29 } else { 0. };
+        if current + space + word > width && current > 0. {
+            count = count.saturating_add(1);
+            current = 0.;
+        }
+        if word > width {
+            let whole = (word / width).ceil();
+            count = count.saturating_add((whole - 1.) as u8);
+            current = word - (whole - 1.) * width;
+        } else {
+            current += (if current > 0. { size * 0.29 } else { 0. }) + word;
+        }
+        if count >= limit { return f32::from(limit); }
+    }
+    f32::from(count)
+}
+
 fn rows(value: &Value, width: f32, font_scale: f32) -> Vec<PlaceRow> {
     let Some(rows) = value.as_array() else {
         return Vec::new();
@@ -56,38 +96,31 @@ fn rows(value: &Value, width: f32, font_scale: f32) -> Vec<PlaceRow> {
             let kind = number(row, "kind");
             let title = text(row, "title");
             let subtitle = text(row, "subtitle");
+            let mut title_height = 0.;
+            let mut subtitle_height = 0.;
+            let badge_count = badge_count(row);
             let extent = match kind {
                 0 => {
                     let controls =
                         (number(row, "secondary") > 0) as u8 + (number(row, "tertiary") > 0) as u8;
-                    let badge_width = if !text(row, "badge").is_empty()
-                        && text(row, "badge").chars().count() > 2
-                        && number(row, "color") != 0 {54.} else {36.};
-                    let labels = (width - 20. - badge_width - controls as f32 * 44.).max(60.);
-                    let lines = |s: &str, average_width: f32, limit: f32| {
-                        if s.is_empty() {
-                            0.
-                        } else {
-                            (s.chars().count() as f32 * average_width * font_scale / labels)
-                                .ceil()
-                                .clamp(1., limit)
-                        }
-                    };
-                    let title_lines = lines(&title, 7.5, if subtitle.is_empty() { 3. } else { 2. });
-                    let subtitle_lines = lines(&subtitle, 6.5, 2.);
-                    (14. + 19. * font_scale * title_lines
-                        + 17. * font_scale * subtitle_lines
-                        + if subtitle.is_empty() { 0. } else { 2. })
-                    .max(56.)
+                    let badge_width = if badge_count > 2 && number(row, "color") != 0 {54.} else {36.};
+                    let labels = (width - 24. - badge_width - controls as f32 * 44.).max(40.);
+                    let title_lines = lines(&title, labels, 16. * font_scale, if subtitle.is_empty() { 3 } else { 2 });
+                    let subtitle_lines = lines(&subtitle, labels, 14. * font_scale, 2);
+                    title_height = title_lines * (21. * font_scale).ceil();
+                    subtitle_height = subtitle_lines * (19. * font_scale).ceil();
+                    (16. + title_height + subtitle_height + if subtitle.is_empty() { 0. } else { 2. })
+                        .max(if subtitle.is_empty() { 56. } else { 64. })
                 }
                 1 | 4 => 52.,
-                2 => 29.,
-                5 => {
-                    let lines = (title.chars().count() as f32 * 7. * font_scale
-                        / (width - 10.).max(90.))
-                    .ceil()
-                    .clamp(1., 4.);
-                    (10. + lines * 19. * font_scale).max(34.)
+                2 => (29. * font_scale).max(29.),
+                5 | 9 => {
+                    let lines = lines(&title, (width - 10.).max(90.), 14. * font_scale, 4);
+                    (14. + lines * (19. * font_scale).ceil()).max(38.)
+                }
+                8 => {
+                    let available = (width * 0.59).max(60.);
+                    (16. + lines(&subtitle, available, 14. * font_scale, 2) * (19. * font_scale).ceil()).max(48.)
                 }
                 _ => 48.,
             };
@@ -99,8 +132,11 @@ fn rows(value: &Value, width: f32, font_scale: f32) -> Vec<PlaceRow> {
                 extent,
                 title,
                 subtitle,
+                title_height,
+                subtitle_height,
                 icon: text(row, "icon"),
                 badge: text(row, "badge"),
+                badge_count,
                 color: color(row, "color"),
                 marker_ink: bookmark_ink(color(row, "color")),
                 accented: row["accented"].as_bool().unwrap_or_default(),
@@ -154,6 +190,10 @@ impl Panel for PlacesPanel {
         let scroll = self.component.get_scroll_position().round() as i32;
         if self.previous_scroll.replace(scroll) != scroll { -scroll-1 } else { 0 }
     }
+    fn reduce_motion(&self, reduced: bool) {
+        self.component.global::<super::ui::Material>().set_reduced(reduced);
+    }
+
     fn hide(&self) {
         let _ = self.component.hide();
     }
@@ -181,19 +221,36 @@ mod tests {
     fn place_rows_preserve_badges_and_actions() {
         let model = serde_json::json!([{
             "kind":0,"title":"Дом","subtitle":"Невский проспект",
-            "action":101,"secondary":102,"tertiary":103,"badge":"🏠",
+            "action":101,"secondary":102,"tertiary":103,"badge":"👨‍👩‍👧‍👦","badgeCount":1,
             "color": -16776961,"accented":true
         },{
             "kind":1,"chips":[{"title":"Работа","icon":"WORK","action":104,"plus":true}]
         }]);
         let got = rows(&model, 360., 1.);
         use slint::Model;
-        assert_eq!(got[0].badge, "🏠");
+        assert_eq!(got[0].badge, "👨‍👩‍👧‍👦");
+        assert_eq!(got[0].badge_count, 1);
         assert_eq!(got[0].color, Color::from_argb_encoded(0xff0000ff));
         assert_eq!(got[0].secondary, 102);
         assert!(got[0].accented);
         assert_eq!(got[1].chips.row_data(0).unwrap().title, "Работа");
         assert!(got[1].chips.row_data(0).unwrap().plus);
+    }
+
+    #[test]
+    fn long_result_labels_reserve_lines_before_the_trailing_actions() {
+        let model = serde_json::json!([{
+            "kind":0,"title":"Станция метро «Проспект Большевиков»",
+            "subtitle":"Остановка на северо-востоке от станции метро",
+            "secondary":102,"tertiary":103,"badge":"СПб","badgeCount":3,"color":-16776961
+        }]);
+        let row = rows(&model, 280., 1.1).remove(0);
+        assert_eq!(row.title_height, 48.);
+        assert_eq!(row.subtitle_height, 42.);
+        assert!(row.extent >= row.title_height + row.subtitle_height + 18.);
+        let compact = rows(&serde_json::json!([{"kind":0,"title":"Дом"}]), 280., 1.).remove(0);
+        assert_eq!(compact.extent, 56.);
+        assert_eq!(compact.subtitle_height, 0.);
     }
     fn click(window: &crate::MinimalSoftwareWindow, x: f32, y: f32) {
         use crate::{LogicalPosition, PointerEventButton, WindowEvent};
@@ -221,6 +278,8 @@ mod tests {
                     "subtitle":"Санкт-Петербург","icon":"PIN",
                     "action":100+i,"secondary":200+i,"secondaryIcon":"DIRECTIONS",
                     "tertiary":300+i,"tertiaryIcon":"CLOSE",
+                    "color":if i==0 { 0xff3272dc_u32 as i32 } else { 0 },
+                    "badge":if i==0 {"👨‍👩‍👧‍👦"}else{""},"badgeCount":if i==0 {1}else{0}
                 })
             })
             .collect::<Vec<_>>();
@@ -237,6 +296,10 @@ mod tests {
             renderer.render(&mut pixels, 360);
         }));
         assert_eq!(pixels[0].alpha, 255);
+        // The leading marker keeps its 4dp inset even if two trailing
+        // buttons reserve 88dp at the opposite edge of the row.
+        let marker = pixels[(120+32)*360+9];
+        assert!(i16::from(marker.blue) > i16::from(marker.red) + 80, "marker must be at the left edge");
         click(&window, 18., 22.);
         assert_eq!(panel.action(), 1);
         click(&window, 180., 75.);

@@ -30,13 +30,13 @@ final class SlintOfflineModel {
     }
     void input(TextView view,int id,Runnable callback){
         if(view.getVisibility()!=View.VISIBLE)return;
-        if(view.isEnabled())actions.put(id,callback);
+        if(view.isEnabled())actions.put(id,()->{ if(view.isEnabled() && view.getVisibility()==View.VISIBLE)callback.run(); });
         rows.put(object("kind",Kind.INPUT.ordinal(),"title",view.getText().toString(),"action",view.isEnabled()?id:0));
     }
     JSONObject button(Button view,int id,int tone){
         if(view.getVisibility()!=View.VISIBLE)return null;
         int action=view.isEnabled()?id:0;
-        if(action!=0)actions.put(action,view::performClick);
+        if(action!=0)actions.put(action,()->{ if(view.isEnabled() && view.getVisibility()==View.VISIBLE)view.performClick(); });
         return object("title",view.getText().toString(),"action",action,"tone",tone);
     }
     void buttons(JSONObject... buttons){

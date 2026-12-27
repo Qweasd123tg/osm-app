@@ -1,7 +1,12 @@
 package app.sloi.map;
 
+import android.content.res.ColorStateList;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -16,8 +21,6 @@ import android.widget.TextView;
 import org.json.JSONObject;
 import org.json.JSONArray;
 import static app.sloi.map.NativePlacesStore.object;
-import org.maplibre.android.camera.CameraUpdateFactory;
-import org.maplibre.android.geometry.LatLng;
 import org.maplibre.android.maps.MapLibreMap;
 
 import java.util.ArrayList;
@@ -41,14 +44,14 @@ final class NativeTransportPanel {
     private SlintScene scene;
     private final List<Runnable> commands = new ArrayList<>();
     private LinearLayout content;
-    private LinearLayout tabs;
+    private LinearLayout tabs,header;
+    private ScrollView scroll;
     private LinearLayout sticky;
-    private Button hideControl;
     private boolean metroTab;
     private String selectedStation="";
     private List<Line> metroLines;
     private boolean metroLoading;
-    private Runnable watches;
+    private Runnable watches,filterAction;
 
     NativeTransportPanel(NativeMapActivity activity, MapLibreMap map, NativePlaces places,
                          NativeMetroLayer metro, NativePresets presets, LabMobility mobility, Runnable layersChanged) {
@@ -61,9 +64,16 @@ final class NativeTransportPanel {
         this.layersChanged=layersChanged;
     }
 
+    void setFilterAction(Runnable action) { filterAction=action; }
     void setWatches(Runnable action) { watches = action; }
 
     boolean visible() { return panel!=null; }
+    void layersChanged() {
+        if(!visible())return;
+        if(!metro.enabled() || metro.panelSelected().isEmpty())selectedStation="";
+        panel.setBackground(round(surface(),28));
+        render();
+    }
     boolean back() {
         if (!visible()) return false;
         close();
@@ -83,10 +93,11 @@ final class NativeTransportPanel {
         if (visible()) { close(); return; }
         if (activity.isFinishing() || !(activity.findViewById(android.R.id.content) instanceof FrameLayout root)) return;
         panel=column();
-        panel.setPadding(dp(14),dp(6),dp(14),dp(6));
-        panel.setBackground(round(surface(),24));
+        panel.setPadding(panelPadding(),dp(8),panelPadding(),dp(12));
+        panel.setBackground(round(surface(),28));
         panel.setElevation(dp(6));
         panel.setClickable(true);
+        panel.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         if(useSlint)scene=SlintScene.create(activity,SlintScene.TRANSPORT,this::activate,()->{
             if(panel==null||scene==null)return;
             close(false,false);
@@ -99,7 +110,7 @@ final class NativeTransportPanel {
             scene.setOnTouchListener(new View.OnTouchListener(){
                 boolean captured;
                 public boolean onTouch(View v,MotionEvent event){
-                    if(event.getActionMasked()==MotionEvent.ACTION_DOWN)captured=event.getY()<dp(21);
+                    if(event.getActionMasked()==MotionEvent.ACTION_DOWN)captured=event.getY()<dp(22);
                     return captured && grip.onTouch(v,event);
                 }
             });
@@ -110,46 +121,121 @@ final class NativeTransportPanel {
     private void androidBody(){
         FrameLayout handle=new FrameLayout(activity);
         View grip=new View(activity);
-        grip.setBackground(round(dark()?0xff465262:0xffd8dee8,4));
-        handle.addView(grip,new FrameLayout.LayoutParams(dp(36),dp(4),Gravity.CENTER));
+        grip.setBackground(round(muted(),2));
+        grip.setAlpha(.4f);
+        handle.addView(grip,new FrameLayout.LayoutParams(dp(32),dp(4),Gravity.CENTER));
         panel.addView(handle,MATCH,dp(14));
         handle.setOnTouchListener(SlintMotion.drag(panel,this::close));
 
-        LinearLayout header=new LinearLayout(activity);
+        header=new LinearLayout(activity);
         header.setGravity(Gravity.CENTER_VERTICAL);
         tabs=new LinearLayout(activity);
-        tabs.setPadding(dp(3),dp(3),dp(3),dp(3));
-        tabs.setBackground(round(neutral(),17));
-        header.addView(tabs,new LinearLayout.LayoutParams(0,dp(44),1));
-        hideControl=button("Скрыть",null,neutral(),ink(),()->activate(4));
-        LinearLayout.LayoutParams hideBounds=new LinearLayout.LayoutParams(dp(68),dp(44));
-        hideBounds.leftMargin=dp(6);header.addView(hideControl,hideBounds);
-        Button dismiss=button("","CLOSE",Color.TRANSPARENT,muted(),this::close);
-        dismiss.setContentDescription("Закрыть транспорт");
-        LinearLayout.LayoutParams closeParams=new LinearLayout.LayoutParams(dp(44),dp(44));
-        closeParams.leftMargin=dp(6);
-        header.addView(dismiss,closeParams);
-        panel.addView(header,MATCH,dp(46));
+        panel.addView(header,MATCH,WRAP);
 
         sticky=column();
         panel.addView(sticky,MATCH,WRAP);
-        ScrollView scroll=new ScrollView(activity);
+        scroll=new ScrollView(activity);
         scroll.setFillViewport(false);
         content=column();
         scroll.addView(content,MATCH,WRAP);
         panel.addView(scroll,new LinearLayout.LayoutParams(MATCH,0,1));
     }
+
+    private int panelWidth(){
+        return Math.min(dp(520),activity.getResources().getDisplayMetrics().widthPixels-dp(20));
+    }
+
+    private int panelPadding(){
+        return dp(panelWidth()<dp(340)?10:14);
+    }
+
+    private int bodyWidth(){
+        return panelWidth()-2*panelPadding();
+    }
+
+    private int naturalTextWidth(String title,int size){
+        // Use the same Android type metrics as the actual accessible buttons.
+        TextView probe=label(title,size,ink());
+        probe.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        return (int)Math.ceil(probe.getPaint().measureText(title));
+    }
+
+    private boolean separateHide(boolean live){
+        if(!live)return false;
+        int tabsWidth=2*(Math.max(naturalTextWidth("Наборы",14),naturalTextWidth("Метро",14))+dp(16));
+        int hideWidth=Math.max(dp(70),naturalTextWidth("Скрыть",14)+dp(16));
+        return tabsWidth+hideWidth+dp(56)>bodyWidth();
+    }
+
+    private void renderHeader(){
+        header.removeAllViews();
+        tabs.removeAllViews();
+        MaterialPalette colors=palette();
+        boolean live=metroTab?metro.enabled():mobility.liveEnabled();
+        boolean compact=separateHide(live);
+        int hideWidth=Math.max(dp(70),naturalTextWidth("Скрыть",14)+dp(16));
+        int tabWidth=(bodyWidth()-dp(48)-(live&&!compact?hideWidth+dp(4):0))/2;
+        // Reserve padding on both sides, the full 20dp glyph and the
+        // Android compound-drawable gap, equally for both tabs.
+        boolean iconsFit=tabWidth>=Math.max(naturalTextWidth("Наборы",14),naturalTextWidth("Метро",14))+dp(52);
+        for(int i=0;i<2;i++){
+            final boolean metro=i==1;
+            boolean selected=metro==metroTab;
+            String title=metro?"Метро":"Наборы";
+            String mark=iconsFit?(metro?"METROTAB":"CITYBUS"):null;
+            FrameLayout slot=new FrameLayout(activity);
+            Button tab=button(title,mark,Color.TRANSPARENT,selected?colors.primary:colors.muted,()->selectTab(metro));
+            tab.setSelected(selected);
+            tab.setTextSize(14);
+            tab.setLetterSpacing(0);
+            tab.setSingleLine();
+            tab.setPadding(dp(5),0,dp(5),0);
+            slot.addView(tab,MATCH,MATCH);
+            if(selected){
+                View indicator=new View(activity);
+                indicator.setBackground(round(colors.primary,3));
+                indicator.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                slot.addView(indicator,new FrameLayout.LayoutParams(
+                    Math.max(1,Math.min(dp(74),tabWidth-dp(12))),dp(3),Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL));
+            }
+            tabs.addView(slot,new LinearLayout.LayoutParams(0,dp(48),1));
+        }
+        header.addView(tabs,new LinearLayout.LayoutParams(0,dp(48),1));
+
+        if(live&&!compact){
+            Button hide=button("Скрыть",null,Color.TRANSPARENT,colors.primary,()->activate(4));
+            hide.setTextSize(14);
+            LinearLayout.LayoutParams bounds=new LinearLayout.LayoutParams(hideWidth,dp(48));
+            bounds.leftMargin=dp(4);
+            header.addView(hide,bounds);
+        }
+        Button close=button("","CLOSE",Color.TRANSPARENT,colors.muted,this::close);
+        SlintRender.icon(close,"CLOSE",colors.muted,dp(24));
+        close.setContentDescription("Закрыть транспорт");
+        header.addView(close,new LinearLayout.LayoutParams(dp(48),dp(48)));
+    }
+
+    private void addCompactHide(){
+        if(!separateHide(metroTab?metro.enabled():mobility.liveEnabled()))return;
+        Button hide=button("Скрыть",null,Color.TRANSPARENT,palette().primary,()->activate(4));
+        LinearLayout.LayoutParams bounds=new LinearLayout.LayoutParams(WRAP,WRAP);
+        bounds.gravity=Gravity.END;
+        content.addView(hide,bounds);
+    }
+
     private void attach(FrameLayout root){
-        int cardWidth=Math.min(dp(520),activity.getResources().getDisplayMetrics().widthPixels-dp(20));
+        int cardWidth=panelWidth();
         FrameLayout.LayoutParams bounds=new FrameLayout.LayoutParams(cardWidth,dp(218),Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
         int nav=dp(24);
         if(root.getRootWindowInsets()!=null)nav=Math.max(nav,root.getRootWindowInsets().getSystemWindowInsetBottom());
         bounds.setMargins(dp(10),0,dp(10),nav);
         activity.controls().transportPanel(true);
         root.addView(panel,bounds);
-        panel.setAlpha(.25f);
-        panel.setTranslationY(dp(18));
-        panel.animate().translationY(0).alpha(1).setDuration(230).setInterpolator(SlintMotion.ENTER).start();
+        if(android.animation.ValueAnimator.areAnimatorsEnabled()){
+            panel.setAlpha(.25f);
+            panel.setTranslationY(dp(24));
+            panel.animate().translationY(0).alpha(1).setDuration(240).setInterpolator(SlintMotion.ENTER).start();
+        }
         render();
     }
 
@@ -163,13 +249,14 @@ final class NativeTransportPanel {
             selectedStation="";
             layersChanged.run();
         }
-        panel=content=tabs=sticky=null;
+        panel=content=tabs=sticky=header=null;
+        scroll=null;
         if(scene!=null)scene.setEnabled(false);
         scene=null;
         commands.clear();
         if(existing.getParent() instanceof ViewGroup parent){
             existing.animate().cancel();
-            if(animated){
+            if(animated && android.animation.ValueAnimator.areAnimatorsEnabled()){
                 existing.setOnTouchListener((v,e)->true);
                 existing.animate().translationY(existing.getHeight()+dp(32)).alpha(0)
                     .setDuration(165).setInterpolator(SlintMotion.EXIT)
@@ -180,12 +267,14 @@ final class NativeTransportPanel {
     }
 
     private void selectTab(boolean next) {
-        if(metroTab && !next){
+        if(metroTab==next)return;
+        if(metroTab){
             metro.panelResetSelection();
             selectedStation="";
         }
         metroTab=next;
         render();
+        if(scroll!=null)scroll.scrollTo(0,0);
     }
 
     private void render() {
@@ -195,43 +284,69 @@ final class NativeTransportPanel {
             renderScene();
             return;
         }
-        hideControl.setVisibility((metroTab?metro.enabled():mobility.liveEnabled())?View.VISIBLE:View.GONE);
-        tabs.removeAllViews();
-        Button routes = button("Наборы","CITYBUS",metroTab?Color.TRANSPARENT:surface(),
-            metroTab?muted():accent(),()->selectTab(false));
-        Button subway = button("Метро","METROTAB",metroTab?surface():Color.TRANSPARENT,
-            metroTab?accent():muted(),()->selectTab(true));
-        routes.setTextSize(14);
-        subway.setTextSize(14);
-        routes.setSelected(!metroTab);
-        subway.setSelected(metroTab);
-        tabs.addView(routes,new LinearLayout.LayoutParams(0,MATCH,1));
-        tabs.addView(subway,new LinearLayout.LayoutParams(0,MATCH,1));
+        renderHeader();
         content.removeAllViews();
         sticky.removeAllViews();
         sticky.setVisibility(metroTab?View.VISIBLE:View.GONE);
+        addCompactHide();
         if(metroTab)renderMetro();
         else renderRoutes();
         layout();
     }
 
-    private void layout(){
-        int height=218;
+    // Same geometry as transport.slint: 82dp header, 86dp for line
+    // selection and title, 52dp per station and 12dp bottom inset.
+    static int stationHeightDp(int count) {
+        return 180+Math.min(234,52*Math.min(5,Math.max(1,count)));
+    }
+
+    // Measure the requested line for both camera fitting and layout. During
+    // selection metro.panelSelected() still points to the previous line.
+    private int panelHeight(String selectedLine,boolean live) {
+        int desired;
         if(metroTab) {
-            if(!metro.panelSelected().isEmpty())height=356;
-        } else {
+            if(metroLines==null||metroLines.isEmpty())desired=164;
+            else if(selectedLine.isEmpty())desired=148+52*metroLines.size();
+            else {
+                desired=414;
+                for(Line line:metroLines)if(line.id().equals(selectedLine)){
+                    desired=stationHeightDp(line.stations().size());
+                    break;
+                }
+            }
+        }else{
             int count=presets.panelState().presets().size();
             boolean recent=!places.recentTransport().isEmpty();
-            if(count>1||(count==1&&recent))height=372;
-            else if(count==1||recent||mobility.liveEnabled())height=288;
+            desired=214+(recent?56:0)+(mobility.liveEnabled()?48:0)+Math.min(240,count*84);
         }
-        int cap=Math.round(activity.getResources().getDisplayMetrics().heightPixels*.50f);
+        if(scene==null){
+            float scale=Math.max(1f,activity.getResources().getConfiguration().fontScale);
+            // Preserve room for wrapped actions in the Android fallback. Its
+            // content remains scrollable, including the compact header action.
+            desired+=Math.round((scale-1f)*(metroTab?80:110));
+            if(separateHide(live))desired+=48;
+        }
+        int available=activity.getResources().getDisplayMetrics().heightPixels;
+        int cap=Math.max(Math.round(available*.55f),Math.min(dp(232),available-dp(96)));
+        return Math.max(1,Math.min(dp(desired),cap));
+    }
+
+    private void layout(){
         ViewGroup.LayoutParams layout=panel.getLayoutParams();
-        int next=Math.min(dp(height),cap);
-        if(layout.height!=next){layout.height=next;panel.setLayoutParams(layout);}
+        int next=panelHeight(metro.panelSelected(),metroTab?metro.enabled():mobility.liveEnabled());
+        if(layout.height!=next){
+            int before=panel.getHeight();
+            layout.height=next;
+            panel.setLayoutParams(layout);
+            if(before>0 && android.animation.ValueAnimator.areAnimatorsEnabled()){
+                float shift=panel.getTranslationY()+next-before;
+                panel.animate().cancel();
+                panel.setTranslationY(shift);
+                panel.animate().translationY(0).alpha(1).setDuration(240).setInterpolator(MaterialMotion.EFFECTS).start();
+            }
+        }
         activity.controls().transportPanel(next);
         layersChanged.run();
-
     }
 
     private int command(Runnable action) {
@@ -251,7 +366,7 @@ final class NativeTransportPanel {
             case 5 -> {close();places.transportSearch(this::reopen);}
             case 6 -> {presets.panelChoose(null);render();}
             case 7 -> {close();if(presets.panelState().presets().isEmpty())presets.newPreset(this::reopen);else presets.menu(this::reopen);}
-            case 8 -> {close();mobility.openFilterOptions();}
+            case 8 -> {if(filterAction!=null)filterAction.run();}
             case 9 -> {close();if(watches!=null)watches.run();}
             case 10 -> {metroLines=null;render();}
         }
@@ -266,16 +381,18 @@ final class NativeTransportPanel {
                     case "tram"->"TRAM";case "trolley"->"TROLLEY";default->"CITYBUS";
                 };
                 int tint=switch(mark){case "TRAM"->0xffeb5a2b;case "TROLLEY"->0xffc48900;default->0xff1a73f0;};
-                recent.put(object("label",row.optString("number"),"mark",mark,"tint",tint,
+                recent.put(object("label",row.optString("number"),"mark",mark,"tint",visibleTint(tint,neutral()),
                     "command",command(()->{close();places.openRecentTransport(row,this::reopen);})));
             }
             NativePresets.State state=presets.panelState();
             for(NativePresets.Preset preset:state.presets()){
                 JSONArray chips=new JSONArray();
+                boolean selected=presets.panelSelected(preset);
+                int chipFill=selected?surface():neutral();
                 for(NativePresets.Route routeEntry:preset.routes())
                     chips.put(object("label",routeEntry.number(),"mark",routeMark(routeEntry.type()),
-                        "tint",Color.parseColor(routeEntry.color())));
-                items.put(object("label",preset.name(),"chips",chips,"selected",presets.panelSelected(preset),
+                        "tint",visibleTint(Color.parseColor(routeEntry.color()),chipFill)));
+                items.put(object("label",preset.name(),"chips",chips,"selected",selected,
                     "command",command(()->{presets.panelChoose(preset.id());render();})));
             }
         }else if(metroLines!=null&&!metroLines.isEmpty()){
@@ -286,14 +403,15 @@ final class NativeTransportPanel {
                 int tint=Color.parseColor(line.color());
                 int cmd=command(()->choose(current?"":line.id(),!current));
                 JSONObject entry=object("number",line.id(),"label",line.name(),"selected",current,
-                        "tint",tint,"command",cmd);
+                        "tint",tint,"numberInk",numberInk(tint),"command",cmd);
                 lines.put(entry);
                 if(selected.isEmpty())items.put(entry);
                 if(current){
                     route=line.name();
                     for(Station station:line.stations()){
+                        boolean focused=station.id().equals(selectedStation);
                         items.put(object("label",station.name()+(station.closed()?" (закрыта)":""),
-                            "tint",tint,"selected",station.id().equals(selectedStation),
+                            "tint",visibleTint(tint,focused?accentSoft():surface()),"selected",focused,
                             "command",command(()->selectStation(station))));
                     }
                 }
@@ -314,90 +432,108 @@ final class NativeTransportPanel {
     }
 
     private void renderRoutes() {
-        TextView search=label("Номер маршрута или остановка",14,muted());
-        SlintRender.icon(search,"SEARCH",muted(),dp(19));
-        search.setCompoundDrawablePadding(dp(10));
-        search.setPadding(dp(12),0,dp(12),0);
-        GradientDrawable field=round(dark()?0xff292f3a:0xfff4f6fb,14);
-        field.setStroke(dp(1),dark()?0xff465262:0xffdce3ee);
-        search.setBackground(field);
+        MaterialPalette colors=palette();
+        Button search=button("Номер маршрута или остановка","SEARCH",colors.container,colors.muted,()->{
+            close();places.transportSearch(this::reopen);
+        });
+        search.setTextSize(16);
+        SlintRender.icon(search,"SEARCH",colors.muted,dp(24));
+        search.setPadding(dp(16),dp(9),dp(16),dp(9));
+        search.setMinHeight(dp(56));search.setMinimumHeight(dp(56));
         search.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-        search.setOnClickListener(v->{close();places.transportSearch(this::reopen);});
-        search.setFocusable(true);
-        LinearLayout.LayoutParams queryParams=new LinearLayout.LayoutParams(MATCH,dp(46));
+        LinearLayout.LayoutParams queryParams=new LinearLayout.LayoutParams(MATCH,WRAP);
         queryParams.topMargin=dp(6);
         content.addView(search,queryParams);
+
         LinearLayout actions=new LinearLayout(activity);
-        Button all=button("Все маршруты","ROUTE",allSelected()?0xff305fbc:neutral(),allSelected()?Color.WHITE:ink(),()->{
-            presets.panelChoose(null);
-            render();
-        });
-        all.setSelected(allSelected());
+        boolean showIcon=bodyWidth()>=dp(350)*activity.getResources().getConfiguration().fontScale;
+        boolean allActive=allSelected();
+        Button all=button("Все маршруты",showIcon?"ROUTE":null,
+            allActive?colors.primary:colors.container,allActive?colors.onPrimary:colors.ink,()->{
+                presets.panelChoose(null);render();
+            });
+        all.setSelected(allActive);
         NativePresets.State state=presets.panelState();
         boolean empty=state.presets().isEmpty();
-        Button create=button(empty?"Создать набор":"Изменить наборы",empty?"PLUS":"EDIT",accentSoft(),accent(),()->{
-            close();
-            if(empty)presets.newPreset(this::reopen);else presets.menu(this::reopen);
-        });
-        actions.addView(all,new LinearLayout.LayoutParams(0,dp(44),1));
-        LinearLayout.LayoutParams createParams=new LinearLayout.LayoutParams(0,dp(44),1);
-        createParams.leftMargin=dp(6);
+        Button create=button(empty?"Создать набор":"Изменить наборы",
+            showIcon?(empty?"PLUS":"EDIT"):null,colors.selected,colors.onSelected,()->{
+                close();
+                if(empty)presets.newPreset(this::reopen);else presets.menu(this::reopen);
+            });
+        actions.addView(all,new LinearLayout.LayoutParams(0,MATCH,1));
+        LinearLayout.LayoutParams createParams=new LinearLayout.LayoutParams(0,MATCH,1);
+        createParams.leftMargin=dp(8);
         actions.addView(create,createParams);
         addGapRow(actions);
         for(NativePresets.Preset preset:state.presets()){
             boolean selected=presets.panelSelected(preset);
-            LinearLayout saved=column();saved.setPadding(dp(10),dp(10),dp(10),dp(10));
-            saved.setBackground(round(selected?accentSoft():Color.TRANSPARENT,14));
-            TextView name=label(preset.name(),14,ink());
-            name.setTypeface(null,android.graphics.Typeface.BOLD);name.setSingleLine();
-            saved.addView(name,MATCH,dp(18));
-            LinearLayout.LayoutParams routesBounds=new LinearLayout.LayoutParams(MATCH,WRAP);routesBounds.topMargin=dp(6);
+            LinearLayout saved=actionRow(selected?colors.selected:Color.TRANSPARENT,
+                selected?colors.onSelected:colors.ink);
+            saved.setOrientation(LinearLayout.VERTICAL);
+            saved.setPadding(dp(12),dp(12),dp(12),dp(12));
+            LinearLayout title=new LinearLayout(activity);
+            title.setGravity(Gravity.CENTER_VERTICAL);
+            TextView name=label(preset.name(),14,selected?colors.onSelected:colors.ink);
+            name.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+            title.addView(name,new LinearLayout.LayoutParams(0,WRAP,1));
+            if(selected){
+                TextView check=label("",14,colors.onSelected);
+                SlintRender.icon(check,"CHECK",colors.onSelected,dp(20));
+                LinearLayout.LayoutParams gap=new LinearLayout.LayoutParams(dp(20),dp(20));
+                gap.leftMargin=dp(8);
+                title.addView(check,gap);
+            }
+            saved.addView(title,MATCH,WRAP);
+            LinearLayout.LayoutParams routesBounds=new LinearLayout.LayoutParams(MATCH,WRAP);
+            routesBounds.topMargin=dp(6);
             saved.addView(presets.preview(preset,selected),routesBounds);
-            saved.setOnClickListener(v->{presets.panelChoose(preset.id());render();});saved.setFocusable(true);
-            saved.setSelected(selected);addGapRow(saved);
+            saved.setOnClickListener(v->{presets.panelChoose(preset.id());render();});
+            saved.setSelected(selected);
+            saved.setContentDescription(preset.name()+". "+preset.preview());
+            hideAccessibleChildren(saved);
+            addGapRow(saved);
         }
+
         List<JSONObject> recent=places.recentTransport();
         if(!recent.isEmpty()){
             HorizontalScrollView rail=new HorizontalScrollView(activity);
             rail.setHorizontalScrollBarEnabled(false);
             LinearLayout row=new LinearLayout(activity);
+            row.setGravity(Gravity.CENTER_VERTICAL);
             TextView recentLabel=label("Недавние",12,muted());
-            row.addView(recentLabel,WRAP,dp(36));
+            row.addView(recentLabel,WRAP,dp(48));
             for(JSONObject entry:recent){
-                String symbol=switch(entry.optString("transportType")){
-                    case "tram" -> "TRAM";
-                    case "trolley" -> "TROLLEY";
-                    default -> "CITYBUS";
-                };
+                String symbol=routeMark(entry.optString("transportType"));
                 String number=entry.optString("number");
-                Button chip=button(number,symbol,neutral(),ink(),()->{
+                Button chip=button(number,symbol,colors.container,colors.ink,()->{
                     close();
                     places.openRecentTransport(entry,this::reopen);
                 });
                 int tint=switch(symbol){case "TRAM"->0xffeb5a2b;case "TROLLEY"->0xffc48900;default->0xff1a73f0;};
-                SlintRender.icon(chip,symbol,tint,dp(18));
+                SlintRender.icon(chip,symbol,visibleTint(tint,colors.container),dp(18));
                 chip.setSingleLine(true);
-                chip.setContentDescription(entry.optString("title"));
-                LinearLayout.LayoutParams chipParams=new LinearLayout.LayoutParams(WRAP,dp(36));
-                chipParams.leftMargin=dp(5);row.addView(chip,chipParams);
+                chip.setContentDescription(entry.optString("title",number));
+                chip.setBackground(ripple(colors.container,14,colors.ink));
+                LinearLayout.LayoutParams chipParams=new LinearLayout.LayoutParams(WRAP,WRAP);
+                chipParams.leftMargin=dp(6);row.addView(chip,chipParams);
             }
             rail.addView(row);addGapRow(rail);
         }
         if(mobility.liveEnabled()){
             LinearLayout more=new LinearLayout(activity);
-            Button filters=button("Виды транспорта",null,Color.TRANSPARENT,muted(),()->{
-                close();mobility.openFilterOptions();
+            Button filters=button("Виды транспорта",null,Color.TRANSPARENT,colors.accent,()->{
+                if(filterAction!=null)filterAction.run();
             });
-            more.addView(filters,new LinearLayout.LayoutParams(0,dp(40),1));
+            more.addView(filters,new LinearLayout.LayoutParams(0,MATCH,1));
             if(watches!=null){
-                Button watch=button("Слежение",null,Color.TRANSPARENT,muted(),()->{
+                Button watch=button("Слежение",null,Color.TRANSPARENT,colors.accent,()->{
                     close();watches.run();
                 });
-                more.addView(watch,new LinearLayout.LayoutParams(0,dp(40),1));
+                more.addView(watch,new LinearLayout.LayoutParams(0,MATCH,1));
             }
-            content.addView(more);
+            addGapRow(more);
         }
-        content.addView(new View(activity),MATCH,dp(12));
+        content.addView(new View(activity),MATCH,dp(8));
     }
 
     private void renderMetro(){
@@ -417,60 +553,130 @@ final class NativeTransportPanel {
             addGapRow(button("Повторить загрузку метро",null,neutral(),ink(),()->{metroLines=null;render();}));
             return;
         }
+        MaterialPalette colors=palette();
         String selected=metro.panelSelected();
+        HorizontalScrollView rail=new HorizontalScrollView(activity);
+        rail.setHorizontalScrollBarEnabled(false);
         LinearLayout choices=new LinearLayout(activity);
-        choices.setGravity(Gravity.CENTER_VERTICAL);
-        TextView all=label("Все",13,ink());
-        all.setGravity(Gravity.CENTER);
-        all.setBackground(round(neutral(),14));
-        all.setOnClickListener(v->choose("",true));
-        all.setFocusable(true);
-        choices.addView(all,new LinearLayout.LayoutParams(dp(44),dp(43)));
+        int cellWidth=Math.max(dp(48),bodyWidth()/(1+metroLines.size()));
+        Button all=button("Все",null,selected.isEmpty()?colors.selected:Color.TRANSPARENT,
+            selected.isEmpty()?colors.onSelected:colors.ink,()->choose("",true));
+        all.setSelected(selected.isEmpty());
+        all.setPadding(dp(4),dp(4),dp(4),dp(4));
+        choices.addView(all,new LinearLayout.LayoutParams(cellWidth,dp(48)));
         for(Line line:metroLines){
             int color=Color.parseColor(line.color());
-            FrameLayout cell=new FrameLayout(activity);
-            TextView number=label(line.id(),14,Color.WHITE);
-            number.setGravity(Gravity.CENTER);
-            number.setBackground(round(color,10));
-            number.setContentDescription("Линия "+line.id()+": "+line.name());
-            number.setSelected(line.id().equals(selected));
-            number.setOnClickListener(v->choose(line.id().equals(selected)?"":line.id(),!line.id().equals(selected)));
-            number.setFocusable(true);
-            cell.addView(number,new FrameLayout.LayoutParams(dp(28),dp(28),Gravity.CENTER));
-            cell.setOnClickListener(v->number.performClick());
-            LinearLayout.LayoutParams item=new LinearLayout.LayoutParams(0,dp(44),1);
-            choices.addView(cell,item);
+            boolean current=line.id().equals(selected);
+            FrameLayout cell=new FrameLayout(activity){
+                @Override public CharSequence getAccessibilityClassName(){return Button.class.getName();}
+            };
+            cell.setBackground(ripple(current?colors.selected:Color.TRANSPARENT,24,
+                current?colors.onSelected:colors.ink));
+            TextView number=lineBadge(line,color,current);
+            int badgeSize=badgeSize();
+            cell.addView(number,new FrameLayout.LayoutParams(badgeSize,badgeSize,Gravity.CENTER));
+            cell.setContentDescription("Линия "+line.id()+". "+line.name());
+            cell.setSelected(current);
+            cell.setOnClickListener(v->choose(current?"":line.id(),!current));
+            cell.setFocusable(true);
+            number.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            choices.addView(cell,new LinearLayout.LayoutParams(cellWidth,dp(48)));
         }
-        LinearLayout.LayoutParams choicesParams=new LinearLayout.LayoutParams(MATCH,dp(44));
+        rail.addView(choices);
+        LinearLayout.LayoutParams choicesParams=new LinearLayout.LayoutParams(MATCH,dp(48));
         choicesParams.topMargin=dp(6);
-        sticky.addView(choices,choicesParams);
+        sticky.addView(rail,choicesParams);
+        if(!selected.isEmpty()){
+            int index=0;
+            for(int i=0;i<metroLines.size();i++){
+                if(metroLines.get(i).id().equals(selected)){index=i+1;break;}
+            }
+            int offset=Math.max(0,index*cellWidth-(bodyWidth()-cellWidth)/2);
+            rail.post(()->rail.scrollTo(offset,0));
+        }
         for(Line line:metroLines){
             if(selected.isEmpty()){
-                LinearLayout row=new LinearLayout(activity);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                TextView badge=label(line.id(),14,Color.WHITE);
-                badge.setGravity(Gravity.CENTER);badge.setBackground(round(Color.parseColor(line.color()),12));
-                row.addView(badge,dp(28),dp(28));
-                row.setPadding(dp(7),0,dp(7),0);
-                TextView title=label(line.name(),14,ink());
-                title.setPadding(dp(12),0,0,0);
-                row.addView(title,new LinearLayout.LayoutParams(0,dp(44),1));
-                TextView next=label("›",18,muted());
+                int tint=Color.parseColor(line.color());
+                LinearLayout row=actionRow(Color.TRANSPARENT,colors.ink);
+                row.setPadding(dp(7),dp(6),dp(7),dp(6));
+                row.addView(lineBadge(line,tint,false),badgeSize(),badgeSize());
+                TextView title=label(line.name().replace("-","-\u200b"),15,colors.ink);
+                title.setPadding(dp(12),0,dp(8),0);
+                row.addView(title,new LinearLayout.LayoutParams(0,WRAP,1));
+                TextView next=label("",14,colors.muted);
+                SlintRender.icon(next,"CHEVRON",colors.muted,dp(20));
                 next.setGravity(Gravity.CENTER);
-                row.addView(next,dp(20),dp(44));
+                row.addView(next,dp(24),dp(24));
+                row.setContentDescription("Линия "+line.id()+". "+line.name());
                 row.setOnClickListener(v->choose(line.id(),true));
-                row.setFocusable(true);content.addView(row);
+                hideAccessibleChildren(row);
+                content.addView(row,MATCH,WRAP);
             }else if(line.id().equals(selected)){
-                content.addView(label(line.name(),14,muted()));
-                for(Station station:line.stations()){
-                    boolean pressed=station.id().equals(selectedStation);
-                    Button item=button(station.name()+(station.closed()?" (закрыта)":""),null,
-                        pressed?accentSoft():Color.TRANSPARENT,pressed?accent():ink(),()->selectStation(station));
-                    item.setSelected(pressed);
-                    item.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-                    content.addView(item,MATCH,dp(43));
+                TextView lineTitle=label(line.name(),14,colors.ink);
+                lineTitle.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+                lineTitle.setPadding(dp(4),dp(8),dp(4),dp(4));
+                content.addView(lineTitle,MATCH,WRAP);
+                int rawTint=Color.parseColor(line.color());
+                for(int i=0;i<line.stations().size();i++){
+                    Station station=line.stations().get(i);
+                    boolean current=station.id().equals(selectedStation);
+                    int fill=current?colors.selected:Color.TRANSPARENT;
+                    int foreground=current?colors.onSelected:colors.ink;
+                    LinearLayout row=actionRow(fill,foreground);
+                    StationMark mark=new StationMark(
+                        visibleTint(rawTint,current?colors.selected:colors.surface),
+                        current?colors.selected:colors.surface,current,
+                        i>0,i+1<line.stations().size());
+                    row.addView(mark,dp(34),MATCH);
+                    String name=station.name()+(station.closed()?" (закрыта)":"");
+                    TextView title=label(name,15,foreground);
+                    title.setPadding(dp(6),dp(10),dp(8),dp(10));
+                    row.addView(title,new LinearLayout.LayoutParams(0,WRAP,1));
+                    row.setSelected(current);
+                    row.setContentDescription(name);
+                    row.setOnClickListener(v->selectStation(station));
+                    hideAccessibleChildren(row);
+                    content.addView(row,MATCH,WRAP);
                 }
             }
+        }
+    }
+
+    private TextView lineBadge(Line line,int tint,boolean selected){
+        TextView badge=label(line.id(),15,numberInk(tint));
+        badge.setGravity(Gravity.CENTER);
+        badge.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        badge.setIncludeFontPadding(false);
+        badge.setBackground(round(tint,selected?24:8));
+        return badge;
+    }
+
+    private int badgeSize(){
+        float scale=activity.getResources().getConfiguration().fontScale;
+        return dp(Math.max(32f,Math.min(44f,28f*Math.max(1f,scale))));
+    }
+
+    private final class StationMark extends View {
+        private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final int tint,fill;
+        private final boolean selected,above,below;
+        StationMark(int tint,int fill,boolean selected,boolean above,boolean below){
+            super(activity);
+            this.tint=tint;this.fill=fill;this.selected=selected;this.above=above;this.below=below;
+        }
+        @Override protected void onDraw(Canvas canvas){
+            float x=getWidth()/2f,y=getHeight()/2f;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setColor(tint);
+            paint.setStrokeWidth(dp(2));
+            if(above)canvas.drawLine(x,0,x,y,paint);
+            if(below)canvas.drawLine(x,y,x,getHeight(),paint);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(selected?tint:fill);
+            canvas.drawCircle(x,y,dp(4),paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setColor(tint);
+            canvas.drawCircle(x,y,dp(4),paint);
         }
     }
 
@@ -479,7 +685,9 @@ final class NativeTransportPanel {
     }
 
     private boolean allSelected(){
-        return mobility.liveEnabled() && presets.panelState().activeId()==null && mobility.numbers().isEmpty();
+        boolean[] modes=mobility.types();
+        return mobility.liveEnabled() && modes[0] && modes[1] && modes[2]
+            && presets.panelState().activeId()==null && mobility.numbers().isEmpty();
     }
 
     private void selectStation(Station station){
@@ -491,14 +699,12 @@ final class NativeTransportPanel {
 
     private void choose(String id,boolean fit) {
         selectedStation="";
-        // Fit against the destination layout. The previous 218 dp panel is
-        // still on screen when a selected line expands to its station list.
-        int height=Math.min(dp(id.isEmpty()?218:356),
-            Math.round(activity.getResources().getDisplayMetrics().heightPixels*.5f));
+        int height=panelHeight(id,true);
         int nav=((FrameLayout.LayoutParams)panel.getLayoutParams()).bottomMargin;
-        int extra=Math.max(0,nav-dp(24));
-        metro.panelChoose(id,height+dp(54)+extra,fit);
+        // Leave space for the station caption and scale above the card.
+        metro.panelChoose(id,height+nav+dp(78),fit);
         render();
+        if(scroll!=null)scroll.scrollTo(0,0);
     }
 
     private void addGapRow(View view) {
@@ -509,17 +715,35 @@ final class NativeTransportPanel {
 
     private Button button(String title,String icon,int fill,int color,Runnable action){
         Button button=SlintRender.button(activity);
-        button.setText(title);button.setTextSize(13);button.setTextColor(color);
-        button.setAllCaps(false);button.setBackground(round(fill,14));
-        button.setMinWidth(0);button.setMinimumWidth(0);
-        button.setMinHeight(dp(44));button.setMinimumHeight(dp(44));
-        button.setPadding(dp(8),dp(7),dp(8),dp(7));
-        button.setGravity(Gravity.CENTER);button.setCompoundDrawablePadding(dp(5));
+        button.setText(title);button.setTextSize(14);button.setTextColor(color);
+        button.setAllCaps(false);button.setBackground(ripple(fill,24,color));
+        button.setMinWidth(dp(48));button.setMinimumWidth(dp(48));
+        button.setMinHeight(dp(48));button.setMinimumHeight(dp(48));
+        button.setPadding(dp(8),dp(8),dp(8),dp(8));
+        button.setGravity(Gravity.CENTER);button.setCompoundDrawablePadding(dp(6));
         button.setElevation(0);button.setStateListAnimator(null);
-        if(icon!=null)SlintRender.icon(button,icon,color,dp(17));
+        if(icon!=null)SlintRender.icon(button,icon,color,dp(20));
         button.setOnClickListener(v->action.run());
         return button;
     }
+
+    private LinearLayout actionRow(int fill,int color){
+        LinearLayout row=new LinearLayout(activity){
+            @Override public CharSequence getAccessibilityClassName(){return Button.class.getName();}
+        };
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setFocusable(true);
+        row.setMinimumHeight(dp(52));
+        row.setBackground(ripple(fill,14,color));
+        return row;
+    }
+
+    private void hideAccessibleChildren(ViewGroup row){
+        for(int i=0;i<row.getChildCount();i++){
+            row.getChildAt(i).setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        }
+    }
+
     private TextView label(String title,int size,int color){
         TextView text=SlintRender.text(activity);
         text.setText(title);text.setTextSize(size);text.setTextColor(color);text.setGravity(Gravity.CENTER_VERTICAL);
@@ -527,12 +751,22 @@ final class NativeTransportPanel {
     }
     private LinearLayout column(){LinearLayout layout=new LinearLayout(activity);layout.setOrientation(LinearLayout.VERTICAL);return layout;}
     private boolean dark(){return activity.night();}
-    private int surface(){return dark()?0xff20252e:Color.WHITE;}
-    private int neutral(){return dark()?0xff303944:0xffedf1f7;}
-    private int accentSoft(){return dark()?0xff304568:0xffe0e9ff;}
-    private int accent(){return dark()?0xffb6ceff:0xff2457bb;}
-    private int ink(){return dark()?0xffe5e9f0:0xff202934;}
-    private int muted(){return dark()?0xffb6c2d7:0xff687589;}
+    private MaterialPalette palette(){return MaterialPalette.of(dark());}
+    private int surface(){return palette().surface;}
+    private int neutral(){return palette().container;}
+    private int accentSoft(){return palette().selected;}
+    private int ink(){return palette().ink;}
+    private int muted(){return palette().muted;}
+    private int visibleTint(int color,int fill){return NativePresets.contrastTint(color,fill,ink());}
+    static int numberInk(int tint){
+        // Keep the actual line color on its badge and use the foreground
+        // with greater luminance contrast (WCAG, at least 4.5:1).
+        return Color.luminance(tint)>.179?Color.BLACK:Color.WHITE;
+    }
     private int dp(float value){return Math.round(value*activity.getResources().getDisplayMetrics().density);}
     private GradientDrawable round(int color,int radius){GradientDrawable bg=new GradientDrawable();bg.setColor(color);bg.setCornerRadius(dp(radius));return bg;}
+    private RippleDrawable ripple(int color,int radius,int ink){
+        return new RippleDrawable(ColorStateList.valueOf((ink&0x00ffffff)|0x1a000000),
+            round(color,radius),round(Color.WHITE,radius));
+    }
 }

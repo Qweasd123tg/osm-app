@@ -4,6 +4,7 @@ import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.widget.CheckBox;
 import android.content.SharedPreferences;
+import android.content.DialogInterface;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
@@ -11,6 +12,7 @@ import android.os.SystemClock;
 import android.text.InputFilter;
 import android.text.InputType;
 import android.widget.EditText;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -387,7 +389,8 @@ final class NativeOutdoor {
         return 0;
     }
 
-    void skate() {
+    void skate() { skate(null); }
+    void skate(Runnable back) {
         if (!resumed || closed || !skateInstalled) return;
         try {
             JSONArray list = segments(storage.read(ExtensionStateStore.SKATE_KEY));
@@ -404,12 +407,13 @@ final class NativeOutdoor {
                 .setItems(choices.toArray(new String[0]), (d, which) -> {
                     if (which == 0) startDraft(null);
                     else if (which == 1) skateEnabled(!skateEnabled);
-                    else saved(list.optJSONObject(which - 2));
-                }).setNegativeButton("Закрыть", null));
+                    else saved(list.optJSONObject(which - 2),()->skate(back));
+                }).setNegativeButton("Закрыть", null),back);
         } catch (JSONException ignored) { toast("Не удалось прочитать участки"); }
     }
 
-    private void saved(JSONObject item) {
+    private void saved(JSONObject item) { saved(item,null); }
+    private void saved(JSONObject item,Runnable back) {
         if (item == null) return;
         show(new SlintAlert.Builder(activity, dark).setTitle(QUALITY_LABELS[quality(item.optString("quality"))])
             .setItems(new String[]{"На карте", "Изменить оценку", "Изменить границы", "Удалить"}, (d, which) -> {
@@ -417,13 +421,13 @@ final class NativeOutdoor {
                     case 0 -> {
                         skateEnabled = true; saveSettings("skate", true); renderSkate(); fit(item.optJSONArray("points"));
                     }
-                    case 1 -> editReview(item, item.optJSONArray("points"), item.optString("kind"));
+                    case 1 -> editReview(item, item.optJSONArray("points"), item.optString("kind"),()->saved(item,back));
                     case 2 -> { fit(item.optJSONArray("points")); startDraft(item); }
                     case 3 -> show(new SlintAlert.Builder(activity, dark).setTitle("Удалить отметку?")
-                        .setPositiveButton("Удалить", (confirm, action) -> persist(item, null))
-                        .setNegativeButton("Отмена", null));
+                        .setPositiveButton("Удалить", (confirm, action) -> {if(persist(item,null)&&back!=null)back.run();})
+                        .setNegativeButton("Отмена", null),()->saved(item,back));
                 }
-            }).setNegativeButton("Закрыть", null));
+            }).setNegativeButton("Закрыть", null),back);
     }
 
     private void fit(JSONArray points) {
@@ -613,7 +617,8 @@ final class NativeOutdoor {
         return list;
     }
 
-    private void editReview(JSONObject old, JSONArray points, String kind) {
+    private void editReview(JSONObject old, JSONArray points, String kind) {editReview(old,points,kind,null);}
+    private void editReview(JSONObject old, JSONArray points, String kind,Runnable back) {
         if (points == null) return;
         final int[] selected = {old == null ? 0 : quality(old.optString("quality"))};
         LinearLayout form = new LinearLayout(activity);
@@ -637,15 +642,23 @@ final class NativeOutdoor {
         note.setFilters(new InputFilter[]{new InputFilter.LengthFilter(180)});
         if (old != null) note.setText(old.optString("note"));
         form.addView(note);
-        show(new SlintAlert.Builder(activity, dark).setTitle("Оценка покрытия").setView(form)
-            .setPositiveButton("Сохранить", (d, which) -> {
-                try {
-                    JSONObject segment = new JSONObject().put("id", old == null ? UUID.randomUUID().toString() : old.getString("id"))
-                        .put("kind", kind).put("quality", QUALITY[selected[0]]).put("points", points)
-                        .put("note", note.getText().toString()).put("updatedAt", System.currentTimeMillis());
-                    if (persist(old, segment)) { clearDraft(); skateEnabled = true; saveSettings("skate", true); renderSkate(); }
-                } catch (JSONException invalid) { toast("Не удалось сохранить участок"); }
-            }).setNegativeButton("Отмена", null));
+        SlintAlert owner=show(new SlintAlert.Builder(activity,dark).setTitle("Оценка покрытия").setView(form)
+            .setPositiveButton("Сохранить",null).setNegativeButton("Отмена",null),back);
+        if(owner==null)return;
+        Button save=owner.getButton(DialogInterface.BUTTON_POSITIVE);
+        if(save==null)return;
+        save.setOnClickListener(v->{
+            if(!currentDialog(owner))return;
+            try {
+                JSONObject segment=new JSONObject().put("id",old==null?UUID.randomUUID().toString():old.getString("id"))
+                    .put("kind",kind).put("quality",QUALITY[selected[0]]).put("points",points)
+                    .put("note",note.getText().toString()).put("updatedAt",System.currentTimeMillis());
+                if(persist(old,segment)){
+                    clearDraft();skateEnabled=true;saveSettings("skate",true);renderSkate();
+                    finishDialog(owner);
+                }
+            }catch(JSONException invalid){toast("Не удалось сохранить участок");}
+        });
     }
 
     private boolean persist(JSONObject old, JSONObject replacement) {
@@ -674,7 +687,8 @@ final class NativeOutdoor {
         return false;
     }
 
-    void wind() {
+    void wind() { wind(null); }
+    void wind(Runnable back) {
         if (!windInstalled || !resumed || closed) return;
         List<String> choices = new ArrayList<>();
         choices.add(windEnabled ? "Скрыть ветер" : "Показать прогноз");
@@ -689,30 +703,43 @@ final class NativeOutdoor {
                         windEnabled(!windEnabled);
                         windInspect = windEnabled;
                     }
-                    case 1 -> { windEnabled = true; manual = false; selectedHour = null; saveSettings("wind", true); idle(); hours(); }
-                    case 2 -> manualDialog();
+                    case 1 -> { windEnabled = true; manual = false; selectedHour = null; saveSettings("wind", true); idle(); hours(()->wind(back)); }
+                    case 2 -> manualDialog(()->wind(back));
                     case 3 -> { windInspect = true; toast("Коснитесь места на карте"); }
                 }
-            }).setNegativeButton("Закрыть", null));
+            }).setNegativeButton("Закрыть", null),back);
     }
 
-    private void manualDialog() {
+    private void manualDialog(Runnable back) {
         LinearLayout form = new LinearLayout(activity);
         form.setPadding(dp(20), dp(6), dp(20), dp(6));
         form.setOrientation(LinearLayout.VERTICAL);
         EditText direction = number(form, "Откуда, °", from);
         EditText velocity = number(form, "Скорость, м/с", speed);
-        show(new SlintAlert.Builder(activity, dark).setTitle("Ручной ветер").setView(form)
-            .setPositiveButton("Показать", (d, which) -> {
-                try {
-                    double directionValue = Double.parseDouble(direction.getText().toString().replace(',', '.'));
-                    double velocityValue = Double.parseDouble(velocity.getText().toString().replace(',', '.'));
-                    if (!Double.isFinite(directionValue) || directionValue < 0 || directionValue > 360
-                        || !Double.isFinite(velocityValue) || velocityValue < 0 || velocityValue > 140) throw new NumberFormatException();
-                    from = directionValue; speed = velocityValue; manual = windEnabled = windInspect = true; selectedHour = null;
-                    saveSettings("wind", true); idle();
-                } catch (NumberFormatException invalid) { toast("Введите направление 0–360° и скорость 0–140 м/с"); }
-            }).setNegativeButton("Отмена", null));
+        SlintAlert owner=show(new SlintAlert.Builder(activity,dark).setTitle("Ручной ветер").setView(form)
+            .setPositiveButton("Показать",null).setNegativeButton("Отмена",null),back);
+        if(owner==null)return;
+        Button apply=owner.getButton(DialogInterface.BUTTON_POSITIVE);
+        if(apply==null)return;
+        apply.setOnClickListener(v->{
+            if(!currentDialog(owner))return;
+            double directionValue,velocityValue;
+            try{
+                directionValue=Double.parseDouble(direction.getText().toString().replace(',','.'));
+                if(!Double.isFinite(directionValue)||directionValue<0||directionValue>360)throw new NumberFormatException();
+            }catch(NumberFormatException invalid){
+                direction.setError("Направление от 0 до 360°");direction.requestFocus();return;
+            }
+            try{
+                velocityValue=Double.parseDouble(velocity.getText().toString().replace(',','.'));
+                if(!Double.isFinite(velocityValue)||velocityValue<0||velocityValue>140)throw new NumberFormatException();
+            }catch(NumberFormatException invalid){
+                velocity.setError("Скорость от 0 до 140 м/с");velocity.requestFocus();return;
+            }
+            from=directionValue;speed=velocityValue;manual=windEnabled=windInspect=true;selectedHour=null;
+            saveSettings("wind",true);idle();
+            finishDialog(owner);
+        });
     }
 
     private EditText number(LinearLayout parent, String hint, double value) {
@@ -728,8 +755,15 @@ final class NativeOutdoor {
 
     private static long now() { return System.currentTimeMillis() / 1000; }
 
-    private void hours() {
-        if (forecast == null || NativeOutdoorWeather.at(forecast, now()) == null) { toast("Загружаем прогноз. Повторите после загрузки."); return; }
+    private void hours() { hours(null); }
+    private void hours(Runnable back) {
+        if (forecast == null || NativeOutdoorWeather.at(forecast, now()) == null) {
+            String message=windVisible()?"Загружаем прогноз. Повторите после загрузки.":"Приблизьте карту, чтобы загрузить прогноз.";
+            show(new SlintAlert.Builder(activity,dark).setTitle("Прогноз Open-Meteo").setMessage(message)
+                .setPositiveButton("Повторить",(d,w)->{idle();hours(back);})
+                .setNegativeButton("Закрыть",null),back);
+            return;
+        }
         List<JSONObject> rows = new ArrayList<>();
         List<String> names = new ArrayList<>();
         JSONObject current = NativeOutdoorWeather.at(forecast, now());
@@ -748,7 +782,7 @@ final class NativeOutdoor {
                 windInspect = true;
                 idle();
                 toast(windLabel(rows.get(which)));
-            }).setNegativeButton("Закрыть", null));
+            }).setNegativeButton("Закрыть", null),back);
     }
 
     private static String clock(JSONObject entry, long time) {
@@ -970,6 +1004,32 @@ final class NativeOutdoor {
     }
 
     private int dp(float n) { return Math.round(n * activity.getResources().getDisplayMetrics().density); }
-    private void show(SlintAlert.Builder builder) { if (dialog != null) dialog.dismiss(); dialog = builder.create(); dialog.show(); }
+    private SlintAlert show(SlintAlert.Builder builder) {return show(builder,null);}
+    private SlintAlert show(SlintAlert.Builder builder,Runnable back) {
+        if (closed || !resumed || activity.isFinishing() || activity.isDestroyed()) return null;
+        if(dialog!=null)dialog.dismiss();
+        if(back!=null) builder.setNegativeButton("Назад",(d,w)->returnFrom(d,back))
+            .setOnCancelListener(d->returnFrom(d,back));
+        SlintAlert next=builder.create();
+        dialog=next;
+        next.setOnDismissListener(d->{if(dialog==next)dialog=null;});
+        next.show();
+        return next;
+    }
+    private boolean currentDialog(SlintAlert owner) {
+        return dialog==owner&&owner.isShowing()&&!closed&&resumed&&!activity.isFinishing()&&!activity.isDestroyed();
+    }
+    private void finishDialog(SlintAlert owner) {
+        if(dialog!=owner)return;
+        dialog=null;
+        SlintMotion.replace(owner);
+    }
+    private void returnFrom(DialogInterface expected,Runnable back) {
+        if(dialog!=expected)return;
+        SlintAlert current=dialog;
+        dialog=null;
+        SlintMotion.replace(current);
+        if(!closed&&resumed&&!activity.isFinishing()&&!activity.isDestroyed())back.run();
+    }
     private void toast(String text) { Toast.makeText(activity, text, Toast.LENGTH_LONG).show(); }
 }

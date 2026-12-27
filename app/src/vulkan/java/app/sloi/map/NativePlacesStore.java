@@ -115,10 +115,47 @@ final class NativePlacesStore {
                 return;
             }
             List<JSONObject> groups = rows(doc.optJSONArray("categories"));
-            groups.removeIf(group -> id.equals(group.optString("id")));
-            groups.add(object("id", id, "name", name, "color", color, "visible", visible));
+            String cleaned=clip(name,48);
+            if(cleaned.isEmpty())throw new IllegalArgumentException("Введите название категории");
+            String folded=foldCategory(cleaned);
+            JSONObject previous=find(groups,id);
+            boolean renamed=previous==null||!folded.equals(foldCategory(previous.optString("name")));
+            if(renamed&&(folded.equals("все категории")||folded.equals("без категории")
+                ||groups.stream().anyMatch(group->!id.equals(group.optString("id"))&&folded.equals(foldCategory(group.optString("name"))))))
+                throw new IllegalArgumentException("Это название уже занято");
+            JSONObject changed=object("id",id,"name",cleaned,"color",color,"visible",visible);
+            int position=0;
+            while(position<groups.size()&&!id.equals(groups.get(position).optString("id")))position++;
+            if(position<groups.size())groups.set(position,changed);
+            else{
+                if(groups.size()>=200)throw new IllegalStateException("Сохранено 200 категорий. Удалите одну из них");
+                groups.add(changed);
+            }
             put(doc, "categories", new JSONArray(groups));
         });
+    }
+
+    private static String foldCategory(String name) {
+        return name.trim().replaceAll("\\s+"," ").toLowerCase(Locale.ROOT).replace('ё','е');
+    }
+
+    static String nextCategoryColor(JSONObject doc) {
+        // As in saved-places.js, pick the least-used palette color, starting
+        // with purple when uncategorized already occupies the blue swatch.
+        int[] usage=new int[COLORS.length];
+        JSONObject base=doc.optJSONObject("uncategorized");
+        int baseIndex=Arrays.asList(COLORS).indexOf(base==null?COLORS[0]:base.optString("color",COLORS[0]).toLowerCase(Locale.ROOT));
+        if(baseIndex>=0)usage[baseIndex]++;
+        for(JSONObject group:rows(doc.optJSONArray("categories"))){
+            int index=Arrays.asList(COLORS).indexOf(group.optString("color").toLowerCase(Locale.ROOT));
+            if(index>=0)usage[index]++;
+        }
+        int best=1;
+        for(int offset=2;offset<=COLORS.length;offset++){
+            int candidate=offset%COLORS.length;
+            if(usage[candidate]<usage[best])best=candidate;
+        }
+        return COLORS[best];
     }
     void removeCategory(String id) {
         if(id.isEmpty())return;
@@ -252,7 +289,7 @@ final class NativePlacesStore {
     static String color(JSONObject doc, JSONObject entry) {
         JSONObject marker = entry.optJSONObject("marker"), group = group(doc, entry.optString("categoryId"));
         String custom = marker == null ? "" : marker.optString("color");
-        if (Arrays.asList(COLORS).contains(custom)) return custom;
+        if (custom.matches("#[a-fA-F0-9]{6}")) return custom;
         String inherited = group == null ? COLORS[0] : group.optString("color", COLORS[0]);
         return inherited.matches("#[a-fA-F0-9]{6}") ? inherited : COLORS[0];
     }

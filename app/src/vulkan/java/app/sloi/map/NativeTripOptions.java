@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.LinkedHashMap;
 import java.util.concurrent.TimeUnit;
@@ -29,15 +30,18 @@ import java.util.concurrent.TimeUnit;
 final class NativeTripOptions {
     private static final String[] TYPES = {"bus", "tram", "trolley", "subway"};
     private static final String[] LABELS = {"Автобус", "Трамвай", "Троллейбус", "Метро"};
+    private static final String[] SORT_LABELS={"Рекомендуемые","Быстрее","Меньше пешком","Меньше пересадок"};
     private static final List<String> SORTS = Arrays.asList("recommended", "duration", "walk", "transfers");
     private static final ZoneOffset MSK = ZoneOffset.ofHours(3);
     private final NativeMapActivity activity;
     private final NativeOffline offline;
     private final SharedPreferences prefs;
-    private final Runnable changed;
+    private final Runnable changed,reordered;
     private volatile Options options;
     private volatile Instant departure;
-    private record Key(String mode, double ax, double ay, double bx, double by, Options filters, Instant start) {}
+    private Draft activeDraft;
+    private record Key(String mode,double ax,double ay,double bx,double by,
+                       boolean direct,boolean local,List<String> types,Instant start){}
     private record Saved(long time, List<LabRouter.Route> routes) {}
     private final LinkedHashMap<Key,Saved> cache = new LinkedHashMap<>(8,.75f,true);
 
@@ -65,18 +69,29 @@ final class NativeTripOptions {
         }
 
         boolean accepts(LabRouter.Route route) {
-            for (LabTimeline.Segment s:route.timeline()) {
-                String type = s.mode().equals("metro") ? "subway" : s.mode();
-                if (Arrays.asList(TYPES).contains(type) && !types.contains(type)) return false;
+            if(!route.legs().isEmpty()){
+                for(LabJourneyDetails.Leg leg:route.legs())if(!acceptsMode(leg.mode()))return false;
+            }else{
+                for(LabTimeline.Segment segment:route.timeline())if(!acceptsMode(segment.mode()))return false;
             }
             return !direct || boardings(route) <= 1;
         }
+
+        private boolean acceptsMode(String mode) {
+            String canonical=switch(mode){
+                case "metro" -> "subway";
+                case "trolleybus" -> "trolley";
+                default -> mode;
+            };
+            return !Arrays.asList(TYPES).contains(canonical)||types.contains(canonical);
+        }
     }
 
-    NativeTripOptions(NativeMapActivity activity, NativeOffline offline, Runnable changed) {
+    NativeTripOptions(NativeMapActivity activity,NativeOffline offline,Runnable changed,Runnable reordered) {
         this.activity=activity;
         this.offline=offline;
         this.changed=changed;
+        this.reordered=reordered;
         prefs=activity.getSharedPreferences("vulkan-map",0);
         try { options = Options.read(new JSONObject(prefs.getString("trip-options","{}"))); }
         catch (JSONException invalid) { options = Options.read(null); }
@@ -87,12 +102,16 @@ final class NativeTripOptions {
 
     private static int boardings(LabRouter.Route route) {
         int n=0;
-        for (LabTimeline.Segment s:route.timeline()) if (!s.mode().equals("walk") && !s.mode().equals("wait")) n++;
+        if(!route.legs().isEmpty()){
+            for(LabJourneyDetails.Leg leg:route.legs())if(leg.transit())n++;
+        }else{
+            for(LabTimeline.Segment segment:route.timeline())if(LabJourneyDetails.isTransitMode(segment.mode()))n++;
+        }
         return n;
     }
     private static double seconds(LabRouter.Route route, boolean walk) {
         double sum=0;
-        for (LabTimeline.Segment s:route.timeline()) if (!walk || s.mode().equals("walk")) sum+=s.seconds();
+        for (LabTimeline.Segment s:route.timeline()) if (!walk || s.mode().equals("walk") || s.mode().equals("transfer")) sum+=s.seconds();
         return sum;
     }
 
@@ -101,7 +120,8 @@ final class NativeTripOptions {
         boolean transit="transit".equals(mode);
         Instant start=transit ? departure : null;
         if (start != null && start.isBefore(Instant.now())) start=null;
-        Key key=new Key(mode,a.getLongitude(),a.getLatitude(),b.getLongitude(),b.getLatitude(),filters,start);
+        Key key=new Key(mode,a.getLongitude(),a.getLatitude(),b.getLongitude(),b.getLatitude(),
+            filters.direct,filters.local,filters.types,start);
         Saved stored=cache.get(key);
         if (!filters.local && stored!=null && System.nanoTime()-stored.time < TimeUnit.SECONDS.toNanos(transit?45:300))
             return stored.routes;
@@ -127,84 +147,169 @@ final class NativeTripOptions {
                 throw failure;
             }
         }
-        List<LabRouter.Route> sorted=new ArrayList<>(routes);
-        if (transit) sorted.removeIf(r -> !filters.accepts(r));
-        if (sorted.isEmpty()) throw new IOException("Поездки не найдены. Измените фильтры");
-        switch(filters.sort) {
-            case "walk" -> sorted.sort(Comparator.comparingDouble(r->seconds(r,true)));
-            case "transfers" -> sorted.sort(Comparator.comparingInt(NativeTripOptions::boardings));
-            case "duration" -> sorted.sort(Comparator.comparingDouble(r->seconds(r,false)));
+        List<LabRouter.Route> matches=new ArrayList<>(routes);
+        if(transit)matches.removeIf(r->!filters.accepts(r));
+        if(matches.isEmpty())throw new IOException("Поездки не найдены. Измените фильтры");
+        // Keep the provider's ordering in the plan cache. Sorting is a
+        // view preference and can be changed without requesting the journey again.
+        List<LabRouter.Route> original=List.copyOf(matches);
+        if(!local&&original.stream().mapToLong(r->r.geoJson().length()).sum()<=700_000){
+            cache.put(key,new Saved(System.nanoTime(),original));
+            if(cache.size()>8)cache.remove(cache.keySet().iterator().next());
         }
-        if (!local && sorted.stream().mapToLong(r -> r.geoJson().length()).sum() <= 700_000) {
-            cache.put(key,new Saved(System.nanoTime(), sorted));
-            if(cache.size()>8) cache.remove(cache.keySet().iterator().next());
-        }
-        return sorted;
+        return original;
+    }
+
+    List<LabRouter.Route> order(List<LabRouter.Route> source){return ordered(source,options.sort);}
+
+    static List<LabRouter.Route> ordered(List<LabRouter.Route> source,String sort){
+        if(source.size()<2||sort.equals("recommended"))return source;
+        Comparator<LabRouter.Route> comparator=switch(sort){
+            case "walk" -> Comparator.comparingDouble(r->seconds(r,true));
+            case "duration" -> Comparator.comparingDouble(r->seconds(r,false));
+            case "transfers" -> Comparator.comparingInt(NativeTripOptions::boardings);
+            default -> null;
+        };
+        if(comparator==null)return source;
+        List<LabRouter.Route> copy=new ArrayList<>(source);
+        copy.sort(comparator);
+        return List.copyOf(copy);
+    }
+
+    static boolean samePlanFilters(Options first,Options second){
+        return first.direct==second.direct&&first.local==second.local&&first.types.equals(second.types);
+    }
+
+    private boolean apply(Options next,Instant when){
+        Options previous=options;
+        Instant previousDeparture=departure;
+        departure=when;
+        options=next;
+        prefs.edit().putString("trip-options",json().toString()).apply();
+        boolean replan=!samePlanFilters(previous,next)||!Objects.equals(previousDeparture,when);
+        if(replan)changed.run();
+        else if(!previous.sort.equals(next.sort))reordered.run();
+        return replan;
     }
 
     void sortMenu() {
-        String[] titles={"Рекомендуемые","Быстрее","Меньше пешком","Меньше пересадок"};
-        NativeSheet sheet=new NativeSheet(activity,"Порядок");
-        for (int i=0;i<titles.length;i++){
-            String next=SORTS.get(i);
-            sheet.item(titles[i],next.equals(options.sort)?"Выбрано":"",()->{
-                Options current=options;
-                options=new Options(current.direct,current.local,next,current.types);
-                prefs.edit().putString("trip-options",json().toString()).apply();
-                changed.run();
-            });
-        }
+        activeDraft=null;
+        NativeSheet sheet=new NativeSheet(activity,"Сортировка");
+        sheet.choices(SORT_LABELS,SORTS.indexOf(options.sort),index->{
+            Options current=options;
+            apply(new Options(current.direct,current.local,SORTS.get(index),current.types),departure);
+        });
         sheet.show();
     }
-    void menu() { menu(options,departure); }
+    /** One uncommitted draft lives through the sorting and departure pages. */
+    static final class Draft {
+        boolean direct,local;
+        String sort;
+        Instant when;
+        final Set<String> types;
 
-    private void menu(Options current,Instant when) {
-        boolean[] flags={current.direct,current.local};
-        Set<String> selected=new HashSet<>(current.types);
-        NativeSheet sheet=new NativeSheet(activity,"Параметры пути");
-        sheet.section("Способ сортировки");
-        String[] sorts={"Рекомендуемые","Быстрее","Меньше пешком","Меньше пересадок"};
-        sheet.item(sorts[SORTS.indexOf(current.sort)],"",()-> {
-            NativeSheet list=new NativeSheet(activity,"Сортировка");
-            for(int i=0;i<sorts.length;i++) {
-                String choice=SORTS.get(i);
-                list.item(sorts[i],"",()->menu(from(flags,choice,selected),when));
+        Draft(Options options,Instant when){
+            direct=options.direct;
+            local=options.local;
+            sort=options.sort;
+            types=new HashSet<>(options.types);
+            this.when=when;
+        }
+
+        void selectType(String type,boolean selected){
+            if(selected)types.add(type);
+            else types.remove(type);
+        }
+
+        Options snapshot(){
+            List<String> selected=new ArrayList<>();
+            for(String type:TYPES)if(types.contains(type))selected.add(type);
+            return new Options(direct,local,sort,List.copyOf(selected));
+        }
+
+        boolean valid(){return !snapshot().types.isEmpty();}
+    }
+
+    void menu(){menu(null);}
+
+    void menu(Runnable reopen){
+        if(!activityAlive())return;
+        Draft draft=new Draft(options,departure);
+        activeDraft=draft;
+        showDraft(draft,reopen,false);
+    }
+
+    private boolean activityAlive(){
+        return !activity.isFinishing()&&!activity.isDestroyed()&&!activity.isChangingConfigurations();
+    }
+
+    private boolean active(Draft draft){return activeDraft==draft&&activityAlive();}
+
+    private void showDraft(Draft draft,Runnable reopen,boolean reverse){
+        if(!active(draft))return;
+        Runnable back=reopen==null?null:()->{
+            if(active(draft)){
+                activeDraft=null;
+                reopen.run();
             }
+        };
+        NativeSheet sheet=new NativeSheet(activity,"Параметры пути",back,reverse,null);
+        sheet.item("Сортировка",SORT_LABELS[SORTS.indexOf(draft.sort)],()->{
+            if(!active(draft))return;
+            NativeSheet list=new NativeSheet(activity,"Сортировка",()->showDraft(draft,reopen,true),false,null);
+            list.choices(SORT_LABELS,SORTS.indexOf(draft.sort),index->{
+                if(!active(draft))return;
+                draft.sort=SORTS.get(index);
+                showDraft(draft,reopen,true);
+            });
             list.show();
         });
-        String time=when==null?"Сейчас":DateTimeFormatter.ofPattern("dd.MM · HH:mm").format(when.atOffset(MSK));
-        sheet.item("Отправление",time+" · московское время",()-> {
-            OffsetDateTime now=OffsetDateTime.now(MSK);
-            new TimePickerDialog(activity,(v,h,m)->{
-                OffsetDateTime target=now.withHour(h).withMinute(m).withSecond(0).withNano(0);
-                Instant chosen=(target.isBefore(now)?target.plusDays(1):target).toInstant();
-                menu(from(flags,current.sort,selected),chosen);
-            },now.getHour(),now.getMinute(),true).show();
+        String time=draft.when==null?"Сейчас":DateTimeFormatter.ofPattern("dd.MM · HH:mm").format(draft.when.atOffset(MSK));
+        sheet.item("Отправление",time+" · московское время",()->showDeparture(draft,reopen));
+        if(draft.when!=null)sheet.item("Выехать сейчас","",()->{
+            if(!active(draft))return;
+            draft.when=null;
+            showDraft(draft,reopen,true);
         });
-        if(when!=null) sheet.item("Выехать сейчас","",()->menu(from(flags,current.sort,selected),null));
         sheet.section("Виды транспорта");
         for(int i=0;i<TYPES.length;i++){
             String type=TYPES[i];
-            sheet.item(LABELS[i],"",selected.contains(type),null,on->{if(on)selected.add(type);else selected.remove(type);});
+            sheet.item(LABELS[i],"",draft.types.contains(type),null,on->draft.selectType(type,on));
         }
-        sheet.item("Без пересадок","",flags[0],null,on->flags[0]=on);
-        sheet.item("Без сети","Использовать только скачанные данные",flags[1],null,on->flags[1]=on);
+        sheet.section("Условия поездки");
+        sheet.item("Без пересадок","",draft.direct,null,on->draft.direct=on);
+        sheet.item("Без сети","Использовать только скачанные данные",draft.local,null,on->draft.local=on);
         sheet.headerAction("Готово",()->{
-            if (selected.isEmpty()) {
+            if(!active(draft))return;
+            if(!draft.valid()){
                 Toast.makeText(activity,"Выберите вид транспорта",Toast.LENGTH_SHORT).show();
-                menu(current,when);
+                showDraft(draft,reopen,true);
                 return;
             }
-            departure=when;
-            options=from(flags,current.sort,selected);
-            prefs.edit().putString("trip-options",json().toString()).apply();
-            changed.run();
+            activeDraft=null;
+            boolean replan=apply(draft.snapshot(),draft.when);
+            // With unchanged plan filters, the list can reopen immediately with
+            // its existing query. Changed filters require a new plan first.
+            if(!replan&&reopen!=null&&activityAlive())reopen.run();
         });
         sheet.show();
     }
-    private Options from(boolean[] flags,String sort,Set<String> selected) {
-        List<String> types=new ArrayList<>();
-        for(String type:TYPES) if (selected.contains(type)) types.add(type);
-        return types.isEmpty()?options:new Options(flags[0],flags[1],sort,Collections.unmodifiableList(types));
+
+    private void showDeparture(Draft draft,Runnable reopen){
+        if(!active(draft))return;
+        OffsetDateTime shown=draft.when==null?OffsetDateTime.now(MSK):draft.when.atOffset(MSK);
+        TimePickerDialog picker=new TimePickerDialog(activity,(v,h,m)->{
+            if(active(draft))draft.when=nextDeparture(OffsetDateTime.now(MSK),h,m);
+        },shown.getHour(),shown.getMinute(),true);
+        // The parent sheet has been dismissed before opening the picker.
+        // Both Back/outside cancellation and confirmation restore the same
+        // draft once the picker actually leaves the screen.
+        picker.setOnDismissListener(dialog->showDraft(draft,reopen,true));
+        picker.show();
+    }
+
+    static Instant nextDeparture(OffsetDateTime now,int hour,int minute){
+        OffsetDateTime target=now.withHour(hour).withMinute(minute).withSecond(0).withNano(0);
+        return (target.isBefore(now)?target.plusDays(1):target).toInstant();
     }
 }

@@ -1,10 +1,12 @@
 import { Glyph } from "icons.slint";
+import { Material, MaterialColors, MaterialSwitch, MaterialSlider, DragHandle, ActionSurface } from "material.slint";
 
 export struct SheetRow {
     kind: int,
     title: string,
     detail: string,
     glyph: string,
+    tint: color,
     action: int,
     alternate: int,
     value: int,
@@ -15,45 +17,30 @@ export struct SheetRow {
     options: [string],
 }
 
-component SheetIconButton inherits Rectangle {
+component SheetIconButton inherits ActionSurface {
     in property <string> glyph;
     in property <string> label;
     in property <color> ink;
-    in property <color> pressed-color;
     in property <length> icon-size: 24px;
+    in property <float> label-scale: 1;
     callback clicked();
-    border-radius: 12px;
-    background: touch.pressed ? root.pressed-color : transparent;
+    fill-color: transparent;
+    content-color: root.ink;
+    down: touch.pressed;
+    pressed-radius: 12px;
     if glyph != "": Glyph { name: root.glyph; ink: root.ink; width: root.icon-size; height: root.icon-size; }
     if glyph == "": Text {
         text: root.label; color: root.ink;
-        font-size: 14px; font-weight: 550;
+        font-size: 14px * root.label-scale; font-weight: 500;
         horizontal-alignment: center; vertical-alignment: center;
     }
     touch := TouchArea { clicked => { root.clicked(); } }
 }
 
-component SheetSwitch inherits Rectangle {
+component SheetSwitch inherits MaterialSwitch {
     in property <bool> checked;
-    in property <color> primary;
-    in property <color> neutral;
-    in property <color> muted;
-    in property <color> on-primary;
-    width: 42px;
-    height: 26px;
-    border-radius: 14px;
-    background: checked ? primary : neutral;
-    border-width: 1px;
-    border-color: checked ? primary : muted;
-    animate background, border-color { duration: 160ms; }
-    Rectangle {
-        width: 18px; height: 18px;
-        x: root.checked ? 20px : 4px;
-        border-radius: self.width / 2;
-        background: root.checked ? root.on-primary : root.muted;
-        animate x { duration: 180ms; easing: cubic-bezier(0.2,0.85,0.25,1); }
-        animate background { duration: 160ms; }
-    }
+    progress: checked ? 1 : 0;
+    animate progress { duration: Material.standard; easing: ease-out; }
 }
 
 component SettingsRow inherits Rectangle {
@@ -61,184 +48,302 @@ component SettingsRow inherits Rectangle {
     in property <bool> page;
     in property <bool> dark;
     in property <float> font-scale;
-    in property <color> ink;
-    in property <color> muted;
-    in property <color> primary;
-    in property <color> accent;
-    in property <color> soft;
-    in property <color> surface;
-    in property <color> container;
-    in property <color> high;
-    in property <color> on-primary;
+    in property <MaterialColors> colors;
     callback chosen(int, int);
-    private property <length> label-size: 15px * root.font-scale;
-    height: entry.kind == 0 ? (entry.first ? 24px : page ? 47px : 43px) :
-        entry.kind == 1 ? (entry.first ? 56px : 59px) :
-        entry.kind == 2 ? (entry.detail == "" ? 53px : 62px) :
-        entry.kind == 3 ? 66px :
-        entry.kind == 4 ? 52px :
-        entry.kind == 5 ? note-text-height + 20px :
-        entry.kind == 6 ? 70px :
-        entry.kind == 7 ? 62px : 48px;
-    vertical-stretch: 0;
+    callback opened(int);
+
+    private property <color> ink: colors.ink;
+    private property <color> muted: colors.muted;
+    private property <color> primary: colors.primary;
+    private property <color> accent: colors.accent;
+    private property <color> soft: colors.soft;
+    private property <color> container: colors.container;
+    private property <color> high: colors.high;
+    private property <color> on-primary: colors.on-primary;
+    private property <length> label-size: 16px * root.font-scale;
+    private property <length> detail-size: 13px * root.font-scale;
+    private property <bool> with-switch: root.entry.kind == 2 && root.entry.alternate != 0;
+    private property <length> trailing: root.with-switch ? 68px : root.entry.action > 0 && root.entry.kind == 2 ? 32px : 0px;
+    private property <length> value-width: min(max(value-measure.preferred-width, 24px),root.width * 0.40);
+    private property <length> label-width: max(1px,root.width - (entry.kind == 1 ? 90px :
+        entry.kind == 2 ? 50px + root.trailing : entry.kind == 3 ? 80px :
+        entry.kind == 6 ? 142px : entry.kind == 9 ? 68px :
+        entry.kind == 10 ? 68px + root.value-width : entry.kind == 11 ? 48px : 8px));
+
+    label-measure := Text {
+        visible: false;
+        width: root.label-width;
+        text: root.entry.title; font-size: root.label-size; font-weight: 500;
+        wrap: word-wrap;
+    }
+    detail-measure := Text {
+        visible: false;
+        width: root.label-width;
+        text: root.entry.detail; font-size: root.detail-size; wrap: word-wrap;
+    }
+    value-measure := Text {
+        visible: false;
+        text: root.entry.detail; font-size: root.detail-size; font-weight: 500;
+    }
+    private property <length> copy-height: label-measure.preferred-height +
+        (root.entry.detail == "" ? 0px : detail-measure.preferred-height + 3px);
     private property <length> note-text-height: note-measure.preferred-height;
+    private property <length> section-height: 20px * root.font-scale;
+    private property <length> segment-height: max(48px,38px * root.font-scale + 4px);
+    height: entry.kind == 0 ? root.section-height + (entry.first ? 6px : page ? 24px : 20px) :
+        entry.kind == 1 ? max(56px, label-measure.preferred-height + 20px) + (entry.first ? 0px : 3px) :
+        entry.kind == 2 ? max(56px,root.copy-height + 16px) :
+        entry.kind == 3 ? max(64px,label-measure.preferred-height + 20px) :
+        entry.kind == 4 ? root.segment-height :
+        entry.kind == 5 ? (entry.title == "" ? 0px : note-text-height + 20px) :
+        entry.kind == 6 ? max(72px,root.copy-height + 24px) :
+        entry.kind == 7 ? max(56px,label-measure.preferred-height + 24px) :
+        entry.kind == 9 ? max(56px,label-measure.preferred-height + 16px) + (entry.first ? 0px : 3px) :
+        entry.kind == 10 ? max(56px,label-measure.preferred-height + 16px) + (entry.first ? 0px : 3px) :
+        entry.kind == 11 ? max(56px,label-measure.preferred-height + 16px) : 56px;
+    vertical-stretch: 0;
     note-measure := Text {
         visible: false;
         width: max(1px,root.width - 8px);
         text: root.entry.kind == 5 ? root.entry.title : "";
-        font-size: 13px * root.font-scale; wrap: word-wrap;
+        font-size: root.detail-size; wrap: word-wrap;
     }
     if entry.kind == 0: Text {
         x: root.page ? 4px : 2px; width: parent.width - self.x;
-        y: root.entry.first ? 0px : root.page ? 21px : 18px;
-        height: 17px;
+        y: root.entry.first ? 0px : root.page ? 20px : 16px;
+        height: root.section-height;
         text: root.entry.title;
         color: root.page ? root.accent : root.muted;
         font-size: (root.page ? 13px : 12px) * root.font-scale;
-        font-weight: root.page ? 500 : 600;
+        font-weight: 550;
         vertical-alignment: center;
+        overflow: elide;
     }
     if entry.kind == 1: Rectangle {
         y: root.entry.first ? 0px : 3px; height: parent.height - self.y; width: parent.width;
-        border-top-left-radius: root.entry.first ? 20px : 6px;
+        border-top-left-radius: root.entry.first ? 20px : 4px;
         border-top-right-radius: self.border-top-left-radius;
-        border-bottom-left-radius: root.entry.last ? 20px : 6px;
+        border-bottom-left-radius: root.entry.last ? 20px : 4px;
         border-bottom-right-radius: self.border-bottom-left-radius;
         background: link.pressed ? root.high : root.container;
         Glyph {
-            x: 13px; width: 22px; height: 22px;
+            x: 13px; width: 24px; height: 24px;
             name: root.entry.glyph; ink: root.accent;
         }
         Text {
-            x: 48px; width: max(1px,parent.width - 90px); height: parent.height;
+            x: 48px; width: root.label-width; height: parent.height;
             color: root.ink; text: root.entry.title; font-weight: 500;
-            font-size: root.label-size; vertical-alignment: center; wrap: word-wrap; overflow: elide;
+            font-size: root.label-size; vertical-alignment: center; wrap: word-wrap;
         }
         Glyph { x: parent.width - 31px; width: 18px; height: 18px; name: "CHEVRON"; ink: root.muted; }
-        link := TouchArea { clicked => { root.chosen(root.entry.action,0); } }
+        link := TouchArea { clicked => { root.opened(root.entry.action); } }
     }
     if entry.kind == 2: Rectangle {
         width: parent.width; height: parent.height;
-        private property <length> button-width: 44px;
-        private property <bool> switch-row: root.entry.alternate != 0;
         Rectangle {
-            x: 0px; width: max(1px,parent.width - (parent.switch-row ? parent.button-width + 12px : 24px)); height: parent.height;
+            x: 0px; width: max(1px,parent.width - (root.with-switch ? 60px : 0px)); height: parent.height;
             border-radius: 12px;
             background: item-touch.pressed ? root.container : transparent;
             Rectangle {
                 x: 2px; width: 34px; height: 34px; border-radius: 13px;
-                background: root.entry.value == 1 ? root.soft : root.container;
-                Glyph { name: root.entry.glyph; width: 20px; height: 20px;
-                    ink: root.entry.value == 1 ? root.accent : root.muted; }
+                background: root.entry.tint.alpha > 0 ? root.entry.tint.transparentize(0.86) :
+                    root.entry.value == 1 ? root.soft : root.container;
+                Glyph { name: root.entry.glyph; width: 22px; height: 22px;
+                    ink: root.entry.tint.alpha > 0 ? root.entry.tint : root.entry.value == 1 ? root.accent : root.muted; }
+                animate background { duration: Material.fast; }
             }
             VerticalLayout {
-                x: 48px; width: max(1px,parent.width - 50px);
+                x: 48px; width: root.label-width; height: parent.height;
                 alignment: center; spacing: 3px;
                 Text { text: root.entry.title; color: root.ink; font-size: root.label-size;
-                    font-weight: 500; wrap: word-wrap; overflow: elide; }
+                    font-weight: 500; wrap: word-wrap; }
                 if root.entry.detail != "": Text {
-                    text: root.entry.detail; color: root.muted; font-size: 12px * root.font-scale;
-                    wrap: word-wrap; overflow: elide;
+                    text: root.entry.detail; color: root.muted; font-size: root.detail-size;
+                    wrap: word-wrap;
                 }
             }
+            if !root.with-switch && root.entry.action > 0: Glyph {
+                x: parent.width - 22px; width: 18px; height: 18px; name: "CHEVRON"; ink: root.muted;
+            }
             item-touch := TouchArea {
+                enabled: root.entry.action > 0 || root.entry.alternate > 0;
                 clicked => {
-                    if root.entry.action > 0 { root.chosen(root.entry.action,0); }
+                    if root.entry.action > 0 { root.opened(root.entry.action); }
                     else if root.entry.alternate > 0 { root.chosen(root.entry.alternate,1 - root.entry.value); }
                 }
             }
         }
-        if !self.switch-row: Glyph { x: parent.width - 20px; width: 16px; height: 16px; name: "CHEVRON"; ink: root.muted; }
-        if self.switch-row: Rectangle {
-            x: parent.width - 44px; width: 44px; height: 44px;
-            SheetSwitch { checked: root.entry.value == 1; primary: root.primary; neutral: root.high; muted: root.muted; on-primary: root.on-primary; }
-            TouchArea { clicked => { root.chosen(root.entry.alternate,1 - root.entry.value); } }
-        }
-        if !self.switch-row: TouchArea {
-            x: parent.width - 24px; width: 24px; height: parent.height;
-            clicked => { root.chosen(root.entry.action,0); }
+        if root.with-switch: Rectangle {
+            x: parent.width - 56px; width: 56px; height: max(48px,parent.height);
+            SheetSwitch {
+                checked: root.entry.value == 1; pressed: switch-touch.pressed;
+                colors: root.colors;
+            }
+            switch-touch := TouchArea { clicked => { root.chosen(root.entry.alternate,1 - root.entry.value); } }
         }
     }
     if entry.kind == 3: Rectangle {
         x: 5px; width: parent.width - 10px; height: parent.height;
-        Text { x: 0px; width: max(1px,parent.width - 52px); height: parent.height; text: root.entry.title;
-            color: root.ink; font-size: root.label-size; vertical-alignment: center; wrap: word-wrap; overflow: elide; }
+        border-radius: 12px; background: switch-row-touch.pressed ? root.container : transparent;
+        Text { x: 0px; width: root.label-width; height: parent.height; text: root.entry.title;
+            color: root.ink; font-size: root.label-size; vertical-alignment: center; wrap: word-wrap; }
         Rectangle {
-            x: parent.width - 44px; width: 44px; height: 44px;
-            SheetSwitch { checked: root.entry.value == 1; primary: root.primary; neutral: root.high; muted: root.muted; on-primary: root.on-primary; }
+            x: parent.width - 56px; width: 56px; height: 48px;
+            SheetSwitch {
+                checked: root.entry.value == 1; pressed: switch-row-touch.pressed;
+                colors: root.colors;
+            }
         }
-        TouchArea { clicked => { root.chosen(root.entry.alternate,1 - root.entry.value); } }
+        switch-row-touch := TouchArea { clicked => { root.chosen(root.entry.alternate,1 - root.entry.value); } }
     }
     if entry.kind == 4: Rectangle {
-        border-radius: 18px; background: root.container;
         private property <int> count: max(1,root.entry.options.length);
-        private property <length> button-width: (self.width - 8px - (count - 1)*2px)/count;
-        Rectangle {
-            x: 4px + (parent.button-width + 2px) * root.entry.value; y: 4px;
-            width: parent.button-width; height: parent.height - 8px;
-            background: root.surface; border-radius: 15px;
-            drop-shadow-color: #121d2c0f; drop-shadow-blur: 3px;
-            drop-shadow-offset-y: 1px;
-            animate x { duration: 180ms; easing: cubic-bezier(0.2,0.85,0.25,1); }
-        }
+        private property <length> button-width: (self.width - (count - 1)*2px)/count;
         for label[index] in root.entry.options: Rectangle {
-            x: 4px + index * (parent.button-width+2px); y: 4px;
-            width: parent.button-width; height: parent.height - 8px;
-            Text { text: label; color: index == root.entry.value ? root.accent : root.muted;
-                font-size: 13px * root.font-scale; font-weight: 500; horizontal-alignment: center;
-                vertical-alignment: center; wrap: word-wrap; overflow: elide; }
-            TouchArea { clicked => { root.chosen(root.entry.action,index); } }
+            x: index * (parent.button-width + 2px); y: 0px;
+            width: parent.button-width; height: parent.height;
+            private property <bool> selected: index == root.entry.value;
+            private property <bool> show-check: self.selected && caption-measure.preferred-width + 28px <= self.width;
+            private property <length> end-radius: self.height / 2;
+            private property <length> inner-radius: selected ? end-radius : 4px;
+            border-top-left-radius: segment-touch.pressed ? 12px : index == 0 ? end-radius : inner-radius;
+            border-bottom-left-radius: self.border-top-left-radius;
+            border-top-right-radius: segment-touch.pressed ? 12px : index == root.entry.options.length - 1 ? end-radius : inner-radius;
+            border-bottom-right-radius: self.border-top-right-radius;
+            background: selected ? root.colors.selected : root.container;
+            animate border-top-left-radius, border-top-right-radius, border-bottom-left-radius, border-bottom-right-radius {
+                duration: Material.standard; easing: cubic-bezier(0.2,0.85,0.25,1);
+            }
+            animate background { duration: Material.fast; }
+            Rectangle {
+                border-top-left-radius: parent.border-top-left-radius;
+                border-top-right-radius: parent.border-top-right-radius;
+                border-bottom-left-radius: parent.border-bottom-left-radius;
+                border-bottom-right-radius: parent.border-bottom-right-radius;
+                background: segment-touch.pressed ? root.ink.transparentize(0.90) : transparent;
+            }
+            caption-measure := Text { visible: false; text: label; font-size: 14px * root.font-scale; font-weight: 500; }
+            if self.show-check: Glyph {
+                x: (parent.width - caption-measure.preferred-width - 20px)/2;
+                name: "CHECK"; ink: root.colors.on-selected; width: 16px; height: 16px;
+            }
+            Text {
+                x: parent.show-check ? (parent.width - caption-measure.preferred-width + 20px)/2 : 4px;
+                width: parent.show-check ? caption-measure.preferred-width : parent.width - 8px;
+                height: parent.height;
+                text: label; color: parent.selected ? root.colors.on-selected : root.ink;
+                font-size: 14px * root.font-scale; font-weight: 500; horizontal-alignment: center;
+                vertical-alignment: center; wrap: word-wrap; overflow: elide;
+            }
+            segment-touch := TouchArea { clicked => { root.chosen(root.entry.action,index); } }
         }
     }
-    if entry.kind == 5: Text {
+    if entry.kind == 5 && root.entry.title != "": Text {
         x: 4px; y: 8px; width: max(1px,parent.width - 8px); height: parent.height - 20px;
-        text: root.entry.title; color: root.muted; font-size: 13px * root.font-scale;
-        wrap: word-wrap; vertical-alignment: center; overflow: elide;
+        text: root.entry.title; color: root.muted; font-size: root.detail-size;
+        wrap: word-wrap; vertical-alignment: center;
     }
     if entry.kind == 6: Rectangle {
         border-radius: 20px; background: root.container;
         VerticalLayout {
-            x: 13px; width: max(1px,parent.width - 132px);
+            x: 13px; width: root.label-width; height: parent.height;
             alignment: center; spacing: 4px;
-            Text { text: root.entry.title; color: root.ink; font-size: 15px * root.font-scale; font-weight: 500; wrap: word-wrap; overflow: elide; }
-            Text { text: root.entry.detail; color: root.muted; font-size: 12px * root.font-scale; wrap: word-wrap; overflow: elide; }
+            Text { text: root.entry.title; color: root.ink; font-size: root.label-size; font-weight: 500; wrap: word-wrap; }
+            Text { text: root.entry.detail; color: root.muted; font-size: root.detail-size; wrap: word-wrap; }
         }
-        Rectangle {
-            x: parent.width - 112px; width: 100px; height: 44px; border-radius: 16px;
-            background: install.pressed ? root.primary.darker(10%) : root.primary;
+        ActionSurface {
+            x: parent.width - 124px; width: 112px; height: 48px;
+            down: install.pressed; fill-color: root.primary; content-color: root.on-primary;
             Text { text: "Установить"; font-size: 13px * root.font-scale; font-weight: 550; color: root.on-primary; horizontal-alignment: center; vertical-alignment: center; }
-            install := TouchArea { clicked => { root.chosen(root.entry.action,0); } }
+            install := TouchArea { clicked => { root.opened(root.entry.action); } }
         }
     }
     if entry.kind == 7: Text {
-        y: 10px; height: parent.height - 24px;
+        y: 10px; height: parent.height - 20px;
         text: root.entry.title; color: root.muted; font-size: 12px * root.font-scale;
         horizontal-alignment: center; vertical-alignment: center;
     }
-    if entry.kind == 7: TouchArea { clicked => { root.chosen(root.entry.action,0); } }
+    if entry.kind == 7: TouchArea { clicked => { root.opened(root.entry.action); } }
     if entry.kind == 8: Rectangle {
-        x: 8px; width: max(1px,parent.width - 62px); height: parent.height;
-        Rectangle {
-            height: 7px; border-radius: 4px; background: root.soft;
-            Rectangle {
-                x: 0; width: parent.width * (root.entry.value - root.entry.minimum)/max(1,root.entry.maximum - root.entry.minimum);
-                height: parent.height; border-radius: 4px; background: root.primary;
-            }
-            Rectangle {
-                x: (parent.width - 6px) * (root.entry.value - root.entry.minimum)/max(1,root.entry.maximum - root.entry.minimum);
-                width: 6px; height: 25px; border-radius: 3px; background: root.primary;
-            }
+        x: 8px; width: max(1px,parent.width - 68px); height: parent.height;
+        MaterialSlider {
+            colors: root.colors;
+            progress: clamp((root.entry.value - root.entry.minimum)/max(1,root.entry.maximum - root.entry.minimum),0,1);
+            pressed: range-touch.pressed;
         }
-        Text { x: parent.width + 10px; width: 44px; height: parent.height; text: root.entry.value + "%"; color: root.ink;
-            font-size: 14px * root.font-scale; font-weight: 550; horizontal-alignment: center; vertical-alignment: center; }
+        Text {
+            x: parent.width + 10px; width: 50px; height: parent.height;
+            text: root.entry.value + "%"; color: root.ink;
+            font-size: 14px * root.font-scale; font-weight: 550; horizontal-alignment: center; vertical-alignment: center;
+        }
         range-touch := TouchArea {
+            private property <bool> sliding: false;
             function update() {
-                root.chosen(root.entry.action, root.entry.minimum + round(clamp(self.mouse-x / self.width,0,1)*(root.entry.maximum - root.entry.minimum)));
+                root.chosen(root.entry.action,root.entry.minimum + round(clamp((self.mouse-x - 10px) / max(1px,self.width - 20px),0,1)*(root.entry.maximum - root.entry.minimum)));
             }
-            pointer-event(e) => { if e.kind == PointerEventKind.up { self.update(); } }
-            moved => { if self.pressed { self.update(); } }
+            pointer-event(e) => {
+                if e.kind == PointerEventKind.down { self.sliding = false; }
+            }
+            moved => {
+                if self.pressed && (self.sliding || (abs(self.mouse-x - self.pressed-x) > 4px &&
+                    abs(self.mouse-x - self.pressed-x) > abs(self.mouse-y - self.pressed-y))) {
+                    self.sliding = true;
+                    self.update();
+                }
+            }
+            clicked => { self.update(); }
         }
     }
+    if entry.kind == 9 || entry.kind == 10: Rectangle {
+        y: root.entry.first ? 0px : 3px; height: parent.height - self.y; width: parent.width;
+        private property <bool> selected: root.entry.kind == 9 && root.entry.value == 1;
+        border-top-left-radius: root.entry.first ? 20px : 4px;
+        border-top-right-radius: self.border-top-left-radius;
+        border-bottom-left-radius: root.entry.last ? 20px : 4px;
+        border-bottom-right-radius: self.border-bottom-left-radius;
+        background: choice-touch.pressed ? root.high : selected ? root.colors.selected : root.container;
+        Text {
+            x: 16px; width: root.label-width; height: parent.height;
+            text: root.entry.title; color: parent.selected ? root.colors.on-selected : root.ink;
+            font-size: root.label-size; font-weight: parent.selected ? 550 : 400;
+            vertical-alignment: center; wrap: word-wrap;
+        }
+        if self.selected: Glyph {
+            x: parent.width - 40px; width: 24px; height: 24px;
+            name: "CHECK"; ink: root.colors.on-selected;
+        }
+        if root.entry.kind == 10: Text {
+            x: parent.width - 42px - root.value-width; width: root.value-width; height: parent.height;
+            text: root.entry.detail; font-size: root.detail-size; font-weight: 500;
+            color: root.accent; horizontal-alignment: right; vertical-alignment: center; wrap: word-wrap;
+        }
+        if root.entry.kind == 10: Glyph {
+            x: parent.width - 31px; width: 18px; height: 18px; name: "CHEVRON"; ink: root.muted;
+        }
+        choice-touch := TouchArea { clicked => { root.opened(root.entry.action); } }
+    }
+    if entry.kind == 11: ActionSurface {
+        y: 4px; height: parent.height - 8px;
+        fill-color: root.colors.selected; content-color: root.colors.on-selected; down: action-touch.pressed;
+        private property <length> glyph-span: root.entry.glyph == "" ? 0px : 28px;
+        private property <length> caption-width: min(max(1px,self.width - glyph-span - 32px),action-measure.preferred-width);
+        private property <length> group-x: max(16px,(self.width - glyph-span - caption-width)/2);
+        action-measure := Text {
+            text: root.entry.title; font-size: 14px * root.font-scale; font-weight: 550; visible: false;
+        }
+        Text {
+            x: parent.group-x + parent.glyph-span; width: parent.caption-width; height: parent.height;
+            text: root.entry.title; font-size: 14px * root.font-scale; font-weight: 550;
+            horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
+            color: root.colors.on-selected;
+        }
+        if root.entry.glyph != "": Glyph {
+            x: parent.group-x; width: 20px; height: 20px;
+            name: root.entry.glyph; ink: root.colors.on-selected;
+        }
+        action-touch := TouchArea { clicked => { root.chosen(root.entry.action,0); } }
+    }
+
 }
 
 export component SheetScene inherits Window {
@@ -255,55 +360,82 @@ export component SheetScene inherits Window {
     in property <length> initial-scroll;
     out property <length> scroll-y: scroll.content-y;
     private property <length> scroll-limit: max(0px,scroll.content-height - scroll.height);
+    private property <bool> scrolling: false;
+    fade-scrollbar := Timer {
+        interval: 600ms; running: root.scrolling;
+        triggered => { root.scrolling = false; }
+    }
+    changed scroll-y => {
+        if (root.scroll-limit > 1px) {
+            root.scrolling = true;
+            fade-scrollbar.restart();
+        }
+    }
     default-font-family: "Roboto";
     background: transparent;
-    private property <color> ink: dark ? #e7e9ed : #1e2430;
-    private property <color> muted: dark ? #a6adb9 : #606a7b;
-    private property <color> primary: dark ? #9abbf5 : #305fbc;
-    private property <color> accent: dark ? #bdd2f8 : #224f9e;
-    private property <color> soft: dark ? #2c3b54 : #e4edff;
-    private property <color> surface: dark ? #1e2127 : #fff;
-    private property <color> container: dark ? #2a2f38 : #f0f3f8;
-    private property <color> high: dark ? #343a45 : #e7ebf2;
-    private property <color> on-primary: dark ? #142d54 : #fff;
-    private property <color> rule: dark ? #373e49 : #dde2eb;
+    private property <MaterialColors> colors: Material.colors(root.dark);
+    private property <color> ink: colors.ink;
+    private property <color> muted: colors.muted;
+    private property <color> accent: colors.accent;
+    private property <color> surface: colors.surface;
+    private property <color> container: colors.container;
+    private property <color> rule: colors.line;
     private property <length> margin: root.page ? max(16px,(root.width - 640px)/2) : 16px;
-    private property <length> header-height: root.page ? 65px : 63px;
+    private property <length> action-width: root.header-title == "Настройки" ? 48px : 92px;
+    // An editor opened from a list has both a back arrow and a commit
+    // action. A modal sheet instead keeps a trailing close button.
+    private property <length> heading-width: max(1px,root.width - 2*root.margin -
+        (root.page ? 58px : 48px) - (root.header-action > 0 ? root.action-width + 4px : 0px));
+    header-measure := Text {
+        text: root.heading;
+        visible: false;
+        width: root.heading-width;
+        font-size: 22px * root.font-scale;
+        font-weight: 500;
+        wrap: word-wrap;
+    }
+    private property <length> header-height: root.page ? max(64px,header-measure.preferred-height + 16px) : 63px;
+    function opened(id: int) {
+        // A navigation action carries the up-to-date scroll in the low word.
+        // This also works for a tap immediately after the scrolling stops.
+        root.chosen(id*65536 + round(clamp(-scroll.content-y / 1px,0,65535)));
+    }
 
     Rectangle {
-        border-top-left-radius: root.page ? 0px : 26px;
+        border-top-left-radius: root.page ? 0px : 28px;
         border-top-right-radius: self.border-top-left-radius;
         background: root.surface;
         clip: true;
-        if !root.page: Rectangle {
-            y: 8px; width: 32px; height: 3px; border-radius: 2px; background: root.rule;
-        }
+        if !root.page: DragHandle { y: 8px; ink: root.muted; }
         Rectangle {
             x: root.margin; width: parent.width - 2*root.margin;
-            y: root.page ? 9px : 18px; height: 44px;
+            y: root.page ? 8px : 13px; height: root.page ? root.header-height - 16px : 48px;
             if root.page: SheetIconButton {
-                x: 0px; width: 44px; height: 44px; glyph: "BACK"; ink: root.ink; pressed-color: root.container;
-                clicked => { root.chosen(root.back-action * 65536); }
+                x: 0px; width: 48px; height: 48px; glyph: "BACK"; ink: root.ink;
+                clicked => { root.opened(root.back-action); }
             }
             Text {
-                x: root.page ? 54px : 0px;
-                width: max(1px,parent.width - self.x - (root.page ? 0px : root.header-action == 0 ? 44px : root.header-title=="Настройки" ? 92px : 124px));
-                height: parent.height; text: root.heading; font-size: (root.page ? 21px : 20px) * root.font-scale;
-                font-weight: 600; color: root.ink; vertical-alignment: center; overflow: elide;
+                x: root.page ? 58px : 0px;
+                width: root.heading-width;
+                height: parent.height; text: root.heading; font-size: (root.page ? 22px : 20px) * root.font-scale;
+                font-weight: 500; color: root.ink; vertical-alignment: center;
+                wrap: root.page ? word-wrap : no-wrap; overflow: elide;
             }
-            if !root.page && root.header-action > 0: SheetIconButton {
-                x: parent.width - self.width - 48px; width: root.header-title == "Настройки" ? 44px : 76px; height: 44px;
+            if root.header-action > 0: SheetIconButton {
+                x: parent.width - self.width - (root.page ? 0px : 52px);
+                width: root.action-width; height: 48px;
+                label-scale: root.font-scale;
                 glyph: root.header-title == "Настройки" ? "FILTERS" : ""; label: root.header-title; icon-size: 20px;
-                ink: root.header-title == "Настройки" ? root.muted : root.accent; pressed-color: root.container;
-                clicked => { root.chosen(root.header-action * 65536); }
+                ink: root.header-title == "Настройки" ? root.muted : root.accent;
+                clicked => { root.opened(root.header-action); }
             }
             if !root.page: SheetIconButton {
-                x: parent.width - 44px; width: 44px; height: 44px;
-                glyph: "CLOSE"; ink: root.ink; pressed-color: root.container; icon-size: 20px;
-                clicked => { root.chosen(root.back-action * 65536); }
+                x: parent.width - 48px; width: 48px; height: 48px;
+                glyph: "CLOSE"; ink: root.ink; icon-size: 20px;
+                clicked => { root.opened(root.back-action); }
             }
         }
-        if root.page: Rectangle { y: 64px; height: 1px; background: root.rule; }
+        if root.page: Rectangle { y: root.header-height - 1px; height: 1px; background: root.rule; }
         scroll := Flickable {
             x: root.margin + (root.page ? 0px : 2px); y: root.header-height;
             width: parent.width - 2*self.x;
@@ -319,11 +451,19 @@ export component SheetScene inherits Window {
                 for row in root.rows: SettingsRow {
                     width: parent.width;
                     entry: row; page: root.page; dark: root.dark; font-scale: root.font-scale;
-                    ink: root.ink; muted: root.muted; primary: root.primary; accent: root.accent; soft: root.soft;
-                    surface: root.surface; container: root.container; high: root.high; on-primary: root.on-primary;
+                    colors: root.colors;
                     chosen(id, value) => { root.chosen(id * 65536 + value); }
+                    opened(id) => { root.opened(id); }
                 }
             }
+        }
+        if root.scroll-limit > 1px: Rectangle {
+            x: parent.width - root.margin + 1px; width: 2px;
+            y: scroll.y + (scroll.height - self.height) * clamp(-scroll.content-y / root.scroll-limit,0,1);
+            height: max(16px,scroll.height * scroll.height / scroll.content-height);
+            border-radius: 1px; background: root.muted.transparentize(0.65);
+            opacity: root.scrolling ? 1 : 0;
+            animate opacity { duration: Material.standard; easing: ease-out; }
         }
         if root.layers: Rectangle {
             x: root.margin; y: parent.height - 24px; width: parent.width - 2*root.margin; height: 24px;

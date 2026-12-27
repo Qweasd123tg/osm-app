@@ -41,13 +41,16 @@ final class LabPath {
     static final String STOP_ICON = "trip-stop-icon", NAVIGATION_STOP_NAMES = "trip-navigation-names";
     private static final String STOP_CIRCLE = "trip-stops", STOP_NAMES = "trip-names";
     private static final String EMPTY = "{\"type\":\"FeatureCollection\",\"features\":[]}";
+    static final String ENDS = "trip-ends";
+    static final String LINE_START="trip-line-start", LINE_FINISH="trip-line-finish";
+    private static final float STOP_SIGN_ZOOM=15f;
     private static final String SHAPE = "trip-lines", POINTS = "trip-points", STATIONS = "trip-stations";
     private static final int LABEL_LIMIT=128;
     private final float density;
     private final int spriteScale;
     private GeoJsonSource shape, points, stations;
     private Style style;
-    private boolean dark;
+    private boolean dark, circular;
     private String pathData = EMPTY, pointData = EMPTY;
     private List<LabTransit.Stop> stationStops = Collections.emptyList();
     private String stationType, stationColor = "#305cc1";
@@ -97,7 +100,7 @@ final class LabPath {
             iconImage(get("labelImage")), iconOffset(new Float[]{0f,16f}), iconAnchor("top"),
             iconRotationAlignment("viewport"), iconPitchAlignment("viewport"),iconPadding(0f),
             iconAllowOverlap(false), iconOpacity(.95f));
-        labels.setMinZoom(10f);
+        labels.setMinZoom(9f);
         style.addLayer(labels);
 
         SymbolLayer navigationLabels=new SymbolLayer(NAVIGATION_STOP_NAMES,STATIONS)
@@ -112,10 +115,18 @@ final class LabPath {
             iconImage(get("icon")),iconSize(.7f),iconAnchor("center"),iconRotate(0f),
             iconRotationAlignment("viewport"),iconPitchAlignment("viewport"),iconAllowOverlap(true),
             iconIgnorePlacement(false),iconPadding(0f),iconOpacity(.95f));
-        icons.setMinZoom(15f);
+        icons.setMinZoom(STOP_SIGN_ZOOM);
         style.addLayer(icons);
 
-        style.addLayer(new CircleLayer("trip-ends", POINTS).withProperties(
+        for(String id:List.of(LINE_START, LINE_FINISH)) {
+            SymbolLayer endpoint=new SymbolLayer(id,STATIONS).withFilter(eq(get("terminal"),id)).withProperties(
+                iconImage(get("terminalImage")),iconAnchor("center"),iconRotationAlignment("viewport"),
+                iconPitchAlignment("viewport"),iconAllowOverlap(true),iconPadding(2f));
+            endpoint.setMaxZoom(STOP_SIGN_ZOOM);
+            style.addLayer(endpoint);
+        }
+
+        style.addLayer(new CircleLayer(ENDS, POINTS).withProperties(
             circleRadius(12f), circleStrokeWidth(2f), circleStrokeColor(edge), circleColor(toColor(get("color")))));
         style.addLayer(new SymbolLayer("trip-letters", POINTS).withProperties(
             textField(get("name")), textFont(new String[]{"Noto Sans Bold"}), textSize(14f),
@@ -131,14 +142,14 @@ final class LabPath {
     }
 
     /** Selected public transport line, distinct from the legs of a planned journey. */
-    void showLine(String lines,List<LabTransit.Stop> stops,String type,String color) {
+    void showLine(String lines,List<LabTransit.Stop> stops,String type,String color,boolean loop) {
         String kind=switch(type==null?"":type) {
             case "tram" -> "tram";
             case "trolley","trolleybus" -> "trolley";
             default -> "bus";
         };
         String tint=color!=null&&color.matches("#[0-9a-fA-F]{6}")?color.toLowerCase(Locale.ROOT):defaultColor(kind);
-        show(lines,stops,null,null,null,kind,tint);
+        show(lines,stops,null,null,null,kind,tint,loop);
     }
 
     void show(String lines, List<LabTransit.Stop> stops, LatLng from, LatLng to) {
@@ -146,19 +157,20 @@ final class LabPath {
     }
 
     void show(String lines, List<LabTransit.Stop> stops, LatLng from, LatLng to, LabRouter.Bounds extent) {
-        show(lines,stops,from,to,extent,null,"#305cc1");
+        show(lines,stops,from,to,extent,null,"#305cc1",false);
     }
 
     private void show(String lines,List<LabTransit.Stop> stops,LatLng from,LatLng to,LabRouter.Bounds extent,
-                      String type,String color) {
+                      String type,String color,boolean loop) {
         try {
             String next = lines == null ? EMPTY : lines;
             if (!pathData.equals(next)) {
                 pathData = next;
                 if (shape != null) shape.setGeoJson(next);
             }
-            if (!java.util.Objects.equals(stationType,type)||!stationColor.equals(color)||!stationStops.equals(stops)) {
+            if (circular!=loop||!java.util.Objects.equals(stationType,type)||!stationColor.equals(color)||!stationStops.equals(stops)) {
                 boolean paintChanged=!java.util.Objects.equals(stationType,type)||!stationColor.equals(color);
+                circular=loop;
                 stationType=type;
                 stationColor=color;
                 stationStops=List.copyOf(stops);
@@ -226,12 +238,20 @@ final class LabPath {
                 markerKey=nextKey;
                 if(nextKey!=null) {
                     markerSprite="trip-stop-marker-"+(++spriteSerial);
-                    style.addImage(markerSprite,stopSprite(stationType,Color.parseColor(stationColor)));
+                    int color=Color.parseColor(stationColor);
+                    style.addImage(markerSprite,stopSprite(stationType,color));
+                    style.addImage(markerSprite+LINE_START,terminalSprite(color,false));
+                    style.addImage(markerSprite+LINE_FINISH,terminalSprite(color,true));
                 }
             }
             Map<LabelKey,String> wanted=new LinkedHashMap<>();
             int tint=labelColor(Color.parseColor(stationColor),dark);
             int generation=++stationGeneration;
+            boolean terminals=selected && stationStops.size()>1;
+            float finishZoom=terminals ? finishZoom(stationStops.get(0),stationStops.get(stationStops.size()-1),circular)
+                : STOP_SIGN_ZOOM;
+            SymbolLayer end=style.getLayerAs(LINE_FINISH);
+            if(end!=null)end.setMinZoom(finishZoom);
             JSONArray features=new JSONArray();
             for(int i=0;i<stationStops.size();i++) {
                 LabTransit.Stop stop=stationStops.get(i);
@@ -254,10 +274,18 @@ final class LabPath {
                 feature.getJSONObject("properties").put("selected",selected)
                     .put("icon",markerSprite==null?"":markerSprite).put("labelImage",labelImage)
                     .put("name",selected?text:stop.name()).put("stopIndex",i).put("stationGeneration",generation);
+                if(terminals && (i==0 || i==stationStops.size()-1 && finishZoom<STOP_SIGN_ZOOM)) {
+                    String terminal=i==0 ? LINE_START : LINE_FINISH;
+                    feature.getJSONObject("properties").put("terminal",terminal).put("terminalImage",markerSprite+terminal);
+                }
                 features.put(feature);
             }
             stations.setGeoJson(collection(features));
-            if(previousMarker!=null&&!previousMarker.equals(markerSprite)) style.removeImage(previousMarker);
+            if(previousMarker!=null&&!previousMarker.equals(markerSprite)) {
+                style.removeImage(previousMarker);
+                style.removeImage(previousMarker+LINE_START);
+                style.removeImage(previousMarker+LINE_FINISH);
+            }
             for(Map.Entry<LabelKey,String> retired:labelSprites.entrySet())
                 if(!wanted.containsKey(retired.getKey()))style.removeImage(retired.getValue());
             labelSprites.clear();
@@ -286,6 +314,37 @@ final class LabPath {
     private Bitmap image(int width,int height) {
         Bitmap bitmap=Bitmap.createBitmap(width*spriteScale,height*spriteScale,Bitmap.Config.ARGB_8888);
         bitmap.setDensity(160*spriteScale);
+        return bitmap;
+    }
+
+    // In the classic UI the finish is hidden within 26 screen pixels of the
+    // start. Convert that spacing to a native zoom threshold once per line
+    // instead of projecting two points on every camera frame.
+    static float finishZoom(LabTransit.Stop start,LabTransit.Stop end,boolean loop) {
+        if(loop || (start.id()!=null && !start.id().isEmpty() && start.id().equals(end.id())))return STOP_SIGN_ZOOM;
+        double dx=Math.IEEEremainder(start.lon()-end.lon(),360)/360;
+        double dy=mercatorY(start.lat())-mercatorY(end.lat());
+        double distance=512*Math.hypot(dx,dy);
+        if(!(distance>0) || !Double.isFinite(distance))return STOP_SIGN_ZOOM;
+        return (float)Math.max(0,Math.min(STOP_SIGN_ZOOM,Math.log(26/distance)/Math.log(2)));
+    }
+
+    private static double mercatorY(double lat) {
+        return Math.log(Math.tan(Math.PI/4+Math.toRadians(lat)/2))/(2*Math.PI);
+    }
+
+    private Bitmap terminalSprite(int color,boolean finish) {
+        Bitmap bitmap=image(22,22);
+        Canvas canvas=new Canvas(bitmap);
+        canvas.scale(spriteScale,spriteScale);
+        Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        float radius=finish?5f:8.5f;
+        paint.setColor(0x44000000);
+        canvas.drawRoundRect(2,3,20,21,radius,radius,paint);
+        paint.setColor(Color.WHITE);
+        canvas.drawRoundRect(2.5f,2.5f,19.5f,19.5f,radius,radius,paint);
+        paint.setColor(color);
+        canvas.drawRoundRect(5.5f,5.5f,16.5f,16.5f,radius-3,radius-3,paint);
         return bitmap;
     }
 
@@ -332,13 +391,13 @@ final class LabPath {
 
     /** A visible label or sign is a selectable stop; hidden/collided labels never intercept taps. */
     LabTransit.Stop hitStop(MapLibreMap map,LatLng point) {
-        if(stationType==null||stationStops.isEmpty()||style==null||style!=map.getStyle()||map.getZoom()<10)return null;
+        if(stationType==null||stationStops.isEmpty()||style==null||style!=map.getStyle())return null;
         PointF screen=map.getProjection().toScreenLocation(point);
-        LabTransit.Stop hit=nearestStop(map,screen,map.queryRenderedFeatures(screen,STOP_ICON,STOP_NAMES));
-        if(hit!=null||map.getZoom()<15)return hit;
+        LabTransit.Stop hit=nearestStop(map,screen,map.queryRenderedFeatures(screen,STOP_ICON,STOP_NAMES,LINE_START,LINE_FINISH));
+        if(hit!=null)return hit;
         float pad=6*density;
         return nearestStop(map,screen,map.queryRenderedFeatures(new RectF(screen.x-pad,screen.y-pad,
-            screen.x+pad,screen.y+pad),STOP_ICON));
+            screen.x+pad,screen.y+pad),STOP_ICON,LINE_START,LINE_FINISH));
     }
 
     private LabTransit.Stop nearestStop(MapLibreMap map,PointF screen,List<Feature> hits) {
@@ -359,6 +418,12 @@ final class LabPath {
 
     void clear() { show(null, Collections.emptyList(), null, null); }
 
+    static boolean newlyCovered(int height,int before,int after,float startY,float endY,float density) {
+        if(after<=before || height<=0)return false;
+        float edge=height-after-24*density;
+        return (startY>edge && startY<=height-before) || (endY>edge && endY<=height-before);
+    }
+
     void fit(MapLibreMap map, int height, int occluded) {
         if (bounds == null || height == 0) return;
         int side = Math.round(36 * density);
@@ -366,8 +431,11 @@ final class LabPath {
         // take up more than two thirds of the window. Preserve room on short displays.
         int top=Math.min(Math.round(92*density),height/5);
         int minimum=Math.min(Math.round(96*density),height/4);
-        int bottom=Math.min(Math.max(0,occluded)+side,height-top-minimum);
-        map.easeCamera(CameraUpdateFactory.newLatLngBounds(bounds,0,0,side,top,side,bottom),480);
+        int bottom=Math.min(Math.max(0,occluded)+Math.round(48*density),height-top-minimum);
+        var camera=map.getCameraPosition();
+        var fit=CameraUpdateFactory.newLatLngBounds(bounds,camera.bearing,camera.tilt,side,top,side,bottom);
+        if(android.animation.ValueAnimator.areAnimatorsEnabled())map.easeCamera(fit,480);
+        else map.moveCamera(fit);
     }
 
     private static JSONObject point(double lon, double lat, String name, String color) throws JSONException {

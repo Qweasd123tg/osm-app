@@ -1,3 +1,4 @@
+use slint::Color;
 use super::ui::GuidePanel;
 use super::*;
 
@@ -32,10 +33,22 @@ impl scene::Panel for Guide {
         self.view.set_cue_title(value("title"));
         self.view.set_detail(value("detail"));
         self.view.set_mark(value("mark"));
+        self.view.set_boarding(value("boarding"));
+        self.view.set_metrics_height(data["metricsHeight"].as_f64().unwrap_or(48.).max(48.) as f32);
+        let color = |key: &str, fallback: u32| {
+            Color::from_argb_encoded(data[key].as_i64().map(|n| n as u32).unwrap_or(fallback))
+        };
+        self.view.set_badge_fill(color("badgeFill", 0xffe4edff));
+        self.view.set_badge_ink(color("badgeInk", 0xff18458f));
+        self.view.set_progress_ink(color("progressInk", 0xff305fbc));
     }
 
     fn action(&self) -> i32 {
         self.command.take()
+    }
+
+    fn reduce_motion(&self, reduced: bool) {
+        self.view.global::<super::ui::Material>().set_reduced(reduced);
     }
 
     fn hide(&self) {

@@ -1,4 +1,5 @@
 import { Glyph } from "icons.slint";
+import { Material, MaterialColors, MaterialSlider, MaterialSwitch } from "material.slint";
 
 export struct Stage {
     start: float, span: float, color: color, ink: color, mark: string,
@@ -25,23 +26,34 @@ export component Timeline inherits Rectangle {
                 fill: leg.color == #505b77 ? #434d65 : #cdd4e8;
             }
         }
-        if leg.start > 0: Rectangle { x: 0; width: 1px; height: parent.height; background: #ffffffa6; }
-        private property <bool> content-visible: self.height > 14px && self.width > 18px;
-        private property <bool> with-icon: content-visible && leg.mark != "";
-        private property <length> icon-span: with-icon ? 16px : 0px;
-        private property <string> desired: !content-visible || self.width<=39px ? "" :
-            leg.numbered ? (self.width<=72px ? leg.short-label : self.width<101px ? leg.compact-label : leg.label)
-                         : (self.width<60px ? leg.short-label : leg.label);
-        private property <length> available: max(0px,self.width - 4px - icon-span - (with-icon ? 3px : 0px));
-        // The real measured caption width limits the combined glyph and label.
-        private property <string> visible-label: desired == "" ? "" :
-            fit.preferred-width <= available ? desired : leg.short-label;
-        private property <length> caption-width: visible-label == "" ? 0px : min(available,caption.preferred-width);
+        // A separator must not obscure an interval whose duration is just a pixel wide.
+        if leg.start > 0 && self.width > 3px: Rectangle {
+            x: 0; width: 1px; height: parent.height; background: #ffffff80;
+        }
+        private property <bool> content-visible: self.height >= 18px && self.width >= 12px;
+        private property <length> label-size: min(root.font-size,max(10px,self.height - 8px));
+        private property <length> glyph-size: min(16px,max(0px,self.height - 6px));
+        private property <length> available: max(0px,self.width - 4px);
+        private property <bool> icon-fits: content-visible && leg.mark != "" && glyph-size <= available;
+        private property <length> with-icon-space: available - glyph-size - 3px;
+        // Prefer the complete stage title, then its compact duration. Measure actual
+        // text instead of using width cutoffs that fail for long route numbers or larger fonts.
+        private property <string> visible-label: !content-visible ? "" :
+            icon-fits && full.preferred-width <= with-icon-space ? leg.label :
+            icon-fits && compact.preferred-width <= with-icon-space ? leg.compact-label :
+            leg.numbered && compact.preferred-width <= available ? leg.compact-label :
+            icon-fits && short.preferred-width <= with-icon-space ? leg.short-label :
+            (!icon-fits || leg.numbered || leg.waiting) && short.preferred-width <= available ? leg.short-label : "";
+        private property <bool> with-icon: icon-fits && (visible-label == "" || caption.preferred-width <= with-icon-space);
+        private property <length> icon-span: with-icon ? glyph-size : 0px;
+        private property <length> caption-width: visible-label == "" ? 0px : caption.preferred-width;
         private property <length> begin: max(1px,(self.width - icon-span - caption-width - (caption-width>0px && with-icon ? 3px : 0px))/2);
-        fit := Text { text: parent.desired; font-size: min(11px,root.font-size); font-weight:650; visible:false; }
+        full := Text { text: leg.label; font-size: parent.label-size; font-weight:600; visible:false; }
+        compact := Text { text: leg.compact-label; font-size: parent.label-size; font-weight:600; visible:false; }
+        short := Text { text: leg.short-label; font-size: parent.label-size; font-weight:600; visible:false; }
         if self.with-icon: Glyph {
             x: parent.begin;
-            width: 16px; height: 16px;
+            width: parent.glyph-size; height: self.width;
             name: leg.mark; ink: leg.ink;
         }
         caption := Text {
@@ -49,29 +61,10 @@ export component Timeline inherits Rectangle {
             width: parent.caption-width;
             height: parent.height;
             text: parent.visible-label;
-            font-weight: 650; font-size: min(11px,root.font-size);
+            font-weight: 600; font-size: parent.label-size;
             horizontal-alignment: center; vertical-alignment: center; overflow: elide;
             color: leg.ink;
         }
-    }
-}
-
-component SwitchTrack inherits Rectangle {
-    in property <bool> dark;
-    in property <float> progress;
-    width: 42px; height: 26px;
-    border-radius: 14px;
-    private property <color> off: dark ? #343B46 : #e0e5ee;
-    private property <color> on: dark ? #a8c7fa : #2758bd;
-    background: off.mix(on,1 - progress);
-    border-width: 1.2px;
-    border-color: (dark ? #aab2bf : #697588).mix(on,1 - progress);
-    Rectangle {
-        width: 18px + root.progress * 1px; height: self.width;
-        x: 13px - self.width / 2 + root.progress * 16px;
-        y: (parent.height - self.height)/2;
-        border-radius: self.width/2;
-        background: (root.dark ? #aab2bf : #697588).mix(root.dark ? #173058 : #fff, 1 - root.progress);
     }
 }
 
@@ -97,13 +90,16 @@ export component Surface inherits Window {
     in property <[Stage]> stages;
     default-font-family: "Roboto";
     background: transparent;
-    private property <color> muted: dark ? #b3becf : #53627a;
-    private property <color> primary: dark ? #abc8ff : #2958bb;
-    private property <color> tonal: dark ? #303741 : #edf1f8;
-    private property <color> selected: dark ? #324762 : #dae6ff;
+    private property <MaterialColors> colors: Material.colors(dark);
+    private property <color> muted: colors.muted;
+    private property <color> primary: colors.primary;
+    private property <color> tonal: colors.container;
+    private property <color> selected: colors.selected;
 
     if role == 0 || role == 1 : Rectangle {
-        background: root.pressed ? root.primary.transparentize(0.85) : root.surface;
+        // The Android host draws the state layer across the full control.
+        // This texture is only the area left inside its text padding.
+        background: root.surface;
         border-radius: root.radius;
         private property <length> offset: root.mark=="" ? 0px : root.glyph-size + (root.copy=="" ? 0px : 7px);
         private property <length> start: root.centered && root.mark != "" ? max(0px, (self.width - offset - label.preferred-width)/2) : 0px;
@@ -127,19 +123,16 @@ export component Surface inherits Window {
     if role == 2: Rectangle {
         if root.copy != "": Text {
             color: root.ink; font-size: root.text-size;
-            width: max(0px,parent.width - 57px); x: 0px;
+            width: max(0px,parent.width - 64px); x: 0px;
             text: root.copy; wrap: word-wrap; vertical-alignment: center;
         }
-        SwitchTrack {
-            x: parent.width - self.width - 3px;
-            dark: root.dark; progress: root.progress;
+        MaterialSwitch {
+            x: parent.width - self.width - 2px;
+            colors: root.colors; progress: root.progress; pressed: root.pressed;
         }
     }
-    if role == 3: Rectangle {
-        x: 10px; width: parent.width - 20px; height: 7px;
-        background: root.selected; border-radius: 4px;
-        Rectangle {x: 0; height: parent.height; width: parent.width*root.progress; background: root.primary; border-radius: 4px;}
-        Rectangle {x: parent.width*root.progress - self.width/2; width: 6px; height: 25px; background: root.primary; border-radius: 3px;}
+    if role == 3: MaterialSlider {
+        colors: root.colors; progress: root.progress; pressed: root.pressed;
     }
     if role == 4 || role == 5: Rectangle {
         background: root.role == 5 ? transparent : root.tonal; border-radius: 14px;

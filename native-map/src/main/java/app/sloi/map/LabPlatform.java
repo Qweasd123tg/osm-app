@@ -17,7 +17,7 @@ import okhttp3.Response;
 interface LabPlatform {
     interface Dock {
         android.view.View view();
-        void update(boolean dark,boolean watching,boolean trip,boolean enabled);
+        void update(boolean dark,boolean watching,String place,boolean enabled);
     }
     Dock dock(java.util.function.IntConsumer action,Runnable fallback);
     interface Provider {
@@ -44,10 +44,17 @@ interface LabPlatform {
     boolean pick(LatLng point);
     void place(LatLng point);
     default void stop(LatLng point,String name,String type) { place(point); }
+    default void stop(LabTransit.Stop stop,String type){
+        stop(new LatLng(stop.lat(),stop.lon()),stop.name(),type);
+    }
     void search();
     boolean transport();
-    void pickPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected);
-    void searchPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected);
+    interface PointResult {
+        void accept(LatLng point,String name,boolean currentLocation);
+        default void accept(LatLng point,String name) { accept(point,name,false); }
+    }
+    void pickPoint(boolean origin,PointResult selected);
+    void searchPoint(boolean origin,PointResult selected);
     void locate();
     default void cancelMapLocate() {}
     default void beforeTrip() { cancelMapLocate(); }
@@ -58,7 +65,7 @@ interface LabPlatform {
     List<LabControls.QuickChoice> quick();
     void fallback();
     int buildingLimit();
-    void saveJourney(LatLng a, LatLng b, String mode);
+    void saveJourney(LatLng a,String fromLabel,LatLng b,String toLabel,String mode);
     default boolean journeySaved(LatLng a, LatLng b, String mode) { return false; }
     void navigate(LabRouter.Route route, LatLng destination);
     void stopNavigation();
@@ -69,10 +76,12 @@ interface LabPlatform {
     void options();
     void sortOptions();
     float buildingOpacity();
-    void alternatives(List<LabRouter.Route> routes,int selected,java.util.function.IntConsumer select);
+    void alternatives(long plan,List<LabRouter.Route> routes,int selected,java.util.function.IntConsumer select,
+                      Runnable reopen);
     void presets();
     String sourceUrl();
     Response intercept(Interceptor.Chain chain) throws IOException;
     List<LabRouter.Route> plan(LabRouter router, String mode, LatLng a, LatLng b) throws IOException;
+    default List<LabRouter.Route> orderRoutes(List<LabRouter.Route> original){return original;}
     void benchmark(boolean running);
 }

@@ -29,6 +29,17 @@ interface LabWidgets {
         return fallback.get();
     }
 
+    interface LinePanel {
+        View view();
+        void heightLimit(int pixels);
+        void display(List<LabTransit.Direction> directions,int direction,List<LabTransit.Stop> stops,
+                     int current,int color,boolean dark,int scroll);
+        void reveal(int index);
+        int scrollPosition();
+    }
+    default LinePanel linePanel(Context context,java.util.function.BiConsumer<Integer,Integer> change,
+                                java.util.function.IntConsumer pick,Runnable failed) { return null; }
+
     default LabTimeline timeline(Context context, List<LabTimeline.Segment> segments, boolean dark) {
         return new LabTimeline(context, segments, dark);
     }

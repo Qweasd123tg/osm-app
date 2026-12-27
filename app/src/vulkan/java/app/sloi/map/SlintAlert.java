@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.app.Dialog;
 import android.content.DialogInterface;
 import android.graphics.Color;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -17,6 +19,7 @@ import static app.sloi.map.NativePlacesStore.object;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.widget.BaseAdapter;
 import android.widget.Button;
@@ -38,6 +41,7 @@ import android.widget.TextView;
  */
 final class SlintAlert extends SlintMotion.PanelDialog {
     private View animatedRoot;
+    private FrameLayout insetHost;
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
 
@@ -61,6 +65,7 @@ final class SlintAlert extends SlintMotion.PanelDialog {
     private final Action positive;
     private final Action negative;
     private final Action neutral;
+    private final MaterialPalette colors;
     private final int surface;
     private final int text;
     private final int accent;
@@ -93,12 +98,13 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         positive = b.positive;
         negative = b.negative;
         neutral = b.neutral;
-        surface = dark ? 0xff20252e : Color.WHITE;
-        text = dark ? 0xffe5e9f0 : 0xff202934;
-        accent = dark ? 0xffc1d4ff : 0xff2457bb;
-        muted = dark ? 0xffb2bfd2 : 0xff536276;
-        selected = dark ? 0xff304568 : 0xffdae7ff;
-        container = dark ? 0xff303944 : 0xffedf1f8;
+        colors=MaterialPalette.of(dark);
+        surface=colors.surface;
+        text=colors.ink;
+        accent=colors.accent;
+        muted=colors.muted;
+        selected=colors.selected;
+        container=colors.container;
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         setCancelable(b.cancellable);
         setCanceledOnTouchOutside(b.cancellable);
@@ -146,8 +152,9 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         View.OnTouchListener drag = cancellable ? SlintMotion.drag(this, root) : null;
         android.widget.FrameLayout handleArea = new android.widget.FrameLayout(activity);
         View grip = new View(activity);
-        grip.setBackground(round(muted, 3));
-        handleArea.addView(grip, new android.widget.FrameLayout.LayoutParams(dp(34), dp(4), Gravity.CENTER));
+        grip.setBackground(round(muted, 2));
+        grip.setAlpha(.4f);
+        handleArea.addView(grip, new android.widget.FrameLayout.LayoutParams(dp(32), dp(4), Gravity.CENTER));
         handleArea.setOnTouchListener(drag);
         if (!fullScreen) root.addView(handleArea, MATCH, dp(15));
 
@@ -163,7 +170,7 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         }
         if (cancellable) {
             Button close = SlintRender.button(activity);
-            SlintRender.icon(close,"CLOSE",muted,dp(21));
+            SlintRender.icon(close,"CLOSE",muted,dp(24));
             close.setTextSize(25);
             close.setTextColor(muted);
             close.setContentDescription("Закрыть");
@@ -174,7 +181,7 @@ final class SlintAlert extends SlintMotion.PanelDialog {
             close.setElevation(0);
             close.setStateListAnimator(null);
             close.setOnClickListener(v -> cancel());
-            heading.addView(close, new LinearLayout.LayoutParams(dp(46), dp(48)));
+            heading.addView(close, new LinearLayout.LayoutParams(dp(48), dp(48)));
         }
         heading.setOnTouchListener(drag);
         if (!fullScreen) root.addView(heading, MATCH, WRAP);
@@ -214,8 +221,71 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         }
         root.setFocusableInTouchMode(true);
         if (!fullScreen) NativeSheet.attachScrim(activity, root, dark);
-        setContentView(root);
+        if(fullScreen)installFullScreenHost(root);
+        else setContentView(root);
         root.requestFocus();
+    }
+
+    private void installFullScreenHost(View root) {
+        insetHost=new FrameLayout(activity){
+            private final Paint paint=new Paint();
+            @Override protected void onDraw(Canvas canvas){
+                super.onDraw(canvas);
+                paint.setColor(surface);
+                canvas.drawRect(0,0,getWidth(),getPaddingTop(),paint);
+                canvas.drawRect(0,getHeight()-getPaddingBottom(),getWidth(),getHeight(),paint);
+                canvas.drawRect(0,getPaddingTop(),getPaddingLeft(),getHeight()-getPaddingBottom(),paint);
+                canvas.drawRect(getWidth()-getPaddingRight(),getPaddingTop(),getWidth(),getHeight()-getPaddingBottom(),paint);
+            }
+        };
+        NativeSheet.registerPage(insetHost);
+        insetHost.setWillNotDraw(false);
+        insetHost.setOnApplyWindowInsetsListener((view,insets)->{
+            applyFullScreenInsets(insets);
+            return android.os.Build.VERSION.SDK_INT>=30?WindowInsets.CONSUMED:insets.consumeSystemWindowInsets();
+        });
+        insetHost.addView(root,new FrameLayout.LayoutParams(MATCH,MATCH));
+        applyFullScreenInsets(activity.getWindow().getDecorView().getRootWindowInsets());
+        setContentView(insetHost);
+        insetHost.requestApplyInsets();
+    }
+
+    private void applyFullScreenInsets(WindowInsets insets) {
+        if(insets==null||insetHost==null)return;
+        int left=insets.getSystemWindowInsetLeft(),top=insets.getSystemWindowInsetTop(),
+            right=insets.getSystemWindowInsetRight(),bottom=insets.getSystemWindowInsetBottom();
+        if(android.os.Build.VERSION.SDK_INT>=30){
+            android.graphics.Insets bars=insets.getInsets(WindowInsets.Type.systemBars()|WindowInsets.Type.displayCutout());
+            left=bars.left;top=bars.top;right=bars.right;
+            // An editable full-screen form keeps its list above the IME as
+            // well as the navigation bar, without applying both heights.
+            bottom=Math.max(bars.bottom,insets.getInsets(WindowInsets.Type.ime()).bottom);
+        }
+        if(left==insetHost.getPaddingLeft()&&top==insetHost.getPaddingTop()&&
+            right==insetHost.getPaddingRight()&&bottom==insetHost.getPaddingBottom())return;
+        insetHost.setPadding(left,top,right,bottom);
+        insetHost.invalidate();
+    }
+
+    private void configureFullScreenWindow(Window window) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS|
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS|
+            WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+        if(android.os.Build.VERSION.SDK_INT>=30){
+            window.setDecorFitsSystemWindows(false);
+            WindowManager.LayoutParams attrs=window.getAttributes();
+            attrs.setFitInsetsTypes(0);
+            window.setAttributes(attrs);
+        }else{
+            View decor=window.getDecorView();
+            decor.setSystemUiVisibility(decor.getSystemUiVisibility()|View.SYSTEM_UI_FLAG_LAYOUT_STABLE|
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN|View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+        window.setStatusBarColor(Color.TRANSPARENT);
+        window.setNavigationBarColor(Color.TRANSPARENT);
+        if(android.os.Build.VERSION.SDK_INT>=28)window.setNavigationBarDividerColor(Color.TRANSPARENT);
+        if(android.os.Build.VERSION.SDK_INT>=29)window.setNavigationBarContrastEnforced(false);
     }
 
     private SlintScene menu;
@@ -229,9 +299,10 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         paint.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,
             size,activity.getResources().getDisplayMetrics()));
         float scale=activity.getResources().getDisplayMetrics().density;
-        int measured=android.text.StaticLayout.Builder.obtain(value,0,value.length(),paint,Math.max(1,dp(available)))
-            .setIncludePad(false).build().getHeight();
-        return Math.max(min,(int)Math.ceil(measured/scale)+padding);
+        android.text.StaticLayout lines=android.text.StaticLayout.Builder.obtain(value,0,value.length(),paint,
+            Math.max(1,dp(available-4))).setIncludePad(false).build();
+        float height=Math.max(lines.getHeight(),lines.getLineCount()*paint.getTextSize()*1.4f);
+        return Math.max(min,(int)Math.ceil(height/scale)+padding);
     }
 
     private void installMenu(SlintScene scene){
@@ -242,12 +313,12 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         int count=(positive!=null?1:0)+(negative!=null?1:0)+(neutral!=null?1:0);
         menuFooter=12;
         for(Action item:new Action[]{neutral,negative,positive})if(item!=null)
-            menuFooter=Math.max(menuFooter,textHeight(item.title,(menuWidth-42)/count-16,14,44,18)+20);
+            menuFooter=Math.max(menuFooter,textHeight(item.title,(menuWidth-44)/count-16,14,48,18)+20);
         heights=new int[items==null ? 0 : items.length];
         int body=0;
         if(items!=null){
             for(int i=0;i<items.length;i++) {
-                heights[i]=textHeight(items[i],menuWidth-(singleChoice?100:64),15,50,20);
+                heights[i]=textHeight(items[i],menuWidth-(singleChoice?100:64),15,56,20);
                 body+=heights[i];
             }
         } else body=textHeight(message,menuWidth-54,15,0,20);
@@ -285,8 +356,8 @@ final class SlintAlert extends SlintMotion.PanelDialog {
             filterField.setPadding(0,0,0,0);
             filterField.setSingleLine(true);
             filterField.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
-            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(MATCH,dp(46),Gravity.TOP);
-            lp.setMargins(dp(59),dp(menuHeader+filterHeight-58),dp(60),0);
+            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(MATCH,dp(48),Gravity.TOP);
+            lp.setMargins(dp(59),dp(menuHeader+filterHeight-58),dp(64),0);
             root.addView(filterField,lp);
             filterField.addTextChangedListener(new TextWatcher(){
                 public void beforeTextChanged(CharSequence s,int start,int count,int after){}
@@ -383,11 +454,16 @@ final class SlintAlert extends SlintMotion.PanelDialog {
                 row.setText(getItem(position));
                 row.setTextSize(16);
                 boolean chosen = matching.get(position) == checkedItem;
-                row.setTextColor(chosen ? accent : text);
+                row.setTextColor(chosen ? colors.onSelected : text);
+                row.setCompoundDrawablePadding(dp(10));
+                row.setCompoundDrawablesRelative(null,null,
+                    chosen?new LabIcon("CHECK",dp(20),colors.onSelected):null,null);
                 row.setSelected(chosen);
                 row.setActivated(chosen);
-                row.setBackground(round(chosen ? selected : surface, 12));
-                row.setMinimumHeight(dp(50));
+                row.setBackground(new android.graphics.drawable.RippleDrawable(
+                    android.content.res.ColorStateList.valueOf((colors.ink & 0x00ffffff)|0x1a000000),
+                    round(chosen ? selected : surface,12),round(Color.WHITE,12)));
+                row.setMinimumHeight(dp(56));
                 row.setPadding(dp(14), dp(14), dp(14), dp(14));
                 row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
                 row.setClickable(false);
@@ -458,7 +534,7 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         clear.setElevation(0);
         clear.setVisibility(View.GONE);
         clear.setOnClickListener(v -> query.setText(""));
-        header.addView(clear, dp(44), dp(44));
+        header.addView(clear, dp(48), dp(48));
         body.addView(header, MATCH, WRAP);
 
         TextView empty = label("Остановки не найдены", 14, false);
@@ -477,8 +553,8 @@ final class SlintAlert extends SlintMotion.PanelDialog {
             for (int i = 0; i < directionButtons.length; i++) {
                 boolean active = i == selectedGroup;
                 Button button = directionButtons[i];
-                button.setBackground(round(active ? selected : container,14));
-                button.setTextColor(active ? accent : text);
+                button.setBackground(round(active ? selected : container,active?28:12));
+                button.setTextColor(active ? colors.onSelected : text);
                 button.setSelected(active);
             }
             adapter.notifyDataSetChanged();
@@ -513,13 +589,12 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         button.setText(action.title);
         button.setAllCaps(false);
         button.setTextSize(14);
-        button.setTextColor(primary ? (dark ? 0xff152e5b : Color.WHITE) : accent);
-        button.setBackground(round(primary ? (dark ? 0xffa8c5ff : 0xff2856bb) : container, 23));
-        button.setMinHeight(dp(44));
-        button.setMinimumHeight(dp(44));
-        button.setMinWidth(dp(46));
-        button.setMinimumWidth(dp(46));
-        button.setMaxLines(3);
+        button.setTextColor(primary ? colors.onPrimary : accent);
+        button.setBackground(round(primary ? colors.primary : container, 24));
+        button.setMinHeight(dp(48));
+        button.setMinimumHeight(dp(48));
+        button.setMinWidth(dp(48));
+        button.setMinimumWidth(dp(48));
         button.setSingleLine(false);
         button.setGravity(Gravity.CENTER);
         button.setPadding(dp(10), dp(10), dp(10), dp(10));
@@ -553,6 +628,7 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        if(fullScreen)configureFullScreenWindow(window);
         window.setWindowAnimations(0);
         boolean opening=!isShowing();
         super.show();
@@ -561,8 +637,8 @@ final class SlintAlert extends SlintMotion.PanelDialog {
             | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         window.setLayout(fullScreen ? MATCH : Math.min(activity.getResources().getDisplayMetrics().widthPixels, dp(560)),
             fullScreen ? MATCH : WRAP);
-        if (fullScreen) window.setStatusBarColor(surface);
-        window.setNavigationBarColor(surface);
+        if(!fullScreen)window.setNavigationBarColor(surface);
+        else if(insetHost!=null)insetHost.requestApplyInsets();
         View decor = window.getDecorView();
         int flags = decor.getSystemUiVisibility();
         int lightBars = View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
@@ -582,7 +658,7 @@ final class SlintAlert extends SlintMotion.PanelDialog {
 
     private GradientDrawable sheetBackground() {
         GradientDrawable drawable = new GradientDrawable();
-        float radius = dp(27);
+        float radius = dp(28);
         drawable.setColor(surface);
         drawable.setCornerRadii(new float[]{radius, radius, radius, radius, 0, 0, 0, 0});
         return drawable;

@@ -3,6 +3,7 @@
 
 mod menu;
 mod guide;
+mod line;
 mod watch_picker;
 mod offline;
 mod options;
@@ -27,95 +28,7 @@ use slint::{ComponentHandle, LogicalPosition, PhysicalSize};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-slint::slint! {
-    #[edition = "1.19"]
-    import { MarkSEARCH, MarkROUTE, MarkBUS } from "icons.slint";
-    export component Dock inherits Window {
-        in property <bool> dark;
-        in property <bool> watching;
-        in property <bool> reduced-motion;
-        in property <float> font-scale: 1;
-        callback chosen(int);
-        private property <color> primary: dark ? #9abbf5 : #305fbc;
-        private property <color> on-primary: dark ? #142d54 : #fff;
-        private property <color> selected: dark ? #2c3b54 : #e4edff;
-        private property <color> selected-ink: dark ? #bdd2f8 : #224f9e;
-        private property <color> surface: dark ? #1e2127 : #fff;
-        private property <color> ink: dark ? #e7e9ed : #1e2430;
-        private property <length> route-width: 118px;
-        background: transparent;
-        default-font-family: "Roboto";
-        Rectangle {
-            background: root.surface;
-            border-radius: 25px;
-        }
-        search := TouchArea {
-            x: 6px; y: 6px;
-            height: parent.height - 12px; width: route.x - self.x - 4px;
-            Rectangle {
-                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
-                height: parent.height * (search.pressed ? 0.98 : 1); width: parent.width * (search.pressed ? 0.98 : 1);
-                animate x, y, width, height { duration: root.reduced-motion ? 0ms : 160ms; easing: ease; }
-                border-radius: 19px;
-                MarkSEARCH {
-                    x: 10px; y: (parent.height - 24px) / 2; width: 24px; height: 24px;
-                    fill: root.selected-ink;
-                }
-                Text {
-                    x: 45px; width: parent.width - self.x - 4px; height: parent.height;
-                    text: "Поиск"; color: root.ink;
-                    font-weight: 500; font-size: 16px * root.font-scale;
-                    vertical-alignment: center; overflow: elide;
-                }
-            }
-            clicked => { root.chosen(1); }
-        }
-        route := TouchArea {
-            x: bus.x - self.width - 4px; y: 6px;
-            width: root.route-width; height: parent.height - 12px;
-            Rectangle {
-                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
-                width: parent.width * (route.pressed ? 0.98 : 1); height: parent.height * (route.pressed ? 0.98 : 1);
-                animate x, y, width, height { duration: root.reduced-motion ? 0ms : 160ms; easing: ease; }
-                border-radius: 19px;
-                background: root.primary;
-                MarkROUTE {
-                    x: 14px; y: (parent.height - 22px) / 2; width: 22px; height: 22px;
-                    fill: root.on-primary;
-                }
-                Text {
-                    x: 43px; width: parent.width - self.x - 10px; height: parent.height;
-                    text: "Маршрут"; color: root.on-primary;
-                    font-weight: 500; font-size: 14px * root.font-scale;
-                    horizontal-alignment: left; vertical-alignment: center; overflow: elide;
-                }
-            }
-            clicked => { root.chosen(2); }
-        }
-        bus := TouchArea {
-            x: parent.width - self.width - 6px; y: 6px;
-            height: parent.height - 12px; width: self.height;
-            Rectangle {
-                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
-                width: parent.width * (bus.pressed ? 0.98 : 1); height: parent.height * (bus.pressed ? 0.98 : 1);
-                animate x, y, width, height { duration: root.reduced-motion ? 0ms : 160ms; easing: ease; }
-                border-radius: 19px;
-                background: root.selected;
-                MarkBUS {
-                    x: (parent.width - 22px) / 2; y: (parent.height - 22px) / 2;
-                    width: 22px; height: 22px; fill: root.selected-ink;
-                }
-                if root.watching : Rectangle {
-                    x: parent.width - self.width - 3px; y: 3px;
-                    width: 9px; height: 9px;
-                    border-radius: 5px; background: root.primary;
-                    border-width: 2px; border-color: root.surface;
-                }
-            }
-            clicked => { root.chosen(3); }
-        }
-    }
-}
+use ui::Dock;
 
 thread_local! {
     static CURRENT: RefCell<Option<Toolbar>> = const { RefCell::new(None) };
@@ -231,14 +144,19 @@ struct Frame {
     y: f32,
 }
 
-fn render(id: i32, frame: Frame, pixels: &mut [Pixel]) -> i32 {
+fn render_with_place(id: i32, frame: Frame, pixels: &mut [Pixel], place: Option<&str>) -> i32 {
     CURRENT.with_borrow_mut(|current| {
         if current.as_ref().is_none_or(|toolbar| toolbar.id != id) {
             *current = Toolbar::new(id);
         }
         current
             .as_mut()
-            .map_or(-1, |toolbar| toolbar.draw(pixels, frame))
+            .map_or(-1, |toolbar| {
+                if let Some(label) = place {
+                    toolbar.dock.set_place(label.into());
+                }
+                toolbar.draw(pixels, frame)
+            })
     })
 }
 
@@ -246,13 +164,13 @@ fn render(id: i32, frame: Frame, pixels: &mut [Pixel]) -> i32 {
 mod android {
     use super::*;
     use jni::{
-        objects::{JByteBuffer, JClass},
+        objects::{JByteBuffer, JClass, JString},
         JNIEnv,
     };
 
     #[no_mangle]
     pub extern "system" fn Java_app_sloi_map_SlintDock_frame(
-        env: JNIEnv,
+        mut env: JNIEnv,
         _: JClass,
         id: i32,
         buffer: JByteBuffer,
@@ -264,6 +182,7 @@ mod android {
         event: i32,
         x: f32,
         y: f32,
+        place: JString,
     ) -> i32 {
         if !(1..=8192).contains(&width)
             || !(1..=1024).contains(&height)
@@ -287,7 +206,13 @@ mod android {
         // this call returns. Pixel is repr(C) RGBA8 with alignment 1, length checked above.
         let pixels = unsafe { std::slice::from_raw_parts_mut(data.cast::<Pixel>(), len) };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            render(
+            let label = if place.is_null() { None } else {
+                match env.get_string(&place) {
+                    Ok(value) => Some(String::from(value)),
+                    Err(_) => return -1,
+                }
+            };
+            render_with_place(
                 id,
                 Frame {
                     width,
@@ -300,6 +225,7 @@ mod android {
                     y,
                 },
                 pixels,
+                label.as_deref(),
             )
         }))
         .unwrap_or(-1)
@@ -320,6 +246,9 @@ mod android {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn render(id: i32, frame: Frame, pixels: &mut [Pixel]) -> i32 {
+        render_with_place(id, frame, pixels, None)
+    }
     #[test]
     fn toolbar_layout_input_theme_and_idle() {
         let mut pixels = vec![Pixel::default(); 380 * 58];

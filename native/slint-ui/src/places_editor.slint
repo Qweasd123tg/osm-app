@@ -1,4 +1,7 @@
 import { Glyph } from "icons.slint";
+import { Material, MaterialColors, MaterialSwitch } from "material.slint";
+
+export struct ColorSwatch { fill: color, ink: color }
 
 // Both the place and journey editor use the same bookmark style controls.
 // Only editable text is supplied by the Android input overlay.
@@ -6,31 +9,16 @@ component EditorIcon inherits Rectangle {
     in property <string> icon;
     in property <color> ink;
     in property <color> fill;
+    in property <color> pressed-fill;
     callback chosen();
-    background: self.fill;
-    border-radius: 14px;
+    background: touch.pressed ? self.pressed-fill : self.fill;
+    border-radius: self.height / 2;
     Glyph { name: root.icon; ink: root.ink; width: 22px; height: 22px; }
-    TouchArea { clicked => { root.chosen(); } }
+    touch := TouchArea { clicked => { root.chosen(); } }
 }
 
-component ToggleTrack inherits Rectangle {
-    in property <bool> checked;
-    in property <bool> dark;
-    in property <color> primary;
-    width: 38px; height: 23px; border-radius: 14px;
-    background: root.checked ? root.primary : root.dark ? #343a45 : #e7ebf2;
-    border-width: 1px;
-    border-color: root.checked ? root.primary : root.dark ? #a6adb9 : #606a7b;
-    animate background, border-color { duration: 160ms; }
-    Rectangle {
-        x: root.checked ? parent.width - self.width - 3px : 4px;
-        width: 15px; height: 15px; border-radius: 9px;
-        background: root.checked ? (root.dark ? #142d54 : white) : (root.dark ? #a6adb9 : #606a7b);
-        animate x { duration: 160ms; easing: cubic-bezier(0.2,0.85,0.25,1.0); }
-    }
-}
 component Swatches inherits Rectangle {
-    in property <[color]> palette;
+    in property <[ColorSwatch]> palette;
     in property <int> selected;
     in property <color> container;
     in property <color> high;
@@ -40,26 +28,29 @@ component Swatches inherits Rectangle {
         y: floor(index / 4) * 46px;
         width: (parent.width - 6px) / 4;
         height: 44px;
-        background: index + 1 == root.selected ? root.high : root.container;
-        border-radius: index + 1 == root.selected ? 24px : 8px;
-        animate background, border-radius { duration: 180ms; easing: cubic-bezier(0.2,0.85,0.25,1.0); }
+        background: index + 1 == root.selected || touch.pressed ? root.high : root.container;
+        border-radius: touch.pressed ? 4px : index + 1 == root.selected ? 24px : 8px;
+        animate background, border-radius { duration: Material.standard; easing: cubic-bezier(0.2,0.85,0.25,1.0); }
         Rectangle {
             width: 30px; height: 30px; border-radius: self.width / 2;
-            background: shade;
-            if index + 1 == root.selected: Glyph { name: "CHECK"; ink: white; width: 20px; height: 20px; }
+            background: shade.fill;
+            if index + 1 == root.selected: Glyph { name: "CHECK"; ink: shade.ink; width: 20px; height: 20px; }
         }
-        TouchArea { clicked => { root.chosen(index + 1); } }
+        touch := TouchArea { clicked => { root.chosen(index + 1); } }
     }
 }
 component FieldSurface inherits Rectangle {
     in property <bool> focused;
+    in property <bool> invalid;
+    in property <color> error-color;
     in property <color> primary;
     in property <color> container;
     in property <color> high;
     height: 46px; border-radius: 14px;
     background: root.focused ? root.high : root.container;
-    border-color: root.primary; border-width: root.focused ? 1px : 0px;
-    animate background { duration: 140ms; }
+    border-color: root.invalid ? root.error-color : root.primary;
+    border-width: root.invalid || root.focused ? 1px : 0px;
+    animate background { duration: Material.fast; }
 }
 
 export component BookmarkEditor inherits Window {
@@ -91,150 +82,195 @@ export component BookmarkEditor inherits Window {
     in property <color> preview-ink: white;
     in property <color> category-color;
     in property <[string]> icons;
-    in property <[color]> palette;
+    in property <[ColorSwatch]> palette;
     in property <string> note;
     in property <string> error;
+    in property <int> error-field;
     in property <string> save-title: "Сохранить";
+    // Measured in Android dp and applied to the native input overlay too.
+    in property <int> label-height: 20;
+    in property <int> field-height: 46;
+    in property <int> control-height: 44;
+    in property <int> pin-height: 44;
+    in property <int> style-height: 54;
+    in property <int> note-height: 38;
+    in property <int> error-height: 38;
+    in property <int> footer-height: 44;
     callback chosen(int);
     default-font-family: "Roboto";
     background: transparent;
 
-    private property <color> ink: dark ? #e7e9ed : #1e2430;
-    private property <color> muted: dark ? #a6adb9 : #606a7b;
-    private property <color> accent: dark ? #bdd2f8 : #224f9e;
-    private property <color> primary: dark ? #9abbf5 : #305fbc;
-    private property <color> on-primary: dark ? #142d54 : white;
-    private property <color> surface: dark ? #1e2127 : #fff;
-    private property <color> container: dark ? #2a2f38 : #f0f3f8;
-    private property <color> high: dark ? #343a45 : #e7ebf2;
-    private property <color> low: dark ? #15191f : #f7f9fd;
-    private property <color> soft: dark ? #2c3b54 : #e4edff;
-    private property <color> danger: dark ? #ffb4aa : #a4372d;
+    private property <MaterialColors> colors: Material.colors(root.dark);
+    private property <color> ink: root.colors.ink;
+    private property <color> muted: root.colors.muted;
+    private property <color> accent: root.colors.accent;
+    private property <color> primary: root.colors.primary;
+    private property <color> on-primary: root.colors.on-primary;
+    private property <color> surface: root.colors.surface;
+    private property <color> container: root.colors.container;
+    private property <color> high: root.colors.high;
+    private property <color> low: root.colors.low;
+    private property <color> soft: root.colors.soft;
+    private property <color> danger: root.colors.error;
 
     // Shared geometry with the native input overlay. Dimensions are CSS dp
     // from places.css and bookmark-style.css in the classic app.
-    private property <length> label-y: (!category-mode && !journey) ? 56px : 0px;
-    private property <length> name-y: label-y + 21px;
-    private property <length> category-label-y: label-y + (name-visible ? 79px : 0px);
-    private property <length> category-y: category-label-y + 21px;
-    private property <length> group-y: category-y + 50px;
+    private property <length> label-y: (!category-mode && !journey) ? root.control-height * 1px + 12px : 0px;
+    private property <length> name-y: label-y + root.label-height * 1px + 1px;
+    private property <length> name-error-height: root.error != "" && root.error-field == 1 ? root.error-height * 1px : 0px;
+    private property <length> group-error-height: root.error != "" && root.error-field == 2 ? root.error-height * 1px : 0px;
+    private property <length> category-label-y: label-y + (name-visible ? (root.label-height + root.field-height + 13) * 1px + name-error-height : 0px);
+    private property <length> category-y: category-label-y + root.label-height * 1px + 1px;
     private property <length> pin-y: category-mode ?
-        category-label-y + 21px + 100px :
-        category-y + 50px + (new-category ? 50px : 0px);
-    private property <length> style-y: pin-y + 52px;
-    private property <length> icon-grid-y: style-y + 56px;
+        category-y + 100px :
+        category-y + root.control-height * 1px + 6px + group-error-height;
+    private property <length> style-y: pin-y + root.pin-height * 1px + 8px;
+    private property <length> icon-grid-y: style-y + root.style-height * 1px + 2px;
     private property <length> icon-grid-height: ceil(icons.length / max(1,columns)) * 46px;
     private property <length> text-label-y: icon-grid-y + icon-grid-height + 8px;
-    private property <length> custom-y: text-label-y + 21px;
-    private property <length> color-label-y: custom-y + 54px;
-    private property <length> inherit-y: color-label-y + 21px;
-    private property <length> swatches-y: inherit-y + 46px;
-    private property <length> base-end: category-mode ? pin-y + 44px :
-        expanded ? swatches-y + 100px : style-y + 54px;
+    private property <length> custom-y: text-label-y + root.label-height * 1px + 1px;
+    private property <length> color-label-y: custom-y + root.control-height * 1px + 10px;
+    private property <length> inherit-y: color-label-y + root.label-height * 1px + 1px;
+    private property <length> swatches-y: inherit-y + root.control-height * 1px + 2px;
+    private property <length> base-end: category-mode ? pin-y + root.pin-height * 1px :
+        expanded ? swatches-y + 100px : style-y + root.style-height * 1px;
     private property <length> note-y: base-end + 8px;
-    private property <length> error-y: note-y + (note == "" ? 0px : 38px);
-    private property <length> footer-y: error-y + (error == "" ? 0px : 38px) + 8px;
+    private property <length> error-y: note-y + (note == "" ? 0px : root.note-height * 1px);
+    private property <length> footer-y: error-y + (error == "" || root.error-field != 0 ? 0px : root.error-height * 1px) + 8px;
 
     if !root.footer-only: Rectangle {
     width: parent.width; height: parent.height;
     if !root.category-mode && !root.journey: Rectangle {
-        x: 0px; y: 0px; width: parent.width; height: 44px; background: root.container; border-radius: 18px;
+        x: 0px; y: 0px; width: parent.width; height: root.control-height * 1px;
         for name[index] in ["Закладка","Дом","Работа"]: Rectangle {
-            x: 3px + index * (parent.width - 6px)/3; y: 3px;
-            width: (parent.width - 6px)/3; height: 38px; border-radius: 14px;
-            background: root.role == index ? root.surface : transparent;
-            animate background { duration: 160ms; }
+            x: index * (parent.width + 2px)/3; y: 0px;
+            width: (parent.width - 4px)/3; height: parent.height;
+            private property <bool> selected: root.role == index;
+            private property <length> inner: selected ? self.height / 2 : role-touch.pressed ? 4px : 8px;
+            border-top-left-radius: index == 0 ? self.height / 2 : inner;
+            border-bottom-left-radius: self.border-top-left-radius;
+            border-top-right-radius: index == 2 ? self.height / 2 : inner;
+            border-bottom-right-radius: self.border-top-right-radius;
+            background: selected ? root.colors.selected : root.container;
+            animate background { duration: Material.fast; }
+            animate border-top-left-radius, border-top-right-radius, border-bottom-left-radius, border-bottom-right-radius { duration: Material.standard; }
+            Rectangle {
+                border-top-left-radius: parent.border-top-left-radius;
+                border-top-right-radius: parent.border-top-right-radius;
+                border-bottom-left-radius: parent.border-bottom-left-radius;
+                border-bottom-right-radius: parent.border-bottom-right-radius;
+                background: role-touch.pressed ? root.ink.transparentize(0.90) : transparent;
+            }
             Text {
-                text: name; color: root.role == index ? root.accent : root.muted;
-                font-size: 14px; font-weight: 550;
+                text: name; color: parent.selected ? root.colors.on-selected : root.ink;
+                font-size: 14px * root.font-scale; font-weight: 500; overflow: elide;
                 vertical-alignment: center; horizontal-alignment: center;
             }
-            TouchArea { clicked => { root.chosen(10+index); } }
+            role-touch := TouchArea { clicked => { root.chosen(10+index); } }
         }
     }
     if root.name-visible: Rectangle {
-        y: root.label-y; height: 20px; width: parent.width;
-        Text { x: 4px; text: root.category-mode ? "Название категории" : root.journey ? "Название маршрута" : "Название места"; color: root.muted; font-size: 13px; vertical-alignment: center; }
+        y: root.label-y; height: root.label-height * 1px; width: parent.width;
+        Text { x: 4px; width: parent.width - 8px; height: parent.height; text: root.category-mode ? "Название категории" : root.journey ? "Название маршрута" : "Название места"; color: root.muted; font-size: 13px * root.font-scale; vertical-alignment: center; overflow: elide; }
     }
     if root.name-visible: FieldSurface {
-        y: root.name-y; width: parent.width; focused: root.name-focused;
+        y: root.name-y; width: parent.width; height: root.field-height * 1px; focused: root.name-focused;
+        invalid: root.name-error-height > 0px; error-color: root.danger;
         primary: root.primary; container: root.container; high: root.high;
     }
+    if root.name-visible && root.name-error-height > 0px: Text {
+        x: 4px; y: root.name-y + root.field-height * 1px + 2px; width: parent.width - 8px;
+        height: root.name-error-height - 2px;
+        text: root.error; color: root.danger; font-size: 13px * root.font-scale; wrap: word-wrap; overflow: elide;
+    }
     if root.category-mode: Text {
-        x: 4px; y: root.category-label-y; width: parent.width - 8px; height: 20px;
-        text: "Цвет"; color: root.muted; font-size: 13px; vertical-alignment: center;
+        x: 4px; y: root.category-label-y; width: parent.width - 8px; height: root.label-height * 1px;
+        text: "Цвет"; color: root.muted; font-size: 13px * root.font-scale; vertical-alignment: center;
     }
     if root.category-mode: Swatches {
-        y: root.category-label-y + 21px; width: parent.width; height: 92px;
+        y: root.category-y; width: parent.width; height: 92px;
         palette: root.palette; selected: root.color-index; container: root.container; high: root.high;
         chosen(index) => { root.chosen(200+index); }
     }
 
     if !root.category-mode: Text {
-        x: 4px; y: root.category-label-y; width: parent.width - 8px; height: 20px;
-        text: "Категория места"; color: root.muted; font-size: 13px; vertical-alignment: center;
+        x: 4px; y: root.category-label-y; width: parent.width - 8px; height: root.label-height * 1px;
+        text: root.new-category ? "Новая категория" : "Категория места"; color: root.muted; font-size: 13px * root.font-scale; vertical-alignment: center;
     }
     if !root.category-mode: Rectangle {
-        y: root.category-y; height: 44px; width: parent.width;
-        Rectangle {
+        y: root.category-y; height: root.control-height * 1px; width: parent.width;
+        if !root.new-category: Rectangle {
             x: 0px; width: parent.width - 50px - (root.category-editable && !root.new-category ? 50px : 0px);
-            height: 44px; background: root.container; border-radius: 16px;
+            height: parent.height; background: root.container; border-radius: 16px;
             Rectangle { x: 12px; width: 12px; height: 12px; border-radius: self.width / 2; background: root.category-color; }
             Text {
                 x: 34px; width: parent.width - 64px;
                 text: root.category-label; color: root.ink;
-                font-size: 16px; vertical-alignment: center; overflow: elide;
+                font-size: 16px * root.font-scale; vertical-alignment: center; overflow: elide;
             }
             Glyph { x: parent.width - 28px; width: 18px; height: 18px; name: "DOWN"; ink: root.muted; }
             TouchArea { clicked => { root.chosen(5); } }
         }
+        if root.new-category: FieldSurface {
+            x: 0px; width: parent.width - 100px; height: parent.height;
+            focused: root.group-focused; primary: root.primary; container: root.container; high: root.high;
+            invalid: root.group-error-height > 0px; error-color: root.danger;
+        }
+        if root.new-category: EditorIcon {
+            x: parent.width - 94px; width: 44px; height: 44px;
+            icon: "CHECK"; ink: root.accent; fill: root.soft; pressed-fill: root.high;
+            chosen => { root.chosen(13); }
+        }
         if root.category-editable && !root.new-category: EditorIcon {
             x: parent.width - 94px; width: 44px; height: 44px;
-            icon: "EDIT"; ink: root.accent; fill: root.soft;
+            icon: "EDIT"; ink: root.accent; fill: root.soft; pressed-fill: root.high;
             chosen => { root.chosen(8); }
         }
         EditorIcon {
             x: parent.width - 44px; width: 44px; height: 44px;
-            icon: root.new-category ? "CLOSE" : "PLUS"; ink: root.accent; fill: root.soft;
+            icon: root.new-category ? "CLOSE" : "PLUS"; ink: root.accent; fill: root.soft; pressed-fill: root.high;
             chosen => { root.chosen(root.new-category ? 7 : 6); }
         }
     }
-    if !root.category-mode && root.new-category: FieldSurface {
-        y: root.group-y; height: 44px; width: parent.width; focused: root.group-focused;
-        primary: root.primary; container: root.container; high: root.high;
+    if root.new-category && root.group-error-height > 0px: Text {
+        x: 4px; y: root.category-y + root.control-height * 1px + 2px; width: parent.width - 8px;
+        height: root.group-error-height - 2px;
+        text: root.error; color: root.danger; font-size: 13px * root.font-scale; wrap: word-wrap; overflow: elide;
     }
 
     Rectangle {
-        y: root.pin-y; height: 44px; width: parent.width;
-        ToggleTrack {
-            x: 4px; checked: root.pinned; dark: root.dark; primary: root.primary;
+        y: root.pin-y; height: root.pin-height * 1px; width: parent.width;
+        MaterialSwitch {
+            x: 4px; colors: root.colors; pressed: pin.pressed; progress: root.pinned ? 1.0 : 0.0;
+            animate progress { duration: Material.standard; easing: ease-out; }
         }
         Text {
-            x: 52px; width: parent.width - 56px; color: root.ink;
+            x: 68px; width: parent.width - 72px; height: parent.height; color: root.ink;
             text: root.category-mode ? "Видна на карте" : "На главный экран";
-            font-size: 14px; vertical-alignment: center;
+            font-size: 14px * root.font-scale; vertical-alignment: center; wrap: word-wrap; overflow: elide;
         }
-        TouchArea { clicked => { root.chosen(3); } }
+        pin := TouchArea { clicked => { root.chosen(3); } }
     }
     if !root.category-mode: Rectangle {
         y: root.style-y; width: parent.width;
-        height: root.expanded ? root.swatches-y + 100px - root.style-y : 54px;
+        height: root.expanded ? root.swatches-y + 100px - root.style-y : root.style-height * 1px;
         background: root.low; border-radius: 16px;
         Rectangle {
-            y: 0px; width: parent.width; height: 54px;
+            y: 0px; width: parent.width; height: root.style-height * 1px;
             Rectangle {
-                x: 12px; width: root.preview-text.character-count > 2 ? 54px : 36px;
+                x: 12px; width: root.text-count > 2 ? 54px : 36px;
                 height: 36px; border-radius: 20px; background: root.preview-color;
                 if root.preview-text == "": Glyph {name: root.preview-icon; ink: root.preview-ink; width: 24px; height: 24px;}
                 if root.preview-text != "": Text {
                     text: root.preview-text; color: root.preview-ink; font-weight: 700;
-                    font-size: root.preview-text.character-count > 2 ? 12px : root.preview-text.character-count == 2 ? 14px : 18px;
+                    font-size: root.text-count > 2 ? 12px : root.text-count == 2 ? 13px : 18px;
                     width: parent.width - 4px; vertical-alignment: center; horizontal-alignment: center; overflow: elide;
                 }
             }
             Text {
-                x: root.preview-text.character-count > 2 ? 76px : 58px; width: parent.width - self.x - 34px;
-                text: "Значок и цвет"; color: root.ink; font-size: 14px; font-weight: 550; vertical-alignment: center;
+                x: root.text-count > 2 ? 76px : 58px; width: parent.width - self.x - 34px;
+                height: parent.height;
+                text: "Значок и цвет"; color: root.ink; font-size: 14px * root.font-scale; font-weight: 500; vertical-alignment: center; wrap: word-wrap; overflow: elide;
             }
             Glyph {
                 x: parent.width - 34px; width: 22px; height: 22px;
@@ -250,35 +286,35 @@ export component BookmarkEditor inherits Window {
             x: (index - floor(index / root.columns)*root.columns) * (parent.width + 2px) / root.columns;
             y: floor(index / root.columns) * 46px;
             width: (parent.width + 2px) / root.columns - 2px; height: 44px;
-            background: root.icon-index == index && root.preview-text == "" ? root.primary : root.container;
-            border-radius: root.icon-index == index && root.preview-text == "" ? 24px : 8px;
-            animate background, border-radius {duration: 180ms; easing: cubic-bezier(0.2,0.85,0.25,1.0);}
+            background: root.icon-index == index && root.preview-text == "" ? root.primary : icon-touch.pressed ? root.high : root.container;
+            border-radius: icon-touch.pressed ? 4px : root.icon-index == index && root.preview-text == "" ? 24px : 8px;
+            animate background, border-radius {duration: Material.standard; easing: cubic-bezier(0.2,0.85,0.25,1.0);}
             if index == 0: Text {
                 text: "Авто"; color: root.icon-index == index && root.preview-text == "" ? root.on-primary : root.ink;
-                vertical-alignment: center; horizontal-alignment: center; font-size: 12px; font-weight: 650;
+                vertical-alignment: center; horizontal-alignment: center; font-size: min(14px,12px * root.font-scale); font-weight: 500;
             }
             if index > 0: Glyph {name: icon; ink: root.icon-index == index && root.preview-text == "" ? root.on-primary : root.ink; width: 22px; height: 22px;}
-            TouchArea { clicked => { root.chosen(100+index); } }
+            icon-touch := TouchArea { clicked => { root.chosen(100+index); } }
         }
     }
     if !root.category-mode && root.expanded: Rectangle {
-        x: 12px; y: root.text-label-y; width: parent.width - 24px; height: 20px;
-        Text { x: 0px; text: "Текст или эмодзи"; color: root.muted; font-size: 13px; vertical-alignment: center; }
-        Text { x: parent.width - 40px; width: 40px; text: root.text-count + " / 4"; color: root.muted; font-size: 13px; horizontal-alignment: right; vertical-alignment: center; }
+        x: 12px; y: root.text-label-y; width: parent.width - 24px; height: root.label-height * 1px;
+        Text { x: 0px; width: max(0px, parent.width - counter.width - 4px); height: parent.height; text: "Текст или эмодзи"; color: root.muted; font-size: 13px * root.font-scale; vertical-alignment: center; overflow: elide; }
+        counter := Text { x: parent.width - self.width; width: 40px * root.font-scale; height: parent.height; text: root.text-count + " / 4"; color: root.muted; font-size: 13px * root.font-scale; horizontal-alignment: right; vertical-alignment: center; }
     }
     if !root.category-mode && root.expanded: FieldSurface {
-        x: 8px; y: root.custom-y; width: parent.width - 16px; height: 44px;
+        x: 8px; y: root.custom-y; width: parent.width - 16px; height: root.control-height * 1px;
         focused: root.custom-focused; primary: root.primary; container: root.container; high: root.high;
     }
     if !root.category-mode && root.expanded: Text {
-        x: 12px; y: root.color-label-y; width: parent.width - 24px; height: 20px;
-        text: "Цвет"; color: root.muted; font-size: 13px; vertical-alignment: center;
+        x: 12px; y: root.color-label-y; width: parent.width - 24px; height: root.label-height * 1px;
+        text: "Цвет"; color: root.muted; font-size: 13px * root.font-scale; vertical-alignment: center;
     }
     if !root.category-mode && root.expanded: Rectangle {
-        x: 8px; y: root.inherit-y; width: parent.width - 16px; height: 44px;
+        x: 8px; y: root.inherit-y; width: parent.width - 16px; height: root.control-height * 1px;
         border-radius: 24px; background: root.color-index == 0 ? root.soft : root.container;
         Rectangle { x: 12px; width: 24px; height: 24px; border-radius: self.width / 2; background: root.category-color; }
-        Text { x: 45px; width: parent.width - 82px; text: "Из категории"; font-size: 13px; font-weight: 550; color: root.color-index==0 ? root.accent : root.ink; vertical-alignment: center; }
+        Text { x: 45px; width: parent.width - 82px; height: parent.height; text: "Из категории"; font-size: 14px * root.font-scale; font-weight: 500; color: root.color-index==0 ? root.accent : root.ink; vertical-alignment: center; overflow: elide; }
         if root.color-index == 0: Glyph { x: parent.width - 34px; width: 20px; height: 20px; name: "CHECK"; ink: root.accent; }
         TouchArea { clicked => { root.chosen(200); } }
     }
@@ -289,34 +325,36 @@ export component BookmarkEditor inherits Window {
     }
 
     if root.note != "": Text {
-        x: 4px; y: root.note-y; width: parent.width - 8px; height: 36px;
-        text: root.note; color: root.muted; font-size: 13px; wrap: word-wrap; overflow: elide;
+        x: 4px; y: root.note-y; width: parent.width - 8px; height: max(0px, (root.note-height - 2) * 1px);
+        text: root.note; color: root.muted; font-size: 13px * root.font-scale; wrap: word-wrap; overflow: elide;
     }
-    if root.error != "": Text {
-        x: 4px; y: root.error-y; width: parent.width - 8px; height: 36px;
-        text: root.error; color: root.danger; font-size: 13px; wrap: word-wrap; overflow: elide;
+    if root.error != "" && root.error-field == 0: Text {
+        x: 4px; y: root.error-y; width: parent.width - 8px; height: max(0px, (root.error-height - 2) * 1px);
+        text: root.error; color: root.danger; font-size: 13px * root.font-scale; wrap: word-wrap; overflow: elide;
     }
     }
     if !root.hide-footer: Rectangle {
-        y: root.footer-only ? 4px : root.footer-y; width: parent.width; height: 44px;
+        y: root.footer-only ? 4px : root.footer-y; width: parent.width; height: root.footer-height * 1px;
         if root.existing: Rectangle {
-            width: root.deleting ? min(148px,parent.width/2) : 98px; height: parent.height;
+            width: min(124px * root.font-scale,parent.width/2); height: parent.height; x: 0px;
+            border-radius: self.height / 2; background: delete-touch.pressed ? root.high : transparent;
             Text {
-                text: root.deleting ? "Точно удалить?" : "Удалить"; color: root.danger;
-                font-size: 14px; vertical-alignment: center; horizontal-alignment: center;
+                text: root.deleting ? "Отмена" : "Удалить"; color: root.deleting ? root.accent : root.danger;
+                font-size: 14px * root.font-scale; font-weight: 500; vertical-alignment: center; horizontal-alignment: center; overflow: elide;
             }
-            TouchArea { clicked => { root.chosen(2); } }
+            delete-touch := TouchArea { clicked => { root.chosen(root.deleting ? 9 : 2); } }
         }
         Rectangle {
-            x: root.existing ? (root.deleting ? min(148px,parent.width/2) : 98px)+8px : 0px;
+            x: root.existing ? min(124px * root.font-scale,parent.width/2) + 8px : 0px;
             width: max(0px,parent.width - self.x); height: parent.height;
-            background: root.primary; border-radius: 17px;
+            background: root.deleting ? root.danger : root.primary; border-radius: self.height / 2;
+            animate background { duration: Material.fast; }
             Text {
-                text: root.save-title;
-                color: root.on-primary;
-                font-size: 14px; font-weight: 550; vertical-alignment: center; horizontal-alignment: center;
+                text: root.deleting ? "Удалить" : root.save-title;
+                color: root.deleting ? root.colors.on-error : root.on-primary;
+                font-size: 14px * root.font-scale; font-weight: 500; vertical-alignment: center; horizontal-alignment: center; overflow: elide;
             }
-            TouchArea { clicked => { root.chosen(1); } }
+            TouchArea { clicked => { root.chosen(root.deleting ? 2 : 1); } }
         }
     }
 }

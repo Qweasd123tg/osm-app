@@ -69,12 +69,17 @@ final class LabMobility {
 
     private LabTransit.Line line;
     private int directionIndex, initialDirection;
+    private String initialStop="";
     private String mode = "transit", error = "", feedLabel = "Транспорт";
     private LatLng a, b;
     private String aLabel = "", bLabel = "";
     private boolean gpsOrigin=true;
     private int pickEndpoint;
     private List<LabRouter.Route> routes = emptyList();
+    private List<LabRouter.Route> originalRoutes = emptyList();
+    // Result set identity is independent from cancellation generations. A
+    // background pause cancels workers without replacing the existing plan.
+    private long routePlanVersion;
     private int index, replies;
     private String scene;
     private LabRouter.Route sample;
@@ -87,6 +92,7 @@ final class LabMobility {
         this.controls = controls;
         controls.cameraHold(this::holdCardCamera);
         controls.onJourneyCollapsed(this::returnFromJourney);
+        controls.onJourneyExpanded(this::keepJourneyVisible);
         controls.setJourneyStopAction(point -> {
             if (!interactive() || !trip || point == null) return;
             holdCardCamera();
@@ -128,17 +134,21 @@ final class LabMobility {
 
     void origin(LatLng start) { origin(start,null); }
 
-    void origin(LatLng start,Runnable returnTo) {
+    void origin(LatLng start,Runnable returnTo) { origin(start,null,returnTo); }
+
+    void origin(LatLng start,String label,Runnable returnTo) {
         if(!interactive()||start==null)return;
-        setEndpoint(true,start,null);
+        setEndpoint(true,start,label);
         journeyReturn=returnTo;
     }
 
     void destination(LatLng target) { destination(target,null); }
 
-    void destination(LatLng target,Runnable returnTo) {
+    void destination(LatLng target,Runnable returnTo) { destination(target,null,returnTo); }
+
+    void destination(LatLng target,String label,Runnable returnTo) {
         if(!interactive()||target==null)return;
-        setEndpoint(false,target,null);
+        setEndpoint(false,target,label);
         journeyReturn=returnTo;
     }
 
@@ -154,6 +164,10 @@ final class LabMobility {
     }
 
     private void setEndpoint(boolean origin,LatLng point,String name) {
+        setEndpoint(origin,point,name,false);
+    }
+
+    private void setEndpoint(boolean origin,LatLng point,String name,boolean gps) {
         if(!interactive() || point==null)return;
         if(!trip)reset();
         trip=true;
@@ -164,7 +178,7 @@ final class LabMobility {
         cameraHeld=false;
         originRevision++;
         String label=name==null||name.trim().isEmpty()?endpointName(point):name;
-        if(origin){a=point;aLabel=label;gpsOrigin="Моё место".equals(label);}
+        if(origin){a=point;aLabel=label;gpsOrigin=gps;}
         else {b=point;bLabel=label;}
         if(a!=null&&b!=null)requestPath();
         else {
@@ -176,6 +190,10 @@ final class LabMobility {
     void journey(LatLng start, LatLng target, String nextMode) { journey(start,target,nextMode,null); }
 
     void journey(LatLng start, LatLng target, String nextMode, Runnable returnTo) {
+        journey(start,null,target,null,nextMode,returnTo);
+    }
+
+    void journey(LatLng start,String fromName,LatLng target,String toName,String nextMode,Runnable returnTo) {
         if (!interactive() || target == null) return;
         reset();
         journeyReturn=returnTo;
@@ -185,33 +203,35 @@ final class LabMobility {
         a = start;
         b = target;
         gpsOrigin=start==null;
-        aLabel=endpointName(a);bLabel=endpointName(b);
+        aLabel=fromName==null||fromName.isBlank()?endpointName(a):fromName;
+        bLabel=toName==null||toName.isBlank()?endpointName(b):toName;
         if (a == null) { render(); card(); if(platform!=null)myPlace(); }
         else requestPath();
     }
 
     private void myPlace() {
-        gpsOrigin=true;
+        // A denied or timed-out lookup must not replace a manual origin.
+        if(a==null)gpsOrigin=true;
         long expected = ++originRevision;
         platform.origin(point -> {
-            if (trip && expected == originRevision && !closed && point != null) setEndpoint(true,point,"Моё место");
+            if (trip && expected == originRevision && !closed && point != null) setEndpoint(true,point,"Моё место",true);
         });
     }
 
     private void editPoint(boolean origin) {
         if(platform==null)return;
         long ticket=++originRevision;
-        platform.searchPoint(origin,(point,name)->{
+        platform.searchPoint(origin,(point,name,currentLocation)->{
             if(closed||!trip||originRevision!=ticket)return;
             if(point==null)pickPoint(origin);
-            else setEndpoint(origin,point,name);
+            else setEndpoint(origin,point,name,origin && currentLocation);
         });
     }
 
     private void pickPoint(boolean origin) {
         if(platform!=null) {
             long ticket=++originRevision;
-            platform.pickPoint(origin,(point,name)->{
+            platform.pickPoint(origin,(point,name,currentLocation)->{
                 if(!closed&&trip&&originRevision==ticket&&point!=null)setEndpoint(origin,point,name);
             });
             return;
@@ -228,8 +248,10 @@ final class LabMobility {
 
     private void swapPoints() {
         LatLng old=a;a=b;b=old;
-        String label=aLabel;aLabel=bLabel;bLabel=label;
-        gpsOrigin="Моё место".equals(aLabel);
+        String label=aLabel;aLabel=bLabel;
+        // After swapping the old origin is a fixed destination.
+        bLabel=gpsOrigin?endpointName(b):label;
+        gpsOrigin=false;
         if(a!=null&&b!=null)requestPath();
         else {render();card();}
     }
@@ -265,12 +287,35 @@ final class LabMobility {
         } + vehicle.number();
     }
 
-    private void openLine(String id, String name,Runnable returnTo,int direction) {
+    private void openLine(String id,String name,Runnable returnTo,int direction) {
+        openLine(id,name,returnTo,"",direction);
+    }
+
+    record LineFocus(int directionIndex, LabTransit.Stop stop) {}
+
+    // A shared stop can appear in both directions. Prefer the saved direction,
+    // but never guess a platform from its display name or the nearest marker.
+    static LineFocus lineFocus(LabTransit.Line line,String stopId,int direction) {
+        int preferred=directionIndex(line,direction);
+        if(line!=null && stopId!=null && !stopId.isBlank()) {
+            List<LabTransit.Direction> directions=line.directions();
+            for(int offset=0;offset<Math.max(1,directions.size());offset++) {
+                int index=directions.isEmpty()?0:(preferred+offset)%directions.size();
+                List<LabTransit.Stop> stops=directions.isEmpty()?line.stops():directions.get(index).stops();
+                for(LabTransit.Stop stop:stops)
+                    if(stopId.equals(stop.id()))return new LineFocus(index,stop);
+            }
+        }
+        return new LineFocus(preferred,null);
+    }
+
+    void openLine(String id,String name,Runnable returnTo,String stopId,int direction) {
         if (!interactive() || id == null || id.isEmpty()) return;
         reset();
         controls.expandPanel();
         lineReturn = returnTo;
         initialDirection=direction;
+        initialStop=stopId;
         lineId = id;
         lineName = name;
         requestPath();
@@ -280,6 +325,19 @@ final class LabMobility {
 
     void routeOptionsChanged() {
         if (interactive() && trip && a != null && b != null) requestPath();
+    }
+
+    void routeOrderingChanged(){
+        // A plan already in flight will use the new order when it is accepted.
+        // Reordering an existing result never clears its path or moves the map.
+        if(platform==null||!interactive()||!trip||busy||navigating||routes.isEmpty())return;
+        LabRouter.Route activeRoute=routes.get(index);
+        List<LabRouter.Route> ordered=platform.orderRoutes(originalRoutes);
+        int retained=ordered.indexOf(activeRoute);
+        if(retained<0)return;
+        routes=ordered;
+        index=retained;
+        card();
     }
 
     void setPresetColors(java.util.Map<String,String> colors) {
@@ -513,7 +571,8 @@ final class LabMobility {
             LabTransit.Stop stop = path.hitStop(map,point);
             if (stop != null) {
                 holdCardCamera();
-                platform.stop(new LatLng(stop.lat(),stop.lon()),stop.name(),line.type());
+                controls.revealStop(stop);
+                platform.stop(stop,line.type());
                 return true;
             }
         }
@@ -583,9 +642,11 @@ final class LabMobility {
         selected = null;
         lineId = lineName = null;
         initialDirection=0;
+        initialStop="";
         line = null;
         directionIndex=0;
         routes = emptyList();
+        originalRoutes = emptyList();
         a = b = null;
         aLabel=bLabel="";
         gpsOrigin=true;
@@ -646,6 +707,7 @@ final class LabMobility {
         error = "";
         index = 0;
         routes = emptyList();
+        originalRoutes = emptyList();
         line = null;
         render();
         card();
@@ -656,11 +718,19 @@ final class LabMobility {
                     ui.post(() -> {
                         if (closed || ticket != planVersion) return;
                         line = result;
-                        directionIndex=directionIndex(result,initialDirection);
+                        LineFocus focus=lineFocus(result,initialStop,initialDirection);
+                        directionIndex=focus.directionIndex();
                         busy = false;
                         render();
                         card();
-                        if (lineId != null && interactive() && !filters && !cameraHeld) fit();
+                        if (lineId != null && !filters) {
+                            // Selection belongs to the list even when a gesture
+                            // has taken control of the map during loading.
+                            if(focus.stop()!=null) {
+                                controls.revealStop(focus.stop());
+                                if(interactive()&&!cameraHeld)focusStopAfterLayout(focus.stop());
+                            }else if(interactive()&&!cameraHeld)fit();
+                        }
                     });
                 } else {
                     List<LabRouter.Route> result = platform != null ? platform.plan(router, method, start, end)
@@ -668,7 +738,9 @@ final class LabMobility {
                     if (result.isEmpty()) throw new IOException("Нет подходящих маршрутов");
                     ui.post(() -> {
                         if (closed || ticket != planVersion) return;
-                        routes = result;
+                        originalRoutes = result;
+                        routePlanVersion++;
+                        routes = platform==null?result:platform.orderRoutes(result);
                         busy = false;
                         render();
                         card();
@@ -711,7 +783,7 @@ final class LabMobility {
         if (line != null) {
             LabTransit.Direction direction=activeDirection();
             path.showLine(direction==null?line.geoJson():direction.geoJson(),visibleStops(),line.type(),
-                markers.lineColor(line.type(),line.number()));
+                markers.lineColor(line.type(),line.number()),line.circular());
         }
         else if (!routes.isEmpty()) {
             LabRouter.Route route = routes.get(index);
@@ -736,6 +808,43 @@ final class LabMobility {
         if(!navigating)return;
         reset();
         controls.closePanel();
+    }
+
+    private void focusStopAfterLayout(LabTransit.Stop stop) {
+        long ticket=planVersion;
+        long generation=++fitGeneration;
+        // Wait for the new card to measure and respect a pan, collapse, Back
+        // or change of direction between the response and the next frame.
+        view.postOnAnimation(() -> view.post(() -> {
+            if(!interactive() || ticket!=planVersion || generation!=fitGeneration
+                    || filters || cameraHeld || controls.isCollapsed())return;
+            NativeMapActivity.focusStop(map,view,new LatLng(stop.lat(),stop.lon()),controls.coveredHeight());
+        }));
+    }
+
+    // Opening details is the only change in card height that may require
+    // reframing. Do not recenter after a manual gesture, collapse, passive
+    // refresh, or if the new rows fit without hiding either endpoint.
+    private void keepJourneyVisible() {
+        if(!canReframeJourney())return;
+        int before=controls.coveredHeight();
+        long generation=fitGeneration,ticket=planVersion;
+        long wait=fitInProgress?Math.max(0,fitStartedAt+500-SystemClock.uptimeMillis()):0;
+        view.postOnAnimationDelayed(()->view.post(()->{
+            if(ticket!=planVersion||generation!=fitGeneration||!canReframeJourney())return;
+            int after=controls.coveredHeight();
+            if(after<=before)return;
+            var projection=map.getProjection();
+            float startY=projection.toScreenLocation(a).y;
+            float endY=projection.toScreenLocation(b).y;
+            if(LabPath.newlyCovered(view.getHeight(),before,after,startY,endY,
+                    view.getResources().getDisplayMetrics().density))fit();
+        }),wait);
+    }
+
+    private boolean canReframeJourney() {
+        return interactive() && trip && !navigating && !cameraHeld && !filters && !controls.isCollapsed()
+            && !routes.isEmpty() && a!=null && b!=null;
     }
 
     private void fit() {
@@ -784,7 +893,7 @@ final class LabMobility {
             NativeMapActivity.focusStop(map,view,point,controls.coveredHeight());
             // The classic line sheet remains visible while inspecting a stop.
             // Its row stays selected and the map focuses the stop.
-            if(platform!=null&&lineId==null)platform.stop(point,stop.name(),line.type());
+            if(platform!=null&&lineId==null)platform.stop(stop,line.type());
         });
         List<Choice> actions = new ArrayList<>();
         if (filters) {
@@ -857,12 +966,7 @@ final class LabMobility {
                 body = r.description();
                 if (routes.size() > 1 || (platform!=null && "transit".equals(mode))) {
                     if (routes.size()>1) actions.add(option("‹ Назад", () -> page(-1)));
-                    if (platform!=null) actions.add(option("Все варианты",()->{
-                        List<LabRouter.Route> offered=routes;
-                        platform.alternatives(offered,index,i->{
-                            if (interactive() && offered==routes && i>=0 && i<routes.size() && i!=index) page(i-index);
-                        });
-                    }));
+                    if(platform!=null)actions.add(option("Все варианты",()->openAlternatives(routePlanVersion)));
                     if(routes.size()>1)actions.add(option("Далее ›", () -> page(1)));
                 }
                 actions.add(option("Обзор", this::fit));
@@ -875,7 +979,10 @@ final class LabMobility {
                     if (b != null) body = "Выберите начало на карте или нажмите «Моё место».";
                 }
                 if (!routes.isEmpty()) {
-                    actions.add(new Choice("Сохранить", platform.journeySaved(a,b,mode), () -> platform.saveJourney(a,b,mode)));
+                    // Store the request, never a past GPS fix as the origin.
+                    LatLng start=gpsOrigin?null:a;
+                    actions.add(new Choice("Сохранить", platform.journeySaved(start,b,mode),
+                        () -> platform.saveJourney(start,aLabel,b,bLabel,mode)));
                     actions.add(new Choice("В путь", true, () -> {
                         if(navigating)return;
                         navigating = true;
@@ -893,6 +1000,15 @@ final class LabMobility {
                 actions.add(option("Заново", () -> { reset(); trip = true; card(); }));
             controls.showPanel(true, title, body, modes, actions, routes.isEmpty() ? emptyList() : routes.get(index).timeline());
         } else controls.closePanel();
+    }
+
+    private void openAlternatives(long plan){
+        if(platform==null||plan!=routePlanVersion||!interactive()||!trip||busy||navigating||routes.isEmpty())return;
+        List<LabRouter.Route> offered=routes;
+        platform.alternatives(plan,offered,index,i->{
+            if(interactive()&&plan==routePlanVersion&&offered==routes&&i>=0&&i<routes.size()&&i!=index)
+                page(i-index);
+        },()->openAlternatives(plan));
     }
 
     private void swipePage(int delta) {
@@ -914,10 +1030,10 @@ final class LabMobility {
     boolean lineSelected() { return lineId != null || selected!=null; }
     void hideLine() {
         if(lineId!=null||selected!=null) {
-            Runnable callback=lineReturn;
+            // Disabling the map layer is not a Back action from the line card.
+            // Keep the layers sheet open, including when this line came from search.
             reset();
             controls.closePanel();
-            if(callback!=null)callback.run();
         }
     }
     boolean liveEnabled() { return live; }

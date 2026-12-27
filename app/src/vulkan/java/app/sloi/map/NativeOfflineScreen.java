@@ -2,13 +2,7 @@ package app.sloi.map;
 
 import android.app.Activity;
 import android.content.res.ColorStateList;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.ColorFilter;
-import android.graphics.Paint;
-import android.graphics.PixelFormat;
-import android.graphics.Rect;
-import android.graphics.drawable.Drawable;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -36,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.function.BooleanSupplier;
 
 /** Full-screen offline settings. Only its inventory and progress change during a download. */
 final class NativeOfflineScreen {
@@ -44,10 +39,12 @@ final class NativeOfflineScreen {
     private final OfflineBasemapStore.Bounds visible;
     private final SlintAlert dialog;
     private final boolean dark;
+    private final MaterialPalette colors;
     private final int ink, muted, accent, accentStrong, container, high, surface, line, danger, primaryText;
     private final TextView areaStatus, coverage, cityTitle, cityStatus, placeStatus, streetStatus, routeStatus, transitStatus, transitTitle;
     private final EditText name;
     private final LinearLayout areaList;
+    private final TextView areaInventoryTitle, nameLabel;
     private final Button areaDownload, automatic, cityDownload, cityImport, cityRemove, placeRetry, routeRetry,
         streetOpen, streetRetry, transitDownload, transitImport, transitRemove;
     private final ProgressBar areaProgress, cityProgress, transitProgress;
@@ -63,9 +60,7 @@ final class NativeOfflineScreen {
 
     private List<NativeOffline.Area> listed;
     private final List<Button> areaRefreshButtons = new ArrayList<>(), areaRemoveButtons = new ArrayList<>();
-    private Button armed;
-    private String armedLabel;
-    private boolean armedArea;
+    private SlintAlert confirmation;
     private boolean adding;
 
     NativeOfflineScreen(Activity activity, NativeOffline offline, OfflineBasemapStore.Bounds visible, Runnable back) {
@@ -73,35 +68,33 @@ final class NativeOfflineScreen {
         this.offline = offline;
         this.visible = visible;
         dark = activity instanceof NativeMapActivity map && map.night();
-        ink = dark ? 0xffe7e9ed : 0xff1e2430;
-        muted = dark ? 0xffa6adb9 : 0xff606a7b;
-        accent = dark ? 0xff9abbf5 : 0xff305fbc;
-        accentStrong = dark ? 0xffbdd2f8 : 0xff224f9e;
-        container = dark ? 0xff2a2f38 : 0xfff0f3f8;
-        high = dark ? 0xff343a45 : 0xffe7ebf2;
-        surface = dark ? 0xff1e2127 : Color.WHITE;
-        line = dark ? 0xff373e49 : 0xffdde2eb;
-        danger = dark ? 0xffffb4aa : 0xffa4372d;
-        primaryText = dark ? 0xff142d54 : Color.WHITE;
+        colors = MaterialPalette.of(dark);
+        ink = colors.ink; muted = colors.muted;
+        accent = colors.primary; accentStrong = colors.accent;
+        container = colors.container; high = colors.high;
+        surface = colors.surface; line = colors.line;
+        danger = colors.error; primaryText = colors.onPrimary;
         LinearLayout root = column();
         androidRoot=root;
         root.setFocusableInTouchMode(true);
         root.setPadding(dp(2), 0, dp(2), 0);
         LinearLayout header = row();
         TextView backButton = glyph("BACK", "Назад", ink);
+        backButton.setBackground(transparentAction());
         backButton.setOnClickListener(v -> back());
-        header.addView(backButton, dp(42), dp(48));
-        TextView title = text("Офлайн-карты", 21, ink, true);
-        title.setPadding(dp(11), 0, 0, 0);
-        header.addView(title, new LinearLayout.LayoutParams(0, -1, 1));
-        root.addView(header, -1, dp(56));
+        header.addView(backButton, dp(48), dp(48));
+        TextView title = text("Офлайн-карты", 22, ink, true);
+        title.setPadding(dp(10), dp(8), dp(2), dp(8));
+        header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+        header.setMinimumHeight(dp(56));
+        root.addView(header, -1, -2);
         View divider = new View(activity);
         divider.setBackgroundColor(line);
         root.addView(divider, -1, Math.max(1, dp(1)));
         ScrollView scroll = new ScrollView(activity);
         androidScroll=scroll;
         scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
-        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setVerticalScrollBarEnabled(true);
         LinearLayout body = column();
         body.setPadding(0, dp(12), 0, dp(20));
         scroll.addView(body);
@@ -109,16 +102,22 @@ final class NativeOfflineScreen {
 
         section(body, "Карта");
         LinearLayout areaCard = card(body);
-        areaStatus = text("Проверяю сохранённую карту…", 15, ink, false);
+        areaStatus = text("Проверяю сохранённую карту…", 14, muted, false);
         append(areaCard, areaStatus, 0);
-        coverage = text("", 13, muted, false);
+        coverage = text("", 14, muted, false);
         append(areaCard, coverage, 3);
+        nameLabel = text("Название области", 12, muted, false);
+        append(areaCard, nameLabel, 8);
         name = SlintRender.edit(activity);
         name.setTextSize(16);
         name.setPadding(dp(14), dp(12), dp(14), dp(12));
-        name.setBackground(round(surface, 16));
+        name.setBackground(round(surface, 12));
         name.setSingleLine(true);
-        name.setHint("Название области");
+        name.setMinHeight(dp(56));
+        name.setMinimumHeight(dp(56));
+        name.setId(View.generateViewId());
+        nameLabel.setLabelFor(name.getId());
+        name.setHint("Например, Парк Победы");
         name.setHintTextColor(muted);
         name.setTextColor(ink);
         name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(52)});
@@ -130,19 +129,20 @@ final class NativeOfflineScreen {
             root.requestFocus();
             return true;
         });
-        append(areaCard, name, 8);
+        append(areaCard, name, 2);
         areaDownload = button("Скачать область на экране", true, false, () -> {
             if (state == null) return;
             if (state.mapWorking()) offline.cancel(false);
             else { adding = true; offline.downloadArea(name.getText().toString(), visible); }
         });
-        LinearLayout.LayoutParams areaAction = new LinearLayout.LayoutParams(dp(235), dp(44));
+        LinearLayout.LayoutParams areaAction = new LinearLayout.LayoutParams(-1, -2);
         areaAction.topMargin = dp(10);
         areaCard.addView(areaDownload, areaAction);
         areaProgress = progress("Загрузка карты");
         appendProgress(areaCard, areaProgress, 4);
         automatic = button("Автоматический выбор карты", false, false, offline::automaticSource);
         append(areaCard, automatic, 6);
+        areaInventoryTitle = section(body, "Сохранённые области");
         areaList = column();
         append(body, areaList, 6);
 
@@ -150,7 +150,7 @@ final class NativeOfflineScreen {
         LinearLayout cityCard = card(body);
         cityTitle = text("Проверяю доступные пакеты…", 16, ink, true);
         append(cityCard, cityTitle, 0);
-        cityStatus = text("", 13, muted, false);
+        cityStatus = text("", 14, muted, false);
         append(cityCard, cityStatus, 4);
         LinearLayout cityActions = column();
         cityDownload = button("Скачать", true, false, () -> {
@@ -159,7 +159,7 @@ final class NativeOfflineScreen {
         });
         cityImport = button("Из файла", false, false, () -> offline.openDocument(false));
         cityRemove = button("Удалить", false, true, null);
-        cityRemove.setOnClickListener(v -> arm(cityRemove, cityRemove.getText().toString(), () -> offline.removeCity(installed(state.city()))));
+        cityRemove.setOnClickListener(v -> confirmCityRemoval());
         actions(cityActions, cityDownload, cityImport, cityRemove);
         append(cityCard, cityActions, 10);
         cityProgress = progress("Загрузка пакета города");
@@ -176,7 +176,7 @@ final class NativeOfflineScreen {
         LinearLayout transitCard = card(body);
         transitTitle=text("Наземный транспорт Петербурга",16,ink,true);
         append(transitCard, transitTitle, 0);
-        transitStatus = text("Проверяю пакет…", 13, muted, false);
+        transitStatus = text("Проверяю пакет…", 14, muted, false);
         append(transitCard, transitStatus, 4);
         transitProgress = progress("Подготовка транспорта");
         appendProgress(transitCard, transitProgress, 6);
@@ -187,7 +187,7 @@ final class NativeOfflineScreen {
         });
         transitImport = button("Из файла", false, false, () -> offline.openDocument(true));
         transitRemove = button("Удалить", false, true, null);
-        transitRemove.setOnClickListener(v -> arm(transitRemove, "Удалить", offline::removeTransit));
+        transitRemove.setOnClickListener(v -> confirmTransitRemoval());
         actions(transitActions, transitDownload, transitImport, transitRemove);
         append(transitCard, transitActions, 10);
 
@@ -216,7 +216,7 @@ final class NativeOfflineScreen {
         dialog = new SlintAlert.Builder(activity, dark).setFullScreen(true).setView(page).setScrollContent(false)
             .setOnCancelListener(d -> {
                 if (!activity.isFinishing() && !activity.isDestroyed()) back.run();
-            }).setOnDismissListener(d -> { disarm(); offline.dismissMenu(this); }).create();
+            }).setOnDismissListener(d -> { dismissConfirmation(); offline.dismissMenu(this); }).create();
     }
 
     private void back() { dialog.cancel(); }
@@ -234,16 +234,23 @@ final class NativeOfflineScreen {
         boolean areaBusy = next.mapWorking() && next.section() == NativeOffline.Section.AREA;
         long totalBytes = 0;
         for (NativeOffline.Area area : next.areas()) totalBytes += area.size();
-        set(areaStatus, areaBusy ? next.status() : !next.mapReady() ? "Проверяю сохранённую карту…"
-            : next.section() == NativeOffline.Section.AREA && error(next.status()) ? next.status()
-            : next.areas().isEmpty() ? "Область на экране" : "На устройстве · " + NativeOffline.size(totalBytes));
+        String areaInfo = next.areas().isEmpty() ? "Область на экране" : "На устройстве · " + NativeOffline.size(totalBytes);
+        if (next.section() == NativeOffline.Section.AREA && !areaBusy && interrupted(next.status()))
+            areaInfo = next.status() + "\n" + areaInfo;
+        set(areaStatus, areaBusy ? next.status() : !next.mapReady() ? "Проверяю сохранённую карту…" : areaInfo);
         showText(coverage, next.coverage());
-        show(name, next.online() || name.length() != 0 || areaBusy);
-        name.setEnabled(!next.mapWorking());
-        control(areaDownload, areaBusy && !next.mapDeleting() ? "Отмена" : !next.online() ? "Для загрузки нужна сеть" : "Скачать область на экране",
+        boolean showName = next.online() || name.length() != 0 || areaBusy;
+        show(name, showName);
+        show(nameLabel, showName);
+        enable(name, !next.mapWorking());
+        enable(nameLabel, !next.mapWorking());
+        control(areaDownload, areaBusy ? next.mapDeleting() ? "Удаление…" : "Отмена"
+                : !next.online() ? "Для загрузки нужна сеть" : "Скачать область на экране",
             areaBusy && !next.mapDeleting() || next.mapReady() && !next.mapWorking() && next.online(), true);
         updateProgress(areaProgress, areaBusy && !next.mapDeleting(), next.mapDone(), next.mapTotal());
         show(automatic, next.manualSource());
+        show(areaInventoryTitle, !next.areas().isEmpty());
+        show(areaList, !next.areas().isEmpty());
         if (listed != next.areas()) populateAreas(next.areas());
         for (Button refresh : areaRefreshButtons) enable(refresh, next.online() && !next.mapWorking());
         for (Button remove : areaRemoveButtons) enable(remove, !next.mapWorking());
@@ -254,15 +261,16 @@ final class NativeOfflineScreen {
         boolean installed = installed(city);
         long resume = city == null ? 0 : city.optLong("resumeBytes");
         set(cityTitle, city == null ? next.mapWorking() ? "Проверяю доступные пакеты…" : "Пакеты недоступны" : city.optString("name", "Санкт-Петербург"));
-        boolean cityError = next.section() == NativeOffline.Section.CITY && error(next.status()) && !cityBusy;
+        boolean cityError = next.section() == NativeOffline.Section.CITY && interrupted(next.status()) && !cityBusy;
         String cityInfo = city == null ? (next.mapWorking() ? "" : "Проверьте соединение и откройте меню снова") : cityDetails(city, indexes);
         if (cityError) cityInfo = next.status() + (cityInfo.isEmpty() ? "" : "\n" + cityInfo);
         showText(cityStatus, cityBusy ? next.status() : cityInfo);
-        control(cityDownload, cityBusy && !next.mapDeleting() ? "Отмена" : resume > 0 ? "Продолжить" : cityError ? "Повторить" : installed ? "Обновить" : "Скачать",
+        control(cityDownload, cityBusy ? next.mapDeleting() ? "Удаление…" : "Отмена"
+                : resume > 0 ? "Продолжить" : cityError ? "Повторить" : installed ? "Обновить" : "Скачать",
             cityBusy && !next.mapDeleting() || city != null && !next.mapWorking() && next.online(), city != null || cityBusy);
         control(cityImport, "Из файла", city != null && !next.mapWorking(), city != null);
         control(cityRemove, installed ? "Удалить" : "Сбросить", !next.mapWorking(), !cityBusy && (installed || resume > 0));
-        updateProgress(cityProgress, cityBusy && !next.mapDeleting(), next.mapDone(), next.mapTotal());
+        updateProgress(cityProgress, (cityBusy || indexBusy) && !next.mapDeleting(), next.mapDone(), next.mapTotal());
 
         if (indexes == null) {
             showText(placeStatus, indexBusy ? next.status() : "");
@@ -290,7 +298,7 @@ final class NativeOfflineScreen {
         // An interrupted index build can be resumed without reinstalling the city package.
         if (indexBusy && !cityBusy) {
             control(cityDownload, "Отмена", true, true);
-        } else if (installed && indexes != null && !next.mapWorking() && ("Отменено".equals(next.status()) || error(next.status()))) {
+        } else if (installed && indexes != null && !next.mapWorking() && interrupted(next.status())) {
             if (indexes.optJSONObject("streetMap") == null) show(streetRetry, true);
             if (indexes.optJSONObject("routeGraph") == null) show(routeRetry, true);
         }
@@ -300,10 +308,13 @@ final class NativeOfflineScreen {
         String info = transit == null ? "Автобусы, троллейбусы и трамваи · около 34 МБ"
             : count(transit.optLong("routes"), "маршрут", "маршрута", "маршрутов") + " · " + NativeOffline.size(transit.optLong("bytes"))
                 + dateSuffix(transit.optLong("savedAt"));
-        set(transitStatus, next.transitWorking() ? next.transitStatus() : error(next.transitStatus()) ? info + "\n" + next.transitStatus() : info);
-        control(transitDownload, transportBusy ? "Отмена" : transit != null ? "Обновить" : "Скачать", transportBusy || !next.transitWorking() && next.online(), true);
-        control(transitImport, "Из файла", !next.transitWorking(), !next.transitWorking());
-        control(transitRemove, "Удалить", !next.transitWorking(), !next.transitWorking() && transit != null);
+        set(transitStatus, !next.transitReady() || next.transitWorking() ? next.transitStatus()
+            : interrupted(next.transitStatus()) ? info + "\n" + next.transitStatus() : info);
+        control(transitDownload, !next.transitReady() ? "Подготовка…" : next.transitDeleting() ? "Удаление…" : transportBusy ? "Отмена"
+                : interrupted(next.transitStatus()) ? "Повторить" : transit != null ? "Обновить" : "Скачать",
+            transportBusy || next.transitReady() && !next.transitWorking() && next.online(), true);
+        control(transitImport, "Из файла", next.transitReady() && !next.transitWorking(), !next.transitWorking());
+        control(transitRemove, "Удалить", next.transitReady() && !next.transitWorking(), !next.transitWorking() && transit != null);
         updateProgress(transitProgress, transportBusy, next.transitDone(), next.transitTotal());
         syncScene();
     }
@@ -357,7 +368,7 @@ final class NativeOfflineScreen {
         model.progress(areaProgress);
         model.buttons(model.button(automatic,4,0));
         if(!state.areas().isEmpty()){
-            model.group("",false);
+            model.group("Сохранённые области",false);
             for(int i=0;i<state.areas().size();i++){
                 NativeOffline.Area area=state.areas().get(i);
                 int base=areaActions.computeIfAbsent(area.id(),key->{int value=previewCounter;previewCounter+=3;return value;});
@@ -386,41 +397,49 @@ final class NativeOfflineScreen {
     }
 
     private void populateAreas(List<NativeOffline.Area> areas) {
-        disarm();
         listed = areas;
+        areaActions.keySet().retainAll(areas.stream().map(NativeOffline.Area::id).collect(java.util.stream.Collectors.toSet()));
         areaList.removeAllViews(); areaRefreshButtons.clear(); areaRemoveButtons.clear();
+        android.content.res.Configuration config = activity.getResources().getConfiguration();
+        boolean stacked = config.screenWidthDp - 32 - 96 < 164 * config.fontScale;
         for (NativeOffline.Area area : areas) {
-            LinearLayout item = row();
+            LinearLayout item = stacked ? column() : row();
             item.setGravity(Gravity.CENTER_VERTICAL);
-            item.setPadding(0, dp(5), 0, dp(5));
             LinearLayout open = row();
             open.setGravity(Gravity.CENTER_VERTICAL);
-            TextView icon = glyph("MAP", "На карте · " + area.name(), accentStrong);
-            open.addView(icon, dp(42), dp(48));
+            open.setMinimumHeight(dp(72)); open.setPadding(0, dp(8), dp(8), dp(8));
+            open.setBackground(transparentAction());
+            TextView icon = glyph("MAP", "", accentStrong);
+            icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            open.addView(icon, dp(48), dp(48));
             LinearLayout copy = column();
-            append(copy, text(area.name(), 15, ink, false), 0);
-            append(copy, text(NativeOffline.size(area.size()), 12, muted, false), 2);
+            append(copy, text(area.name(), 16, ink, false), 0);
+            append(copy, text(NativeOffline.size(area.size()), 13, muted, false), 3);
             open.addView(copy, new LinearLayout.LayoutParams(0, -2, 1));
+            open.setContentDescription("На карте · " + area.name() + " · " + NativeOffline.size(area.size()));
             open.setOnClickListener(v -> offline.openArea(area));
-            icon.setOnClickListener(v -> offline.openArea(area));
-            item.addView(open, new LinearLayout.LayoutParams(0, -2, 1));
-            Button refresh = button("", false, false, () -> offline.updateArea(area));
-            refresh.setContentDescription("Обновить · " + area.name());
-            SlintRender.icon(refresh, "REFRESH", muted, dp(20));
-            refresh.setPadding(dp(12), 0, dp(12), 0);
-            refresh.setBackground(transparentAction());
-            item.addView(refresh, dp(44), dp(44));
-            Button remove = button("", false, true, null);
-            remove.setContentDescription("Удалить · " + area.name());
-            remove.setBackground(transparentAction());
-            trash(remove);
-            remove.setOnClickListener(v -> arm(remove, "", () -> offline.removeArea(area)));
-            item.addView(remove, dp(44), dp(44));
+            item.addView(open, stacked ? new LinearLayout.LayoutParams(-1, -2) : new LinearLayout.LayoutParams(0, -2, 1));
+            LinearLayout controls = row();
+            controls.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            Button refresh = iconButton("REFRESH", "Обновить · " + area.name(), muted, () -> offline.updateArea(area));
+            controls.addView(refresh, dp(48), dp(48));
+            Button remove = iconButton("DELETE", "Удалить · " + area.name(), danger, () -> confirmAreaRemoval(area));
+            controls.addView(remove, dp(48), dp(48));
+            item.addView(controls, stacked ? -1 : dp(96), dp(48));
             areaRefreshButtons.add(refresh); areaRemoveButtons.add(remove);
             append(areaList, item, 0);
             View divider = new View(activity); divider.setBackgroundColor(line);
             areaList.addView(divider, -1, Math.max(1, dp(1)));
         }
+    }
+
+    private Button iconButton(String glyph, String description, int color, Runnable callback) {
+        Button button = button("", false, false, callback);
+        button.setContentDescription(description);
+        button.setPadding(dp(13), 0, dp(13), 0);
+        button.setBackground(transparentAction());
+        SlintRender.icon(button, glyph, color, dp(22));
+        return button;
     }
 
     private String cityDetails(JSONObject city, JSONObject indexes) {
@@ -447,7 +466,7 @@ final class NativeOfflineScreen {
         return index != null && city.optString("id").equals(index.optString("id")) ? index.optLong("bytes") : 0;
     }
     private static boolean installed(JSONObject city) { return city != null && "installed".equals(city.optString("status")); }
-    private static boolean error(String status) { return !"Готово".equals(status) && !"Отменено".equals(status); }
+    private static boolean interrupted(String status) { return status != null && !status.isEmpty() && !"Готово".equals(status); }
     private static String indexing(String text, JSONObject state, String current, String total) {
         return text + (state.optLong(total) > 0 ? " · " + Math.min(100, (int)(100d * state.optLong(current) / state.optLong(total))) + "%" : "…");
     }
@@ -466,32 +485,57 @@ final class NativeOfflineScreen {
         }
     }
 
-    private void arm(Button button, String label, Runnable confirm) {
-        if (armed == button) { disarm(); confirm.run(); return; }
-        disarm();
-        armed = button; armedLabel = label;
-        armedArea = label.isEmpty();
-        if (armedArea) {
-            button.setCompoundDrawables(null, null, null, null);
-            button.setPadding(dp(8), 0, dp(8), 0);
-            button.getLayoutParams().width = dp(84);
-            button.requestLayout();
-            button.setBackground(round(high, 16));
-            set(button, "Удалить?");
-        } else set(button, label + "?");
-        button.postDelayed(() -> { if (armed == button) { disarm();syncScene(); } }, 4200);
+    private void confirmCityRemoval() {
+        if (state == null || state.mapWorking() || state.city() == null) return;
+        JSONObject city = state.city();
+        boolean hasCity = installed(city);
+        long resume = city.optLong("resumeBytes");
+        if (!hasCity && resume <= 0) return;
+        confirm(hasCity ? "Удалить пакет города?" : "Сбросить загрузку?",
+            hasCity ? "Пакет «" + city.optString("name", "Санкт-Петербург") + "» будет удалён с устройства."
+                : "Уже загруженную часть пакета придётся скачать заново.",
+            hasCity ? "Удалить" : "Сбросить",
+            () -> state != null && !state.mapWorking() && state.city() != null
+                && city.optString("id").equals(state.city().optString("id"))
+                && hasCity == installed(state.city()) && (hasCity || state.city().optLong("resumeBytes") > 0),
+            () -> offline.removeCity(hasCity));
     }
-    private void disarm() {
-        if (armed == null) return;
-        set(armed, armedLabel);
-        if (armedArea) {
-            trash(armed);
-            armed.getLayoutParams().width = dp(44);
-            armed.requestLayout();
-            armed.setBackground(transparentAction());
-        }
-        armedArea = false; armed = null; armedLabel = null;
+
+    private void confirmTransitRemoval() {
+        if (state == null || state.transitWorking() || state.transit() == null) return;
+        JSONObject transit = state.transit();
+        confirm("Удалить пакет транспорта?", "Пакет с маршрутами наземного транспорта будет удалён с устройства.",
+            "Удалить", () -> state != null && !state.transitWorking() && state.transit() != null
+                && transit.optLong("savedAt") == state.transit().optLong("savedAt"), offline::removeTransit);
     }
+
+    private void confirmAreaRemoval(NativeOffline.Area area) {
+        if (state == null || state.mapWorking()) return;
+        confirm("Удалить область?", "Область «" + area.name() + "» будет удалена с устройства.", "Удалить",
+            () -> state != null && !state.mapWorking() && state.areas().stream().anyMatch(value -> value.id().equals(area.id())),
+            () -> offline.removeArea(area));
+    }
+
+    private void confirm(String title, String message, String action, BooleanSupplier allowed, Runnable callback) {
+        if (!dialog.isShowing() || activity.isFinishing() || activity.isDestroyed()
+            || confirmation != null && confirmation.isShowing()) return;
+        confirmation = new SlintAlert.Builder(activity, dark)
+            .setTitle(title).setMessage(message)
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton(action, (d, which) -> {
+                if (dialog.isShowing() && allowed.getAsBoolean()) callback.run();
+            })
+            .setOnDismissListener(d -> { if (confirmation == d) confirmation = null; })
+            .create();
+        confirmation.show();
+    }
+
+    private void dismissConfirmation() {
+        SlintAlert current = confirmation;
+        confirmation = null;
+        if (current != null) current.dismiss();
+    }
+
     private void updateProgress(ProgressBar bar, boolean active, long done, long total) {
         int visibility = active ? View.VISIBLE : View.GONE;
         if (bar.getVisibility() != visibility) bar.setVisibility(visibility);
@@ -509,8 +553,7 @@ final class NativeOfflineScreen {
         return bar;
     }
     private void control(Button button, String label, boolean enabled, boolean visible) {
-        if (armed != button) set(button, label);
-        else if (!visible || !enabled || !label.equals(armedLabel)) { disarm(); set(button, label); }
+        set(button, label);
         show(button, visible); enable(button, enabled);
     }
     private void enable(View view, boolean enabled) { view.setEnabled(enabled); view.setAlpha(enabled ? 1 : .48f); }
@@ -533,16 +576,17 @@ final class NativeOfflineScreen {
         TextView view = text("", 16, color, false); view.setGravity(Gravity.CENTER);
         SlintRender.icon(view, name, color, dp(22)); view.setContentDescription(description); return view;
     }
-    private void section(LinearLayout body, String title) {
-        TextView label = text(title, 13, accentStrong, true); label.setPadding(dp(4), 0, 0, 0);
-        append(body, label, body.getChildCount() == 0 ? 0 : 23);
+    private TextView section(LinearLayout body, String title) {
+        TextView label = text(title, 14, accentStrong, true); label.setPadding(dp(4), 0, 0, 0);
+        append(body, label, body.getChildCount() == 0 ? 0 : 18);
+        return label;
     }
     private LinearLayout card(LinearLayout body) {
-        LinearLayout card = column(); card.setBackground(round(container, 20)); card.setPadding(dp(14), dp(14), dp(14), dp(14));
+        LinearLayout card = column(); card.setBackground(round(container, 24)); card.setPadding(dp(16), dp(16), dp(16), dp(16));
         append(body, card, 8); return card;
     }
     private TextView note(LinearLayout body) {
-        TextView note = text("", 13, muted, false); note.setPadding(dp(6), 0, dp(6), 0);
+        TextView note = text("", 14, muted, false); note.setPadding(dp(6), 0, dp(6), 0);
         append(body, note, 8); return note;
     }
     private Button secondary(LinearLayout body, String title, Runnable callback) {
@@ -550,61 +594,43 @@ final class NativeOfflineScreen {
     }
     private Button button(String title, boolean primary, boolean destructive, Runnable callback) {
         Button button = SlintRender.button(activity);
-        button.setText(title); button.setTextSize(13); button.setGravity(Gravity.CENTER); button.setSingleLine(true);
-        button.setPadding(dp(14), dp(4), dp(14), dp(4));
-        button.setTextColor(primary ? primaryText : destructive ? danger : ink);
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(dark ? 0x33ffffff : 0x22303447),
-            round(primary ? accent : destructive ? high : surface, 16), null));
-        if (callback != null) button.setOnClickListener(v -> { disarm(); callback.run(); });
+        button.setText(title); button.setTextSize(14); button.setGravity(Gravity.CENTER); button.setAllCaps(false);
+        button.setSingleLine(false); button.setMinHeight(dp(48)); button.setMinimumHeight(dp(48));
+        button.setPadding(dp(12), dp(8), dp(12), dp(8));
+        int foreground = primary ? primaryText : destructive ? colors.onErrorContainer : colors.onSelected;
+        int fill = primary ? accent : destructive ? colors.errorContainer : colors.selected;
+        button.setTextColor(foreground);
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x1f000000 | (foreground & 0x00ffffff)),
+            round(fill, 24), null));
+        if (callback != null) button.setOnClickListener(v -> callback.run());
         return button;
     }
     private void actions(LinearLayout container, Button primary, Button choose, Button remove) {
-        LinearLayout row = row();
-        boolean narrow = activity.getResources().getConfiguration().screenWidthDp <= 379;
-        if (narrow) container.addView(primary, -1, dp(44));
-        else row.addView(primary, -2, dp(44));
-        LinearLayout.LayoutParams chooseParams = new LinearLayout.LayoutParams(narrow ? 0 : -2, dp(44), narrow ? 1 : 0);
-        if (!narrow) chooseParams.leftMargin = dp(8);
-        row.addView(choose, chooseParams);
-        LinearLayout.LayoutParams removeParams = new LinearLayout.LayoutParams(narrow ? 0 : -2, dp(44), narrow ? 1 : 0);
-        removeParams.leftMargin = dp(8);
-        row.addView(remove, removeParams);
-        if (narrow) {
-            LinearLayout.LayoutParams second = new LinearLayout.LayoutParams(-1, -2);
-            second.topMargin = dp(8); container.addView(row, second);
-        } else container.addView(row, -1, -2);
+        android.content.res.Configuration config = activity.getResources().getConfiguration();
+        int available = config.screenWidthDp - 80;
+        float standard = 104 * Math.max(1f, config.fontScale);
+        if (available < 2 * standard + 8) {
+            append(container, primary, 0);
+            append(container, choose, 8);
+            append(container, remove, 8);
+        } else {
+            LinearLayout row = row();
+            boolean split = available < 3 * standard + 16;
+            if (split) append(container, primary, 0);
+            for (Button action : split ? new Button[]{choose, remove} : new Button[]{primary, choose, remove}) {
+                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
+                if (row.getChildCount() > 0) params.leftMargin = dp(8);
+                row.addView(action, params);
+            }
+            append(container, row, split ? 8 : 0);
+        }
     }
     private void appendProgress(LinearLayout parent, ProgressBar bar, int height) {
         LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, dp(height));
         layout.topMargin = dp(8); parent.addView(bar, layout);
     }
     private RippleDrawable transparentAction() {
-        return new RippleDrawable(ColorStateList.valueOf(high), null, round(Color.WHITE, 16));
-    }
-    private void trash(Button button) {
-        // The old area list uses a 20 dp trash outline. This icon-only action
-        // uses a drawable until the shared Slint icon set includes that glyph.
-        Drawable icon = new Drawable() {
-            final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-            @Override public void draw(Canvas canvas) {
-                Rect b = getBounds(); canvas.save(); canvas.translate(b.left, b.top);
-                canvas.scale(b.width() / 24f, b.height() / 24f);
-                paint.setColor(muted); paint.setStrokeWidth(1.7f); paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeCap(Paint.Cap.ROUND); paint.setStrokeJoin(Paint.Join.ROUND);
-                canvas.drawLine(3, 6, 21, 6, paint);
-                canvas.drawLine(9, 3, 15, 3, paint);
-                canvas.drawLine(9, 3, 9, 6, paint); canvas.drawLine(15, 3, 15, 6, paint);
-                canvas.drawRoundRect(5, 6, 19, 21, 2, 2, paint);
-                canvas.drawLine(10, 10, 10, 17, paint); canvas.drawLine(14, 10, 14, 17, paint);
-                canvas.restore();
-            }
-            @Override public void setAlpha(int value) { paint.setAlpha(value); }
-            @Override public void setColorFilter(ColorFilter value) { paint.setColorFilter(value); }
-            @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
-        };
-        icon.setBounds(0, 0, dp(20), dp(20));
-        button.setPadding(dp(12), 0, dp(12), 0);
-        button.setCompoundDrawables(icon, null, null, null);
+        return new RippleDrawable(ColorStateList.valueOf(0x1f000000 | (ink & 0x00ffffff)), null, round(Color.WHITE, 24));
     }
     private void append(LinearLayout parent, View view, int top) {
         LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2); layout.topMargin = dp(top);

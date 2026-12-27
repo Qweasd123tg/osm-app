@@ -6,6 +6,10 @@ use std::collections::HashMap;
 pub(super) trait Panel {
     fn update(&self, model: &str, dark: bool, font_scale: f32);
     fn action(&self) -> i32;
+    // Optional viewport snapshots share the command channel, never replacing
+    // a user action or scheduling a frame of their own.
+    fn viewport_change(&self) -> i32 { 0 }
+    fn reduce_motion(&self, reduced: bool);
     fn hide(&self);
 }
 
@@ -13,6 +17,7 @@ struct Scene {
     panel: Box<dyn Panel>,
     window: Rc<MinimalSoftwareWindow>,
     size: (usize, usize, f32),
+    reduced: bool,
 }
 
 thread_local! {
@@ -34,6 +39,7 @@ impl Scene {
             10 => super::popup::create(),
             11 => super::guide::create(),
             12 => super::watch_picker::create(),
+            13 => super::line::create(),
             8 => super::places_editor::create(),
             2 => super::places::create(),
             3 => super::transport::create(),
@@ -48,6 +54,7 @@ impl Scene {
             panel,
             window,
             size: (0, 0, 0.),
+            reduced: false,
         })
     }
 
@@ -60,6 +67,11 @@ impl Scene {
             self.window
                 .set_size(PhysicalSize::new(f.width as u32, f.height as u32));
             self.size = size;
+        }
+        let reduced = f.flags & 4 != 0;
+        if self.reduced != reduced {
+            self.panel.reduce_motion(reduced);
+            self.reduced = reduced;
         }
         if let Some(model) = model {
             self.panel.update(model, f.flags & 1 != 0, f.font_scale);
@@ -97,7 +109,9 @@ impl Scene {
             slint::platform::duration_until_next_timer_update()
                 .map_or(0, |d| d.as_millis().clamp(1, 60_000) as i64)
         };
-        ((self.panel.action() as i64) << 32) | (after << 1) | i64::from(changed)
+        let mut command = self.panel.action();
+        if command == 0 { command = self.panel.viewport_change(); }
+        ((command as i64) << 32) | (after << 1) | i64::from(changed)
     }
 }
 
@@ -267,13 +281,17 @@ mod tests {
         }
     }
     fn tap(scene: &mut Scene, x: f32, y: f32, cancel: bool) -> i32 {
-        scene.dispatch(frame(0, x, y), None);
-        scene.dispatch(frame(if cancel { 3 } else { 1 }, x, y), None);
+        let height = scene.size.1;
+        scene.dispatch(Frame { height, ..frame(0, x, y) }, None);
+        scene.dispatch(Frame { height, ..frame(if cancel { 3 } else { 1 }, x, y) }, None);
         (scene.result(true) >> 32) as i32
     }
     fn layout(scene: &mut Scene, model: &str) {
-        let mut pixels = vec![Pixel::default(); 380 * 220];
-        scene.dispatch(frame(-1, 0., 0.), Some(model));
+        layout_at(scene, model, 220);
+    }
+    fn layout_at(scene: &mut Scene, model: &str, height: usize) {
+        let mut pixels = vec![Pixel::default(); 380 * height];
+        scene.dispatch(Frame { height, ..frame(-1, 0., 0.) }, Some(model));
         slint::platform::update_timers_and_animations();
         scene.window.request_redraw();
         assert!(scene.window.draw_if_needed(|r| {
@@ -281,6 +299,42 @@ mod tests {
         }));
         assert!(pixels.iter().any(|pixel| pixel.alpha > 0));
     }
+    #[test]
+    fn line_panel_restores_exact_platform_and_scroll_per_direction() {
+        let mut line=Scene::new(13).unwrap();
+        let mut model=serde_json::json!({
+            "directions":[{"label":"Туда","terminal":"Назначение"},
+                          {"label":"Обратно","terminal":"Исходная остановка"}],
+            "stops":(0..8).map(|i|serde_json::json!({
+                "label": format!("Остановка {i}"),"top":i*58,"height":56
+            })).collect::<Vec<_>>(),
+            "color":-12660088, "height":462,"header":64,"direction":0,
+            "current":-1, "offset":0
+        });
+        layout(&mut line,&model.to_string());
+        assert_eq!(tap(&mut line, 50., 30., false),0);
+        assert_eq!(tap(&mut line, 300., 30., true),0);
+        assert_eq!(tap(&mut line, 300., 30., false),2 << 16);
+        assert_eq!(tap(&mut line, 60., 99., true),0);
+        assert_eq!(tap(&mut line, 60., 99., false),1);
+        model["offset"]=116.into();
+        model["positionVersion"]=2.into();
+        layout(&mut line,&model.to_string());
+        assert_eq!(line.panel.viewport_change(),0x7fff0000 + 116);
+        assert_eq!(line.panel.viewport_change(),0);
+        assert_eq!(tap(&mut line, 60., 99., false),3);
+        assert_eq!(tap(&mut line, 290., 35., false),(2 << 16)+116);
+        // A theme redraw must not jump back to the last cached tab offset.
+        model["offset"]=0.into();
+        line.dispatch(Frame { flags: 1, ..frame(-1,0.,0.) }, Some(&model.to_string()));
+        assert_eq!(tap(&mut line, 60., 99., false),3);
+        model["current"]=7.into();
+        model["positionVersion"]=3.into();
+        model["reveal"]=true.into();
+        layout(&mut line,&model.to_string());
+        assert_eq!(tap(&mut line, 60., 192., false),8);
+    }
+
     #[test]
     fn navigation_tools_and_expansion_use_separate_targets() {
         let mut guide = Scene::new(11).unwrap();
@@ -298,11 +352,29 @@ mod tests {
     }
 
     #[test]
+    fn menu_controls_keep_their_full_target_while_pressed() {
+        let mut menu = Scene::new(4).unwrap();
+        layout_at(&mut menu, r#"{
+            "header":64, "footer":68, "cancel":true, "filter":true, "query":true,
+            "groups":[{"label":"Туда","command":100,"selected":true},{"label":"Обратно","command":101}],
+            "actions":[{"label":"Назад","command":11},{"label":"Выбрать","command":12,"selected":true}]
+        }"#, 360);
+        assert_eq!(tap(&mut menu,326.,34.,true),0);
+        assert_eq!(tap(&mut menu,323.,34.,false),1);
+        assert_eq!(tap(&mut menu,144.,95.,false),100);
+        assert_eq!(tap(&mut menu,244.,95.,false),101);
+        assert_eq!(tap(&mut menu,325.,147.,false),2);
+        assert_eq!(tap(&mut menu,271.,344.,true),0);
+        assert_eq!(tap(&mut menu,271.,344.,false),12);
+    }
+
+    #[test]
     fn independent_trees_and_cancelled_touches() {
         let mut transport = Scene::new(3).unwrap();
-        layout(
+        layout_at(
             &mut transport,
             r#"{"metro":false,"recent":[{"label":"45","mark":"TRAM","command":100}]}"#,
+            270,
         );
         let mut menu = Scene::new(4).unwrap();
         layout(
@@ -314,7 +386,7 @@ mod tests {
         drop(menu);
         assert_eq!(tap(&mut transport, 230., 43., false), 2);
         assert_eq!(tap(&mut transport, 38., 98., false), 5);
-        assert_eq!(tap(&mut transport, 108., 201., false), 100);
+        assert_eq!(tap(&mut transport, 108., 226., false), 100);
         assert!(Scene::new(666).is_none());
     }
     #[test]

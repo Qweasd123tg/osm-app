@@ -1,10 +1,12 @@
 import { Glyph } from "icons.slint";
 import { Timeline, Stage } from "components.slint";
+import { Material, MaterialColors } from "material.slint";
 
 export struct RouteRide {
     mark: string,
     number: string,
     tint: color,
+    boarding: string,
 }
 
 export struct RouteOption {
@@ -12,70 +14,160 @@ export struct RouteOption {
     duration: string,
     distance: string,
     arrival: string,
-    lines: string,
     rides: [RouteRide],
     metrics: string,
+    waiting: string,
     stages: [Stage],
     selected: bool,
     simple: bool,
+}
+
+// Readable route chips use their actual text widths. Wrap the chain before a
+// chip would become too narrow, and keep boarding times beside their own ride.
+export component RideChain inherits Rectangle {
+    in property <[RouteRide]> rides;
+    in property <color> ink;
+    in property <color> muted;
+    in property <color> background-color;
+    in property <color> primary;
+    in property <bool> dark;
+    in property <float> font-scale;
+    in property <bool> show-boarding;
+    in property <bool> draw-content: true;
+    out property <int> columns:
+        max(1,min(4,floor((self.width + 4px)/(root.preferred-chip-width + 4px))));
+    private property <length> preferred-chip-width: (show-boarding ? 94px : 64px) * max(1,font-scale);
+    private property <length> max-chip-width: max(1px,(self.width - (columns - 1)*4px)/columns);
+    private property <length> chip-height: max(28px,22px * font-scale + 8px);
+    private property <int> rows: ceil(1.0*rides.length / columns);
+    height: max(0px,rows * chip-height + (rows - 1)*4px);
+    clip: true;
+
+    for row in (root.draw-content ? root.rows : 0) : HorizontalLayout {
+        x: 0px; y: row*(root.chip-height+4px);
+        width: root.width; height: root.chip-height;
+        alignment: start;
+        spacing: 4px;
+        for col in min(root.columns,root.rides.length - row*root.columns): Rectangle {
+            private property <RouteRide> ride: root.rides[row*root.columns + col];
+            private property <bool> symbol: ride.mark != "";
+            private property <length> label-x: symbol ? 28px : 8px;
+            private property <bool> show-time: root.show-boarding && ride.boarding != "" &&
+                self.width >= self.label-x + number.preferred-width + board.preferred-width + 15px;
+            private property <length> time-width: show-time ? board.preferred-width + 7px : 0px;
+            width: min(root.max-chip-width,max(40px,label-x + number.preferred-width +
+                (root.show-boarding && ride.boarding != "" ? board.preferred-width+7px : 0px) + 8px));
+            height: parent.height;
+            border-radius: 8px;
+            background: root.background-color;
+            if self.symbol: Glyph {
+                x: 7px; width: 17px; height: 17px;
+                name: parent.ride.mark;
+                ink: parent.ride.tint != transparent
+                    ? parent.ride.tint.mix(root.dark ? white : #0f182a,root.dark ? 0.72 : 0.78)
+                    : root.primary;
+            }
+            number := Text {
+                x: parent.label-x; width: max(1px,parent.width - self.x - parent.time-width - 8px);
+                height: parent.height;
+                text: parent.ride.number; color: root.ink;
+                font-size: 13px * root.font-scale; font-weight: 600;
+                horizontal-alignment: parent.symbol ? left : center;
+                vertical-alignment: center; overflow: elide;
+            }
+            board := Text {
+                x: parent.width - parent.time-width; width: parent.time-width;
+                height: parent.height;
+                visible: parent.show-time;
+                text: parent.ride.boarding; color: root.muted;
+                font-size: 12px * root.font-scale;
+                vertical-alignment: center; overflow: elide;
+            }
+        }
+    }
 }
 
 component OptionCard inherits Rectangle {
     in property <RouteOption> route;
     in property <bool> first;
     in property <bool> last;
-    in property <color> ink;
-    in property <color> muted;
-    in property <color> card;
-    in property <color> active;
-    in property <color> marker-background;
-    in property <color> primary;
+    in property <MaterialColors> colors;
     in property <bool> dark;
     in property <float> font-scale;
+    in property <bool> draw-content;
     callback chosen(int);
     border-top-left-radius: first ? 20px : 4px;
     border-top-right-radius: self.border-top-left-radius;
     border-bottom-left-radius: last ? 20px : 4px;
     border-bottom-right-radius: self.border-bottom-left-radius;
-    background: root.route.selected || action.pressed ? root.active : root.card;
-    Text {
-        x: 16px; y: 12px; width: max(1px,parent.width - 88px); height: 28px;
-        text: root.route.duration; color: root.ink; font-size: 22px * root.font-scale; font-weight: 600;
-        vertical-alignment: center; overflow: elide;
-    }
-    Glyph { x: parent.width - 40px; y: 14px; width: 24px; height: 24px; name: "CHEVRON"; ink: root.muted; }
-    Text {
-        x: 16px; y: 41px; width: parent.width - 32px; height: 18px;
-        text: root.route.distance + (root.route.arrival == "" ? "" : " · К " + root.route.arrival) + (root.route.selected ? " · На карте" : "");
-        color: root.muted; font-size: 13px * root.font-scale; vertical-alignment: center; overflow: elide;
-    }
-    if root.route.rides.length > 0 && root.route.rides.length <= 4: Rectangle {
-        x: 16px; y: 62px; width: parent.width - 32px; height: 28px;
-        private property <length> slot: min(76px,(self.width - 4px*(root.route.rides.length - 1))/max(1,root.route.rides.length));
-        for ride[i] in root.route.rides: Rectangle {
-            x: i*(parent.slot+4px); width: parent.slot; height: parent.height;
-            border-radius: 8px; background: root.marker-background;
-            Glyph { x: 6px; width: 18px; height: 18px; name: ride.mark; ink: ride.tint != transparent ? ride.tint.mix(root.dark ? white : #0f182a,root.dark ? 0.72 : 0.78) : root.primary; }
+    background: route.selected ? colors.selected : colors.surface;
+    height: content.preferred-height + 24px;
+    vertical-stretch: 0;
+    clip: true;
+
+    content := VerticalLayout {
+        x: 16px; y: 12px; width: root.width - 32px; height: self.preferred-height;
+        spacing: 7px;
+        Rectangle {
+            height: 30px * max(1,root.font-scale);
             Text {
-                x: 27px; width: max(1px,parent.width - 30px); height: parent.height;
-                text: ride.number; font-size: 13px * root.font-scale; color: root.ink;
-                font-weight: 600; vertical-alignment: center; overflow: elide;
+                x: 0px; width: max(1px,parent.width - 32px); height: parent.height;
+                text: root.route.duration; color: root.route.selected ? root.colors.on-selected : root.colors.ink;
+                font-size: 22px * root.font-scale; font-weight: 600;
+                vertical-alignment: center; overflow: elide;
+            }
+            Glyph {
+                x: parent.width - 24px; width: 24px; height: 24px;
+                name: root.route.selected ? "CHECK" : "CHEVRON";
+                ink: root.route.selected ? root.colors.accent : root.colors.muted;
+            }
+        }
+        Text {
+            height: self.preferred-height;
+            text: root.route.distance + (root.route.arrival == "" ? "" : " · К " + root.route.arrival) + (root.route.selected ? " · На карте" : "");
+            color: root.colors.muted; font-size: 13px * root.font-scale; wrap: word-wrap;
+        }
+        if root.route.rides.length > 0 : RideChain {
+            width: parent.width;
+            rides: root.route.rides; font-scale: root.font-scale; show-boarding: true;
+            draw-content: root.draw-content;
+            ink: root.colors.ink; muted: root.colors.muted; primary: root.colors.primary;
+            dark: root.dark; background-color: root.colors.container;
+        }
+        if root.route.stages.length > 0: Rectangle {
+            width: parent.width; height: root.route.simple ? 6px : max(28px,20px*root.font-scale + 8px);
+            if root.draw-content: Timeline {
+                stages: root.route.stages; font-size: 12px * root.font-scale;
+            }
+        }
+        if root.route.metrics != "" || root.route.waiting != "": Rectangle {
+            width: parent.width;
+            private property <bool> both: root.route.metrics != "" && root.route.waiting != "";
+            private property <bool> fits-inline: both && metric.preferred-width + wait.preferred-width + 12px <= self.width;
+            height: fits-inline ? max(metric.preferred-height,wait.preferred-height) :
+                (root.route.metrics != "" ? metric.preferred-height : 0px) +
+                (root.route.waiting != "" ? wait.preferred-height : 0px) + (both ? 4px : 0px);
+            metric := Text {
+                x: 0px; y: 0px; width: parent.fits-inline ? metric.preferred-width : parent.width;
+                height: metric.preferred-height;
+                text: root.route.metrics; color: root.colors.muted;
+                font-size: 13px*root.font-scale; wrap: word-wrap; visible: self.text != "";
+            }
+            wait := Text {
+                x: parent.fits-inline ? metric.width + 12px : 0px;
+                y: parent.fits-inline || root.route.metrics == "" ? 0px : metric.height + 4px;
+                width: max(1px,parent.width - self.x);
+                height: wait.preferred-height;
+                text: root.route.waiting;
+                color: root.route.selected ? root.colors.on-selected : root.colors.ink;
+                font-size: 13px*root.font-scale; font-weight: 550;
+                wrap: word-wrap; visible: self.text != "";
             }
         }
     }
-    if root.route.rides.length > 4: Text {
-        x: 16px; y: 62px; width: parent.width - 32px; height: 28px;
-        text: root.route.lines; color: root.ink; font-size: 13px * root.font-scale; font-weight: 500;
-        vertical-alignment: center; wrap: word-wrap; overflow: elide;
-    }
-    if root.route.stages.length > 0: Timeline {
-        x: 16px; y: 97px; width: parent.width - 32px; height: root.route.simple ? 6px : 24px;
-        stages: root.route.stages; font-size: 12px * root.font-scale;
-    }
-    Text {
-        x: 16px; y: 133px; width: parent.width - 32px; height: parent.height - 141px;
-        text: root.route.metrics; color: root.muted; font-size: 13px * root.font-scale;
-        wrap: word-wrap; overflow: elide;
+    Rectangle {
+        background: root.colors.ink.transparentize(action.pressed ? 0.91 : 1);
+        animate background { duration: Material.fast; easing: ease-out; }
     }
     action := TouchArea { clicked => { root.chosen(root.route.id); } }
 }
@@ -90,72 +182,100 @@ export component RouteOptions inherits Window {
     in property <bool> mobile;
     in property <float> font-scale: 1;
     in property <int> revision;
+    in property <int> scroll-start;
+    out property <int> scroll-position: floor(max(0px,-list.content-y)/1px);
     callback chosen(int);
-    changed revision => { list.content-y = 0px; }
+    changed revision => {
+        if root.revision > 1 { list.content-y = 0px; }
+    }
     default-font-family: "Roboto";
     background: transparent;
-    private property <color> surface: dark ? #181b22 : #f1f3fa;
-    private property <color> card: dark ? #232730 : #fff;
-    private property <color> ink: dark ? #e7e9ed : #1e2430;
-    private property <color> muted: dark ? #a6adb9 : #606a7b;
-    private property <color> control: dark ? #2d323d : #e3e7f0;
-    private property <color> primary: dark ? #9abbf5 : #305fbc;
-    private property <color> selected: dark ? #334a70 : #d7e3ff;
-    private property <length> row-height: 178px + (font-scale - 1)*144px;
+    private property <MaterialColors> colors: Material.colors(dark);
+    private property <bool> compact: root.height < 430px;
+    private property <length> header-y: compact ? 8px : 16px;
+    private property <bool> filter-caption: root.width >= 352px && root.font-scale <= 1.25;
+    private property <length> title-width: max(1px,root.width - (filters ? (filter-caption ? 158px : 136px) : 86px));
+    private property <length> header-height: max(48px,(title-width<170px*font-scale ? 64px : 40px)*font-scale);
+    private property <length> search-y: header-y + header-height + (compact ? 8px : 12px);
+    private property <length> search-height: max(compact ? 48px : 56px,40px*font-scale);
     Rectangle {
         border-top-left-radius: 28px; border-top-right-radius: 28px;
         border-bottom-left-radius: root.mobile ? 0px : 28px;
         border-bottom-right-radius: root.mobile ? 0px : 28px;
-        background: root.surface; clip: true;
-        Text { x: 16px; y: 16px; width: max(1px,parent.width - (root.filters ? 158px : 86px)); height: 48px;
-            text: "Все варианты"; font-size: 24px * root.font-scale; font-weight: 500; color: root.ink;
-            vertical-alignment: center; overflow: elide; }
+        background: root.colors.container; clip: true;
+        Text {
+            x: 16px; y: root.header-y;
+            width: root.title-width;
+            height: root.header-height;
+            text: "Все варианты"; font-size: min(24px * root.font-scale,self.width/4.5);
+            font-weight: 500; color: root.colors.ink; vertical-alignment: center;
+            wrap: word-wrap; overflow: elide;
+        }
         if root.filters: Rectangle {
-            x: parent.width - 132px; y: 16px; width: 68px; height: 48px; border-radius: 15px;
-            background: filter.pressed ? root.selected : transparent;
-            Text { text: "Фильтры"; color: root.primary; font-size: 13px * root.font-scale; font-weight: 550; horizontal-alignment: center; vertical-alignment: center; }
+            x: parent.width - (root.filter-caption ? 140px : 118px);
+            y: root.header-y + (root.header-height - 48px)/2; width: root.filter-caption ? 72px : 48px;
+            height: 48px; border-radius: 24px;
+            background: filter.pressed ? root.colors.selected : transparent;
+            if root.filter-caption: Text {
+                text: "Фильтры"; color: root.colors.accent;
+                font-size: 13px * root.font-scale; font-weight: 550;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+            if !root.filter-caption: Glyph {
+                name: "FILTERS"; ink: root.colors.accent; width: 24px; height: 24px;
+            }
             filter := TouchArea { clicked => { root.chosen(2); } }
         }
         Rectangle {
-            x: parent.width - 64px; y: 16px; width: 48px; height: 48px; border-radius: 24px;
-            background: close.pressed ? root.selected : root.control;
-            Glyph { name: "CLOSE"; ink: root.ink; width: 24px; height: 24px; }
+            x: parent.width - 64px; y: root.header-y + (root.header-height - 48px)/2;
+            width: 48px; height: 48px; border-radius: 24px;
+            background: close.pressed ? root.colors.selected : root.colors.high;
+            Glyph { name: "CLOSE"; ink: root.colors.ink; width: 24px; height: 24px; }
             close := TouchArea { clicked => { root.chosen(1); } }
         }
         Rectangle {
-            x: 16px; y: 76px; width: parent.width - 32px; height: 56px; border-radius: 28px;
-            background: root.control;
-            border-width: root.focused ? 2px : 0px; border-color: root.primary;
-            Glyph { x: 16px; name: "SEARCH"; ink: root.muted; width: 24px; height: 24px; }
+            x: 16px; y: root.search-y; width: parent.width - 32px; height: root.search-height;
+            border-radius: self.height/2;
+            background: root.colors.high;
+            border-width: root.focused ? 2px : 0px; border-color: root.colors.primary;
+            Glyph { x: 16px; name: "SEARCH"; ink: root.colors.muted; width: 24px; height: 24px; }
+            TouchArea { x: 0px; width: 52px; clicked => { root.chosen(4); } }
             if root.query: Rectangle {
                 x: parent.width - 52px; width: 48px; height: 48px; border-radius: 24px;
-                background: clear.pressed ? root.selected : transparent;
-                Glyph { name: "CLOSE"; ink: root.muted; width: 24px; height: 24px; }
+                background: clear.pressed ? root.colors.selected : transparent;
+                Glyph { name: "CLOSE"; ink: root.colors.muted; width: 24px; height: 24px; }
                 clear := TouchArea { clicked => { root.chosen(3); } }
             }
         }
         Text {
-            x: 16px; y: 142px; height: 20px; width: parent.width - 32px;
+            x: 16px; y: root.search-y + root.search-height + 8px;
+            height: 20px * max(1,root.font-scale); width: parent.width - 32px;
             text: root.routes.length == root.total ? "Найдено вариантов · " + root.total : "Найдено · " + root.routes.length + " из " + root.total;
-            font-size: 13px * root.font-scale; font-weight: 500; color: root.muted; vertical-alignment: center;
+            font-size: 13px * root.font-scale; font-weight: 500; color: root.colors.muted;
+            vertical-alignment: center; overflow: elide;
         }
         list := Flickable {
-            x: 16px; y: 173px; width: max(1px,parent.width - 32px); height: max(1px,parent.height - 173px);
-            content-width: self.width; content-height: max(self.height,(root.row-height+2px)*root.routes.length+14px);
+            x: 16px; y: root.search-y + root.search-height + 36px + 20px*(max(1,root.font-scale)-1);
+            width: max(1px,parent.width - 32px); height: max(1px,parent.height - self.y);
+            content-width: self.width;
+            content-height: max(self.height,rows.preferred-height+16px);
+            content-y: -min(root.scroll-start*1px,max(0px,self.content-height - self.height));
             mouse-drag-pan-enabled: true;
-            for route[i] in root.routes: Rectangle {
-                y: i*(root.row-height+2px); width: parent.width; height: root.row-height;
-                if self.y + self.height >= -list.content-y - root.row-height
-                    && self.y <= -list.content-y + list.height + root.row-height: OptionCard {
-                    route: route; first: i==0; last: i==root.routes.length - 1;
-                    ink: root.ink; muted: root.muted; card: root.card; active: root.selected; font-scale: root.font-scale;
-                    marker-background: root.surface; primary: root.primary; dark: root.dark;
+            rows := VerticalLayout {
+                x: 0px; y: 0px; width: parent.width; height: self.preferred-height;
+                spacing: 2px;
+                for route[i] in root.routes: OptionCard {
+                    width: parent.width; route: route; first: i==0; last: i==root.routes.length - 1;
+                    colors: root.colors; font-scale: root.font-scale; dark: root.dark;
+                    draw-content: self.y + self.height >= -list.content-y - 240px &&
+                        self.y <= -list.content-y + list.height + 240px;
                     chosen(id) => { root.chosen(id); }
                 }
             }
             if root.routes.length==0: Text {
                 y: 24px; width: parent.width; height: 64px; font-size: 14px * root.font-scale;
-                text: "Нет совпадений"; color: root.muted; horizontal-alignment: center; vertical-alignment: center;
+                text: root.query ? "Маршруты с таким номером не найдены" : "Подходящие варианты не найдены";
+                color: root.colors.muted; horizontal-alignment: center; vertical-alignment: center; wrap: word-wrap;
             }
         }
     }
