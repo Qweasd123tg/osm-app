@@ -91,11 +91,13 @@ final class NativeOutdoorWeather {
         JSONObject current = entry.optJSONObject("current");
         if (current != null && between(now - current.optLong("time"), -300, 899)) return current;
         JSONArray hourly = entry.optJSONArray("hourly");
+        JSONObject latest = null;
         if (hourly != null) for (int i = 0; i < hourly.length(); i++) {
             JSONObject row = hourly.optJSONObject(i);
-            if (row != null && between(now - row.optLong("time"), 0, 3599)) return row;
+            if (row != null && between(now - row.optLong("time"), 0, 3599)
+                    && (latest == null || row.optLong("time") > latest.optLong("time"))) latest = row;
         }
-        return null;
+        return latest;
     }
 
     static JSONObject find(String cache, Area area, long now) {

@@ -401,6 +401,8 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         else map.moveCamera(next);
     }
 
+    boolean hasVisibleVolumes() { return ready && opacity > 0; }
+
     void updateBuildings() {
         if (!ready) return;
         updateMapControls();

@@ -43,6 +43,65 @@ public class SlintSheetModelTest {
         assertEquals(218,new JSONObject(model.encode()).getInt("scroll"));
     }
 
+    @Test public void formattedRangesCarryOnlyCurrentTextAndUseOneStateCallback() throws Exception {
+        AtomicInteger formatted = new AtomicInteger(), callbacks = new AtomicInteger();
+        AtomicInteger selected = new AtomicInteger(-1);
+        SlintSheetModel model = new SlintSheetModel("Ветер", true, false, () -> {});
+        var nativeSelect = model.range("Скорость", 0, 50, 25, value -> {
+            formatted.incrementAndGet();
+            return String.format(new java.util.Locale("ru"), "%.1f м/с", value * .5);
+        }, value -> {
+            selected.set(value);
+            callbacks.incrementAndGet();
+        });
+        model.range("Направление", 0, 360, 270, value -> value + "°", value -> {});
+        model.range("Прозрачность", 10, 100, 65, value -> {});
+
+        var rows = new JSONObject(model.encode()).getJSONArray("rows");
+        var speed = rows.getJSONObject(0);
+        assertEquals("12,5 м/с", speed.getString("detail"));
+        assertTrue(speed.getBoolean("formattedRange"));
+        assertEquals(0, speed.getJSONArray("options").length());
+        assertEquals("270°", rows.getJSONObject(1).getString("detail"));
+        assertFalse(rows.getJSONObject(2).optBoolean("formattedRange"));
+        assertEquals("", rows.getJSONObject(2).getString("detail"));
+        assertEquals(1, formatted.get());
+
+        // Slint and the Android fallback use the same callback and validation.
+        model.dispatch(command(speed, "action", 24));
+        assertEquals(24, selected.get());
+        nativeSelect.accept(24);
+        nativeSelect.accept(31);
+        assertEquals(31, selected.get());
+        assertEquals(2, callbacks.get());
+        assertEquals(3, formatted.get());
+        var current = new JSONObject(model.encode()).getJSONArray("rows").getJSONObject(0);
+        assertEquals(31, current.getInt("value"));
+        assertEquals("15,5 м/с", current.getString("detail"));
+        assertEquals(speed.getInt("action"), current.getInt("action"));
+        assertEquals(0, current.getJSONArray("options").length());
+        assertEquals(3, formatted.get());
+    }
+
+    @Test public void formattedRangeClampsDirectionAndRetainsExplicitlyEmptyLabels() throws Exception {
+        AtomicInteger selected = new AtomicInteger();
+        SlintSheetModel model = new SlintSheetModel("Ветер", true, false, () -> {});
+        var nativeSelect = model.range("Курс", 1, 360, 450,
+            value -> value == 1 ? "" : value + "°", selected::set);
+        assertEquals("360°", new JSONObject(model.encode()).getJSONArray("rows")
+            .getJSONObject(0).getString("detail"));
+        nativeSelect.accept(-1);
+        assertEquals(1, selected.get());
+        var row = new JSONObject(model.encode()).getJSONArray("rows").getJSONObject(0);
+        assertTrue(row.getBoolean("formattedRange"));
+        assertEquals(1, row.getInt("value"));
+        assertEquals("", row.getString("detail"));
+        model.dispatch(command(row, "action", 337));
+        row = new JSONObject(model.encode()).getJSONArray("rows").getJSONObject(0);
+        assertEquals("337°", row.getString("detail"));
+        assertEquals(337, selected.get());
+    }
+
     @Test public void choiceRowsKeepSelectedValueAndDistinctGroupEdges() throws Exception {
         AtomicInteger selected=new AtomicInteger(-1);
         SlintSheetModel model=new SlintSheetModel("Дальность показа",true,false,()->{});

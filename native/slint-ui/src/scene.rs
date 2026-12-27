@@ -40,6 +40,7 @@ impl Scene {
             11 => super::guide::create(),
             12 => super::watch_picker::create(),
             13 => super::line::create(),
+            14 => super::wind::create(),
             8 => super::places_editor::create(),
             2 => super::places::create(),
             3 => super::transport::create(),
@@ -299,6 +300,124 @@ mod tests {
         }));
         assert!(pixels.iter().any(|pixel| pixel.alpha > 0));
     }
+    #[test]
+    fn wind_chip_dispatches_expand_and_collapse_only_after_a_completed_tap() {
+        let mut chip = Scene::new(14).unwrap();
+        layout_at(
+            &mut chip,
+            r#"{"chipMode":true,"chip":"5,3 м/с","bearing":90,"band":1}"#,
+            48,
+        );
+        assert_eq!(tap(&mut chip, 58., 24., true), 0);
+        assert_eq!(tap(&mut chip, 58., 24., false), 1);
+        layout_at(
+            &mut chip,
+            r#"{"chipMode":true,"expanded":true,"chip":"Ветер…","bearing":null}"#,
+            48,
+        );
+        assert_eq!(tap(&mut chip, 58., 24., false), 2);
+    }
+
+    #[test]
+    fn wind_inspector_exposes_forecast_scroll_and_all_actions() {
+        let mut inspector = Scene::new(14).unwrap();
+        let hours = (0..10)
+            .map(|i| {
+                serde_json::json!({
+                    "label":format!("{i}:00"),"speed":"3,5","selected":i==0
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut model = serde_json::json!({
+            "title":"Ветер в точке","detail":"2,3 м/с · 52% от открытого места",
+            "reference":"На 10 м · 5,3 м/с · от СЗ","source":"Open-Meteo",
+            "bearing":35,"band":0,"header":80,"referenceHeight":50,"hours":hours
+        });
+        layout_at(&mut inspector, &model.to_string(), 292);
+        assert_eq!(tap(&mut inspector, 342., 35., true), 0);
+        assert_eq!(tap(&mut inspector, 342., 35., false), 2);
+        assert_eq!(tap(&mut inspector, 85., 250., false), 4);
+        assert_eq!(tap(&mut inspector, 265., 250., false), 3);
+        assert_eq!(tap(&mut inspector, 44., 195., false), 100);
+        assert_eq!(tap(&mut inspector, 128., 195., false), 101);
+        // Horizontal drag moves the hour strip and cannot select a stale hour.
+        for (event, x) in [(0, 300.), (2, 230.), (2, 160.), (2, 90.), (1, 90.)] {
+            inspector.dispatch(
+                Frame {
+                    height: 292,
+                    ..frame(event, x, 195.)
+                },
+                None,
+            );
+        }
+        assert_eq!(inspector.result(true) >> 32, 0);
+        let action = tap(&mut inspector, 44., 195., false);
+        assert!(action > 100 && action < 110, "hour command {action}");
+
+        // Rotating the compass and switching theme must keep the current hour
+        // strip's position when its data is otherwise unchanged.
+        model["bearing"] = 153.into();
+        inspector.dispatch(
+            Frame {
+                flags: 1,
+                height: 292,
+                ..frame(-1, 0., 0.)
+            },
+            Some(&model.to_string()),
+        );
+        assert_eq!(tap(&mut inspector, 44., 195., false), action);
+        // Manual mode is shorter and still retains settings and model actions.
+        model["hours"] = serde_json::json!([]);
+        model["source"] = "Ручные данные".into();
+        layout_at(&mut inspector, &model.to_string(), 230);
+        assert_eq!(tap(&mut inspector, 265., 190., false), 3);
+        assert_eq!(tap(&mut inspector, 85., 190., false), 4);
+    }
+
+    #[test]
+    fn wind_skin_renders_narrow_in_both_themes() {
+        let model = serde_json::json!({
+            "title":"Ветер в точке","detail":"2,3 м/с · 52% от открытого места",
+            "reference":"На 10 м · 5,3 м/с · от СЗ · порывы 11 м/с",
+            "source":"Open-Meteo · Оценка в точке","bearing":125,"band":0,
+            "header":100,"referenceHeight":70,
+            "hours":[{"label":"Сейчас","speed":"5,3","selected":true},
+                {"label":"14:00","speed":"6,4"},{"label":"15:00","speed":"6,1"},
+                {"label":"16:00","speed":"4,9"}]
+        });
+        for flags in [4, 5] {
+            let mut scene = Scene::new(14).unwrap();
+            let width = 296;
+            let height = 332;
+            let f = Frame {
+                width,
+                height,
+                flags,
+                font_scale: 1.2,
+                ..frame(-1, 0., 0.)
+            };
+            scene.dispatch(f, Some(&model.to_string()));
+            slint::platform::update_timers_and_animations();
+            let mut pixels = vec![Pixel::default(); width * height];
+            scene.window.request_redraw();
+            assert!(scene.window.draw_if_needed(|r| {
+                r.render(&mut pixels, width);
+            }));
+            let colored = if flags & 1 == 0 {
+                pixels
+                    .iter()
+                    .filter(|p| p.green > 85 && p.red < 45 && p.blue > 90)
+                    .count()
+            } else {
+                pixels
+                    .iter()
+                    .filter(|p| p.green > 185 && p.red < 145 && p.blue > 185)
+                    .count()
+            };
+            assert!(colored > 20, "Missing colored wind indication and legend");
+        }
+    }
+
     #[test]
     fn line_panel_restores_exact_platform_and_scroll_per_direction() {
         let mut line=Scene::new(13).unwrap();

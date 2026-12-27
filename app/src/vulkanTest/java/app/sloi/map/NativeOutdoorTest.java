@@ -57,39 +57,6 @@ public class NativeOutdoorTest {
             new NativeOutdoorWeather.Area(-179.998, 60)));
     }
 
-    @Test public void movingWindUsesBoundedTracksAlongTheFlow() throws Exception {
-        var view = new NativeOutdoorWindField.View(30, 59, 30.04, 59.04, 5, 30.02, 59.02, false);
-        var result = new NativeOutdoorWindField().build(view,
-            new NativeOutdoorWindField.Reading(8, 270, 10), Collections.emptyList());
-        var features = new JSONObject(result.geoJson()).getJSONArray("features");
-        int tracks = 0;
-        for (int i = 0; i < features.length(); i++) {
-            JSONObject f = features.getJSONObject(i);
-            if (!f.getJSONObject("properties").getBoolean("motion")) continue;
-            tracks++;
-            var points = f.getJSONObject("geometry").getJSONArray("coordinates");
-            assertTrue(points.getJSONArray(1).getDouble(0) > points.getJSONArray(0).getDouble(0));
-            assertEquals(points.getJSONArray(0).getDouble(1), points.getJSONArray(1).getDouble(1), .000001);
-        }
-        assertEquals(NativeOutdoorWindMotion.MAX_TRACKS, tracks);
-        assertEquals(tracks, result.particles());
-    }
-
-    @Test public void motionDashesUseConstantSizeAndMoveForward() {
-        float previous = -1;
-        for (int frame = 0; frame < NativeOutdoorWindMotion.FRAMES; frame++) {
-            Float[] pattern = NativeOutdoorWindMotion.pattern(frame);
-            assertEquals(12, pattern[0] + pattern[1] + pattern[2] + pattern[3], .0001);
-            assertEquals(3, pattern[0] + pattern[2], .0001);
-            for (float part : pattern) assertTrue(part >= 0);
-            if (frame <= 18) assertTrue(pattern[1] > previous);
-            previous = pattern[1];
-        }
-        assertEquals(0, NativeOutdoorWindMotion.index(0, 10));
-        assertEquals(0, NativeOutdoorWindMotion.index(900, 100));
-        assertTrue(NativeOutdoorWindMotion.index(450, 20) > NativeOutdoorWindMotion.index(450, .25));
-    }
-
     private static Point position(NativeOutdoorWindSolver.Grid g, double x, double y) {
         return Point.fromLngLat(g.lon() + (x - g.width() / 2.0) * g.dx(), g.lat() - (y - g.height() / 2.0) * g.dy());
     }

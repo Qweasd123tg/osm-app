@@ -7,7 +7,9 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.function.IntConsumer;
+import java.util.function.IntFunction;
 
 /** Model and action IDs for the complete Slint settings/layers window. */
 final class SlintSheetModel {
@@ -133,16 +135,28 @@ final class SlintSheetModel {
     }
 
     void range(String title, int min, int max, int initial, IntConsumer changed) {
+        range(title, min, max, initial, null, changed);
+    }
+
+    // Slider actions carry the bounded integer in the command's lower word.
+    // The host formats just that value; no table of all formatted values is needed.
+    IntConsumer range(String title, int min, int max, int initial,
+                      IntFunction<String> format, IntConsumer changed) {
         Row row = row(8, title);
         row.minimum = min;
         row.maximum = max;
-        row.value = initial;
-        row.action = action(value -> {
+        row.value = Math.min(max, Math.max(min, initial));
+        row.formattedRange = format != null;
+        if (row.formattedRange) row.detail = Objects.toString(format.apply(row.value), "");
+        IntConsumer select = value -> {
             int next = Math.min(row.maximum, Math.max(row.minimum, value));
             if (next == row.value) return;
             row.value = next;
+            if (row.formattedRange) row.detail = Objects.toString(format.apply(next), "");
             changed.accept(next);
-        });
+        };
+        row.action = action(select);
+        return select;
     }
 
     void header(String title, Runnable callback) {
@@ -253,7 +267,7 @@ final class SlintSheetModel {
         String title;
         String detail = "", glyph = "";
         int tint, action, alternate, value, minimum, maximum;
-        boolean first, last;
+        boolean first, last, formattedRange;
         String[] options = new String[0];
 
         Row(int kind, String title) {
@@ -266,6 +280,7 @@ final class SlintSheetModel {
             json.put("kind", kind).put("title",title).put("detail",detail).put("glyph",glyph).put("tint",tint)
                 .put("action",action).put("alternate",alternate).put("value",value)
                 .put("minimum",minimum).put("maximum",maximum).put("first",first).put("last",last);
+            if (formattedRange) json.put("formattedRange", true);
             JSONArray labels = new JSONArray();
             for(String label : options) labels.put(label);
             return json.put("options", labels);

@@ -21,6 +21,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
+import java.util.function.IntFunction;
 
 /** Full-screen preference pages and the classic layers sheet, using the same Slint controls. */
 final class NativeSheet {
@@ -696,30 +698,57 @@ final class NativeSheet {
             refreshRows();
         };
     }
-    void range(String title,int min,int max,int initial,java.util.function.IntConsumer changed){
+    void range(String title, int min, int max, int initial, IntConsumer changed) {
+        range(title, min, max, initial, null, changed);
+    }
+
+    void range(String title, int min, int max, int initial,
+               IntFunction<String> format, IntConsumer changed) {
         section(title);
-        LinearLayout line=row();
-        android.widget.SeekBar slider=SlintRender.slider(screen);
+        LinearLayout line = row();
+        android.widget.SeekBar slider = SlintRender.slider(screen);
         slider.setContentDescription(title);
-        slider.setMin(min);
         slider.setMax(max);
+        slider.setMin(min);
         slider.setProgress(initial);
-        TextView value=text(initial+"%",14,ink,true);
-        slider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(android.widget.SeekBar b,int percent,boolean user){
-                value.setText(percent+"%");
-                if(user)changed.accept(percent);
-            }
-            public void onStartTrackingTouch(android.widget.SeekBar b){}
-            public void onStopTrackingTouch(android.widget.SeekBar b){}
-        });
-        model.range(title,min,max,initial,next->{
+        IntFunction<String> display = format == null ? progress -> progress + "%"
+            : progress -> java.util.Objects.toString(format.apply(progress), "");
+        TextView value = text(display.apply(slider.getProgress()), 14, ink, true);
+        Consumer<String> accessibleValue = label -> {
+            if (format == null) return;
+            if (android.os.Build.VERSION.SDK_INT >= 30) slider.setStateDescription(label);
+            else slider.setContentDescription(title + ". " + label);
+        };
+        accessibleValue.accept(value.getText().toString());
+        if (format != null) {
+            value.setGravity(Gravity.CENTER);
+            value.setMaxLines(2);
+            value.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            // The value text is exposed as the seek bar's state, rather than
+            // a second accessibility focus stop without any action.
+            value.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        IntConsumer select = model.range(title, min, max, slider.getProgress(), format, next -> {
             slider.setProgress(next);
             changed.accept(next);
         });
-        line.addView(slider,weight());
-        line.addView(value,dp(48),WRAP);
-        body.addView(line,MATCH,WRAP);
+        slider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(android.widget.SeekBar b, int progress, boolean user) {
+                String label = display.apply(progress);
+                value.setText(label);
+                accessibleValue.accept(label);
+                if (user) select.accept(progress);
+            }
+            public void onStartTrackingTouch(android.widget.SeekBar b) {}
+            public void onStopTrackingTouch(android.widget.SeekBar b) {}
+        });
+        line.addView(slider, weight());
+        float fontScale = screen.getResources().getConfiguration().fontScale;
+        int width = format == null ? dp(48) : Math.min(dp(Math.round(110 * Math.max(1f, fontScale))),
+            Math.max(dp(80), Math.round(screen.getResources().getDisplayMetrics().widthPixels * .36f)));
+        line.addView(value, width, WRAP);
+        body.addView(line, MATCH, WRAP);
     }
     void item(String title,String description,Runnable action){
         item(title,description,null,action,null);

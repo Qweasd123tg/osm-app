@@ -1,4 +1,5 @@
 pub mod stops;
+pub mod wind;
 
 #[cfg(target_os = "android")]
 mod android;

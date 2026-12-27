@@ -47,11 +47,12 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
     private float cx;
     private float cy;
     private long downTime;
-    private boolean verifyScenes;
+    private boolean verifyScenes, windOnly;
     private final StringBuilder report = new StringBuilder();
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
+        windOnly=arguments!=null && "true".equals(arguments.getString("wind"));
         verifyScenes=arguments!=null && "true".equals(arguments.getString("scenes"));
         start();
     }
@@ -61,7 +62,7 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         int code = Activity.RESULT_CANCELED;
         try {
             runGestureChecks();
-            report.append("Native MapView gesture checks passed.\n");
+            report.append(windOnly ? "Native wind checks passed.\n" : "Native MapView gesture checks passed.\n");
             code = Activity.RESULT_OK;
         } catch (Throwable problem) {
             StringWriter trace = new StringWriter();
@@ -107,6 +108,11 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         cy = ui(() -> view.getHeight() / 2f);
         require(cx >= 125 * density && cy >= 145 * density, "Map viewport too small for paired test contacts");
         original = camera();
+        if (windOnly) {
+            new NativeWindMapChecks(this, map, view, report).run();
+            new NativeWindEngineChecks(this, map, report).run();
+            return;
+        }
         // Ensure earlier app demonstrations do not interfere with clicks on
         // this isolated map location outside of the transport service area.
         float panThreshold = ui(() -> map.getGesturesManager().getMoveGestureDetector().getMoveThreshold());
@@ -127,6 +133,8 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
             NativeLinePanelChecks.run(this,activity);
             report.append("Slint line scrolling, cancellation, direction offsets and selection OK\n");
             nestedEditorSheet();
+            NativeWindPanelChecks.check(this,(NativeMapActivity)activity);
+            report.append("Wind chip, probe, hourly scroll, cancellation and accessible controls OK\n");
             NativeWatchPickerChecks.run(this,activity);
             report.append("Watch picker direction, filtered platform, compact layout and Back OK\n");
         }

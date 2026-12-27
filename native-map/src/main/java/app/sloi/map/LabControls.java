@@ -2061,6 +2061,8 @@ final class LabControls extends FrameLayout {
             mapActions.setVisibility(guiding||picking&&!externalPicking?GONE:VISIBLE);
             badge.setVisibility(guiding||externalPicking||outdoorEditing?GONE:VISIBLE);
             placeSearch.setVisibility(abovePlace&&!outdoorEditing?VISIBLE:GONE);
+            if (platform != null) platform.topToolReserved(
+                abovePlace || guiding || picking || outdoorEditing || running || showingResults);
             boolean showQuick=home&&!compact&&quick.getChildCount()>0;
             ((View) quick.getParent()).setVisibility(showQuick?VISIBLE:GONE);
             skateAdd.setVisibility(skateAvailable&&home&&!compact&&!placeSelected?VISIBLE:GONE);

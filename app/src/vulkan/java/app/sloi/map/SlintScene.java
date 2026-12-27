@@ -16,7 +16,7 @@ import java.util.function.IntConsumer;
  * The bitmap belongs to this view. The UI thread borrows it only during frame(). */
 final class SlintScene extends View {
     static final int SHEET=1, PLACES=2, TRANSPORT=3, MENU=4, TRIP=5, OPTIONS=6, OFFLINE=7;
-    static final int POINT=9, POPUP=10, GUIDE=11, WATCH_PICKER=12, LINE=13;
+    static final int POINT=9, POPUP=10, GUIDE=11, WATCH_PICKER=12, LINE=13, WIND=14;
     static final int BOOKMARK_EDITOR=8;
     private static native long frame(int id, int kind, Bitmap target, int width, int height,
         float density, float fontScale, int flags, String model, int event, float x, float y);

@@ -69,6 +69,7 @@ final class NativeOffline {
     private final Future<Core> coreFuture;
     private java.util.function.BiConsumer<OfflinePlaceStore, TransitPackStore> placesReady;
     private Runnable mapChanged;
+    private Runnable buildingsChanged;
     private String forceUrl;
     private boolean cityFallback;
     private final Set<String> failedSources = new HashSet<>();
@@ -196,6 +197,15 @@ final class NativeOffline {
 
     String sourceUrl() { return sourceUrl; }
     void setMapChanged(Runnable callback) { mapChanged = callback; }
+    void setBuildingsChanged(Runnable callback) { buildingsChanged = callback; }
+
+    private void localGeometryChanged() {
+        if (closed) return;
+        cameraIdle();
+        // Installing a city pack can change the solver's geometry even if the
+        // base map continues using the very same online tile source.
+        if (buildingsChanged != null) buildingsChanged.run();
+    }
     void setPlacesReady(java.util.function.BiConsumer<OfflinePlaceStore, TransitPackStore> callback) {
         placesReady = callback;
         if (core == null) callback.accept(null, transit);
@@ -330,7 +340,7 @@ final class NativeOffline {
         }
         areas = Collections.unmodifiableList(items);
         mapReady = true;
-        main.post(() -> { if (!closed) { cameraIdle(); refreshMenu(); } });
+        main.post(() -> { if (!closed) { localGeometryChanged(); refreshMenu(); } });
     }
 
     private void prepareIndexes(long token) {
@@ -341,12 +351,12 @@ final class NativeOffline {
             if (immediate) {
                 indexSnapshot = prepared.indexes.describe();
                 cacheCityRecord(prepared.streets.record());
-                main.post(() -> { if (!closed) { cameraIdle(); refreshMenu(); } });
+                main.post(() -> { if (!closed) { localGeometryChanged(); refreshMenu(); } });
             }
             progress(false, token, "indexing", 0, 0);
         });
         cacheCityRecord(prepared.streets.record());
-        main.post(() -> { if (!closed) cameraIdle(); });
+        main.post(this::localGeometryChanged);
     }
 
     private void cacheCityRecord(JSONObject record) {

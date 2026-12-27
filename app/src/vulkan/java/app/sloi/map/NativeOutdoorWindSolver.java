@@ -7,7 +7,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
-/** Native port of wind-field.js. Eight staggered vertical layers, qualitative diagnostic projection. */
+/** Eight-layer diagnostic wind field with empirical wakes and finite-volume mass consistency. */
 final class NativeOutdoorWindSolver {
     private static final double METRE = 111320;
     private static final double[] LEVELS = {0, 3.5, 7, 13, 21, 33, 51, 81, 125};
@@ -22,23 +22,178 @@ final class NativeOutdoorWindSolver {
     record Footprint(List<List<Point>> rings, double top, double base) {}
     record Scene(Grid grid, byte[] solid, float[] roofs, int blocks) {}
     record Sample(double east, double south, double ratio, boolean blocked) {}
-    record Field(Grid grid, float[] east, float[] south, int blocks) {
+    /** Caller-owned scratch space for repeated field interpolation during integration. */
+    static final class Velocity {
+        double east, south, ratio;
+    }
+    record Field(Grid grid, float[] east, float[] south, int blocks, byte[] solid,
+                 float[] eastFaces, float[] southFaces, NativeOutdoorWindPressure.Quality quality,
+                 boolean[] open) {
         Sample sample(double longitude, double latitude) {
-            double x = grid.x(longitude), y = grid.y(latitude);
-            if (!Double.isFinite(x) || !Double.isFinite(y) || x < 1.5 || x >= grid.width - 1.5
-                    || y < 1.5 || y >= grid.height - 1.5) return null;
-            if (!Float.isFinite(east[(int) y * grid.width + (int) x])) return new Sample(0, 0, 0, true);
-            int i = (int) Math.floor(x - .5), j = (int) Math.floor(y - .5);
-            double tx = x - .5 - i, ty = y - .5 - j;
-            double a = 0, b = 0, weight = 0;
-            for (int k = 0; k < 4; k++) {
-                int index = (j + (k >> 1)) * grid.width + i + (k & 1);
-                if (!Float.isFinite(east[index])) continue;
-                double f = ((k & 1) != 0 ? tx : 1 - tx) * ((k & 2) != 0 ? ty : 1 - ty);
-                a += f * east[index]; b += f * south[index]; weight += f;
+            return sampleGrid(grid.x(longitude), grid.y(latitude));
+        }
+
+        Sample sampleGrid(double x, double y) {
+            if (!inside(x, y)) return null;
+            int i = (int) x, j = (int) y;
+            if (blocked(i, j)) return new Sample(0, 0, 0, true);
+            double fx = x - i, fy = y - j;
+            double u = interpolateEast(i, j, fx, fy);
+            double v = interpolateSouth(i, j, fx, fy);
+            return new Sample(u, v, magnitude(u, v), false);
+        }
+
+        /** Returns false outside the domain or inside a solid, leaving scratch values unused. */
+        boolean velocityAt(double x, double y, Velocity out) {
+            if (!inside(x, y)) return false;
+            int i = (int) x, j = (int) y;
+            int w = grid.width, p = j*w+i;
+            if ((solid[p] & 1) != 0) return false;
+            double fx = x - i, fy = y - j;
+            if (open[p]) {
+                // Every staggered face in this stencil is open. The interpolant
+                // is identical to sampleGrid but avoids repeated boundary tests.
+                int a = p+j, b = a + (fy < .5 ? -w-1 : w+1);
+                int q = p + (fx < .5 ? -1 : 1);
+                double ty = Math.abs(fy-.5), tx = Math.abs(fx-.5);
+                out.east = lerp(lerp(eastFaces[a], eastFaces[b], ty),
+                    lerp(eastFaces[a+1], eastFaces[b+1], ty), fx);
+                out.south = lerp(lerp(southFaces[p], southFaces[q], tx),
+                    lerp(southFaces[p+w], southFaces[q+w], tx), fy);
+            } else {
+                out.east = interpolateEast(i, j, fx, fy);
+                out.south = interpolateSouth(i, j, fx, fy);
             }
-            return weight == 0 ? new Sample(0, 0, 0, true)
-                : new Sample(a / weight, b / weight, Math.hypot(a, b) / weight, false);
+            out.ratio = magnitude(out.east, out.south);
+            return true;
+        }
+
+        private boolean inside(double x, double y) {
+            return x >= 0 && x < grid.width && y >= 0 && y < grid.height;
+        }
+
+        private static double magnitude(double u, double v) {
+            // Both components originate from float-valued faces in a bounded
+            // cell interpolation. Their squares are well within double range.
+            return Math.sqrt(u * u + v * v);
+        }
+
+        private double interpolateEast(int i, int j, double fx, double fy) {
+            // Interpolate each component on its own staggered faces. The
+            // normal component goes to exactly zero on a building wall.
+            // Smooth the tangential direction between adjacent open faces,
+            // without blending a velocity across an intervening solid.
+            return lerp(eastAt(i, j, fy), eastAt(i + 1, j, fy), fx);
+        }
+
+        private double interpolateSouth(int i, int j, double fx, double fy) {
+            return lerp(southAt(i, j, fx), southAt(i, j + 1, fx), fy);
+        }
+
+        private boolean blocked(int x, int y) {
+            return x >= 0 && x < grid.width && y >= 0 && y < grid.height
+                && (solid[y * grid.width + x] & 1) != 0;
+        }
+
+        private boolean eastOpen(int x, int y) {
+            return y >= 0 && y < grid.height && !blocked(x - 1, y) && !blocked(x, y);
+        }
+
+        private boolean southOpen(int x, int y) {
+            return x >= 0 && x < grid.width && !blocked(x, y - 1) && !blocked(x, y);
+        }
+
+        private double eastAt(int x, int y, double offset) {
+            if (!eastOpen(x, y)) return 0;
+            int stride = grid.width + 1;
+            double current = eastFaces[y * stride + x];
+            int other = offset < .5 ? y - 1 : y + 1;
+            return eastOpen(x, other) ? lerp(current, eastFaces[other * stride + x], Math.abs(offset - .5)) : current;
+        }
+
+        private double southAt(int x, int y, double offset) {
+            if (!southOpen(x, y)) return 0;
+            int stride = grid.width;
+            double current = southFaces[y * stride + x];
+            int other = offset < .5 ? x - 1 : x + 1;
+            return southOpen(other, y) ? lerp(current, southFaces[y * stride + other], Math.abs(offset - .5)) : current;
+        }
+
+        private static double lerp(double a, double b, double t) {
+            return a + (b - a) * t;
+        }
+
+        /** Grid collision check for geographic streamlines, including thin one-cell obstacles. */
+        boolean passableSegment(double lon0, double lat0, double lon1, double lat1) {
+            double x0 = grid.x(lon0);
+            // Use the shortest longitude interval even when crossing 180 degrees.
+            double x1 = x0 + wrap(lon1 - lon0) / grid.dx;
+            return passableGridSegment(x0, grid.y(lat0), x1, grid.y(lat1));
+        }
+
+        /** Traverse all cells touched by a segment. Outside the modeled grid remains ambient. */
+        boolean passableGridSegment(double x0, double y0, double x1, double y1) {
+            if (!Double.isFinite(x0) || !Double.isFinite(y0)
+                    || !Double.isFinite(x1) || !Double.isFinite(y1)) return false;
+            double dx = x1 - x0, dy = y1 - y0;
+            if (!Double.isFinite(dx) || !Double.isFinite(dy)) return false;
+            if (blocks == 0) return true;
+            // An RK2 step in an open 3×3 stencil cannot leave that stencil.
+            if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && inside(x0, y0)
+                    && open[(int)y0 * grid.width + (int)x0]) return true;
+            // Clip to the finite modeled region before DDA traversal. This
+            // keeps runtime bounded even for a geographic segment far outside
+            // our local scene. Terrain outside the domain is handled by the
+            // caller's ambient flow.
+            double enter = 0, exit = 1;
+            if (dx == 0) {
+                if (x0 < 0 || x0 >= grid.width) return true;
+            } else {
+                double a = -x0 / dx, b = (grid.width - x0) / dx;
+                enter = Math.max(enter, Math.min(a, b));
+                exit = Math.min(exit, Math.max(a, b));
+            }
+            if (dy == 0) {
+                if (y0 < 0 || y0 >= grid.height) return true;
+            } else {
+                double a = -y0 / dy, b = (grid.height - y0) / dy;
+                enter = Math.max(enter, Math.min(a, b));
+                exit = Math.min(exit, Math.max(a, b));
+            }
+            if (enter > exit) return true;
+            double lastX = Math.max(0, Math.min(Math.nextDown((double) grid.width), x0 + dx * exit));
+            double lastY = Math.max(0, Math.min(Math.nextDown((double) grid.height), y0 + dy * exit));
+            x0 = Math.max(0, Math.min(Math.nextDown((double) grid.width), x0 + dx * enter));
+            y0 = Math.max(0, Math.min(Math.nextDown((double) grid.height), y0 + dy * enter));
+            int x = (int) x0, y = (int) y0, endX = (int) lastX, endY = (int) lastY;
+            int sx = Integer.compare(endX, x), sy = Integer.compare(endY, y);
+            double tx = sx == 0 ? Double.POSITIVE_INFINITY : ((sx > 0 ? x + 1 : x) - x0) / dx;
+            double ty = sy == 0 ? Double.POSITIVE_INFINITY : ((sy > 0 ? y + 1 : y) - y0) / dy;
+            double stepX = sx == 0 ? Double.POSITIVE_INFINITY : Math.abs(1 / dx);
+            double stepY = sy == 0 ? Double.POSITIVE_INFINITY : Math.abs(1 / dy);
+            int budget = grid.width + grid.height + 2;
+            while (budget-- > 0) {
+                if (blocked(x, y)) return false;
+                if (x == endX && y == endY) return true;
+                if (Math.abs(ty - tx) <= 1e-10) {
+                    // Crossing a corner shared by solids is also blocked.
+                    if (blocked(x + sx, y) || blocked(x, y + sy)) return false;
+                    x += sx;
+                    y += sy;
+                    tx += stepX;
+                    ty += stepY;
+                } else if (tx < ty) {
+                    x += sx;
+                    tx += stepX;
+                } else {
+                    y += sy;
+                    ty += stepY;
+                }
+                // An axis that reached the destination cannot step further.
+                if (x == endX) tx = Double.POSITIVE_INFINITY;
+                if (y == endY) ty = Double.POSITIVE_INFINITY;
+            }
+            return false;
         }
     }
 
@@ -89,7 +244,7 @@ final class NativeOutdoorWindSolver {
                         int p = y * w + x;
                         if (solid[p] == 0) blocks++;
                         solid[p] |= (byte) bits;
-                        if ((bits & 1) != 0) roofs[p] = Math.max(roofs[p], (float) Math.min(f.top, 90));
+                        if ((bits & 1) != 0) roofs[p] = Math.max(roofs[p], (float) Math.min(f.top, LEVELS[N]));
                     }
                 }
                 xs.clear();
@@ -98,97 +253,111 @@ final class NativeOutdoorWindSolver {
         return new Scene(g, solid, roofs, blocks);
     }
 
+    // A single upwind sweep changes its stencil abruptly at each diagonal.
+    // Cross-fade the two discretizations only within 2.43 degrees of that boundary.
     private static float[] shelter(Grid g, float[] roofs, double u, double v) {
+        double delta = Math.abs(u) - Math.abs(v);
+        double blend = .06;
+        if (delta >= blend) return shelterSweep(g, roofs, u, v, true);
+        if (delta <= -blend) return shelterSweep(g, roofs, u, v, false);
+        float[] a = shelterSweep(g, roofs, u, v, true);
+        float[] b = shelterSweep(g, roofs, u, v, false);
+        double t = (delta + blend) / (2 * blend);
+        t = t * t * (3 - 2 * t);
+        for (int i = 0; i < a.length; i++) a[i] = (float)(a[i] * t + b[i] * (1 - t));
+        return a;
+    }
+
+    private static float[] shelterSweep(Grid g, float[] roofs, double u, double v, boolean xMajor) {
         int w = g.width, h = g.height;
         float[] wake = new float[w * h];
-        boolean xMajor = Math.abs(u) >= Math.abs(v);
         int sx = u >= 0 ? 1 : -1, sy = v >= 0 ? w : -w;
         int stride = xMajor ? sx : sy, cross = xMajor ? sy : sx;
-        double forward = Math.max(Math.abs(u), Math.abs(v));
-        double mixing = Math.min(Math.abs(u), Math.abs(v)) / forward, decay = .25 * g.cell / forward;
+        double forward = Math.abs(xMajor ? u : v);
+        double mixing = Math.min(1, Math.abs(xMajor ? v : u) / forward), decay = .25 * g.cell / forward;
         int length = xMajor ? w : h, breadth = xMajor ? h : w;
         int first = (sx > 0 ? 0 : w - 1) + (sy > 0 ? 0 : (h - 1) * w);
         for (int i = 1; i < length; i++) {
             int p = first + i * stride;
             for (int j = 0; j < breadth; j++, p += cross) {
-                int a = p - stride, b = j != 0 ? a - cross : a;
-                wake[p] = (float) Math.max(0, (1 - mixing) * Math.max(roofs[a], wake[a])
-                    + mixing * Math.max(roofs[b], wake[b]) - decay);
+                int a = p - stride;
+                double center = Math.max(roofs[a], wake[a]);
+                double left = j > 0 ? Math.max(roofs[a - cross], wake[a - cross]) : 0;
+                double right = j + 1 < breadth ? Math.max(roofs[a + cross], wake[a + cross]) : 0;
+                double left2 = j > 1 ? Math.max(roofs[a - 2 * cross], wake[a - 2 * cross]) : 0;
+                // Advection along the incident direction, with a small
+                // transverse diffusion to spread the empirical wake instead
+                // of treating each downwind strip as completely independent.
+                double middle = (1 - mixing) * center + mixing * left;
+                double minus = (1 - mixing) * left + mixing * left2;
+                double plus = (1 - mixing) * right + mixing * center;
+                wake[p] = (float) Math.max(0, .84 * middle + .08 * (minus + plus) - decay);
             }
         }
         return wake;
     }
 
     static Field solve(Scene scene, double from, int iterations) throws InterruptedException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         Grid g = scene.grid;
-        int w = g.width, h = g.height, size = w * h, length = size * N;
-        double a = Math.toRadians(from), u = -Math.sin(a), v = Math.cos(a);
+        int w = g.width, h = g.height, size = w * h;
+        double bearing = Math.toRadians(from);
+        double u = -Math.sin(bearing), v = Math.cos(bearing);
         float[] east = new float[size], south = new float[size];
-        Field result = new Field(g, east, south, scene.blocks);
+        NativeOutdoorWindPressure.Ground ground;
         if (scene.blocks == 0) {
-            Arrays.fill(east, (float) u); Arrays.fill(south, (float) v); return result;
-        }
-        float[] wake = shelter(g, scene.roofs, u, v);
-        float[] speed = new float[length], pressure = new float[length], rhs = new float[length], inverse = new float[length];
-        float[] up = new float[N], down = new float[N];
-        for (int z = 0; z < N; z++) {
-            double above = CENTRES[z], dz = LEVELS[z + 1] - LEVELS[z], slope = g.cell * g.cell / dz;
-            up[z] = (float) (slope / (z < N - 1 ? CENTRES[z + 1] - above : dz / 2));
-            down[z] = z == 0 ? 0 : (float) (slope / (above - CENTRES[z - 1]));
-            double ambient = Math.log1p(above / .5) / Math.log1p(CENTRES[0] / .5);
-            int bit = 1 << z;
-            for (int p = 0; p < size; p++) {
-                if ((scene.solid[p] & bit) != 0) continue;
-                double shade = wake[p] > above ? 1 - Math.sqrt(above / wake[p]) : 0;
-                speed[z * size + p] = (float) (ambient * (1 - .85 * shade));
-            }
-        }
-        for (int z = 0; z < N; z++) {
-            for (int y = 1; y < h - 1; y++) {
-                int i = z * size + y * w + 1;
-                for (int x = 1; x < w - 1; x++, i++) {
-                    float s = speed[i];
-                    if (s == 0) continue;
-                    float west = speed[i - 1], right = speed[i + 1], north = speed[i - w], bottom = speed[i + w];
-                    float count = (west > 0 ? 1 : 0) + (right > 0 ? 1 : 0) + (north > 0 ? 1 : 0) + (bottom > 0 ? 1 : 0)
-                        + (z > 0 && speed[i - size] != 0 ? down[z] : 0)
-                        + (z == N - 1 || speed[i + size] != 0 ? up[z] : 0);
-                    if (count == 0) continue;
-                    rhs[i] = (float) (.5 * (u * ((west != 0 ? s + west : 0) - (right != 0 ? s + right : 0))
-                        + v * ((north != 0 ? s + north : 0) - (bottom != 0 ? s + bottom : 0))));
-                    inverse[i] = 1 / count;
-                }
-            }
-        }
-        for (int sweep = 0; sweep < Math.min(28, iterations); sweep++) {
-            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            float[] eastFaces = new float[(w + 1) * h], southFaces = new float[w * (h + 1)];
+            Arrays.fill(eastFaces, (float) u);
+            Arrays.fill(southFaces, (float) v);
+            ground = new NativeOutdoorWindPressure.Ground(eastFaces, southFaces,
+                new NativeOutdoorWindPressure.Quality(0, 0, 0, 0));
+        } else {
+            float[] wake = shelter(g, scene.roofs, u, v);
+            float[] speed = new float[size * N], mobility = new float[size * N];
             for (int z = 0; z < N; z++) {
-                float below = down[z], above = z == N - 1 ? 0 : up[z];
-                for (int y = 1; y < h - 1; y++) {
-                    int i = z * size + y * w + 1;
-                    for (int x = 1; x < w - 1; x++, i++) {
-                        float inv = inverse[i];
-                        if (inv == 0) continue;
-                        double sum = rhs[i] + (double) pressure[i - 1] + pressure[i + 1] + pressure[i - w] + pressure[i + w];
-                        if (below != 0) sum += below * (double) pressure[i - size];
-                        if (above != 0) sum += above * (double) pressure[i + size];
-                        pressure[i] += (float) (1.65 * (sum * inv - pressure[i]));
-                    }
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                double height = CENTRES[z];
+                double ambient = Math.log1p(height / .5) / Math.log1p(CENTRES[0] / .5);
+                int bit = 1 << z;
+                for (int p = 0; p < size; p++) {
+                    if ((scene.solid[p] & bit) != 0) continue;
+                    double shade = wake[p] > height ? 1 - Math.sqrt(height / wake[p]) : 0;
+                    int index = z * size + p;
+                    mobility[index] = (float) (1 - .85 * shade);
+                    speed[index] = (float) ambient * mobility[index];
                 }
             }
+            ground = NativeWindProjection.solve(g, LEVELS, speed, mobility, u, v, iterations);
         }
-        for (int y = 1; y < h - 1; y++) {
-            for (int i = y * w + 1; i < (y + 1) * w - 1; i++) {
-                float s = speed[i];
-                if (s == 0) { east[i] = south[i] = Float.NaN; continue; }
-                double x = .5 * ((speed[i - 1] != 0 ? .5 * (s + speed[i - 1]) * u + pressure[i - 1] - pressure[i] : 0)
-                    + (speed[i + 1] != 0 ? .5 * (s + speed[i + 1]) * u + pressure[i] - pressure[i + 1] : 0));
-                double z = .5 * ((speed[i - w] != 0 ? .5 * (s + speed[i - w]) * v + pressure[i - w] - pressure[i] : 0)
-                    + (speed[i + w] != 0 ? .5 * (s + speed[i + w]) * v + pressure[i] - pressure[i + w] : 0));
-                double limit = Math.max(1, Math.hypot(x, z) / 2);
-                east[i] = (float) (x / limit); south[i] = (float) (z / limit);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int p = y * w + x;
+                if ((scene.solid[p] & 1) != 0) {
+                    east[p] = south[p] = Float.NaN;
+                    continue;
+                }
+                int face = y * (w + 1) + x;
+                east[p] = .5f * (ground.eastFaces()[face] + ground.eastFaces()[face + 1]);
+                south[p] = .5f * (ground.southFaces()[p] + ground.southFaces()[p + w]);
             }
         }
-        return result;
+        return new Field(g, east, south, scene.blocks, scene.solid,
+            ground.eastFaces(), ground.southFaces(), ground.quality(), openStencil(scene));
+    }
+
+    private static boolean[] openStencil(Scene scene) {
+        int w = scene.grid.width, h = scene.grid.height;
+        boolean[] open = new boolean[w*h];
+        byte[] s = scene.solid;
+        for (int y = 1; y < h-1; y++) {
+            int previous = 1, middle = 1;
+            for (int x = 0, i = y*w; x < w; x++, i++) {
+                int current = (s[i-w] | s[i] | s[i+w]) & 1;
+                if (x >= 2) open[i-1] = (previous | middle | current) == 0;
+                previous = middle;
+                middle = current;
+            }
+        }
+        return open;
     }
 }

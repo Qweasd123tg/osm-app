@@ -17,6 +17,7 @@ mod transport;
 mod trip;
 mod ui;
 mod widgets;
+mod wind;
 
 use slint::platform::{
     software_renderer::{

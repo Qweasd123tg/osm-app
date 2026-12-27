@@ -95,7 +95,10 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         guidance.setOnNavigationEnded(mobility::navigationEnded);
         guidance.navigationActions(mobility::fitNavigation,mobility::finishNavigation);
         options = new NativeTripOptions(screen,offline,mobility::routeOptionsChanged,mobility::routeOrderingChanged);
-        outdoor = new NativeOutdoor(screen,map);
+        NativeWindLayer wind = new NativeWindLayer(screen,root,map,offline,state,this::layerSettingsChanged,this::inspectWind,
+            back -> distance("wind","Ветер",back));
+        offline.setBuildingsChanged(wind::buildingDataChanged);
+        outdoor = new NativeOutdoor(screen,map,state,wind);
         shadows = new NativeShadows(screen,map,offline);
         metro = new NativeMetroLayer(screen,map,places);
         imports = new NativeImports(screen,map);
@@ -292,7 +295,19 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         } catch (NumberFormatException ignored) {}
         return null;
     }
-    public boolean back() { return places.back() || transportPanel.back() || guidance.back() || outdoor.back(); }
+    @Override public void topToolReserved(boolean reserved) { outdoor.reserveChipSpace(reserved); }
+    private void inspectWind(boolean show) {
+        if (show) {
+            cancelMapLocate();
+            metro.cancelStationSearch();
+            vehicleCard.dismiss();
+            places.closePlace();
+        }
+        transportPanel.inspectingWind(show);
+    }
+    public boolean back() {
+        return outdoor.collapseWind() || places.back() || transportPanel.back() || guidance.back() || outdoor.back();
+    }
     public boolean inspectVehicle(LabTransit.Vehicle vehicle,LabTransit.Line line,boolean navigating) {
         cancelMapLocate();
         metro.cancelStationSearch();
@@ -306,7 +321,9 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         beforeTrip();
         return metro.searchStation(id,point,returnTo);
     }
-    public boolean pick(LatLng point) { return places.pick(point) || guidance.tap(point) || outdoor.tap(point); }
+    public boolean pick(LatLng point) {
+        return places.pick(point) || outdoor.measureWind(point) || guidance.tap(point) || outdoor.tap(point);
+    }
     public boolean tap(LatLng point) {
         return places.tap(point) || metro.tap(point) || imports.tap(point) || shadows.tap(point);
     }
@@ -333,7 +350,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     }
     public void locate() { places.closePlace(); guidance.locate(); }
     public void cancelMapLocate() { guidance.cancelMapLocate(); }
-    public void beforeTrip() { cancelMapLocate(); metro.cancelStationSearch(); vehicleCard.dismiss(); places.closePlace(); transportPanel.close(); }
+    public void beforeTrip() { outdoor.collapseWind(); cancelMapLocate(); metro.cancelStationSearch(); vehicleCard.dismiss(); places.closePlace(); transportPanel.close(); }
     public void addSkateMark() { beforeTrip(); outdoor.addSkateMark(); }
     public void origin(Consumer<LatLng> action) { guidance.origin(action); }
     public void origin(LatLng point) { origin(point,null); }
@@ -446,7 +463,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         sheet.item("Тени","",shadows.enabled(),()->shadowOptions(()->layers(true),false),
             on->{shadows.enable(on);layerSettingsChanged();});
         if (outdoor.windAvailable()) sheet.item("Ветер","",outdoor.windEnabled(),()->outdoor.wind(()->layers(true)),
-            on->{outdoor.windEnabled(on);layerSettingsChanged();});
+            outdoor::windEnabled);
         if (outdoor.skateAvailable()) sheet.item("Покрытие для скейта","",outdoor.skateEnabled(),()->outdoor.skate(()->layers(true)),
             on->{outdoor.skateEnabled(on);layerSettingsChanged();});
         sheet.section("На карте");

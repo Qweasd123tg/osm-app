@@ -31,6 +31,7 @@ interface LabPlatform {
     void pause();
     void idle();
     void stateChanged();
+    default void topToolReserved(boolean reserved) {}
     void overview(boolean show);
     void close();
     void result(int request, int result, Intent data);

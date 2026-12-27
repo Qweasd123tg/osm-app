@@ -11,6 +11,7 @@ slint::slint! {
     export { WatchPickerPanel, WatchPickerRow } from "watch_picker.slint";
     export { LinePanel, LineDirection, LineStop } from "line.slint";
     export { GuidePanel } from "guide.slint";
+    export { WindPanel, WindHour } from "wind.slint";
     export { PopupPanel, PopupEntry } from "popup.slint";
     export { PointPanel } from "point.slint";
     export { SheetScene, SheetRow } from "sheet.slint";

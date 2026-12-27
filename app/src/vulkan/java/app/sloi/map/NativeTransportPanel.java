@@ -68,6 +68,9 @@ final class NativeTransportPanel {
     void setWatches(Runnable action) { watches = action; }
 
     boolean visible() { return panel!=null; }
+    void inspectingWind(boolean inspecting) {
+        if (panel != null) panel.setVisibility(inspecting ? View.INVISIBLE : View.VISIBLE);
+    }
     void layersChanged() {
         if(!visible())return;
         if(!metro.enabled() || metro.panelSelected().isEmpty())selectedStation="";

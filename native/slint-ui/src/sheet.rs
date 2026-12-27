@@ -129,6 +129,7 @@ fn parse_row(row: &Value) -> SheetRow {
         maximum: number(row, "maximum"),
         first: flag(row, "first"),
         last: flag(row, "last"),
+        formatted_range: flag(row, "formattedRange"),
         options: Rc::new(VecModel::from(options)).into(),
     }
 }
@@ -146,6 +147,7 @@ fn row_changed(a: &SheetRow, b: &SheetRow) -> bool {
         || a.maximum != b.maximum
         || a.first != b.first
         || a.last != b.last
+        || a.formatted_range != b.formatted_range
         || !a.options.iter().eq(b.options.iter())
 }
 
@@ -340,6 +342,80 @@ mod tests {
         window.dispatch_event(WindowEvent::PointerReleased { position: LogicalPosition::new(-10.,-10.), button });
         window.dispatch_event(WindowEvent::PointerExited);
         assert_eq!(sheet.action(),0);
+        sheet.hide();
+    }
+
+    #[test]
+    fn formatted_slider_keeps_integer_commands_and_stationary_rail() {
+        let mut model = serde_json::json!({
+            "title":"Ветер","page":true,"rows":[
+                {"kind":8,"action":2,"value":270,"minimum":0,"maximum":360,
+                 "formattedRange":true,"detail":"270°"}
+            ]
+        });
+        let (sheet, window) = open(320, 490, &model.to_string());
+        sheet.update(&model.to_string(), false, 1.23);
+        let mut pixels = vec![Pixel::default(); 320 * 490];
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 320);
+        });
+
+        let old = pixels.clone();
+        model["rows"][0]["detail"] = "12,5 м/с".into();
+        sheet.update(&model.to_string(), false, 1.23);
+        window.request_redraw();
+        window.draw_if_needed(|renderer| {
+            renderer.render(&mut pixels, 320);
+        });
+        let changed_right = (85..130)
+            .flat_map(|y| (200..310).map(move |x| y * 320 + x))
+            .any(|i| {
+                let a = pixels[i];
+                let b = old[i];
+                (a.red, a.green, a.blue, a.alpha) != (b.red, b.green, b.blue, b.alpha)
+            });
+        assert!(
+            changed_right,
+            "Formatted value must reach the visible label"
+        );
+
+        let button = PointerEventButton::Left;
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: LogicalPosition::new(60., 105.),
+            button,
+        });
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(145., 105.),
+        });
+        let first = sheet.action();
+        assert_eq!(first >> 16, 2);
+        let degrees = first & 0xffff;
+        assert!((150..360).contains(&degrees));
+        model["rows"][0]["value"] = degrees.into();
+        model["rows"][0]["detail"] = "337°".into();
+        sheet.update(&model.to_string(), false, 1.23);
+        window.dispatch_event(WindowEvent::PointerMoved {
+            position: LogicalPosition::new(145., 105.),
+        });
+        let after_label = sheet.action();
+        assert!(after_label == 0 || after_label == first);
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(145., 105.),
+            button,
+        });
+        let release = sheet.action();
+        assert!(release == 0 || release == first);
+
+        window.dispatch_event(WindowEvent::PointerPressed {
+            position: LogicalPosition::new(100., 105.),
+            button,
+        });
+        window.dispatch_event(WindowEvent::PointerReleased {
+            position: LogicalPosition::new(-10., -10.),
+            button,
+        });
+        window.dispatch_event(WindowEvent::PointerExited);
+        assert_eq!(sheet.action(), 0);
         sheet.hide();
     }
 

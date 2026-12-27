@@ -14,6 +14,7 @@ export struct SheetRow {
     maximum: int,
     first: bool,
     last: bool,
+    formatted-range: bool,
     options: [string],
 }
 
@@ -64,6 +65,10 @@ component SettingsRow inherits Rectangle {
     private property <length> detail-size: 13px * root.font-scale;
     private property <bool> with-switch: root.entry.kind == 2 && root.entry.alternate != 0;
     private property <length> trailing: root.with-switch ? 68px : root.entry.action > 0 && root.entry.kind == 2 ? 32px : 0px;
+    // Keep the rail geometry stationary as formatted values change. Both
+    // representations reserve extra room only for sliders with custom units.
+    private property <length> range-value-width: root.entry.formatted-range ?
+        min(110px * max(1,root.font-scale),root.width * 0.40) : 50px;
     private property <length> value-width: min(max(value-measure.preferred-width, 24px),root.width * 0.40);
     private property <length> label-width: max(1px,root.width - (entry.kind == 1 ? 90px :
         entry.kind == 2 ? 50px + root.trailing : entry.kind == 3 ? 80px :
@@ -265,16 +270,17 @@ component SettingsRow inherits Rectangle {
     }
     if entry.kind == 7: TouchArea { clicked => { root.opened(root.entry.action); } }
     if entry.kind == 8: Rectangle {
-        x: 8px; width: max(1px,parent.width - 68px); height: parent.height;
+        x: 8px; width: max(1px,parent.width - root.range-value-width - 18px); height: parent.height;
         MaterialSlider {
             colors: root.colors;
             progress: clamp((root.entry.value - root.entry.minimum)/max(1,root.entry.maximum - root.entry.minimum),0,1);
             pressed: range-touch.pressed;
         }
         Text {
-            x: parent.width + 10px; width: 50px; height: parent.height;
-            text: root.entry.value + "%"; color: root.ink;
+            x: parent.width + 10px; width: root.range-value-width; height: parent.height;
+            text: root.entry.formatted-range ? root.entry.detail : root.entry.value + "%"; color: root.ink;
             font-size: 14px * root.font-scale; font-weight: 550; horizontal-alignment: center; vertical-alignment: center;
+            wrap: word-wrap; overflow: elide;
         }
         range-touch := TouchArea {
             private property <bool> sliding: false;
