@@ -22,6 +22,7 @@ import org.maplibre.android.maps.MapLibreMap;
 import org.maplibre.android.maps.MapLibreMapOptions;
 import org.maplibre.android.maps.MapView;
 import org.maplibre.android.maps.Style;
+import org.maplibre.android.geometry.LatLng;
 import org.maplibre.android.module.http.HttpRequestUtil;
 
 import okhttp3.OkHttpClient;
@@ -67,6 +68,8 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
     private volatile boolean full;
     private FillExtrusionLayer volumes;
     private float opacity = -1;
+    private LatLng mapPlace;
+    private org.maplibre.android.style.sources.GeoJsonSource selectedPlaceSource;
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -101,6 +104,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
             parent.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                 insets.getSystemWindowInsetRight(), 0);
             controls.setPadding(0, 0, 0, bottom);
+            controls.applyMapInsets();
             positionAttribution();
             return insets.consumeSystemWindowInsets();
         });
@@ -123,6 +127,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
             if (getApplication() instanceof LabPlatform.Provider provider) {
                 platform = provider.create(this, root, map, mobility);
                 controls.integrate(platform);
+                controls.mapCameraActions(this::resetBearing,this::recenterPlace);
                 mobility.connect(platform);
                 if (resumed) platform.resume();
             }
@@ -172,9 +177,24 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         if (integrated) {
             map.getUiSettings().setLogoEnabled(false);
             map.getUiSettings().setAttributionGravity(android.view.Gravity.TOP | android.view.Gravity.START);
-            map.getUiSettings().setAttributionMargins(2 * edge, 2 * edge, edge, edge);
-            map.getUiSettings().setCompassGravity(android.view.Gravity.TOP | android.view.Gravity.START);
-            map.getUiSettings().setCompassMargins(2 * edge, 7 * edge, edge, edge);
+            map.getUiSettings().setAttributionMargins(Math.round(1.75f*edge), Math.round(1.75f*edge), edge, edge);
+            map.getUiSettings().setCompassEnabled(false);
+            // Keep MapLibre's own click listener, accessibility label and attribution dialog.
+            android.widget.ImageView attribution = view.findViewWithTag("attrView");
+            if (attribution != null) {
+                float density = getResources().getDisplayMetrics().density;
+                int size = Math.round(24 * density);
+                android.graphics.Bitmap image = android.graphics.Bitmap.createBitmap(size,size,android.graphics.Bitmap.Config.ARGB_8888);
+                image.setDensity(getResources().getDisplayMetrics().densityDpi);
+                android.graphics.Canvas canvas = new android.graphics.Canvas(image);
+                android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+                paint.setColor(dark ? 0xff1e2127 : Color.WHITE);
+                canvas.drawRoundRect(0,0,size,size,7*density,7*density,paint);
+                ClassicMapIcons.draw(canvas,"INFO",dark ? Color.WHITE : Color.BLACK,3.5f*density,3.5f*density,17*density);
+                attribution.setImageBitmap(image);
+                attribution.setImageTintList(null);
+                attribution.clearColorFilter();
+            }
             return;
         }
         int bottom = controls.getPaddingBottom() + edge;
@@ -188,11 +208,13 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         mobility.detach();
         if (platform != null) platform.detach();
         volumes = null;
+        selectedPlaceSource=null;
         opacity = -1;
         int token = ++revision;
         String name = dark ? "dark" : "light";
         if(integrated) dark=systemTheme(getSharedPreferences("vulkan-map",MODE_PRIVATE));
         controls.setTheme(dark);
+        positionAttribution();
         controls.setReady(false);
         controls.setStatus("Загрузка карты");
         getWindow().getDecorView().setSystemUiVisibility(dark
@@ -224,6 +246,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
                         stops.attach(style, dark);
                         mobility.attach(style);
                         if (platform != null) platform.attach(style, dark);
+                        if(integrated) attachSelectedPlace(style);
                         ready = true;
                         rememberRenderer();
                         controls.setReady(true);
@@ -257,8 +280,103 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
     LabControls controls() { return controls; }
     MapView mapView() { return view; }
 
+    void selectMapPlace(LatLng point) {
+        mapPlace=point;
+        drawSelectedPlace();
+        updateMapControls();
+    }
+    void clearMapPlace() { selectMapPlace(null); }
+    void placeCardHeight(int heightPx) { controls.placeCardHeight(heightPx); }
+
+    private void attachSelectedPlace(Style style) {
+        final String id="native-selected-place",image="native-selected-pin";
+        float density=getResources().getDisplayMetrics().density;
+        android.graphics.Bitmap bitmap=android.graphics.Bitmap.createBitmap(Math.round(36*density),Math.round(42*density),android.graphics.Bitmap.Config.ARGB_8888);
+        bitmap.setDensity(getResources().getDisplayMetrics().densityDpi);
+        android.graphics.Canvas canvas=new android.graphics.Canvas(bitmap);
+        canvas.scale(density,density);
+        android.graphics.Path pin=new android.graphics.Path();
+        pin.moveTo(18,40);
+        pin.cubicTo(15,35,3.5f,25.8f,3.5f,17);
+        pin.arcTo(3.5f,2.5f,32.5f,31.5f,180,180,false);
+        pin.cubicTo(32.5f,25.8f,21,35,18,40);
+        pin.close();
+        android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(0xff2866da);
+        paint.setShadowLayer(2.8f,0,1f,0x5c001437);
+        canvas.drawPath(pin,paint);
+        paint.clearShadowLayer();
+        paint.setStyle(android.graphics.Paint.Style.STROKE);
+        paint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+        paint.setStrokeWidth(2.2f);
+        paint.setColor(Color.WHITE);
+        canvas.drawPath(pin,paint);
+        paint.setStyle(android.graphics.Paint.Style.FILL);
+        canvas.drawCircle(18,17,5,paint);
+        style.addImage(image,bitmap);
+        selectedPlaceSource=new org.maplibre.android.style.sources.GeoJsonSource(id);
+        style.addSource(selectedPlaceSource);
+        style.addLayer(new org.maplibre.android.style.layers.SymbolLayer(id,id).withProperties(
+            PropertyFactory.iconImage(image),PropertyFactory.iconAnchor("bottom"),
+            PropertyFactory.iconAllowOverlap(true),PropertyFactory.iconIgnorePlacement(false),
+            PropertyFactory.iconRotationAlignment("viewport"),PropertyFactory.iconPitchAlignment("viewport"),
+            PropertyFactory.iconPadding(0f)));
+        drawSelectedPlace();
+    }
+
+    private void drawSelectedPlace() {
+        if(selectedPlaceSource==null)return;
+        if(mapPlace==null)selectedPlaceSource.setGeoJson("{\"type\":\"FeatureCollection\",\"features\":[]}");
+        else selectedPlaceSource.setGeoJson(org.maplibre.geojson.Feature.fromGeometry(
+            org.maplibre.geojson.Point.fromLngLat(mapPlace.getLongitude(),mapPlace.getLatitude())));
+    }
+
+    private void updateMapControls() {
+        if(map==null||!integrated)return;
+        controls.cameraBearing(map.getCameraPosition().bearing);
+        boolean far=false;
+        if(mapPlace!=null) {
+            android.graphics.PointF point=map.getProjection().toScreenLocation(mapPlace);
+            float threshold=56*getResources().getDisplayMetrics().density;
+            far=Math.hypot(point.x-view.getWidth()/2f,point.y-view.getHeight()/2f)>=threshold;
+        }
+        controls.selectedPlace(mapPlace!=null,far);
+    }
+
+    private void resetBearing() {
+        if(!ready)return;
+        CameraPosition next=new CameraPosition.Builder(map.getCameraPosition()).bearing(0).build();
+        if(android.animation.ValueAnimator.areAnimatorsEnabled())map.easeCamera(CameraUpdateFactory.newCameraPosition(next),300);
+        else map.moveCamera(CameraUpdateFactory.newCameraPosition(next));
+    }
+    /** Line fits pad the camera above the sheet. Free-standing markers use the whole viewport. */
+    static org.maplibre.android.camera.CameraUpdate centerPoint(MapLibreMap map,LatLng point,double zoom) {
+        return CameraUpdateFactory.newCameraPosition(new CameraPosition.Builder(map.getCameraPosition())
+            .padding(0,0,0,0).target(point).zoom(zoom).build());
+    }
+
+    static void focusStop(MapLibreMap map, MapView view, LatLng point, int covered) {
+        // Keep the selected stop in the visible part of the map, above the sheet.
+        float density = view.getResources().getDisplayMetrics().density;
+        int bottom = Math.max(0,Math.min(covered,view.getHeight()-Math.round(96*density)));
+        int right = Math.min(Math.round(64*density),view.getWidth()/4);
+        CameraPosition camera = map.getCameraPosition();
+        var target = CameraUpdateFactory.newCameraPosition(new CameraPosition.Builder(camera)
+            .target(point).zoom(Math.max(16.25,camera.zoom)).padding(0,0,right,bottom).build());
+        if (android.animation.ValueAnimator.areAnimatorsEnabled()) map.easeCamera(target,400);
+        else map.moveCamera(target);
+    }
+
+    private void recenterPlace() {
+        if(!ready||mapPlace==null)return;
+        var next=centerPoint(map,mapPlace,Math.max(15.6,map.getCameraPosition().zoom));
+        if(android.animation.ValueAnimator.areAnimatorsEnabled()) map.animateCamera(next,520);
+        else map.moveCamera(next);
+    }
+
     void updateBuildings() {
         if (!ready) return;
+        updateMapControls();
         CameraPosition camera = map.getCameraPosition();
         if (camera.target == null) return;
         boolean tilted = camera.tilt > .1;

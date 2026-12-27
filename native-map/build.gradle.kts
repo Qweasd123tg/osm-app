@@ -89,6 +89,7 @@ tasks.named("preBuild") { dependsOn(labAssets, labIcons, labSource, labStyles, l
 
 dependencies {
     val sdk = "13.8.1"
+    implementation("androidx.core:core:1.16.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")

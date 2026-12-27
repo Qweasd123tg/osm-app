@@ -43,7 +43,9 @@ final class NativeTransportPanel {
     private LinearLayout content;
     private LinearLayout tabs;
     private LinearLayout sticky;
+    private Button hideControl;
     private boolean metroTab;
+    private String selectedStation="";
     private List<Line> metroLines;
     private boolean metroLoading;
     private Runnable watches;
@@ -68,7 +70,14 @@ final class NativeTransportPanel {
         return true;
     }
 
-    void open() { open(true); }
+    void open() {
+        if(!visible()) metroTab=false;
+        open(true);
+    }
+
+    private void reopen() {
+        if (!visible()) open();
+    }
 
     private void open(boolean useSlint) {
         if (visible()) { close(); return; }
@@ -80,7 +89,7 @@ final class NativeTransportPanel {
         panel.setClickable(true);
         if(useSlint)scene=SlintScene.create(activity,SlintScene.TRANSPORT,this::activate,()->{
             if(panel==null||scene==null)return;
-            close(false);
+            close(false,false);
             open(false);
         });
         if(scene!=null){
@@ -112,6 +121,9 @@ final class NativeTransportPanel {
         tabs.setPadding(dp(3),dp(3),dp(3),dp(3));
         tabs.setBackground(round(neutral(),17));
         header.addView(tabs,new LinearLayout.LayoutParams(0,dp(44),1));
+        hideControl=button("Скрыть",null,neutral(),ink(),()->activate(4));
+        LinearLayout.LayoutParams hideBounds=new LinearLayout.LayoutParams(dp(68),dp(44));
+        hideBounds.leftMargin=dp(6);header.addView(hideControl,hideBounds);
         Button dismiss=button("","CLOSE",Color.TRANSPARENT,muted(),this::close);
         dismiss.setContentDescription("Закрыть транспорт");
         LinearLayout.LayoutParams closeParams=new LinearLayout.LayoutParams(dp(44),dp(44));
@@ -142,9 +154,15 @@ final class NativeTransportPanel {
     }
 
     void close() { close(!activity.isFinishing()&&!activity.isDestroyed()); }
-    private void close(boolean animated) {
+    private void close(boolean animated) {close(animated,true);}
+    private void close(boolean animated,boolean resetMetro) {
         LinearLayout existing=panel;
         if(existing==null)return;
+        if(metroTab&&resetMetro){
+            metro.panelResetSelection();
+            selectedStation="";
+            layersChanged.run();
+        }
         panel=content=tabs=sticky=null;
         if(scene!=null)scene.setEnabled(false);
         scene=null;
@@ -162,6 +180,10 @@ final class NativeTransportPanel {
     }
 
     private void selectTab(boolean next) {
+        if(metroTab && !next){
+            metro.panelResetSelection();
+            selectedStation="";
+        }
         metroTab=next;
         render();
     }
@@ -173,6 +195,7 @@ final class NativeTransportPanel {
             renderScene();
             return;
         }
+        hideControl.setVisibility((metroTab?metro.enabled():mobility.liveEnabled())?View.VISIBLE:View.GONE);
         tabs.removeAllViews();
         Button routes = button("Наборы","CITYBUS",metroTab?Color.TRANSPARENT:surface(),
             metroTab?muted():accent(),()->selectTab(false));
@@ -224,10 +247,10 @@ final class NativeTransportPanel {
         switch(id){
             case 1,2 -> { if(metroTab!=(id==2))selectTab(id==2); }
             case 3 -> close();
-            case 4 -> {if(metroTab)metro.panelHide();else mobility.toggleLive(false);render();}
-            case 5 -> {close();places.transportSearch();}
+            case 4 -> {if(metroTab){metro.panelHide();selectedStation="";}else mobility.toggleLive(false);render();}
+            case 5 -> {close();places.transportSearch(this::reopen);}
             case 6 -> {presets.panelChoose(null);render();}
-            case 7 -> {close();if(presets.panelState().presets().isEmpty())presets.newPreset();else presets.menu();}
+            case 7 -> {close();if(presets.panelState().presets().isEmpty())presets.newPreset(this::reopen);else presets.menu(this::reopen);}
             case 8 -> {close();mobility.openFilterOptions();}
             case 9 -> {close();if(watches!=null)watches.run();}
             case 10 -> {metroLines=null;render();}
@@ -242,13 +265,19 @@ final class NativeTransportPanel {
                 String mark=switch(row.optString("transportType")){
                     case "tram"->"TRAM";case "trolley"->"TROLLEY";default->"CITYBUS";
                 };
-                int tint=switch(mark){case "TRAM"->0xffd34d21;case "TROLLEY"->0xffaf7e00;default->accent();};
+                int tint=switch(mark){case "TRAM"->0xffeb5a2b;case "TROLLEY"->0xffc48900;default->0xff1a73f0;};
                 recent.put(object("label",row.optString("number"),"mark",mark,"tint",tint,
-                    "command",command(()->{close();places.openRecentTransport(row);})));
+                    "command",command(()->{close();places.openRecentTransport(row,this::reopen);})));
             }
-            for(NativePresets.Preset preset:presets.panelState().presets())
-                items.put(object("label",preset.name(),"detail",preset.preview(),"selected",presets.panelSelected(preset),
+            NativePresets.State state=presets.panelState();
+            for(NativePresets.Preset preset:state.presets()){
+                JSONArray chips=new JSONArray();
+                for(NativePresets.Route routeEntry:preset.routes())
+                    chips.put(object("label",routeEntry.number(),"mark",routeMark(routeEntry.type()),
+                        "tint",Color.parseColor(routeEntry.color())));
+                items.put(object("label",preset.name(),"chips",chips,"selected",presets.panelSelected(preset),
                     "command",command(()->{presets.panelChoose(preset.id());render();})));
+            }
         }else if(metroLines!=null&&!metroLines.isEmpty()){
             String selected=metro.panelSelected();
             lines.put(object("selected",selected.isEmpty(),"command",command(()->choose("",true))));
@@ -264,17 +293,15 @@ final class NativeTransportPanel {
                     route=line.name();
                     for(Station station:line.stations()){
                         items.put(object("label",station.name()+(station.closed()?" (закрыта)":""),
-                            "tint",tint,"command",command(()->{
-                                metro.enable(true);
-                                map.animateCamera(CameraUpdateFactory.newLatLngZoom(
-                                    new LatLng(station.point().lat(),station.point().lon()),16.8),350);
-                            })));
+                            "tint",tint,"selected",station.id().equals(selectedStation),
+                            "command",command(()->selectStation(station))));
                     }
                 }
             }
         }
-        scene.update(object("metro",metroTab,"live",metroTab?metro.enabled():mobility.liveEnabled(),
-            "all",mobility.liveEnabled()&&mobility.numbers().isEmpty(),"watching",watches!=null,
+        float availableWidth=panel.getLayoutParams().width/activity.getResources().getDisplayMetrics().density;
+        scene.update(object("width",availableWidth,"metro",metroTab,"live",metroTab?metro.enabled():mobility.liveEnabled(),
+            "all",allSelected(),"watching",watches!=null,
             "route",route,"lines",lines,"recent",recent,"items",items,"loading",metroLines==null).toString(),dark());
         if(metroTab&&metroLines==null&&!metroLoading){
             metroLoading=true;
@@ -295,22 +322,22 @@ final class NativeTransportPanel {
         field.setStroke(dp(1),dark()?0xff465262:0xffdce3ee);
         search.setBackground(field);
         search.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-        search.setOnClickListener(v->{close();places.transportSearch();});
+        search.setOnClickListener(v->{close();places.transportSearch(this::reopen);});
         search.setFocusable(true);
         LinearLayout.LayoutParams queryParams=new LinearLayout.LayoutParams(MATCH,dp(46));
         queryParams.topMargin=dp(6);
         content.addView(search,queryParams);
         LinearLayout actions=new LinearLayout(activity);
-        Button all=button("Все маршруты","ROUTE",mobility.liveEnabled()&&mobility.numbers().isEmpty()?0xff2856bb:neutral(),mobility.liveEnabled()&&mobility.numbers().isEmpty()?Color.WHITE:ink(),()->{
+        Button all=button("Все маршруты","ROUTE",allSelected()?0xff305fbc:neutral(),allSelected()?Color.WHITE:ink(),()->{
             presets.panelChoose(null);
             render();
         });
-        all.setSelected(mobility.liveEnabled()&&mobility.numbers().isEmpty());
+        all.setSelected(allSelected());
         NativePresets.State state=presets.panelState();
         boolean empty=state.presets().isEmpty();
-        Button create=button(empty?"Создать набор":"Изменить наборы","PLUS",accentSoft(),accent(),()->{
+        Button create=button(empty?"Создать набор":"Изменить наборы",empty?"PLUS":"EDIT",accentSoft(),accent(),()->{
             close();
-            if(empty)presets.newPreset();else presets.menu();
+            if(empty)presets.newPreset(this::reopen);else presets.menu(this::reopen);
         });
         actions.addView(all,new LinearLayout.LayoutParams(0,dp(44),1));
         LinearLayout.LayoutParams createParams=new LinearLayout.LayoutParams(0,dp(44),1);
@@ -319,14 +346,15 @@ final class NativeTransportPanel {
         addGapRow(actions);
         for(NativePresets.Preset preset:state.presets()){
             boolean selected=presets.panelSelected(preset);
-            Button saved=button(preset.name()+"\n"+preset.preview(),null,selected?accentSoft():neutral(),selected?accent():ink(),()->{
-                presets.panelChoose(preset.id());
-                render();
-            });
-            saved.setSingleLine(false);
-            saved.setMaxLines(3);
-            saved.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-            addGapRow(saved);
+            LinearLayout saved=column();saved.setPadding(dp(10),dp(10),dp(10),dp(10));
+            saved.setBackground(round(selected?accentSoft():Color.TRANSPARENT,14));
+            TextView name=label(preset.name(),14,ink());
+            name.setTypeface(null,android.graphics.Typeface.BOLD);name.setSingleLine();
+            saved.addView(name,MATCH,dp(18));
+            LinearLayout.LayoutParams routesBounds=new LinearLayout.LayoutParams(MATCH,WRAP);routesBounds.topMargin=dp(6);
+            saved.addView(presets.preview(preset,selected),routesBounds);
+            saved.setOnClickListener(v->{presets.panelChoose(preset.id());render();});saved.setFocusable(true);
+            saved.setSelected(selected);addGapRow(saved);
         }
         List<JSONObject> recent=places.recentTransport();
         if(!recent.isEmpty()){
@@ -342,10 +370,12 @@ final class NativeTransportPanel {
                     default -> "CITYBUS";
                 };
                 String number=entry.optString("number");
-                Button chip=button(number,symbol,neutral(),accent(),()->{
+                Button chip=button(number,symbol,neutral(),ink(),()->{
                     close();
-                    places.openRecentTransport(entry);
+                    places.openRecentTransport(entry,this::reopen);
                 });
+                int tint=switch(symbol){case "TRAM"->0xffeb5a2b;case "TROLLEY"->0xffc48900;default->0xff1a73f0;};
+                SlintRender.icon(chip,symbol,tint,dp(18));
                 chip.setSingleLine(true);
                 chip.setContentDescription(entry.optString("title"));
                 LinearLayout.LayoutParams chipParams=new LinearLayout.LayoutParams(WRAP,dp(36));
@@ -366,9 +396,6 @@ final class NativeTransportPanel {
                 more.addView(watch,new LinearLayout.LayoutParams(0,dp(40),1));
             }
             content.addView(more);
-            content.addView(button("Скрыть транспорт",null,Color.TRANSPARENT,muted(),()->{
-                mobility.toggleLive(false);render();
-            }),MATCH,dp(44));
         }
         content.addView(new View(activity),MATCH,dp(12));
     }
@@ -436,22 +463,34 @@ final class NativeTransportPanel {
             }else if(line.id().equals(selected)){
                 content.addView(label(line.name(),14,muted()));
                 for(Station station:line.stations()){
-                    Button item=button(station.name()+(station.closed()?" (закрыта)":""),null,Color.TRANSPARENT,ink(),()->{
-                        metro.enable(true);
-                        map.animateCamera(CameraUpdateFactory.newLatLngZoom(
-                            new LatLng(station.point().lat(),station.point().lon()),16.8),350);
-                    });
+                    boolean pressed=station.id().equals(selectedStation);
+                    Button item=button(station.name()+(station.closed()?" (закрыта)":""),null,
+                        pressed?accentSoft():Color.TRANSPARENT,pressed?accent():ink(),()->selectStation(station));
+                    item.setSelected(pressed);
                     item.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
                     content.addView(item,MATCH,dp(43));
                 }
             }
         }
-        if(metro.enabled())content.addView(button("Скрыть метро",null,Color.TRANSPARENT,muted(),()->{
-            metro.panelHide();render();
-        }),MATCH,dp(40));
+    }
+
+    private static String routeMark(String type){
+        return switch(type){case "tram"->"TRAM";case "trolley"->"TROLLEY";default->"CITYBUS";};
+    }
+
+    private boolean allSelected(){
+        return mobility.liveEnabled() && presets.panelState().activeId()==null && mobility.numbers().isEmpty();
+    }
+
+    private void selectStation(Station station){
+        selectedStation=station.id();
+        metro.enable(true);
+        metro.panelFocusStation(station, panel.getHeight()+dp(54));
+        render();
     }
 
     private void choose(String id,boolean fit) {
+        selectedStation="";
         // Fit against the destination layout. The previous 218 dp panel is
         // still on screen when a selected line expands to its station list.
         int height=Math.min(dp(id.isEmpty()?218:356),

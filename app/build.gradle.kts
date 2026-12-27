@@ -32,8 +32,8 @@ android {
         applicationId = "app.sloi.map"
         minSdk = 26
         targetSdk = 36
-        versionCode = 54
-        versionName = "0.7.30"
+        versionCode = 55
+        versionName = "0.7.31"
         buildConfigField("boolean", "NATIVE_LAYER_BENCHMARK", (!sloiVulkan && !sloiRustAbis.isNullOrEmpty()).toString())
         buildConfigField("boolean", "SLOI_VULKAN", sloiVulkan.toString())
         buildConfigField("boolean", "SLOI_SLINT", sloiSlint.toString())
@@ -111,6 +111,7 @@ android {
 dependencies {
     if (sloiVulkan) {
         implementation("org.maplibre.gl:android-sdk-vulkan:13.8.1")
+        implementation("androidx.core:core:1.16.0")
         implementation("com.squareup.okhttp3:okhttp:4.12.0")
     }
     implementation("androidx.webkit:webkit:1.16.0")

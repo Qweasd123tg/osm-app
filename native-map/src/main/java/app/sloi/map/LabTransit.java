@@ -40,9 +40,38 @@ import java.util.regex.Pattern;
 final class LabTransit {
     record Vehicle(String id, String routeId, String type, String number, String fleet, String plate,
                    double lon, double lat, double bearing, long observedAt) {}
-    record Stop(String name, double lon, double lat) {}
+    record Stop(String name, double lon, double lat) {
+        String displayName() { return LabTransit.displayName(name); }
+    }
+
+    // Match stop-routes.js without changing the raw name used for stop lookups.
+    static String displayName(String raw) {
+        String text = raw == null ? "" : raw.trim().replaceAll("\\s+"," ");
+        text = text.replaceFirst("(?iu)^конечная станция\\s+[\"«]?(.+?)[\"»]?(\\s*\\(.*\\))?$", "$1$2");
+        if (!text.matches(".*[а-яё].*")) {
+            java.util.regex.Matcher words = java.util.regex.Pattern.compile("[А-ЯЁ]+").matcher(text);
+            StringBuffer out = new StringBuffer();
+            while (words.find()) {
+                String word = words.group();
+                boolean dot = words.end() < text.length() && text.charAt(words.end()) == '.';
+                boolean shortName = dot && word.matches("УЛ|ПР|ПЛ|ПЕР|НАБ|Ш|ПРОСП|СТ|Д|КОРП|ПОС|ИМ");
+                if ("ЦПКИО".equals(word)) word = "ЦПКиО";
+                else if (words.start()>0 && (shortName || word.matches("И|НА|У|К|ПО|ДО|НЕТ|ВЫСАДКА|ПОСАДКА|ВЫСАДКИ|ПОСАДКИ|УГОЛ|УЛИЦА|ПЛОЩАДЬ|ПРОСПЕКТ|СТАНЦИЯ|МЕТРО")))
+                    word = word.toLowerCase(java.util.Locale.ROOT);
+                else if (shortName || (dot && word.matches("АЛ|БОЛ")) || word.length() >= 4)
+                    word = word.substring(0,1) + word.substring(1).toLowerCase(java.util.Locale.ROOT);
+                words.appendReplacement(out,word);
+            }
+            text = words.appendTail(out).toString();
+        }
+        return text.replaceFirst("(?iu)^(?:ст\\.|станция)\\s+метро\\s+[\"«]([^\"»]+)[\"»]?", "Метро «$1»")
+            .replaceAll("\"([^\"]+)(?:\"|$)", "«$1»");
+    }
     record Direction(int id, String terminal, String geoJson, List<Stop> stops) {}
-    record Line(String name, String geoJson, List<Stop> stops, List<Direction> directions) {
+    record Line(String name, String geoJson, List<Stop> stops, List<Direction> directions, String type, String number) {
+        Line(String name,String geoJson,List<Stop> stops,List<Direction> directions) {
+            this(name,geoJson,stops,directions,"bus","");
+        }
         Line(String name,String geoJson,List<Stop> stops) {
             this(name,geoJson,stops,Collections.emptyList());
         }
@@ -341,7 +370,7 @@ final class LabTransit {
         return Double.NaN;
     }
 
-    private static String color(String type) {
+    static String color(String type) {
         return switch (type) {
             case "bus" -> "#1a73f0";
             case "tram" -> "#eb5a2b";
@@ -418,7 +447,7 @@ final class LabTransit {
             if (features.length() == 0) throw new IOException("Геометрия маршрута недоступна");
             paths.sort(Comparator.comparingInt(Direction::id));
             return new Line(name, collection(features), Collections.unmodifiableList(new ArrayList<>(stops.values())),
-                Collections.unmodifiableList(paths));
+                Collections.unmodifiableList(paths),type,number);
         } catch (JSONException invalid) {
             throw new IOException("Геометрия маршрута повреждена", invalid);
         }

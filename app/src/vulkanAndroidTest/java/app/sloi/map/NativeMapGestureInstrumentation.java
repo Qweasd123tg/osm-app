@@ -117,8 +117,48 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         releasedSurvivorAndCancellation();
         panAndInertia();
         tapAndQuickZoom();
-        if(verifyScenes)sceneInteraction();
+        if(verifyScenes){ classicSymbols(); sceneInteraction(); }
         pointSelection();
+        if(verifyScenes) stopFocusAndRecenter();
+    }
+
+    private void stopFocusAndRecenter() throws Exception {
+        LatLng point = pose(0,0).target;
+        int cover = Math.round(cy*.78f);
+        ui(() -> { NativeMapActivity.focusStop(map,view,point,cover); return null; });
+        SystemClock.sleep(750);
+        PointF location = ui(() -> map.getProjection().toScreenLocation(point));
+        close(location.y,cy-cover/2f,4*density,"Station above sheet");
+        ui(() -> { map.moveCamera(NativeMapActivity.centerPoint(map,point,16.25)); return null; });
+        SystemClock.sleep(150);
+        PointF centered = ui(() -> map.getProjection().toScreenLocation(point));
+        close(centered.x,cx,3*density,"Recenter horizontal");
+        close(centered.y,cy,3*density,"Recenter vertical");
+        report.append("Station focus above sheet and recenter after closing OK\n");
+    }
+
+    private void classicSymbols() throws Exception {
+        ui(() -> {
+            android.graphics.Bitmap image=android.graphics.Bitmap.createBitmap(96,96,android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas canvas=new android.graphics.Canvas(image);
+            int[] pixels=new int[96*96];
+            java.util.Set<Integer> shapes=new java.util.HashSet<>();
+            for(String symbol : new String[]{"MAP_BUS","MAP_TRAM","MAP_TROLLEY","MAP_BUS_STOP",
+                    "MAP_METRO_DAY","MAP_METRO_NIGHT","BUS","TRAM_ROUTE","TROLLEY_ROUTE","SUBWAY",
+                    "CITYBUS","TRAM","TROLLEY","METRO","METROTAB","INFO","HOME","WORK","BOOKMARK",
+                    "BOOKMARK_ADD","PIN","LIST","WALK","TRANSFER","CLOCK","BIKE","SKATE"}) {
+                image.eraseColor(0);
+                require(ClassicMapIcons.draw(canvas,symbol,0xff64828c,0,0,96),"Missing "+symbol);
+                image.getPixels(pixels,0,96,0,0,96,96);
+                int painted=0;
+                for(int color:pixels) if((color >>> 24)>100) painted++;
+                require(painted>80 && painted<96*96,"Invalid SVG bounds "+symbol);
+                require(shapes.add(java.util.Arrays.hashCode(pixels)),"Repeated glyph "+symbol);
+            }
+            image.recycle();
+            return null;
+        });
+        report.append("Classic map, transport, route and bookmark vectors render distinctly OK\n");
     }
 
     private void sceneInteraction() throws Exception {
@@ -357,14 +397,13 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         Contact hold = contact(0, 0);
         begin(new Contact[]{hold});
         SystemClock.sleep(ViewConfiguration.getLongPressTimeout() + 300);
-        // The application's existing long-click handler opens a real place
-        // dialog. It takes window focus before the finger is released.
-        require(!ui(view::hasWindowFocus), "long press did not open the place selection");
-        // Window focus has moved to the dialog, so Android cancels the old
-        // map stream. Direct dispatch supplies that cancellation explicitly.
-        send(MotionEvent.ACTION_CANCEL, new Contact[]{hold});
+        boolean overlay = ui(() -> SlintPointCard.isShowing(activity));
+        require(overlay || !ui(view::hasWindowFocus), "long press did not open the place selection");
+        send(overlay ? MotionEvent.ACTION_UP : MotionEvent.ACTION_CANCEL, new Contact[]{hold});
         sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
-        report.append("Confirmed short tap and long-press place dialog OK\n");
+        waitForIdleSync();
+        require(!ui(() -> SlintPointCard.isShowing(activity)), "Back left the place card open");
+        report.append("Confirmed short tap, long-press place and Back OK\n");
     }
 
     private void singlePan(boolean fast) throws Exception {

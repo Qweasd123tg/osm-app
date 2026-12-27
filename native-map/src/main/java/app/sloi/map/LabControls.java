@@ -63,7 +63,14 @@ final class LabControls extends FrameLayout {
     private boolean trip;
     private boolean hasPanel;
     private boolean showingResults;
-    private Button search, locate;
+    private Button search, locate, recenter, placeSearch, skateAdd;
+    private Compass compass;
+    private LinearLayout mapActions;
+    private boolean locationBusy, watching, placeSelected, canRecenter, skateAvailable, outdoorEditing, externalPicking;
+    private int placeHeight;
+    private Runnable resetBearing = () -> {}, recenterPlace = () -> {};
+    private android.animation.ValueAnimator locationPulse;
+    private float locationPulseScale=1f;
     private TextView count;
     private LabScale scale;
     private LabPlatform.Dock dock;
@@ -94,6 +101,7 @@ final class LabControls extends FrameLayout {
     private int ink, secondary, card, highlight, highlightText;
 
     record Choice(String text, boolean active, Runnable action) {}
+    record QuickChoice(String text, String icon, String markerText, String markerColor, Runnable action) {}
     private final LinearLayout results;
     private final TextView resultsTitle;
     private final Button closeButton;
@@ -356,6 +364,7 @@ final class LabControls extends FrameLayout {
         if (this.dark == dark) return;
         this.dark = dark;
         updateAppearance();
+        if(quick!=null)quickButtons();
         if (presentedJourney != null) {
             JourneyView current=presentedJourney;
             showJourney(current.title(),current.description(),modeChoices,actionChoices);
@@ -389,30 +398,36 @@ final class LabControls extends FrameLayout {
         badge.setPadding(dp(12), dp(7), dp(12), dp(7));
         badge.setContentDescription("Слои карты");
         badge.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
-        badge.setOnClickListener(v -> { if (running) actions.toggleBenchmark(); else { hideResults(); features.layers(); } });
+        badge.setOnClickListener(v -> { if (running) actions.toggleBenchmark(); else { hideResults(); mapHaptic(badge); features.cancelMapLocate(); features.layers(); } });
         dismiss.setText("");
         dismiss.setPadding(dp(11),0,dp(11),0);
         dismiss.setLayoutParams(new LinearLayout.LayoutParams(dp(44),dp(44)));
         ((LayoutParams) bottom.getLayoutParams()).bottomMargin = 0;
         removeView(liveButton);
         toolbar.removeAllViews();
-        toolbar.setPadding(dp(5), dp(5), dp(5), dp(5));
+        toolbar.setPadding(dp(6), dp(6), dp(6), dp(6));
         search = button("Поиск");
-        search.setTextSize(15);
-        search.setCompoundDrawablePadding(dp(12));
+        search.setTextSize(16);
+        search.setCompoundDrawablePadding(dp(11));
         search.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        search.setPadding(dp(12), 0, dp(3), 0);
-        search.setOnClickListener(v -> { hideResults(); features.search(); });
-        toolbar.addView(search, new LinearLayout.LayoutParams(0, dp(48), 1));
-        tripButton.setCompoundDrawablePadding(dp(6));
+        search.setPadding(dp(10), 0, dp(3), 0);
+        search.setOnClickListener(v -> { hideResults(); mapHaptic(search); features.cancelMapLocate(); features.search(); });
+        toolbar.addView(search, new LinearLayout.LayoutParams(0, dp(46), 1));
+        mapPress(search);mapPress(tripButton);mapPress(liveButton);mapPress(badge);
+        tripButton.setOnClickListener(v -> { hideResults(); mapHaptic(tripButton); features.beforeTrip(); actions.toggleTrip(); });
+        tripButton.setTextSize(14);
+        liveButton.setOnClickListener(v -> { hideResults(); mapHaptic(liveButton); features.cancelMapLocate(); actions.toggleLivePanel(); });
+        tripButton.setCompoundDrawablePadding(dp(7));
         tripButton.setPadding(dp(14),0,dp(14),0);
-        toolbar.addView(tripButton, new LinearLayout.LayoutParams(WRAP, dp(46)));
-        liveButton.setPadding(dp(12),0,0,0);
+        LinearLayout.LayoutParams routeLayout = new LinearLayout.LayoutParams(WRAP,dp(46));
+        routeLayout.leftMargin=dp(4);
+        toolbar.addView(tripButton, routeLayout);
+        liveButton.setPadding(dp(12),0,dp(12),0);
         liveButton.setText("");
         liveButton.setElevation(0);
         liveButton.setContentDescription("Транспорт и метро");
         LinearLayout.LayoutParams liveLayout = new LinearLayout.LayoutParams(dp(46), dp(46));
-        liveLayout.setMarginStart(dp(5));
+        liveLayout.setMarginStart(dp(4));
         toolbar.addView(liveButton, liveLayout);
         toolbar.addView(benchmarkButton, new LinearLayout.LayoutParams(MATCH, dp(48)));
 
@@ -420,17 +435,48 @@ final class LabControls extends FrameLayout {
         tools.setClipChildren(false);
         extras = tools;
         scale = widgets.scale(getContext());
-        tools.addView(scale, new LayoutParams(dp(114), dp(28), Gravity.BOTTOM | Gravity.START));
-        locate = iconButton("Моё место", features::locate);
-        locate.setPadding(dp(12),0,0,0);
+        tools.setClipToPadding(false);
+        tools.addView(scale, new LayoutParams(dp(114), dp(29), Gravity.BOTTOM | Gravity.START));
+        mapActions = column();
+        mapActions.setGravity(Gravity.END);
+        mapActions.setClipChildren(false);
+        mapActions.setClipToPadding(false);
+        compass = new Compass(getContext());
+        compass.setContentDescription("Север вверху");
+        compass.setElevation(dp(4));
+        compass.setVisibility(GONE);
+        compass.setSoundEffectsEnabled(false);
+        compass.setOnClickListener(v -> { mapHaptic(compass); features.cancelMapLocate(); resetBearing.run(); });
+        mapActions.addView(compass,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        locate = iconButton("Моё местоположение", features::locate);
+        locate.setTextSize(14);
         locate.setElevation(dp(4));
-        tools.addView(locate, new LayoutParams(dp(48), dp(48), Gravity.BOTTOM | Gravity.END));
-        LinearLayout.LayoutParams extraParams = new LinearLayout.LayoutParams(MATCH, dp(54));
-        extraParams.setMargins(dp(5),0,dp(5),dp(12));
+        mapActions.addView(locate,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        recenter = iconButton("Вернуть к выбранному месту", () -> { features.cancelMapLocate(); recenterPlace.run(); });
+        recenter.setElevation(dp(4));
+        recenter.setVisibility(GONE);
+        mapActions.addView(recenter,new LinearLayout.LayoutParams(dp(44),dp(44)));
+        skateAdd = iconButton("Отметить покрытие для скейта",features::addSkateMark);
+        skateAdd.setElevation(dp(4));
+        skateAdd.setVisibility(GONE);
+        mapActions.addView(skateAdd,new LinearLayout.LayoutParams(dp(46),dp(46)));
+        tools.addView(mapActions,new LayoutParams(WRAP,WRAP,Gravity.BOTTOM|Gravity.END));
+        LinearLayout.LayoutParams extraParams = new LinearLayout.LayoutParams(MATCH, WRAP);
+        extraParams.setMargins(dp(8),0,dp(4),dp(14));
         bottom.addView(tools, 0, extraParams);
+        placeSearch=iconButton("Поиск", () -> { features.cancelMapLocate(); features.search(); });
+        placeSearch.setElevation(dp(4));
+        placeSearch.setVisibility(GONE);
+        LayoutParams placeSearchPos=new LayoutParams(dp(46),dp(46),Gravity.TOP|Gravity.START);
+        placeSearchPos.setMargins(dp(58),dp(16),0,0);
+        addView(placeSearch,placeSearchPos);
         android.widget.HorizontalScrollView shortcuts = new android.widget.HorizontalScrollView(getContext());
         shortcuts.setHorizontalScrollBarEnabled(false);
+        shortcuts.setClipChildren(false);
+        shortcuts.setClipToPadding(false);
         quick = row();
+        quick.setClipChildren(false);
+        quick.setClipToPadding(false);
         shortcuts.addView(quick);
         bottom.addView(shortcuts, 1, new LinearLayout.LayoutParams(MATCH, WRAP));
 
@@ -460,9 +506,9 @@ final class LabControls extends FrameLayout {
         dock = platform.dock(index -> {
             hideResults();
             switch (index) {
-                case 1 -> platform.search();
-                case 2 -> actions.toggleTrip();
-                case 3 -> actions.toggleLivePanel();
+                case 1 -> { platform.cancelMapLocate(); platform.search(); }
+                case 2 -> { platform.beforeTrip(); actions.toggleTrip(); }
+                case 3 -> { platform.cancelMapLocate(); actions.toggleLivePanel(); }
             }
         }, this::removeDock);
         if (dock != null) {
@@ -620,28 +666,234 @@ final class LabControls extends FrameLayout {
     void quickButtons() {
         if (quick == null) return;
         quick.removeAllViews();
-        for (Choice c : platform.quick()) {
-            Button shortcut = button(c.text());
-            shortcut.setMaxWidth(dp(184));
-            shortcut.setEllipsize(TextUtils.TruncateAt.END);
-            shortcut.setCompoundDrawablePadding(dp(8));
-            shortcut.setPadding(dp(13),0,dp(16),0);
+        int text=dark?0xffe7e9ed:0xff1e2430;
+        int symbol=dark?0xffbdd2f8:0xff224f9e;
+        for (QuickChoice choice : platform.quick()) {
+            LinearLayout shortcut=row();
+            shortcut.setPadding(dp(14),0,dp(14),0);
+            shortcut.setClickable(true);
+            shortcut.setFocusable(true);
             shortcut.setElevation(dp(3));
-            icon(shortcut, LabIcon.Kind.BOOKMARK, dark ? 0xff9abbf5 : 0xff2457bb,18);
-            styleButton(shortcut,dark ? 0xff1e2127 : Color.WHITE, dark ? 0xffe7e9ed : 0xff1e2430);
-            shortcut.setOnClickListener(v -> c.action().run());
+            mapButtonBackground(shortcut,dark?0xff1e2127:Color.WHITE,16);
+            mapPress(shortcut);
+            String color=choice.markerColor();
+            String marker=choice.markerText();
+            boolean badge=color!=null&&!color.isBlank() || marker!=null&&!marker.isBlank();
+            int fill=symbol;
+            if(color!=null&&!color.isBlank()) {
+                try { fill=Color.parseColor(color); } catch(IllegalArgumentException ignored) {}
+            }
+            TextView glyph=label(badge?14:13,true);
+            glyph.setGravity(Gravity.CENTER);
+            glyph.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            if(badge)glyph.setBackground(shape(fill,14));
+            if(marker!=null&&!marker.isBlank()) {
+                // Android's text rendering supplies the full emoji font.
+                glyph=new TextView(getContext());
+                glyph.setText(marker);
+                glyph.setGravity(Gravity.CENTER);
+                glyph.setTextColor(Color.WHITE);
+                glyph.setTextSize(14);
+                glyph.setIncludeFontPadding(false);
+                glyph.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+                glyph.setBackground(shape(fill,14));
+            }else {
+                int size=badge?18:20;
+                int inset=dp(badge?5:0);
+                glyph.setPadding(inset,0,inset,0);
+                mapIcon(glyph,choice.icon(),LabIcon.Kind.BOOKMARK,badge?Color.WHITE:symbol,size);
+            }
+            int markerSize=dp(badge?28:20);
+            shortcut.addView(glyph,new LinearLayout.LayoutParams(markerSize,markerSize));
+            TextView caption=label(14,true);
+            caption.setText(choice.text());
+            caption.setTextColor(text);
+            caption.setMaxWidth(dp(Math.min(180,Math.round(getResources().getConfiguration().screenWidthDp*.48f))));
+            caption.setSingleLine();
+            caption.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams captionSize=new LinearLayout.LayoutParams(WRAP,WRAP);
+            captionSize.leftMargin=dp(8);
+            shortcut.addView(caption,captionSize);
+            shortcut.setContentDescription(choice.text());
+            shortcut.setOnClickListener(v -> { mapHaptic(shortcut); platform.beforeTrip(); choice.action().run(); });
             LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(WRAP, dp(44));
-            p.setMargins(dp(2),dp(4),dp(6),dp(6));
+            p.setMargins(0,dp(5),dp(7),dp(5));
             quick.addView(shortcut,p);
         }
         updatePanel();
+    }
+
+    private void mapIcon(TextView target,String kind,LabIcon.Kind fallback,int color,int size) {
+        try { widgets.icon(target,kind,color,dp(size)); }
+        catch(IllegalArgumentException|NullPointerException unavailable) { icon(target,fallback,color,size); }
+    }
+
+    private void mapButtonBackground(View target,int color,int radius) {
+        int ripple=dark?0x26ffffff:0x19000000;
+        target.setBackground(new RippleDrawable(ColorStateList.valueOf(ripple),shape(color,radius),shape(Color.WHITE,radius)));
+    }
+
+    private void mapHaptic(View target) {
+        target.performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
+    }
+
+    private void mapPress(View target) {
+        target.setSoundEffectsEnabled(false);
+        target.setOnTouchListener((v,event)->{
+            switch(event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN -> v.animate().scaleX(.98f).scaleY(.98f).setDuration(160).start();
+                case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> v.animate().scaleX(1f).scaleY(1f).setDuration(160).start();
+            }
+            return false;
+        });
+    }
+
+    void mapCameraActions(Runnable reset,Runnable recenter) {
+        resetBearing=reset;
+        recenterPlace=recenter;
+    }
+
+    void cameraBearing(double bearing) {
+        if(compass==null)return;
+        compass.bearing((float)bearing);
+        if(compass.setNorth(Math.abs(Math.IEEEremainder(bearing,360))<.05)) {
+            layoutMapActions();
+            styleMapControls();
+        }
+    }
+
+    void selectedPlace(boolean present, boolean far) {
+        if(placeSelected==present&&canRecenter==far)return;
+        placeSelected=present;
+        canRecenter=far;
+        if(recenter==null)return;
+        if(far&&recenter.getVisibility()!=VISIBLE) {
+            recenter.setAlpha(.6f);
+            recenter.setTranslationY(dp(6));
+            recenter.animate().alpha(1f).translationY(0).setDuration(200).setInterpolator(RESIZE).start();
+        }
+        recenter.setVisibility(far?VISIBLE:GONE);
+        layoutMapActions();
+        styleMapControls();
+    }
+
+    void pointPicking(boolean picking) {
+        if(externalPicking==picking)return;
+        externalPicking=picking;
+        updatePanel();
+    }
+
+    void applyMapInsets() { if(extras!=null)updatePanel(); }
+
+    void placeCardHeight(int height) {
+        height=Math.max(0,height);
+        if(placeHeight==height)return;
+        placeHeight=height;
+        updatePanel();
+    }
+
+    void skateAction(boolean available,boolean editing) {
+        if(skateAvailable==available&&outdoorEditing==editing)return;
+        skateAvailable=available;
+        outdoorEditing=editing;
+        updatePanel();
+    }
+
+    void locationBusy(boolean busy) {
+        if(locationBusy==busy)return;
+        locationBusy=busy;
+        if(locate==null)return;
+        styleMapControls();
+        if(locationPulse!=null) {
+            locationPulse.cancel();
+            locationPulse=null;
+        }
+        locationPulseScale=1f;
+        locate.invalidate();
+        if(busy&&android.animation.ValueAnimator.areAnimatorsEnabled()) {
+            locationPulse=android.animation.ValueAnimator.ofFloat(1f,.77f);
+            locationPulse.setDuration(1000);
+            locationPulse.setRepeatMode(android.animation.ValueAnimator.REVERSE);
+            locationPulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+            locationPulse.addUpdateListener(animator-> {
+                locationPulseScale=(float)animator.getAnimatedValue();
+                locate.invalidate();
+            });
+            locationPulse.start();
+        }
+    }
+
+    void watching(boolean active) {
+        if(watching==active)return;
+        watching=active;
+        if(dock!=null)dock.update(dark,watching,trip,ready&&!running);
+        if(platform!=null)updateWatchDot();
+    }
+
+    private void layoutMapActions() {
+        if(mapActions==null)return;
+        int height=getResources().getConfiguration().screenHeightDp;
+        boolean landscape=getResources().getConfiguration().screenWidthDp<800 &&
+            (height<=520||(height<=700&&(transportPanel||lineCard)));
+        mapActions.setOrientation(landscape?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
+        mapActions.setGravity(Gravity.END|Gravity.CENTER_VERTICAL);
+        boolean first=true;
+        for(int i=0;i<mapActions.getChildCount();i++) {
+            View child=mapActions.getChildAt(i);
+            if(child.getVisibility()==GONE)continue;
+            LinearLayout.LayoutParams params=(LinearLayout.LayoutParams)child.getLayoutParams();
+            int top=first||landscape?0:dp(8),left=first||!landscape?0:dp(8);
+            if(params.topMargin!=top||params.leftMargin!=left){
+                params.topMargin=top;params.leftMargin=left;child.setLayoutParams(params);
+            }
+            first=false;
+        }
+    }
+
+    private final class Compass extends View {
+        private final android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+        private final android.graphics.Path arrow=new android.graphics.Path();
+        private float bearing;
+        private boolean north=true;
+        Compass(Context context){super(context);setClickable(true);setFocusable(true);}
+        void bearing(float value){if(value!=bearing){bearing=value;invalidate();}}
+        boolean setNorth(boolean value) {
+            if(north==value)return false;
+            north=value;
+            animate().cancel();
+            if(value) {
+                setClickable(false);setFocusable(false);
+                animate().alpha(0f).scaleX(.9f).scaleY(.9f).setDuration(180).setInterpolator(SPATIAL)
+                    .withEndAction(()->{if(north){setVisibility(GONE);layoutMapActions();}}).start();
+            }else {
+                setVisibility(VISIBLE);
+                setClickable(true);setFocusable(true);
+                animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).setInterpolator(SPATIAL).start();
+            }
+            return true;
+        }
+        @Override protected void onDraw(android.graphics.Canvas canvas) {
+            super.onDraw(canvas);
+            float size=dp(26),ratio=size/24;
+            canvas.save();
+            canvas.translate(getWidth()/2f,getHeight()/2f);
+            canvas.rotate(-bearing);
+            canvas.scale(ratio,ratio);
+            canvas.translate(-12f,-12f);
+            arrow.reset();arrow.moveTo(12,2);arrow.lineTo(7,12);arrow.lineTo(17,12);arrow.close();
+            paint.setColor(0xffd34f52);canvas.drawPath(arrow,paint);
+            arrow.reset();arrow.moveTo(12,22);arrow.lineTo(17,12);arrow.lineTo(7,12);arrow.close();
+            paint.setColor(dark?0xffa6adb9:0xff606a7b);canvas.drawPath(arrow,paint);
+            canvas.restore();
+        }
     }
 
     private Button iconButton(String label, Runnable callback) {
         Button b = button("");
         b.setContentDescription(label);
         b.setPadding(dp(11), 0, 0, 0);
-        b.setOnClickListener(v -> { hideResults(); callback.run(); });
+        b.setOnClickListener(v -> { hideResults(); mapHaptic(b); callback.run(); });
+        mapPress(b);
         return b;
     }
 
@@ -761,7 +1013,7 @@ final class LabControls extends FrameLayout {
                     top.addView(name,new LinearLayout.LayoutParams(0,WRAP,1));
                     if(active){
                         TextView check=label(13,true);
-                        check.setText("✓");check.setTextColor(text);check.setGravity(Gravity.END);
+                        widgets.icon(check,"CHECK",text,dp(16));check.setGravity(Gravity.END);
                         top.addView(check,new LinearLayout.LayoutParams(dp(20),WRAP));
                     }
                     tab.addView(top);
@@ -796,7 +1048,7 @@ final class LabControls extends FrameLayout {
             }
             addChoices(choices, actionButtons, false);
             if (!routing && !transportStops.isEmpty()) {
-                int color=title.startsWith("Трамвай")?0xffed5a2d:title.startsWith("Троллейбус")?0xffc48900:0xff267ae2;
+                int color=title.startsWith("Трамвай")?0xffeb5a2b:title.startsWith("Троллейбус")?0xffc48900:0xff1a73f0;
                 stopScroll=new ScrollView(getContext()) {
                     @Override protected void onMeasure(int w,int h){
                         int limit=Math.min(dp(248),LabControls.this.getHeight()*27/100);
@@ -829,7 +1081,8 @@ final class LabControls extends FrameLayout {
                     circle.setBackground(dot);
                     marker.addView(circle,new FrameLayout.LayoutParams(dp(12),dp(12),Gravity.CENTER));
                     row.addView(marker,new LinearLayout.LayoutParams(dp(24),MATCH));
-                    Button stopButton=button(stop.name());
+                    Button stopButton=button(stop.displayName());
+                    stopButton.setTypeface(Typeface.DEFAULT);
                     stopButton.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
                     stopButton.setSingleLine(false); stopButton.setMaxLines(3);
                     stopButton.setMinimumHeight(dp(52));stopButton.setMinHeight(dp(52));
@@ -946,24 +1199,36 @@ final class LabControls extends FrameLayout {
         headerActions.setLayoutParams(all==null?new LinearLayout.LayoutParams(WRAP,WRAP):
             new LinearLayout.LayoutParams(0,WRAP,1f));
         if (all!=null) {
-            String allLabel=(getResources().getConfiguration().screenWidthDp<380?"Все · ":"Все варианты · ")
-                +journeyPages.size();
-            Button allButton=button(allLabel);
+            LinearLayout allButton=row();allButton.setGravity(Gravity.CENTER_VERTICAL);
+            int fill=dark?0xff334a70:0xffd7e3ff,text=dark?0xffe0eaff:0xff163e7a;
+            allButton.setBackground(new RippleDrawable(ColorStateList.valueOf(dark?0x26ffffff:0x19000000),shape(fill,24),null));
+            allButton.setPadding(dp(8),0,dp(8),0);allButton.setClickable(true);allButton.setFocusable(true);
+            boolean wide=getResources().getConfiguration().screenWidthDp>=390;
+            if(wide){
+                TextView listIcon=label(14,true);widgets.icon(listIcon,"LIST",text,dp(20));
+                LinearLayout.LayoutParams iconBounds=new LinearLayout.LayoutParams(dp(20),dp(20));iconBounds.rightMargin=dp(6);
+                allButton.addView(listIcon,iconBounds);
+            }
+            TextView label=label(13,true);label.setText("Все варианты");label.setTextColor(text);
+            label.setSingleLine();label.setEllipsize(TextUtils.TruncateAt.END);
+            allButton.addView(label,new LinearLayout.LayoutParams(0,WRAP,1));
+            TextView count=label(12,true);count.setText(Integer.toString(journeyPages.size()));
+            count.setTextColor(highlightText);count.setBackground(shape(highlight,16));count.setGravity(Gravity.CENTER);
+            count.setPadding(dp(6),dp(3),dp(6),dp(3));
+            LinearLayout.LayoutParams countBounds=new LinearLayout.LayoutParams(WRAP,WRAP);countBounds.leftMargin=dp(4);
+            allButton.addView(count,countBounds);
             allButton.setContentDescription("Все варианты · "+journeyPages.size());
-            allButton.setMinHeight(0);
-            allButton.setMinimumHeight(0);
-            allButton.setPadding(dp(9),0,dp(9),0);
-            allButton.setOnClickListener(v -> runAction("Все варианты"));
-            styleButton(allButton,dark?0xff334a70:0xffd7e3ff,dark?0xffe0eaff:0xff163e7a);
-            headerActions.addView(allButton,new LinearLayout.LayoutParams(0,dp(40),1f));
+            allButton.setOnClickListener(v->runAction("Все варианты"));
+            headerActions.addView(allButton,new LinearLayout.LayoutParams(0,dp(44),1f));
         }
-        if (choice(choices,"Сохранить")!=null) {
-            headerActions.addView(tool("Сохранить маршрут",LabIcon.Kind.BOOKMARK,()->runAction("Сохранить")),
-                new LinearLayout.LayoutParams(dp(40),dp(44)));
+        Choice saved=choice(choices,"Сохранить");
+        if (saved!=null) {
+            Button bookmark=tool(saved.active()?"Изменить закладку маршрута":"Сохранить маршрут",
+                LabIcon.Kind.BOOKMARK,()->runAction("Сохранить"));
+            widgets.icon(bookmark,saved.active()?"BOOKMARK":"BOOKMARK_ADD",saved.active()?highlight:secondary,dp(24));
+            bookmark.setPadding(dp(10),0,dp(10),0);
+            headerActions.addView(bookmark,new LinearLayout.LayoutParams(dp(44),dp(44)));
         }
-        if (fields.refresh()!=null) headerActions.addView(tool("Обновить маршрут",LabIcon.Kind.REFRESH,
-            ()->{if(fields!=null&&fields.refresh()!=null)fields.refresh().run();}),
-            new LinearLayout.LayoutParams(dp(43),dp(44)));
         if (choice(choices,"Обзор")!=null) headerActions.addView(tool("Обзор маршрута",LabIcon.Kind.FIT,()->runAction("Обзор")),
             new LinearLayout.LayoutParams(dp(43),dp(44)));
 
@@ -1055,7 +1320,13 @@ final class LabControls extends FrameLayout {
             if(last>=0)info=description.substring(last+1);
         }
         status.setText(info);
-        if(!info.isEmpty())panelBody.addView(status);
+        if(fields.refresh()!=null && !journeyPages.isEmpty()){
+            LinearLayout statusRow=row();statusRow.setGravity(Gravity.CENTER_VERTICAL);
+            statusRow.addView(status,new LinearLayout.LayoutParams(0,WRAP,1));
+            statusRow.addView(tool("Обновить маршрут",LabIcon.Kind.REFRESH,
+                ()->{if(fields!=null&&fields.refresh()!=null)fields.refresh().run();}),dp(44),dp(44));
+            panelBody.addView(statusRow,MATCH,WRAP);
+        } else if(!info.isEmpty())panelBody.addView(status);
         if(choice(choices,"Повторить")!=null) {
             Button retry=button("Повторить");
             styleButton(retry,card,secondary);
@@ -1190,7 +1461,7 @@ final class LabControls extends FrameLayout {
     }
     private LinearLayout androidJourneyCard(LabRouter.Route route,boolean active) {
         LinearLayout content=column();
-        content.setPadding(dp(12),dp(8),dp(12),dp(9));
+        content.setPadding(dp(16),dp(8),dp(16),dp(9));
         int fill=dark?(active?0xff334a70:0xff232730):(active?0xffd7e3ff:Color.WHITE);
         content.setBackground(shape(fill,16));
         LinearLayout top=row();
@@ -1213,7 +1484,7 @@ final class LabControls extends FrameLayout {
             top.addView(start,new LinearLayout.LayoutParams(WRAP,dp(36)));
         }
         content.addView(top);
-        LinearLayout.LayoutParams timelineParams=new LinearLayout.LayoutParams(MATCH,dp(28));
+        LinearLayout.LayoutParams timelineParams=new LinearLayout.LayoutParams(MATCH,dp(LabTimeline.simple(route.timeline())?6:24));
         timelineParams.topMargin=dp(6);
         content.addView(widgets.timeline(getContext(),route.timeline(),dark),timelineParams);
         return content;
@@ -1532,8 +1803,8 @@ final class LabControls extends FrameLayout {
     }
 
     private void updatePanel() {
-        boolean picking=cancelPick!=null;
-        boolean show = hasPanel && !running && !showingResults && !picking && !transportPanel;
+        boolean picking=cancelPick!=null||externalPicking;
+        boolean show = hasPanel && !running && !showingResults && !picking && !transportPanel&&placeHeight==0&&!outdoorEditing;
         if (show && panel.getVisibility() != VISIBLE) {
             panel.cancelMotion();
             panel.setTranslationY(dp(8));
@@ -1546,21 +1817,46 @@ final class LabControls extends FrameLayout {
         if(panelGrip!=null)panelGrip.setVisibility(collapsed?GONE:VISIBLE);
         if(extras!=null){
             boolean compact=show&&collapsed;
-            boolean home = (!show||compact) && !running && !showingResults && !picking && !transportPanel;
-            boolean aboveTransport=transportPanel&&transportHeight>0&&!picking&&!running;
-            extras.setVisibility(home||aboveTransport ? VISIBLE : GONE);
-            ((View) quick.getParent()).setVisibility(home&&!compact&&quick.getChildCount()>0?VISIBLE:GONE);
+            boolean abovePlace=placeHeight>0&&!picking&&!running;
+            boolean home = (!show||compact) && !running && !showingResults && !picking && !transportPanel&&!abovePlace&&!outdoorEditing;
+            boolean aboveTransport=transportPanel&&transportHeight>0&&!picking&&!running&&!abovePlace;
+            boolean aboveLine=show&&lineCard&&!collapsed;
+            extras.setVisibility((home||aboveTransport||abovePlace||aboveLine||picking)&&!outdoorEditing?VISIBLE:GONE);
+            mapActions.setVisibility(picking&&!externalPicking?GONE:VISIBLE);
+            badge.setVisibility(externalPicking||outdoorEditing?GONE:VISIBLE);
+            placeSearch.setVisibility(abovePlace&&!outdoorEditing?VISIBLE:GONE);
+            boolean showQuick=home&&!compact&&quick.getChildCount()>0;
+            ((View) quick.getParent()).setVisibility(showQuick?VISIBLE:GONE);
+            skateAdd.setVisibility(skateAvailable&&home&&!compact&&!placeSelected?VISIBLE:GONE);
+            layoutMapActions();
+            LinearLayout.LayoutParams extra=(LinearLayout.LayoutParams)extras.getLayoutParams();
+            int gap=dp(picking?72:abovePlace||aboveTransport?10:aboveLine?12:showQuick?6:14);
+            FrameLayout.LayoutParams scaleLayout=(FrameLayout.LayoutParams)scale.getLayoutParams();
+            int scaleGap=abovePlace?dp(4):0;
+            if(scaleLayout.bottomMargin!=scaleGap){scaleLayout.bottomMargin=scaleGap;scale.setLayoutParams(scaleLayout);}
+            if(extra.bottomMargin!=gap){extra.bottomMargin=gap;extras.setLayoutParams(extra);}
             boolean wide=show&&trip&&!collapsed;
             FrameLayout.LayoutParams params=(FrameLayout.LayoutParams)bottom.getLayoutParams();
             int margin=wide?0:dp(12);
-            int bottomMargin=aboveTransport?Math.max(0,transportHeight-dp(2)):0;
+            int safe= Math.max(0,dp(12)-getPaddingBottom());
+            int bottomMargin=abovePlace?placeHeight+safe:aboveTransport?transportHeight+safe:wide?0:safe;
             if(params.leftMargin!=margin || params.bottomMargin!=bottomMargin) {
                 params.setMargins(margin,0,margin,bottomMargin);
                 bottom.setLayoutParams(params);
             }
             LinearLayout.LayoutParams panelParams=(LinearLayout.LayoutParams)panel.getLayoutParams();
             int panelBottom=wide?0:dp(8);
-            int panelWidth=compact?Math.min(dp(324),Math.max(dp(184),getWidth()-dp(84))):MATCH;
+            int compactWidth=dp(152);
+            if(compact&&trip&&!journeyPages.isEmpty()){
+                android.text.TextPaint caption=new android.text.TextPaint(panelTitle.getPaint());
+                caption.setTextSize(dp(14)*getResources().getConfiguration().fontScale);
+                compactWidth=dp(88)+Math.round(caption.measureText(journeyPages.get(journeyIndex).title()));
+            } else if(compact&&lineCard) {
+                android.text.TextPaint caption=new android.text.TextPaint(panelTitle.getPaint());
+                caption.setTextSize(dp(16)*getResources().getConfiguration().fontScale);
+                compactWidth=dp(154)+Math.round(caption.measureText(panelTitle.getText().toString()));
+            }
+            int panelWidth=compact?Math.min(compactWidth,Math.max(dp(152),getWidth()-dp(84))):MATCH;
             int side=show&&lineCard&&!compact?-dp(12):0;
             if(panelParams.bottomMargin!=panelBottom||panelParams.width!=panelWidth||panelParams.leftMargin!=side){
                 panelParams.bottomMargin=panelBottom;
@@ -1568,7 +1864,10 @@ final class LabControls extends FrameLayout {
                 panelParams.gravity=Gravity.START;
                 panel.setLayoutParams(panelParams);
             }
-            if(compact)panel.setPadding(dp(8),dp(2),dp(6),dp(2));
+            if (lineCard && !compact) header.setPadding(0,dp(12),0,dp(12));
+            else header.setPadding(0,0,0,0);
+            if(compact&&lineCard)panel.setPadding(dp(12),dp(4),dp(6),dp(4));
+            else if(compact)panel.setPadding(dp(8),0,0,0);
             else if(wide||lineCard)panel.setPadding(dp(16),0,dp(16),dp(10));
             else panel.setPadding(dp(14),dp(4),dp(14),dp(12));
 
@@ -1578,15 +1877,17 @@ final class LabControls extends FrameLayout {
                 headerActions.setVisibility(compact?GONE:VISIBLE);
                 panelTitle.setVisibility(compact||choice(actionChoices,"Все варианты")==null?VISIBLE:GONE);
                 panelTitle.setTextSize(compact?14:20);
+                panelTitle.setMaxLines(compact?1:2);
                 String caption=compact&&!journeyPages.isEmpty()?journeyPages.get(journeyIndex).title():"Маршрут";
                 if(!TextUtils.equals(panelTitle.getText(),caption))panelTitle.setText(caption);
             }else {
                 headerActions.setVisibility(VISIBLE);
                 panelTitle.setTextSize(lineCard&&!collapsed?22:16);
+                panelTitle.setMaxLines(compact?1:2);
             }
             panelTitle.setContentDescription(compact?"Развернуть маршрут · "+panelTitle.getText():null);
             panelTitle.setClickable(compact||lineCard);
-            boolean showDock=!wide&&!picking&&!transportPanel;
+            boolean showDock=!wide&&!picking&&!transportPanel&&!abovePlace&&!outdoorEditing;
             toolbar.setVisibility(showDock&&dock==null?VISIBLE:GONE);
             if(dock!=null)dock.view().setVisibility(showDock?VISIBLE:GONE);
         }
@@ -1763,7 +2064,7 @@ final class LabControls extends FrameLayout {
             int top=dp(28),lower=dp(16);
             sheet.setCornerRadii(new float[]{top,top,top,top,lower,lower,lower,lower});
             panel.setBackground(sheet);
-        } else panel.setBackground(shape(surface,collapsed&&trip?18:24));
+        } else panel.setBackground(shape(lineCard?(dark?0xff181b22:0xfff1f3fa):surface,collapsed&&trip?18:24));
         boolean showBadge=lineCard||collapsed&&trip;
         panelBadge.setVisibility(showBadge?VISIBLE:GONE);
         panelChevron.setVisibility(lineCard?VISIBLE:GONE);
@@ -1774,24 +2075,38 @@ final class LabControls extends FrameLayout {
         if(showBadge){
             String symbol="ROUTE";
             int routeColor=accent;
+            if(!lineCard && trip && !journeyPages.isEmpty()){
+                List<LabTimeline.Segment> legs=journeyPages.get(journeyIndex).timeline();
+                for(LabTimeline.Segment leg:legs){
+                    String mark=LabTimeline.mark(leg.mode());
+                    if(mark.equals("CLOCK")||mark.isEmpty())continue;
+                    if(mark.equals("WALK")||mark.equals("BIKE")){
+                        if(symbol.equals("ROUTE"))symbol=mark;
+                    } else {symbol=mark;break;}
+                }
+            }
             if(lineCard) {
                 String title=panelTitle.getText().toString();
-                if(title.startsWith("Трамвай")){symbol="TRAM";routeColor=0xffed5a2d;}
-                else if(title.startsWith("Троллейбус")){symbol="TROLLEY";routeColor=0xffc48900;}
-                else {symbol="CITYBUS";routeColor=0xff267ae2;}
+                if(title.startsWith("Трамвай")){symbol="TRAM_ROUTE";routeColor=0xffeb5a2b;}
+                else if(title.startsWith("Троллейбус")){symbol="TROLLEY_ROUTE";routeColor=0xffc48900;}
+                else {symbol="BUS";routeColor=0xff1a73f0;}
             }
-            // The standalone widget table only contains the original generic icon enum.
-            try {widgets.icon(panelBadge,symbol,routeColor,dp(24));}
-            catch(IllegalArgumentException ignored){icon(panelBadge,LabIcon.Kind.BUS,routeColor,24);}
+            int badgeInk = lineCard ? androidx.core.graphics.ColorUtils.blendARGB(routeColor,
+                dark ? Color.WHITE : text, dark ? .25f : .22f) : routeColor;
+            widgets.icon(panelBadge,symbol,badgeInk,dp(lineCard?24:22));
             LinearLayout.LayoutParams size=(LinearLayout.LayoutParams)panelBadge.getLayoutParams();
-            int width=dp(collapsed?40:48);
-            if(size.width!=width){size.width=size.height=width;panelBadge.setLayoutParams(size);}
-            panelBadge.setPadding(dp(collapsed?8:12),0,0,0);
-            panelBadge.setBackground(shape(Color.argb(38,Color.red(routeColor),Color.green(routeColor),Color.blue(routeColor)),24));
+            int width=dp(collapsed?(lineCard?40:28):48);
+            int margin=dp(lineCard?(collapsed?8:12):4);
+            if(size.width!=width||size.rightMargin!=margin){size.width=size.height=width;size.rightMargin=margin;panelBadge.setLayoutParams(size);}
+            panelBadge.setPadding(dp(lineCard?(collapsed?8:12):3),0,0,0);
+            panelBadge.setBackground(lineCard?shape(androidx.core.graphics.ColorUtils.blendARGB(surface,routeColor,.15f),24):null);
         }
         panelTitle.setTextColor(text);
-        styleButton(dismiss, platform!=null&&trip?neutral:Color.TRANSPARENT, muted);
-        if(platform!=null)icon(dismiss,LabIcon.Kind.CLOSE,muted,22);
+        styleButton(dismiss,lineCard?(dark?0xff2d323d:0xffe3e7f0):platform!=null&&trip&&!collapsed?neutral:Color.TRANSPARENT, muted);
+        ViewGroup.LayoutParams closeSize=dismiss.getLayoutParams();
+        int closeWidth=dp(collapsed&&!lineCard?44:48);
+        if(closeSize.width!=closeWidth){closeSize.width=closeSize.height=closeWidth;dismiss.setLayoutParams(closeSize);}
+        if(platform!=null)icon(dismiss,LabIcon.Kind.CLOSE,muted,lineCard?24:22);
         liveButton.setVisibility(running ? GONE : VISIBLE);
         liveButton.setEnabled(ready && !running);
         styleButton(liveButton, live ? selected : surface, live ? selectedInk : muted);
@@ -1803,30 +2118,17 @@ final class LabControls extends FrameLayout {
         styleButton(benchmarkButton, running ? accent : neutral, running ? accentInk : muted);
         if (platform != null) {
             int active = ready ? (dark ? accent : selectedInk) : disabledInk;
-            badge.setBackground(shape(surface, 15));
+            badge.setBackground(shape(surface, 18));
             backendLabel.setText(running ? "Отменить замер" : "Слои");
             count.setVisibility(running ? GONE : VISIBLE);
             count.setBackground(shape(selected, 10));
             count.setTextColor(selectedInk);
-            icon(backendLabel, LabIcon.Kind.LAYERS, active, 20);
-            styleButton(search, Color.TRANSPARENT, text);
-            FrameLayout.LayoutParams locateParams=(FrameLayout.LayoutParams)locate.getLayoutParams();
-            int width=overview?WRAP:dp(48);
-            if(locateParams.width!=width){locateParams.width=width;locate.setLayoutParams(locateParams);}
-            locate.setText(overview?"Моё место":"");
-            locate.setCompoundDrawablePadding(overview?dp(8):0);
-            locate.setPadding(dp(12),0,overview?dp(16):0,0);
-            styleButton(locate, overview?accent:surface, overview?accentInk:active);
-            styleButton(liveButton, live ? selected : neutral, active);
-            scale.setBackground(shape(dark ? 0xe420252d : 0xeaffffff, 9));
+            icon(backendLabel, LabIcon.Kind.LAYERS, active, 22);
+            toolbar.setBackground(shape(surface,25));
+            styleMapControls();
+            scale.setBackground(shape(dark ? 0xe01e2127 : 0xe0ffffff, 9));
             scale.color(text);
-            icon(search, LabIcon.Kind.SEARCH, active, 22);
-            icon(locate, LabIcon.Kind.LOCATION, overview?accentInk:active, 24);
-            icon(liveButton, LabIcon.Kind.BUS, active, 22);
-            if (getResources().getConfiguration().screenWidthDp >= 345)
-                icon(tripButton, LabIcon.Kind.ROUTE, trip ? selectedInk : accentInk, 19);
-            for (View v : new View[]{locate, search}) {
-                v.setVisibility(running ? GONE : VISIBLE);
+            for (View v : new View[]{search,placeSearch,recenter,skateAdd,compass}) {
                 v.setEnabled(ready && !running);
             }
             benchmarkButton.setVisibility(GONE);
@@ -1834,8 +2136,8 @@ final class LabControls extends FrameLayout {
             liveButton.setVisibility(VISIBLE);
             tripButton.setVisibility(VISIBLE);
             if (dock!=null) {
-                dock.view().setBackground(shape(surface,30));
-                dock.update(dark,live,trip,ready && !running);
+                dock.view().setBackground(shape(surface,25));
+                dock.update(dark,watching,trip,ready && !running);
             }
         }
 
@@ -1855,6 +2157,85 @@ final class LabControls extends FrameLayout {
             restyleChoices(modeChoices,modeButtons);
             restyleChoices(actionChoices,actionButtons);
         }
+    }
+
+    private void styleMapControls() {
+        if(locate==null)return;
+        int surface=dark?0xff1e2127:Color.WHITE, text=dark?0xffe7e9ed:0xff1e2430;
+        int strong=dark?0xffbdd2f8:0xff224f9e, accent=dark?0xff9abbf5:0xff305fbc;
+        int onAccent=dark?0xff142d54:Color.WHITE, soft=dark?0xff2c3b54:0xffe4edff;
+        boolean narrow=overview&&getResources().getConfiguration().screenWidthDp<800
+            && getResources().getConfiguration().screenHeightDp<=700
+            && (!compass.north||canRecenter);
+        boolean extended=overview&&!narrow;
+        LinearLayout.LayoutParams p=(LinearLayout.LayoutParams)locate.getLayoutParams();
+        int width=extended?WRAP:dp(48);
+        if(p.width!=width){p.width=width;locate.setLayoutParams(p);}
+        locate.setText(extended?(locationBusy?"Ищу…":"Моё место"):"");
+        locate.setCompoundDrawablePadding(extended?dp(8):0);
+        locate.setPadding(dp(12),0,dp(extended?16:12),0);
+        locate.setEnabled(ready&&!running&&!locationBusy);
+        locate.setContentDescription(locationBusy?"Определяю местоположение":"Моё местоположение");
+        int locationInk=locationBusy?strong:overview?onAccent:strong;
+        mapButtonBackground(locate,locationBusy?soft:overview?accent:surface,25);
+        locate.setTextColor(locationInk);
+        icon(locate,LabIcon.Kind.LOCATION,locationBusy?Color.TRANSPARENT:locationInk,24);
+        if(locationBusy) {
+            locate.setForeground(new android.graphics.drawable.Drawable() {
+                @Override public void draw(android.graphics.Canvas canvas) {
+                    float centerX=extended?dp(24):getBounds().exactCenterX();
+                    float centerY=getBounds().exactCenterY();
+                    float size=dp(24)*locationPulseScale;
+                    int alpha=Math.round(255*(.5f+.5f*(locationPulseScale-.77f)/.23f));
+                    ClassicMapIcons.draw(canvas,"LOCATION",locationInk,centerX-size/2,centerY-size/2,size,alpha,null);
+                }
+                @Override public void setAlpha(int alpha) {}
+                @Override public void setColorFilter(android.graphics.ColorFilter filter) {}
+                @Override public int getOpacity(){return android.graphics.PixelFormat.TRANSLUCENT;}
+            });
+        }else locate.setForeground(null);
+        mapButtonBackground(recenter,surface,22);
+        recenter.setPadding(dp(9),0,dp(10),0);
+        mapIcon(recenter,"PIN",LabIcon.Kind.PIN,text,25);
+        mapButtonBackground(compass,surface,24);
+        compass.invalidate();
+        mapButtonBackground(placeSearch,surface,23);
+        placeSearch.setPadding(dp(11),0,dp(11),0);
+        icon(placeSearch,LabIcon.Kind.SEARCH,text,24);
+        mapButtonBackground(skateAdd,surface,16);
+        skateAdd.setPadding(dp(10),0,dp(10),0);
+        mapIcon(skateAdd,"SKATE",LabIcon.Kind.BIKE,strong,26);
+        mapButtonBackground(search,Color.TRANSPARENT,19);
+        search.setTextColor(text);
+        icon(search,LabIcon.Kind.SEARCH,strong,24);
+        mapButtonBackground(tripButton,accent,19);
+        tripButton.setTextColor(onAccent);
+        icon(tripButton,LabIcon.Kind.ROUTE,onAccent,22);
+        mapButtonBackground(liveButton,soft,19);
+        icon(liveButton,LabIcon.Kind.BUS,strong,22);
+        updateWatchDot();
+    }
+
+    private void updateWatchDot() {
+        if(!watching){liveButton.setForeground(null);return;}
+        liveButton.setForeground(new android.graphics.drawable.Drawable() {
+            final android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            @Override public void draw(android.graphics.Canvas canvas){
+                float x=getBounds().right-dp(3)-dp(9)/2f,y=getBounds().top+dp(3)+dp(9)/2f;
+                paint.setColor(dark?0xff1e2127:Color.WHITE);
+                canvas.drawCircle(x,y,dp(9)/2f,paint);
+                paint.setColor(dark?0xff9abbf5:0xff305fbc);
+                canvas.drawCircle(x,y,dp(5)/2f,paint);
+            }
+            @Override public void setAlpha(int value) { paint.setAlpha(value); }
+            @Override public void setColorFilter(android.graphics.ColorFilter filter) { paint.setColorFilter(filter); }
+            @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+        });
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        if(locationPulse!=null){locationPulse.cancel();locationPulse=null;}
+        super.onDetachedFromWindow();
     }
 
     private int dp(int value) {

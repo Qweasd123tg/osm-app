@@ -66,6 +66,8 @@ export component BookmarkEditor inherits Window {
     in property <bool> dark;
     in property <float> font-scale: 1;
     in property <bool> category-mode;
+    in property <bool> footer-only;
+    in property <bool> hide-footer;
     in property <bool> journey;
     in property <bool> name-visible: true;
     in property <bool> name-focused;
@@ -132,6 +134,8 @@ export component BookmarkEditor inherits Window {
     private property <length> error-y: note-y + (note == "" ? 0px : 38px);
     private property <length> footer-y: error-y + (error == "" ? 0px : 38px) + 8px;
 
+    if !root.footer-only: Rectangle {
+    width: parent.width; height: parent.height;
     if !root.category-mode && !root.journey: Rectangle {
         x: 0px; y: 0px; width: parent.width; height: 44px; background: root.container; border-radius: 18px;
         for name[index] in ["Закладка","Дом","Работа"]: Rectangle {
@@ -291,12 +295,13 @@ export component BookmarkEditor inherits Window {
         x: 4px; y: root.error-y; width: parent.width - 8px; height: 36px;
         text: root.error; color: root.danger; font-size: 13px; wrap: word-wrap; overflow: elide;
     }
-    Rectangle {
-        y: root.footer-y; width: parent.width; height: 44px;
+    }
+    if !root.hide-footer: Rectangle {
+        y: root.footer-only ? 4px : root.footer-y; width: parent.width; height: 44px;
         if root.existing: Rectangle {
             width: root.deleting ? min(148px,parent.width/2) : 98px; height: parent.height;
             Text {
-                text: root.deleting ? "Подтвердить" : "Удалить"; color: root.danger;
+                text: root.deleting ? "Точно удалить?" : "Удалить"; color: root.danger;
                 font-size: 14px; vertical-alignment: center; horizontal-alignment: center;
             }
             TouchArea { clicked => { root.chosen(2); } }
@@ -304,13 +309,13 @@ export component BookmarkEditor inherits Window {
         Rectangle {
             x: root.existing ? (root.deleting ? min(148px,parent.width/2) : 98px)+8px : 0px;
             width: max(0px,parent.width - self.x); height: parent.height;
-            background: root.deleting ? root.container : root.primary; border-radius: 17px;
+            background: root.primary; border-radius: 17px;
             Text {
-                text: root.deleting ? "Отмена" : root.save-title;
-                color: root.deleting ? root.ink : root.on-primary;
+                text: root.save-title;
+                color: root.on-primary;
                 font-size: 14px; font-weight: 550; vertical-alignment: center; horizontal-alignment: center;
             }
-            TouchArea { clicked => { root.chosen(root.deleting ? 9 : 1); } }
+            TouchArea { clicked => { root.chosen(1); } }
         }
     }
 }

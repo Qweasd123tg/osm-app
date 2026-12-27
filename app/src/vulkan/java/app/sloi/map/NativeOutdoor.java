@@ -180,6 +180,13 @@ final class NativeOutdoor {
     boolean skateEnabled() { return skateEnabled; }
     boolean windAvailable() { return windInstalled; }
     boolean skateAvailable() { return skateInstalled; }
+    boolean skateEditing() { return editing; }
+    void addSkateMark() {
+        if(resumed&&!closed&&skateEnabled)startDraft(null);
+    }
+    private void skateControls() {
+        if(activity instanceof NativeMapActivity screen)screen.controls().skateAction(skateEnabled,editing);
+    }
 
     void windEnabled(boolean on) {
         boolean next = on && windInstalled;
@@ -200,6 +207,7 @@ final class NativeOutdoor {
         if (skateEnabled == next) return;
         skateEnabled = next;
         if (!next) clearDraft();
+        else skateControls();
         saveSettings("skate", next);
         renderSkate();
     }
@@ -433,6 +441,7 @@ final class NativeOutdoor {
     private void startDraft(JSONObject item) {
         clearDraft();
         editing = true;
+        skateControls();
         original = item;
         renderDraft();
         if (map.getCameraPosition().zoom < 14) map.easeCamera(CameraUpdateFactory.zoomTo(15.5), 300);
@@ -441,6 +450,7 @@ final class NativeOutdoor {
 
     private void clearDraft() {
         editing = false;
+        skateControls();
         skateGeneration++;
         if (roadTask != null) roadTask.cancel(true);
         roadTask = null;

@@ -197,11 +197,11 @@ final class NativeSheet {
         Window w=dialog.getWindow();
         if(w==null)return;
         w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-        w.setGravity(options!=null?Gravity.CENTER:Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        boolean mobileOptions=options!=null && screen.getResources().getConfiguration().screenWidthDp<=600;
+        w.setGravity(options!=null&&!mobileOptions?Gravity.CENTER:Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
         w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         if(options!=null){
-            // The original full list is a centered modal. Its short fade/slide
-            // has the same 24 dp travel as the search page.
+            // The modal is docked on phones and centered on larger screens.
             w.setWindowAnimations(0);
             dialog.show();
             SlintMotion.enter(dialog,visible,true,true);
@@ -247,9 +247,12 @@ final class NativeSheet {
         if(window==null)return;
         int display=screen.getResources().getDisplayMetrics().widthPixels;
         if(options!=null) {
-            window.setGravity(Gravity.CENTER);
-            window.setLayout(Math.max(dp(180),Math.min(display-dp(32),dp(560))),
-                Math.max(dp(180),Math.min(screen.mapView().getHeight()-dp(32),dp(740))));
+            boolean mobile=screen.getResources().getConfiguration().screenWidthDp<=600;
+            window.setGravity(mobile?Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL:Gravity.CENTER);
+            int width=mobile?display:Math.max(dp(180),Math.min(display-dp(32),dp(560)));
+            int top=screen.getResources().getConfiguration().screenHeightDp<=430?8:48;
+            int height=Math.max(dp(180),Math.min(screen.mapView().getHeight()-dp(mobile?top:32),dp(740)));
+            window.setLayout(width,height);
             return;
         }
         window.setGravity(Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
@@ -489,6 +492,8 @@ final class NativeSheet {
         body.addView(line,MATCH,WRAP);
     }
     private String mark(String title){
+        if(title.contains("Питьевая вода"))return "WATER";
+        if(title.contains("Слои GeoJSON"))return "LAYERS";
         if(title.contains("Слежение")) return "CLOCK";
         if(title.contains("Метро"))return "METRO";
         if(title.contains("транспорт") || title.contains("Транспорт") || title.contains("Автобус"))return "CITYBUS";
@@ -500,7 +505,8 @@ final class NativeSheet {
         if(title.contains("Закладки"))return "BOOKMARK";
         if(title.contains("интернета") || title.contains("Офлайн"))return "DOWNLOAD";
         if(title.contains("Время") || title.contains("Отправление"))return "CLOCK";
-        if(title.contains("Сортировка") || title.contains("Фильтры"))return "FILTERS";
+        if(title.contains("Сортировка"))return "SORT";
+        if(title.contains("Фильтры"))return "FILTERS";
         if(title.contains("Выбрано"))return "CHECK";
         return "MAP";
     }

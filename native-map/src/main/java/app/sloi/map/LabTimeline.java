@@ -65,7 +65,7 @@ class LabTimeline extends View {
             boolean numbered = !number.isEmpty();
             String full = numbered ? number + " · " + minute + " мин" : minute + " мин";
             String compact = numbered ? number + " · " + minute + "′" : minute + "′";
-            rows.add(new Part(segment, fill, ink(fill), full, compact, numbered ? number : minute + "′"));
+            rows.add(new Part(segment, fill, segment.mode().equals("wait")?(dark?0xfff3f6ff:0xff354061):ink(fill), full, compact, numbered ? number : minute + "′"));
             total += segment.seconds();
             spoken.add(name(segment.mode()) + (numbered ? " " + number : "") + ", " + minute + " мин");
         }
@@ -163,26 +163,57 @@ class LabTimeline extends View {
         return seconds < 60 ? "<1" : Long.toString(Math.round(seconds / 60));
     }
 
+    static String mark(String mode) {
+        return switch(mode) {
+            case "walk","transfer" -> "WALK";
+            case "bike","bicycle" -> "BIKE";
+            case "wait" -> "CLOCK";
+            case "metro","subway" -> "SUBWAY";
+            case "tram" -> "TRAM_ROUTE";
+            case "trolley","trolleybus" -> "TROLLEY_ROUTE";
+            case "train","rail" -> "TRAIN";
+            case "ferry" -> "FERRY";
+            case "bus" -> "BUS";
+            default -> "";
+        };
+    }
+
+    static boolean simple(List<Segment> segments) {
+        return !segments.isEmpty() && segments.stream().allMatch(s -> switch(s.mode()){
+            case "walk","bike","bicycle" -> true;
+            default -> false;
+        });
+    }
+
     private static String name(String mode) {
         return switch (mode) {
             case "walk" -> "Пешком";
-            case "bike" -> "Велосипед";
+            case "transfer" -> "Переход";
+            case "bike","bicycle" -> "Велосипед";
             case "wait" -> "Ожидание";
             case "bus" -> "Автобус";
             case "tram" -> "Трамвай";
             case "trolley" -> "Троллейбус";
-            case "metro" -> "Метро";
+            case "metro","subway" -> "Метро";
             default -> "Участок пути";
         };
     }
 
     private static int fill(Segment segment, boolean dark) {
         return switch (segment.mode()) {
-            case "walk" -> 0xff198452;
-            case "bike" -> 0xff117970;
+            case "walk","transfer" -> 0xff198452;
+            case "bike","bicycle" -> 0xff117970;
             case "wait" -> dark ? 0xff505b77 : 0xffdce1f0;
+            case "bus","tram","trolley","trolleybus","metro","subway","train","rail","ferry" -> transitColor(parseColor(segment.color()));
             default -> parseColor(segment.color());
         };
+    }
+
+    private static int transitColor(int color) {
+        int r=(int)Math.round(((color>>16)&255)*.8+0x14*.2);
+        int g=(int)Math.round(((color>>8)&255)*.8+0x20*.2);
+        int b=(int)Math.round((color&255)*.8+0x39*.2);
+        return 0xff000000|(r<<16)|(g<<8)|b;
     }
 
     private static int parseColor(String color) {
@@ -211,10 +242,11 @@ class LabTimeline extends View {
     }
 
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
-        float inset = Math.min(2 * density, height / 4f);
+        float inset = height <= 8*density ? 0 : Math.min(2*density,height/4f);
         bar.set(0, inset, width, height - inset);
         outline.reset();
-        outline.addRoundRect(bar, 8 * density, 8 * density, Path.Direction.CW);
+        float radius=Math.min(7*density,bar.height()/2);
+        outline.addRoundRect(bar,radius,radius,Path.Direction.CW);
     }
 
     /**
@@ -245,7 +277,7 @@ class LabTimeline extends View {
                 paint.setColor(dark ? 0xff272e3a : 0xfff7f8fa);
                 canvas.drawRect(left, bar.top, left + density, bar.bottom, paint);
             }
-            drawPartLabel(canvas, part, left, right);
+            if (bar.height() > 14*density) drawPartLabel(canvas, part, left, right);
             left = right;
         }
         canvas.restoreToCount(clipped);
@@ -263,20 +295,21 @@ class LabTimeline extends View {
     }
 
     private void drawPartLabel(Canvas canvas, Part part, float left, float right) {
-        float width = right - left - 8 * density;
-        if (width <= 0) return;
-        float iconWidth = 15 * density, gap = 4 * density;
-        String label = "";
-        boolean icon = false;
-        for (String candidate : new String[] {part.full(), part.compact(), part.shortLabel()}) {
-            float textWidth = paint.measureText(candidate);
-            if (width >= textWidth) {
-                label = candidate;
-                icon = width >= textWidth + gap + iconWidth;
-                break;
-            }
+        float width = right - left - 4 * density;
+        if (width <= 14*density) return;
+        float iconWidth=16*density,gap=3*density;
+        String label="";
+        String symbol=mark(part.segment().mode());
+        boolean icon=!symbol.isEmpty() && width>=iconWidth;
+        boolean numbered=!part.segment().number().isEmpty();
+        if(width>=35*density){
+            String candidate=numbered
+                ?(width>=97*density?part.full():width>=68*density?part.compact():part.shortLabel())
+                :(width>=56*density?part.full():part.shortLabel());
+            float available=width-(icon?iconWidth+gap:0);
+            if(paint.measureText(candidate)<=available)label=candidate;
+            else if(paint.measureText(part.shortLabel())<=available)label=part.shortLabel();
         }
-        if (label.isEmpty()) icon = width >= iconWidth;
         if (!icon && label.isEmpty()) return;
 
         int saved = canvas.save();
@@ -297,58 +330,7 @@ class LabTimeline extends View {
         canvas.restoreToCount(saved);
     }
 
-    /** Small original vector pictograms in a 15dp icon box. */
     private void drawIcon(Canvas canvas, String mode, float left, float centerY) {
-        int saved = canvas.save();
-        canvas.translate(left, centerY - 7.5f * density);
-        canvas.scale(density, density);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(1.5f);
-        paint.setStrokeCap(Paint.Cap.ROUND);
-        paint.setStrokeJoin(Paint.Join.ROUND);
-        switch (mode) {
-            case "walk" -> {
-                paint.setStyle(Paint.Style.FILL);
-                canvas.drawCircle(8.6f, 2.3f, 1.5f, paint);
-                paint.setStyle(Paint.Style.STROKE);
-                canvas.drawLine(7.8f, 5, 6.6f, 9.2f, paint);
-                canvas.drawLine(5, 7, 7.8f, 5, paint);
-                canvas.drawLine(7.8f, 5, 10.2f, 7.3f, paint);
-                canvas.drawLine(10.2f, 7.3f, 12.3f, 7.3f, paint);
-                canvas.drawLine(6.6f, 9.2f, 4.4f, 13.7f, paint);
-                canvas.drawLine(6.6f, 9.2f, 9.8f, 11.1f, paint);
-                canvas.drawLine(9.8f, 11.1f, 10.8f, 13.7f, paint);
-            }
-            case "bike" -> {
-                canvas.drawCircle(3.4f, 10.4f, 2.8f, paint);
-                canvas.drawCircle(11.6f, 10.4f, 2.8f, paint);
-                canvas.drawLine(3.4f, 10.4f, 6.1f, 5.6f, paint);
-                canvas.drawLine(6.1f, 5.6f, 9, 10.4f, paint);
-                canvas.drawLine(9, 10.4f, 3.4f, 10.4f, paint);
-                canvas.drawLine(9, 10.4f, 10.2f, 4.2f, paint);
-                canvas.drawLine(10.2f, 4.2f, 11.6f, 10.4f, paint);
-                canvas.drawLine(10.2f, 4.2f, 12.2f, 4.2f, paint);
-                canvas.drawLine(5.1f, 5.6f, 7, 5.6f, paint);
-            }
-            case "wait" -> {
-                canvas.drawCircle(7.5f, 7.5f, 5.5f, paint);
-                canvas.drawLine(7.5f, 7.5f, 7.5f, 4.1f, paint);
-                canvas.drawLine(7.5f, 7.5f, 10.2f, 9.1f, paint);
-            }
-            default -> {
-                canvas.drawRoundRect(3, 2.2f, 12, 12.2f, 2, 2, paint);
-                canvas.drawLine(3.7f, 7.2f, 11.3f, 7.2f, paint);
-                canvas.drawLine(4.6f, 12.2f, 4.6f, 13.5f, paint);
-                canvas.drawLine(10.4f, 12.2f, 10.4f, 13.5f, paint);
-                if (mode.equals("trolley") || mode.equals("tram")) {
-                    canvas.drawLine(6.2f, 2.2f, 7.7f, .7f, paint);
-                    canvas.drawLine(7.7f, .7f, 9.2f, 2.2f, paint);
-                }
-                paint.setStyle(Paint.Style.FILL);
-                canvas.drawCircle(5.2f, 9.6f, .8f, paint);
-                canvas.drawCircle(9.8f, 9.6f, .8f, paint);
-            }
-        }
-        canvas.restoreToCount(saved);
+        ClassicMapIcons.draw(canvas,mark(mode),paint.getColor(),left,centerY-8*density,16*density);
     }
 }

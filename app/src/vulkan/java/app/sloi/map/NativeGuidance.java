@@ -28,7 +28,6 @@ import android.widget.Toast;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
-import org.maplibre.android.camera.CameraUpdateFactory;
 import org.maplibre.android.geometry.LatLng;
 import org.maplibre.android.maps.MapLibreMap;
 import org.maplibre.android.maps.Style;
@@ -53,6 +52,7 @@ final class NativeGuidance {
     private static final long FIX_AGE = 30_000L;
     private static final String SOURCE = "native-guidance";
     private static final String GPS = "native-guidance-gps";
+    private static final String GPS_HALO = "native-guidance-gps-halo";
     private static final String TARGET = "native-guidance-target";
     private static final String WATCH = "native-guidance-vehicle";
     private static final String LABEL = "native-guidance-labels";
@@ -140,8 +140,10 @@ final class NativeGuidance {
         source = new GeoJsonSource(SOURCE, EMPTY);
         style.addSource(source);
         String rim = dark ? "#172339" : "#ffffff";
+        style.addLayer(new CircleLayer(GPS_HALO, SOURCE).withFilter(eq(get("kind"), "gps")).withProperties(
+            circleRadius(15f), circleColor("#2866da"),circleOpacity(.17f),circlePitchAlignment("viewport")));
         style.addLayer(new CircleLayer(GPS, SOURCE).withFilter(eq(get("kind"), "gps")).withProperties(
-            circleRadius(8f), circleColor("#3272e8"), circleStrokeColor(rim), circleStrokeWidth(3f),
+            circleRadius(8f), circleColor("#2866da"), circleStrokeColor("#ffffff"), circleStrokeWidth(2.5f),
             circlePitchAlignment("viewport")));
         style.addLayer(new CircleLayer(TARGET, SOURCE).withFilter(eq(get("kind"), "target")).withProperties(
             circleRadius(6f), circleColor("#a855f7"), circleStrokeColor(rim), circleStrokeWidth(2f),
@@ -197,6 +199,7 @@ final class NativeGuidance {
     }
 
     void manualMove() {
+        cancelMapLocate();
         if (!following) return;
         following = false;
         followButtonState();
@@ -204,8 +207,21 @@ final class NativeGuidance {
 
     void locate() {
         if (closed) return;
-        locating = true;
+        if(locating)return;
+        setLocating(true);
         requestLocation();
+    }
+
+    private void setLocating(boolean value) {
+        locating=value;
+        if(activity instanceof NativeMapActivity screen)screen.controls().locationBusy(value);
+    }
+
+    void cancelMapLocate() {
+        if(!locating)return;
+        setLocating(false);
+        if(pointCallback==null)main.removeCallbacks(originTimeout);
+        stopLocationIfIdle();
     }
 
     void origin(Consumer<LatLng> callback) {
@@ -392,8 +408,8 @@ final class NativeGuidance {
         scheduleFixExpiry(point);
         draw();
         if (locating) {
-            locating = false;
-            map.easeCamera(CameraUpdateFactory.newLatLngZoom(new LatLng(point), Math.max(15, map.getCameraPosition().zoom)), 350);
+            setLocating(false);
+            map.animateCamera(NativeMapActivity.centerPoint(map,new LatLng(point), Math.max(15.6, map.getCameraPosition().zoom)),520);
         }
         if (pointCallback != null && point.getAccuracy() <= 100) {
             Consumer<LatLng> callback = pointCallback;
@@ -422,8 +438,8 @@ final class NativeGuidance {
         LatLng position = new LatLng(point);
         if (firstCenter) {
             firstCenter = false;
-            map.easeCamera(CameraUpdateFactory.newLatLngZoom(position, Math.max(16, map.getCameraPosition().zoom)), 300);
-        } else map.easeCamera(CameraUpdateFactory.newLatLng(position), 280);
+            map.easeCamera(NativeMapActivity.centerPoint(map,position, Math.max(16, map.getCameraPosition().zoom)), 300);
+        } else map.easeCamera(NativeMapActivity.centerPoint(map,position,map.getZoom()), 280);
     }
 
     private void updateProgress(Location location) {
@@ -482,7 +498,7 @@ final class NativeGuidance {
     }
 
     private void cancelLocationRequest() {
-        locating = false;
+        setLocating(false);
         pointCallback = null;
         main.removeCallbacks(originTimeout);
         stopLocationIfIdle();
@@ -668,7 +684,7 @@ final class NativeGuidance {
         JSONArray fix = freshWatchCoordinates();
         LatLng point = fix == null ? new LatLng(request.latitude(), request.longitude())
             : new LatLng(fix.optDouble(1), fix.optDouble(0));
-        map.easeCamera(CameraUpdateFactory.newLatLngZoom(point, 15.7), 400);
+        map.easeCamera(NativeMapActivity.centerPoint(map,point, 15.7), 400);
     }
 
     boolean tap(LatLng point) {
@@ -752,6 +768,7 @@ final class NativeGuidance {
     private void updatePanel() {
         if (closed) return;
         boolean watching = draft != null || notificationPending != null || activeWatch();
+        if(activity instanceof NativeMapActivity screen)screen.controls().watching(watching);
         navigation.setVisibility(guidance ? View.VISIBLE : View.GONE);
         observation.setVisibility(watching ? View.VISIBLE : View.GONE);
         panel.setVisibility(guidance || watching ? View.VISIBLE : View.GONE);

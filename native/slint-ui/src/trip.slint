@@ -5,6 +5,7 @@ export component TripScene inherits Window {
     in property <bool> dark;
     in property <bool> active;
     in property <bool> can-start;
+    in property <bool> simple;
     in property <float> font-scale: 1;
     in property <string> duration;
     in property <string> distance;
@@ -17,7 +18,7 @@ export component TripScene inherits Window {
     private property <color> muted: dark ? #c3c7d4 : #454c5c;
     private property <color> primary: dark ? #9abbf5 : #305fbc;
     private property <color> on-primary: dark ? #142d54 : white;
-    private property <length> margin: 12px;
+    private property <length> margin: 16px;
     private property <length> start-width: root.width > 288px ? 86px : 76px;
 
     Rectangle {
@@ -71,7 +72,7 @@ export component TripScene inherits Window {
         }
         Timeline {
             x: root.margin;
-            y: parent.height - 37px; width: parent.width - root.margin*2; height: 28px;
+            y: root.simple ? parent.height - 15px : parent.height - 37px; width: parent.width - root.margin*2; height: root.simple ? 6px : 24px;
             font-size: 12px*root.font-scale; stages: root.stages;
         }
     }

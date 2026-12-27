@@ -2,14 +2,14 @@ use super::*;
 use serde_json::Value;
 use slint::{Color, ModelRc, VecModel};
 
-use super::ui::{TransitEntry, TransitPanel};
+use super::ui::{TransitChip, TransitEntry, TransitPanel};
 
 struct Transit {
     panel: TransitPanel,
     action: Rc<Cell<i32>>,
 }
 
-fn rows(data: &Value) -> (ModelRc<TransitEntry>, f32) {
+fn rows(data: &Value, chip_width: Option<f32>) -> (ModelRc<TransitEntry>, f32) {
     let mut start = 0.;
     let values = data
         .as_array()
@@ -17,7 +17,30 @@ fn rows(data: &Value) -> (ModelRc<TransitEntry>, f32) {
         .flatten()
         .map(|row| {
             let label = row["label"].as_str().unwrap_or_default();
-            let extent = 46. + label.chars().count() as f32 * 9.;
+            let mut extent = 46. + label.chars().count() as f32 * 9.;
+            let mut chips = Vec::new();
+            if let Some(width) = chip_width {
+                let mut x = 0.;
+                let mut y = 0.;
+                for raw in row["chips"].as_array().into_iter().flatten() {
+                    let label = raw["label"].as_str().unwrap_or_default();
+                    let size = (37. + label.chars().count() as f32 * 9.).min(width);
+                    if x > 0. && x + size > width {
+                        x = 0.;
+                        y += 34.;
+                    }
+                    chips.push(TransitChip {
+                        label: label.into(),
+                        mark: raw["mark"].as_str().unwrap_or_default().into(),
+                        tint: Color::from_argb_encoded(raw["tint"].as_i64().unwrap_or(0) as u32),
+                        x,
+                        y,
+                        width: size,
+                    });
+                    x += size + 6.;
+                }
+                extent = if chips.is_empty() { 38. } else { 72. + y };
+            }
             let item = TransitEntry {
                 label: label.into(),
                 detail: row["detail"].as_str().unwrap_or_default().into(),
@@ -28,8 +51,9 @@ fn rows(data: &Value) -> (ModelRc<TransitEntry>, f32) {
                 selected: row["selected"].as_bool().unwrap_or(false),
                 start,
                 extent,
+                chips: ModelRc::new(VecModel::from(chips)),
             };
-            start += extent + 6.;
+            start += extent + if chip_width.is_some() { 4. } else { 6. };
             item
         })
         .collect::<Vec<_>>();
@@ -49,11 +73,20 @@ impl scene::Panel for Transit {
         panel.set_watching(data["watching"] == true);
         panel.set_loading(data["loading"] == true);
         panel.set_route_name(data["route"].as_str().unwrap_or_default().into());
-        let (recent, width) = rows(&data["recent"]);
+        let (recent, width) = rows(&data["recent"], None);
         panel.set_recent_length(width);
         panel.set_recent(recent);
-        panel.set_lines(rows(&data["lines"]).0);
-        panel.set_entries(rows(&data["items"]).0);
+        panel.set_lines(rows(&data["lines"], None).0);
+        let width = data["width"].as_f64().unwrap_or(380.) as f32;
+        let padding = if width < 340. { 20. } else { 28. };
+        let chip_width = if data["metro"] == true {
+            None
+        } else {
+            Some((width - padding - 20.).max(60.))
+        };
+        let (items, height) = rows(&data["items"], chip_width);
+        panel.set_entries(items);
+        panel.set_preset_length(height);
         panel.set_metro(data["metro"] == true);
     }
     fn action(&self) -> i32 {

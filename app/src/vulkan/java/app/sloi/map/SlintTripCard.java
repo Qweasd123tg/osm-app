@@ -27,7 +27,8 @@ final class SlintTripCard extends FrameLayout {
         super(context);
         this.fallback=fallback;
         float density=getResources().getDisplayMetrics().density;
-        cardHeight=Math.round(89*density* Math.max(1f,getResources().getConfiguration().fontScale));
+        boolean simple=LabTimeline.simple(route.timeline());
+        cardHeight=Math.round((simple?72:89)*density*Math.max(1f,getResources().getConfiguration().fontScale));
         scene=SlintScene.create(context,SlintScene.TRIP,command->{
             if(command==1&&start!=null)start.run();
         },this::useFallback);
@@ -42,6 +43,7 @@ final class SlintTripCard extends FrameLayout {
                 .put("duration",title[0])
                 .put("distance",title.length>1?title[1]:"")
                 .put("active",active)
+                .put("simple",simple)
                 .put("start",start!=null)
                 .put("timeline",encode(timeline));
             scene.update(model.toString(),dark);
@@ -57,15 +59,7 @@ final class SlintTripCard extends FrameLayout {
     private static String encode(LabTimeline timeline) {
         StringBuilder body=new StringBuilder();
         for(LabTimeline.Part part:timeline.parts()){
-            String icon=switch(part.segment().mode()){
-                case "wait" -> "CLOCK";
-                case "walk" -> "WALK";
-                case "bike" -> "BIKE";
-                case "metro" -> "METRO";
-                case "tram" -> "TRAM";
-                case "trolley" -> "TROLLEY";
-                default -> "BUS";
-            };
+            String icon=LabTimeline.mark(part.segment().mode());
             body.append(part.segment().seconds()).append('\t').append(part.fill()).append('\t')
                 .append(part.ink()).append('\t').append(icon).append('\t')
                 .append(clean(part.full())).append('\t').append(clean(part.shortLabel())).append('\n');

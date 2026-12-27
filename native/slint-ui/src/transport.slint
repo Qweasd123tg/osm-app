@@ -1,25 +1,28 @@
 import { Glyph } from "icons.slint";
 
+export struct TransitChip { label:string, mark:string, tint:color, x:float, y:float, width:float }
+
 export struct TransitEntry {
     label: string, detail: string, number: string, mark: string, tint: color,
-    command: int, selected: bool, start: float, extent: float,
+    command: int, selected: bool, start: float, extent: float, chips: [TransitChip],
 }
 
 component Control inherits Rectangle {
     in property <string> label;
     in property <string> mark;
     in property <length> size: 14px;
+    in property <length> mark-size: 18px;
     in property <color> ink;
     in property <color> fill;
     in property <color> symbol: ink;
     callback activate();
     border-radius: 14px;
-    background: press.pressed ? fill.mix(ink, 0.86) : fill;
+    background: press.pressed ? fill.mix(ink, 0.92) : fill;
     animate background {duration: 130ms;}
-    private property <length> before: root.mark == "" ? 0px : 18px + (root.label == "" ? 0px : 7px);
+    private property <length> before: root.mark == "" ? 0px : root.mark-size + (root.label == "" ? 0px : 7px);
     private property <length> begin: max(3px, (self.width - copy.preferred-width - self.before)/2);
     if root.mark != "": Glyph {
-        name: root.mark; ink: root.symbol; width: 18px; height: self.width;
+        name: root.mark; ink: root.symbol; width: root.mark-size; height: self.width;
         x: root.label == "" ? (parent.width - self.width)/2 : root.begin;
     }
     copy := Text {
@@ -42,6 +45,7 @@ export component TransitPanel inherits Window {
     in property <[TransitEntry]> entries;
     in property <[TransitEntry]> recent;
     in property <float> recent-length;
+    in property <float> preset-length;
     in property <float> font-scale: 1;
     callback chosen(int);
     default-font-family: "Roboto";
@@ -60,9 +64,11 @@ export component TransitPanel inherits Window {
     private property <bool> entering;
     private property <bool> stops: route-name != "";
     private property <length> recent-space: recent.length > 0 ? 52px : 0px;
-    private property <length> tools-y: 106px + recent-space + entries.length * 64px;
-    changed metro => { root.entering = true; }
-    changed route-name => { root.entering = true; }
+    private property <length> recent-y: 106px + root.preset-length * 1px;
+    private property <length> tools-y: root.recent-y + recent-space;
+    property <length> metro-scroll: 0px;
+    changed metro => { root.entering = true; root.metro-scroll = 0px; }
+    changed route-name => { root.entering = true; root.metro-scroll = 0px; }
     Timer { interval: 16ms; running: root.entering; triggered => { root.entering = false; } }
 
     Rectangle { background: root.paper; border-radius: 24px; }
@@ -92,7 +98,7 @@ export component TransitPanel inherits Window {
     }
     Control {
         x: root.width - root.pad - 39px; y: 21px; width: 44px; height: 44px;
-        mark: "CLOSE"; ink: root.muted; activate => { root.chosen(3); }
+        mark: "CLOSE"; mark-size: 22px; ink: root.muted; activate => { root.chosen(3); }
     }
     body := Rectangle {
         x: root.pad + (root.entering ? (root.metro ? 12px : -12px) : 0px);
@@ -113,14 +119,14 @@ export component TransitPanel inherits Window {
             }
             for title[i] in ["Все маршруты",root.entries.length==0 ? "Создать набор" : "Изменить наборы"]: Control {
                 x: i*(self.width+8px); y: 54px; width: (root.full - 8px)/2; height: 44px;
-                label: title; mark: self.width < 144px ? "" : i==0 ? "ROUTE" : "PLUS";
-                size: min(13px*root.font-scale,self.width < 142px ? 12px : 14px);
+                label: title; mark: root.width < 360px ? "" : i==0 ? "ROUTE" : root.entries.length==0 ? "PLUS" : "EDIT"; mark-size: 19px;
+                size: 13px*root.font-scale;
                 ink: i==1 ? root.accent : root.all ? (root.dark ? #142d54 : white) : root.ink;
                 fill: i==1 ? root.soft : root.all ? root.primary : root.container;
                 activate => { root.chosen(6+i); }
             }
             if root.recent.length>0: Flickable {
-                x: 0px; y: 106px; height: 44px; width: root.full;
+                x: 0px; y: root.recent-y; height: 44px; width: root.full;
                 content-height: self.height; content-width: max(self.width, 69px + root.recent-length*1px);
                 Text { x: 0px; text: "Недавние"; color: root.muted; font-size: 12px; }
                 for item in root.recent: Control {
@@ -130,12 +136,20 @@ export component TransitPanel inherits Window {
                 }
             }
             for item[i] in root.entries: Rectangle {
-                x: 0px; y: 106px + root.recent-space + i*64px; width: root.full; height: 60px;
-                border-radius: 15px; background: preset.pressed ? root.strong : item.selected ? root.soft : root.container;
-                Text { x: 14px; y: 8px; height: 22px; width: parent.width - 28px; overflow: elide;
-                    font-size: 15px; font-weight: 550; text: item.label; color: root.ink; }
-                Text { x: 14px; y: 31px; height: 20px; width: parent.width - 28px; overflow: elide;
-                    font-size: 13px; text: item.detail; color: root.muted; }
+                x: 0px; y: 106px + item.start*1px; width: root.full; height: item.extent*1px;
+                border-radius: 14px;
+                background: preset.pressed ? root.strong : item.selected ? root.soft : transparent;
+                animate background { duration: 140ms; }
+                Text { x: 10px; y: 10px; height: 18px; width: parent.width - 20px; overflow: elide;
+                    font-size: 14px; font-weight: 600; text: item.label; color: root.ink; }
+                for chip in item.chips: Rectangle {
+                    x: 10px + chip.x*1px; y: 34px + chip.y*1px;
+                    width: chip.width*1px; height: 28px; border-radius: 8px;
+                    background: item.selected ? root.paper : root.container;
+                    Glyph { x: 7px; name: chip.mark; ink: chip.tint; width:18px; height:18px; }
+                    Text { x: 30px; width: parent.width - 37px; height: parent.height; text: chip.label;
+                           font-size: 14px; font-weight: 650; vertical-alignment:center; overflow:elide; color:root.ink; }
+                }
                 preset := TouchArea { clicked => {root.chosen(item.command);} }
             }
             if root.live: Control {
@@ -156,10 +170,10 @@ export component TransitPanel inherits Window {
             for item[i] in root.lines: Rectangle {
                 width: (root.full + 3px) / root.lines.length - 3px;
                 x: (self.width+3px)*i; y: 0px; height: 44px; border-radius: 14px;
-                background: pick.pressed || item.selected ? root.strong : transparent;
+                background: pick.pressed ? root.strong : item.selected ? (i==0 ? root.container : root.strong) : transparent;
                 if i == 0: Text {text: "Все"; font-size: 13px; color: root.ink; horizontal-alignment: center;}
                 if i != 0: Rectangle {
-                    width: 28px; height: 28px; border-radius: 10px; background: item.tint;
+                    width: 28px; height: 28px; border-radius: 9px; background: item.tint;
                     Text { text: item.number; font-size: 14px; font-weight: 600; color: #fff; horizontal-alignment: center; }
                 }
                 pick := TouchArea { clicked => { root.chosen(item.command); } }
@@ -171,28 +185,29 @@ export component TransitPanel inherits Window {
             list := Flickable {
                 x: 0px; y: root.stops ? 75px : 48px; height: max(0px,parent.height - self.y);
                 width: root.full; content-width: self.width; content-height: max(self.height,root.entries.length*44px);
-                changed content-height => {self.content-y=0px;}
+                content-y <=> root.metro-scroll;
                 for item[i] in root.entries: Rectangle {
                     width: root.full; height: 44px; y: i*44px;
                     if self.y + self.height >= -list.content-y - 60px && self.y <= -list.content-y + list.height + 60px: Rectangle {
-                        background: select.pressed ? root.container : transparent; border-radius: 12px;
+                        background: select.pressed ? root.container : item.selected && root.stops ? root.soft : transparent;
+                        border-radius: 14px;
                         if !root.stops: Rectangle {
-                            x: 7px; width: 28px; height: 28px; border-radius: 10px; background: item.tint;
+                            x: 7px; width: 28px; height: 28px; border-radius: 9px; background: item.tint;
                             Text {text: item.number; color: white; font-size: 14px; font-weight: 600; horizontal-alignment: center;}
                         }
                         if !root.stops: Glyph { name: "CHEVRON"; ink: root.muted; x: parent.width - 24px; width: 18px; height: 18px; }
                         if root.stops: Rectangle {
-                            x: 15px; width: 2px; background: item.tint.transparentize(0.46);
+                            x: 15px; width: 2px; background: item.tint.mix(root.paper,0.46);
                             y: i==0 ? 22px : 0px;
                             height: i==0 || i==root.entries.length - 1 ? 22px : 44px;
                         }
                         if root.stops: Rectangle {
                             x: 11px; width: 10px; height: 10px; border-radius: 5px;
-                            border-width: 2px; border-color: item.tint; background: root.paper;
+                            border-width: 2px; border-color: item.tint; background: item.selected ? item.tint : root.paper;
                         }
                         Text {
                             x: root.stops ? 40px : 47px; width: parent.width - self.x - (root.stops ? 4px : 26px);
-                            text: item.label; font-size: 14px*root.font-scale; color: root.ink; overflow: elide;
+                            text: item.label; font-size: 14px*root.font-scale; color: item.selected && root.stops ? root.accent : root.ink; overflow: elide;
                         }
                         select := TouchArea { clicked => {root.chosen(item.command);} }
                     }

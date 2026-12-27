@@ -29,69 +29,87 @@ slint::slint! {
     import { MarkSEARCH, MarkROUTE, MarkBUS } from "icons.slint";
     export component Dock inherits Window {
         in property <bool> dark;
-        in property <bool> live;
-        in property <bool> trip;
+        in property <bool> watching;
+        in property <bool> reduced-motion;
         in property <float> font-scale: 1;
         callback chosen(int);
         private property <color> primary: dark ? #9abbf5 : #305fbc;
         private property <color> on-primary: dark ? #142d54 : #fff;
         private property <color> selected: dark ? #2c3b54 : #e4edff;
         private property <color> selected-ink: dark ? #bdd2f8 : #224f9e;
-        private property <color> surface: dark ? rgb(30,33,39) : #fff;
-        private property <color> muted: dark ? #343a45 : #e7ebf2;
+        private property <color> surface: dark ? #1e2127 : #fff;
         private property <color> ink: dark ? #e7e9ed : #1e2430;
-        private property <length> route-width: self.width < 324px ? 90px : 118px;
+        private property <length> route-width: 118px;
         background: transparent;
         default-font-family: "Roboto";
         Rectangle {
             background: root.surface;
-            border-radius: self.height / 2;
+            border-radius: 25px;
         }
-        Rectangle {
-            x: 5px; y: 5px; height: parent.height - 10px; width: route.x - 8px;
-            border-radius: self.height / 2;
-            background: search.pressed ? root.selected : transparent;
-            MarkSEARCH {
-                x: 11px; y: (parent.height - 24px) / 2; width: 24px; height: 24px;
-                fill: root.selected-ink;
+        search := TouchArea {
+            x: 6px; y: 6px;
+            height: parent.height - 12px; width: route.x - self.x - 4px;
+            Rectangle {
+                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                height: parent.height * (search.pressed ? 0.98 : 1); width: parent.width * (search.pressed ? 0.98 : 1);
+                animate x, y, width, height { duration: root.reduced-motion ? 0ms : 160ms; easing: ease; }
+                border-radius: 19px;
+                MarkSEARCH {
+                    x: 10px; y: (parent.height - 24px) / 2; width: 24px; height: 24px;
+                    fill: root.selected-ink;
+                }
+                Text {
+                    x: 45px; width: parent.width - self.x - 4px; height: parent.height;
+                    text: "Поиск"; color: root.ink;
+                    font-weight: 500; font-size: 16px * root.font-scale;
+                    vertical-alignment: center; overflow: elide;
+                }
             }
-            Text {
-                x: 46px; width: parent.width - self.x - 3px; height: parent.height;
-                text: "Поиск"; color: root.ink;
-                font-weight: 500; font-size: 16px * root.font-scale;
-                vertical-alignment: center; overflow: elide;
-            }
-            search := TouchArea { clicked => { root.chosen(1); } }
+            clicked => { root.chosen(1); }
         }
-        route := Rectangle {
+        route := TouchArea {
             x: bus.x - self.width - 4px; y: 6px;
             width: root.route-width; height: parent.height - 12px;
-            border-radius: self.height / 2;
-            background: plan.pressed ? root.primary.darker(12%) : root.trip ? root.selected : root.primary;
-            private property <color> foreground: (root.trip && !plan.pressed) ? root.selected-ink : root.on-primary;
-            if root.route-width >= 110px : MarkROUTE {
-                x: 13px; y: (parent.height - 22px) / 2; width: 22px; height: 22px;
-                fill: route.foreground;
+            Rectangle {
+                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                width: parent.width * (route.pressed ? 0.98 : 1); height: parent.height * (route.pressed ? 0.98 : 1);
+                animate x, y, width, height { duration: root.reduced-motion ? 0ms : 160ms; easing: ease; }
+                border-radius: 19px;
+                background: root.primary;
+                MarkROUTE {
+                    x: 14px; y: (parent.height - 22px) / 2; width: 22px; height: 22px;
+                    fill: root.on-primary;
+                }
+                Text {
+                    x: 43px; width: parent.width - self.x - 10px; height: parent.height;
+                    text: "Маршрут"; color: root.on-primary;
+                    font-weight: 500; font-size: 14px * root.font-scale;
+                    horizontal-alignment: left; vertical-alignment: center; overflow: elide;
+                }
             }
-            Text {
-                x: parent.width >= 110px ? 29px : 0px;
-                width: parent.width - self.x - (self.x > 0px ? 6px : 0px); height: parent.height;
-                text: "Маршрут"; color: route.foreground;
-                font-weight: 600; font-size: 14px * root.font-scale;
-                horizontal-alignment: center; vertical-alignment: center; overflow: elide;
-            }
-            plan := TouchArea { clicked => { root.chosen(2); } }
+            clicked => { root.chosen(2); }
         }
-        bus := Rectangle {
+        bus := TouchArea {
             x: parent.width - self.width - 6px; y: 6px;
             height: parent.height - 12px; width: self.height;
-            border-radius: 19px;
-            background: vehicle.pressed ? root.primary : root.live ? root.muted : root.selected;
-            MarkBUS {
-                x: (parent.width - 24px) / 2; y: self.x; width: 24px; height: 24px;
-                fill: vehicle.pressed ? root.on-primary : root.selected-ink;
+            Rectangle {
+                x: (parent.width - self.width)/2; y: (parent.height - self.height)/2;
+                width: parent.width * (bus.pressed ? 0.98 : 1); height: parent.height * (bus.pressed ? 0.98 : 1);
+                animate x, y, width, height { duration: root.reduced-motion ? 0ms : 160ms; easing: ease; }
+                border-radius: 19px;
+                background: root.selected;
+                MarkBUS {
+                    x: (parent.width - 22px) / 2; y: (parent.height - 22px) / 2;
+                    width: 22px; height: 22px; fill: root.selected-ink;
+                }
+                if root.watching : Rectangle {
+                    x: parent.width - self.width - 3px; y: 3px;
+                    width: 9px; height: 9px;
+                    border-radius: 5px; background: root.primary;
+                    border-width: 2px; border-color: root.surface;
+                }
             }
-            vehicle := TouchArea { clicked => { root.chosen(3); } }
+            clicked => { root.chosen(3); }
         }
     }
 }
@@ -158,8 +176,8 @@ impl Toolbar {
             self.size = size;
         }
         self.dock.set_dark(f.flags & 1 != 0);
-        self.dock.set_live(f.flags & 2 != 0);
-        self.dock.set_trip(f.flags & 4 != 0);
+        self.dock.set_watching(f.flags & 2 != 0);
+        self.dock.set_reduced_motion(f.flags & 4 != 0);
         self.dock.set_font_scale(f.font_scale);
         let button = PointerEventButton::Left;
         let position = LogicalPosition::new(f.x / f.density, f.y / f.density);
@@ -188,6 +206,7 @@ impl Toolbar {
             renderer.render(pixels, f.width);
         });
         self.action.take() | if changed { 8 } else { 0 }
+            | if self.window.has_active_animations() { 16 } else { 0 }
     }
 }
 
@@ -306,7 +325,7 @@ mod tests {
             height: 58,
             density: 1.,
             font_scale: 1.,
-            flags: 2,
+            flags: 2|4,
             event: -1,
             x: 0.,
             y: 29.,
@@ -314,6 +333,14 @@ mod tests {
         assert_eq!(render(1, frame, &mut pixels), 8);
         assert_eq!(pixels[0].alpha, 0);
         assert_eq!(pixels[29 * 380 + 126].alpha, 255);
+        // Only an active watch changes the always-tonal transport button.
+        let dot=13*380+366;
+        let watched=pixels[dot];
+        frame.flags=4;
+        assert_eq!(render(1, frame, &mut pixels), 8);
+        let idle=pixels[dot];
+        assert!(watched.blue>watched.red);
+        assert!(idle.red>watched.red);
         for (x, index) in [(40., 1), (274., 2), (347., 3)] {
             frame.event = 0;
             frame.x = x;
@@ -325,7 +352,7 @@ mod tests {
         render(1, frame, &mut pixels);
         frame.event = 3;
         assert_eq!(render(1, frame, &mut pixels) & 7, 0);
-        frame.flags = 1;
+        frame.flags = 1|4;
         frame.event = -1;
         assert_eq!(render(1, frame, &mut pixels), 8);
         assert!(pixels[29 * 380 + 126].red < 80);

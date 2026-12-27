@@ -34,6 +34,8 @@ impl Panel for EditorPanel {
         v.set_dark(dark);
         v.set_font_scale(font_scale);
         v.set_category_mode(flag(&model, "categoryMode"));
+        v.set_footer_only(flag(&model, "footerOnly"));
+        v.set_hide_footer(flag(&model, "hideFooter"));
         v.set_journey(flag(&model, "journey"));
         v.set_name_visible(flag(&model, "nameVisible"));
         v.set_name_focused(flag(&model, "nameFocused"));

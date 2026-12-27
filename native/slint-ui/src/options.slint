@@ -15,6 +15,7 @@ export struct RouteOption {
     metrics: string,
     stages: [Stage],
     selected: bool,
+    simple: bool,
 }
 
 component OptionCard inherits Rectangle {
@@ -26,6 +27,8 @@ component OptionCard inherits Rectangle {
     in property <color> card;
     in property <color> active;
     in property <color> marker-background;
+    in property <color> primary;
+    in property <bool> dark;
     in property <float> font-scale;
     callback chosen(int);
     border-top-left-radius: first ? 20px : 4px;
@@ -50,7 +53,9 @@ component OptionCard inherits Rectangle {
         for ride[i] in root.route.rides: Rectangle {
             x: i*(parent.slot+4px); width: parent.slot; height: parent.height;
             border-radius: 8px; background: root.marker-background;
-            Glyph { x: 6px; width: 18px; height: 18px; name: ride.mark; ink: root.muted; }
+            Glyph { x: 6px; width: 18px; height: 18px; name: ride.mark; ink: ride.mark=="TRAM_ROUTE" ? (root.dark?#ffaa81:#a3452b) :
+                ride.mark=="TROLLEY_ROUTE" ? (root.dark?#eac36c:#987021) :
+                ride.mark=="SUBWAY" ? (root.dark?#d0a8eb:#83529e) : root.primary; }
             Text {
                 x: 27px; width: max(1px,parent.width - 30px); height: parent.height;
                 text: ride.number; font-size: 13px * root.font-scale; color: root.ink;
@@ -64,7 +69,7 @@ component OptionCard inherits Rectangle {
         vertical-alignment: center; wrap: word-wrap; overflow: elide;
     }
     if root.route.stages.length > 0: Timeline {
-        x: 16px; y: 97px; width: parent.width - 32px; height: 28px;
+        x: 16px; y: 97px; width: parent.width - 32px; height: root.route.simple ? 6px : 24px;
         stages: root.route.stages; font-size: 12px * root.font-scale;
     }
     Text {
@@ -82,6 +87,7 @@ export component RouteOptions inherits Window {
     in property <bool> focused;
     in property <bool> filters;
     in property <bool> dark;
+    in property <bool> mobile;
     in property <float> font-scale: 1;
     in property <int> revision;
     callback chosen(int);
@@ -97,7 +103,10 @@ export component RouteOptions inherits Window {
     private property <color> selected: dark ? #334a70 : #d7e3ff;
     private property <length> row-height: 178px + (font-scale - 1)*144px;
     Rectangle {
-        border-radius: 28px; background: root.surface; clip: true;
+        border-top-left-radius: 28px; border-top-right-radius: 28px;
+        border-bottom-left-radius: root.mobile ? 0px : 28px;
+        border-bottom-right-radius: root.mobile ? 0px : 28px;
+        background: root.surface; clip: true;
         Text { x: 16px; y: 16px; width: max(1px,parent.width - (root.filters ? 158px : 86px)); height: 48px;
             text: "Все варианты"; font-size: 24px * root.font-scale; font-weight: 500; color: root.ink;
             vertical-alignment: center; overflow: elide; }
@@ -140,7 +149,7 @@ export component RouteOptions inherits Window {
                     && self.y <= -list.content-y + list.height + root.row-height: OptionCard {
                     route: route; first: i==0; last: i==root.routes.length - 1;
                     ink: root.ink; muted: root.muted; card: root.card; active: root.selected; font-scale: root.font-scale;
-                    marker-background: root.surface;
+                    marker-background: root.surface; primary: root.primary; dark: root.dark;
                     chosen(id) => { root.chosen(id); }
                 }
             }

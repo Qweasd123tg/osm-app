@@ -6,7 +6,6 @@ import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
 import android.graphics.PointF;
 import android.graphics.RectF;
 import android.graphics.Typeface;
@@ -84,7 +83,8 @@ final class NativeMetroLayer {
         if(saved!=null){on=saved.enabled();showEntrances=saved.settings().optBoolean("entrances",true);}
         else if(preferences.contains("enabled")||preferences.contains("entrances"))
             modules.migrate("spb-metro",on,NativePlacesStore.object("entrances",showEntrances));
-        chosen=preferences.getString("line","");
+        chosen=saved!=null?saved.settings().optString("selectedLine",preferences.getString("line",""))
+            :preferences.getString("line","");
         if(!chosen.isEmpty()&&!chosen.matches("[1-6]"))chosen="";
         limit=preferences.getInt("distance",0);
         if(limit< -1||limit>100000)limit=0;
@@ -111,23 +111,28 @@ final class NativeMetroLayer {
         style.addSource(rails);style.addSource(stops);style.addSource(doors);
         style.addImage(SPRITE,icon());
         LineLayer lines=new LineLayer(LINES,LINES).withProperties(lineColor(toColor(get("color"))),lineOpacity(.9f),
-            lineWidth(interpolate(linear(),zoom(),stop(8,2),stop(12,3.5f),stop(16,5.5f))),lineJoin("round"),lineCap("round"));
+            lineWidth(3f),lineJoin("round"),lineCap("round"));
         // The route planner must retain the visible priority when it follows rail tracks.
         if(style.getLayer("trip-background")!=null)style.addLayerBelow(lines,"trip-background");else style.addLayer(lines);
         layers.add(lines);
         SymbolLayer symbols=new SymbolLayer(STATIONS,STATIONS).withProperties(
-            iconImage(SPRITE),iconAnchor("center"),iconAllowOverlap(false),iconOpacity(get("opacity")),
+            iconImage(SPRITE),iconAnchor("center"),iconAllowOverlap(true),iconIgnorePlacement(true),iconPadding(0f),iconOpacity(get("opacity")),
             iconPitchAlignment("viewport"),iconRotationAlignment("viewport"),iconSize(1f));
         SymbolLayer names=new SymbolLayer(STATION_NAMES,STATIONS).withProperties(textField(get("name")),
-            textFont(new String[]{"Noto Sans Regular"}),textSize(12f),textColor(dark?"#b5d2ff":"#253e58"),
-            textHaloColor(dark?"#20252f":"#ffffff"),textHaloWidth(1.5f),textAnchor("left"),
-            textOffset(new Float[]{1.2f,0f}),textMaxWidth(12f),textOpacity(get("opacity")));
-        SymbolLayer entrances=new SymbolLayer(ENTRANCES,ENTRANCES).withProperties(iconImage(SPRITE),iconSize(.76f),
-            iconAllowOverlap(false),iconPitchAlignment("viewport"),iconRotationAlignment("viewport"));
+            textFont(new String[]{"Noto Sans Regular"}),textSize(12f),textColor(dark?"#d8e7fa":"#253e58"),
+            textHaloColor(dark?"#20252f":"#ffffff"),textHaloWidth(1.5f),textAnchor("top"),
+            textOffset(new Float[]{0f,.84f}),textMaxWidth(12f),textOpacity(get("opacity")));
+        SymbolLayer entrances=new SymbolLayer(ENTRANCES,ENTRANCES).withProperties(iconImage(SPRITE),iconSize(1f),
+            iconAllowOverlap(true),iconIgnorePlacement(true),iconPadding(0f),iconPitchAlignment("viewport"),iconRotationAlignment("viewport"));
         SymbolLayer refs=new SymbolLayer(ENTRANCE_NAMES,ENTRANCES).withProperties(textField(get("ref")),
-            textSize(11f),textColor(dark?"#b5d2ff":"#253e58"),textHaloColor(dark?"#20252f":"#ffffff"),
-            textHaloWidth(1f),textAnchor("left"),textOffset(new Float[]{1f,0f}),textFont(new String[]{"Noto Sans Regular"}));
-        for(Layer layer:new Layer[]{symbols,names,entrances,refs}){style.addLayer(layer);layers.add(layer);}
+            textSize(12f),textColor(dark?"#b5d2ff":"#253e58"),textHaloColor(dark?"#20252f":"#ffffff"),
+            textHaloWidth(1.5f),textAnchor("left"),textOffset(new Float[]{.78f,0f}),textFont(new String[]{"Noto Sans Bold"}));
+        // A metro entrance must not cover the selected tram or its badge.
+        for(Layer layer:new Layer[]{symbols,names,entrances,refs}){
+            if(style.getLayer("trip-background")!=null)style.addLayerBelow(layer,"trip-background");
+            else style.addLayer(layer);
+            layers.add(layer);
+        }
         for(Layer layer:layers)layer.setProperties(visibility("none"));
         currentlyVisible=false;
         configureZoom();
@@ -135,15 +140,12 @@ final class NativeMetroLayer {
         if(on)rebuild(false);
     }
     private Bitmap icon(){
-        int px=Math.round(24*activity.getResources().getDisplayMetrics().density);
+        int px=48;
         Bitmap image=Bitmap.createBitmap(px,px,Bitmap.Config.ARGB_8888);
-        image.setDensity(activity.getResources().getDisplayMetrics().densityDpi);
-        Canvas canvas=new Canvas(image);canvas.scale(px/24f,px/24f);
-        Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);paint.setColor(dark?0xff326995:0xff005da8);
-        canvas.drawCircle(12,12,10.8f,paint);
-        paint.setColor(Color.WHITE);paint.setTypeface(Typeface.create("sans-serif",Typeface.BOLD));
-        paint.setTextAlign(Paint.Align.CENTER);paint.setTextSize(14);
-        canvas.drawText("М",12,12-(paint.ascent()+paint.descent())/2,paint);
+        image.setDensity(480);
+        Canvas canvas=new Canvas(image);
+        ClassicMapIcons.draw(canvas,dark?"MAP_METRO_NIGHT":"MAP_METRO_DAY",
+            dark?0xff326995:0xff005da8,0,0,px);
         return image;
     }
     private void configureZoom(){
@@ -178,7 +180,7 @@ final class NativeMetroLayer {
     private void persist(){
         preferences.edit().putBoolean("enabled",on).putBoolean("entrances",showEntrances)
             .putString("line",chosen).putInt("distance",limit).apply();
-        modules.save("spb-metro",on,NativePlacesStore.object("entrances",showEntrances));
+        modules.save("spb-metro",on,NativePlacesStore.object("entrances",showEntrances,"selectedLine",chosen));
     }
     private void rebuild(boolean openMenu){
         cancel();
@@ -273,6 +275,19 @@ final class NativeMetroLayer {
             Color.blue(parsed)+(255-Color.blue(parsed))/3);
     }
     String panelSelected() { return chosen; }
+    // Leaving the metro panel returns to showing every line. The layer itself
+    // stays enabled, exactly like resetMetroSelection in transport-ui.js.
+    void panelResetSelection() {
+        if(chosen.isEmpty())return;
+        chosen="";
+        persist();
+        if(on)rebuild(false);
+    }
+
+    void panelFocusStation(Station station,int bottomPadding){
+        if(activity instanceof NativeMapActivity screen)
+            NativeMapActivity.focusStop(map,screen.mapView(),latLng(station.point()),bottomPadding);
+    }
     void panelHide() {
         chosen="";
         if(on)enable(false);else persist();
@@ -327,7 +342,7 @@ final class NativeMetroLayer {
         accesses.setOnCheckedChangeListener((v,checked)->{showEntrances=checked;persist();configureZoom();rebuild(false);});
         hint(list,"Схема, станции и входы доступны без сети.");
         row(list,"Все линии",chosen.isEmpty()?"Выбрано":"Показать всю схему",null,()->{
-            chosen="";preferences.edit().putString("line",chosen).apply();enable(true);rebuild(false);menu();
+            chosen="";enable(true);persist();rebuild(false);menu();
         });
         for(Line line:catalog.lines.values())row(list,line.id()+" · "+line.name(),chosen.equals(line.id())?"Выбрано · "+line.stations().size()+" станций":line.stations().size()+" станций",line.color(),()->line(line));
         hint(list,"© OpenStreetMap contributors · ODbL");
@@ -336,7 +351,7 @@ final class NativeMetroLayer {
     private void line(Line line){
         LinearLayout list=content();
         row(list,"Вся линия на карте","",line.color(),()->{
-            chosen=line.id();preferences.edit().putString("line",chosen).apply();enable(true);rebuild(false);dismiss();
+            chosen=line.id();enable(true);persist();rebuild(false);dismiss();
             map.animateCamera(CameraUpdateFactory.newLatLngBounds(new LatLngBounds.Builder().include(latLng(line.sw()))
                 .include(latLng(line.ne())).build(),dp(55)),450);
         });

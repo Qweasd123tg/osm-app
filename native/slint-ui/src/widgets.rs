@@ -67,6 +67,8 @@ pub(super) fn stages(raw: &str) -> Vec<Stage> {
             mark: mark.into(),
             label: label.into(),
             short_label: short.into(),
+            compact_label: label.replace(" мин", "′").into(),
+            numbered: label.contains(" · "),
             waiting: mark == "CLOCK",
         })
         .collect()

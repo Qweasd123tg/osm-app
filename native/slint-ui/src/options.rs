@@ -51,6 +51,7 @@ fn route(row: &Value) -> RouteOption {
         .into(),
         metrics: text(row, "metrics"),
         selected: row["selected"].as_bool().unwrap_or(false),
+        simple: row["simple"].as_bool().unwrap_or(false),
         stages: Rc::new(VecModel::from(stages)).into(),
     }
 }
@@ -62,6 +63,7 @@ impl super::scene::Panel for Options {
         };
         let component = &self.component;
         component.set_dark(dark);
+        component.set_mobile(data["mobile"].as_bool().unwrap_or(false));
         component.set_font_scale(font_scale);
         component.set_query(data["query"].as_bool().unwrap_or(false));
         component.set_focused(data["focused"].as_bool().unwrap_or(false));

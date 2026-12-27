@@ -216,7 +216,7 @@ final class NativePlacesSearch {
     private static List<Hit> rankRoutes(List<Hit> input, RouteQuery query) {
         List<Hit> result = new ArrayList<>(input);
         result.sort(Comparator.comparing((Hit hit) -> !number(hit.number).equals(query.number))
-            .thenComparingInt(hit -> hit.number.length()).thenComparing(Hit::title));
+            .thenComparingInt(hit -> hit.number.length()).thenComparing(hit -> number(hit.number)));
         return new ArrayList<>(result.subList(0, Math.min(result.size(), 12)));
     }
     private List<Hit> landmarks() throws Exception {

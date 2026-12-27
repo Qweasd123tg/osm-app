@@ -2,14 +2,14 @@ import { Glyph } from "icons.slint";
 
 export struct Stage {
     start: float, span: float, color: color, ink: color, mark: string,
-    label: string, short-label: string, waiting: bool,
+    label: string, compact-label: string, short-label: string, numbered: bool, waiting: bool,
 }
 
 export component Timeline inherits Rectangle {
     in property <[Stage]> stages;
     in property <length> font-size;
     clip: true;
-    border-radius: 9px;
+    border-radius: 7px;
     for leg in stages: Rectangle {
         x: parent.width * leg.start;
         width: parent.width * leg.span;
@@ -17,28 +17,40 @@ export component Timeline inherits Rectangle {
         background: leg.color;
         clip: true;
         if leg.waiting: Rectangle {
-            for i in ceil(self.width / 9px) + 3 : Path {
-                x: i * 9px - 15px; y: 0;
-                width: 20px; height: parent.height;
-                viewbox-width: 20; viewbox-height: 30;
-                commands: "M0 30L17 0H22L5 30Z"; fill: leg.ink.transparentize(0.92);
+            for i in ceil(self.width / 8px) + 4 : Path {
+                x: i * 8px - 17px; y: 0;
+                width: 22px; height: parent.height;
+                viewbox-width: 22; viewbox-height: 24;
+                commands: "M0 24L17 0H21L4 24Z";
+                fill: leg.color == #505b77 ? #434d65 : #cdd4e8;
             }
         }
         if leg.start > 0: Rectangle { x: 0; width: 1px; height: parent.height; background: #ffffffa6; }
-        private property <bool> full: self.width > (leg.label.character-count * 6.6px + 8px);
-        private property <bool> with-icon: self.width >= 61px && self.width > (leg.label.character-count * 6.6px + 24px);
+        private property <bool> content-visible: self.height > 14px && self.width > 18px;
+        private property <bool> with-icon: content-visible && leg.mark != "";
+        private property <length> icon-span: with-icon ? 16px : 0px;
+        private property <string> desired: !content-visible || self.width<=39px ? "" :
+            leg.numbered ? (self.width<=72px ? leg.short-label : self.width<101px ? leg.compact-label : leg.label)
+                         : (self.width<60px ? leg.short-label : leg.label);
+        private property <length> available: max(0px,self.width - 4px - icon-span - (with-icon ? 3px : 0px));
+        // The real measured caption width limits the combined glyph and label.
+        private property <string> visible-label: desired == "" ? "" :
+            fit.preferred-width <= available ? desired : leg.short-label;
+        private property <length> caption-width: visible-label == "" ? 0px : min(available,caption.preferred-width);
+        private property <length> begin: max(1px,(self.width - icon-span - caption-width - (caption-width>0px && with-icon ? 3px : 0px))/2);
+        fit := Text { text: parent.desired; font-size: min(11px,root.font-size); font-weight:650; visible:false; }
         if self.with-icon: Glyph {
-            x: (parent.width - caption.preferred-width - 18px) / 2;
-            width: 15px; height: 15px;
+            x: parent.begin;
+            width: 16px; height: 16px;
             name: leg.mark; ink: leg.ink;
         }
         caption := Text {
-            x: parent.with-icon ? 17px : 1px;
-            width: max(0px,parent.width - self.x - 1px);
+            x: parent.begin + parent.icon-span + (parent.with-icon && parent.caption-width>0px ? 3px : 0px);
+            width: parent.caption-width;
             height: parent.height;
-            text: parent.full ? leg.label : parent.width >= (leg.short-label.character-count * 6px + 3px) ? leg.short-label : "";
-            font-weight: 600; font-size: min(12px,root.font-size);
-            horizontal-alignment: center; vertical-alignment: center;
+            text: parent.visible-label;
+            font-weight: 650; font-size: min(11px,root.font-size);
+            horizontal-alignment: center; vertical-alignment: center; overflow: elide;
             color: leg.ink;
         }
     }
@@ -144,12 +156,12 @@ export component Surface inherits Window {
         name: root.mark; ink: root.ink; width: root.glyph-size; height: root.glyph-size;
     }
     if role == 7: Rectangle {
-        Text {x: 7px; y: 2px; text: root.copy; font-size: 11px; font-weight: 560; color: root.ink;}
-        Rectangle {x: 7px; y: 21px; width: 100px; height: 1.4px; background: root.ink;}
-        Rectangle {x: 7px; y: 17px; width: 1.4px; height: 5px; background: root.ink;}
-        Rectangle {x: 106px; y: 17px; width: 1.4px; height: 5px; background: root.ink;}
+        Text {x: 7px; y: 4px; text: root.copy; font-size: 11px; font-weight: 700; color: root.ink;}
+        Rectangle {x: 7px; y: 22px; width: 100px; height: 2px; background: root.ink;}
+        Rectangle {x: 7px; y: 19px; width: 2px; height: 5px; background: root.ink;}
+        Rectangle {x: 105px; y: 19px; width: 2px; height: 5px; background: root.ink;}
     }
-    if role == 8: Timeline { x: 0; width: parent.width; height: max(1px,parent.height - 4px); stages: root.stages; font-size: root.text-size; }
+    if role == 8: Timeline { x: 0; width: parent.width; height: parent.height <= 8px ? parent.height : max(1px,parent.height - 4px); stages: root.stages; font-size: root.text-size; }
     if role == 9: Rectangle {
         background: root.pressed ? root.tonal : transparent; border-radius: 16px;
         Rectangle {

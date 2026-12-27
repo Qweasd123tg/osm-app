@@ -1,5 +1,13 @@
 package app.sloi.map;
 
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Paint;
+import android.graphics.PointF;
+import android.graphics.RectF;
+import android.graphics.Typeface;
+import android.os.Build;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -9,13 +17,20 @@ import org.maplibre.android.geometry.LatLng;
 import org.maplibre.android.geometry.LatLngBounds;
 import org.maplibre.android.maps.MapLibreMap;
 import org.maplibre.android.maps.Style;
+import org.maplibre.android.style.expressions.Expression;
 import org.maplibre.android.style.layers.CircleLayer;
 import org.maplibre.android.style.layers.LineLayer;
 import org.maplibre.android.style.layers.SymbolLayer;
+import org.maplibre.android.style.sources.GeoJsonOptions;
 import org.maplibre.android.style.sources.GeoJsonSource;
+import org.maplibre.geojson.Feature;
+import org.maplibre.geojson.Point;
 
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 import static org.maplibre.android.style.expressions.Expression.*;
 import static org.maplibre.android.style.layers.PropertyFactory.*;
@@ -23,74 +38,148 @@ import static org.maplibre.android.style.layers.PropertyFactory.*;
 /** Route geometry is replaced only on selection. GPS updates never touch these sources. */
 final class LabPath {
     static final String RIDE = "trip-ride", WALK = "trip-walk";
+    static final String STOP_ICON = "trip-stop-icon", NAVIGATION_STOP_NAMES = "trip-navigation-names";
+    private static final String STOP_CIRCLE = "trip-stops", STOP_NAMES = "trip-names";
     private static final String EMPTY = "{\"type\":\"FeatureCollection\",\"features\":[]}";
     private static final String SHAPE = "trip-lines", POINTS = "trip-points", STATIONS = "trip-stations";
+    private static final int LABEL_LIMIT=128;
     private final float density;
+    private final int spriteScale;
     private GeoJsonSource shape, points, stations;
-    private String pathData = EMPTY, pointData = EMPTY, stationData = EMPTY;
+    private Style style;
+    private boolean dark;
+    private String pathData = EMPTY, pointData = EMPTY;
+    private List<LabTransit.Stop> stationStops = Collections.emptyList();
+    private String stationType, stationColor = "#305cc1";
+    private String markerSprite, markerKey;
+    private final Map<LabelKey,String> labelSprites = new LinkedHashMap<>();
+    private int spriteSerial, stationGeneration;
     private LatLngBounds bounds;
 
-    LabPath(float density) { this.density = density; }
+    private record LabelKey(String text,int color) {}
+
+    LabPath(float density) {
+        this.density = density;
+        spriteScale=Math.max(2,Math.min(3,(int)Math.ceil(density)));
+    }
 
     void attach(Style style, boolean dark) {
-        shape = new GeoJsonSource(SHAPE, pathData);
+        this.style=style;
+        this.dark=dark;
+        markerSprite=markerKey=null;
+        labelSprites.clear();
+        shape = new GeoJsonSource(SHAPE, pathData, new GeoJsonOptions().withTolerance(0f).withMaxZoom(19));
         points = new GeoJsonSource(POINTS, pointData);
-        stations = new GeoJsonSource(STATIONS, stationData);
+        stations = new GeoJsonSource(STATIONS, EMPTY);
         style.addSource(shape);
         style.addSource(points);
         style.addSource(stations);
         String edge = dark ? "#101924" : "#ffffff";
-        style.addLayer(new LineLayer("trip-background", SHAPE).withProperties(
+        style.addLayer(new LineLayer("trip-background", SHAPE).withFilter(neq(get("mode"),"line")).withProperties(
             lineColor(edge), lineWidth(9f), lineOpacity(.88f), lineCap("round"), lineJoin("round")));
         style.addLayer(new LineLayer(RIDE, SHAPE).withFilter(neq(get("mode"), "walk")).withProperties(
-            lineColor(toColor(get("color"))), lineWidth(6f), lineJoin("round"), lineCap("round")));
+            lineColor(rideColor()), lineWidth(switchCase(eq(get("mode"),"line"),literal(3),literal(6))),
+            lineOpacity(switchCase(eq(get("mode"),"line"),literal(.95),literal(1))),
+            lineJoin("round"), lineCap("round")));
         style.addLayer(new LineLayer(WALK, SHAPE).withFilter(eq(get("mode"), "walk")).withProperties(
             lineColor(dark ? "#94beff" : "#324f83"), lineWidth(4f), lineDasharray(new Float[]{.45f, 1.9f}),
             lineJoin("round"), lineCap("round")));
-        CircleLayer stops = new CircleLayer("trip-stops", STATIONS).withProperties(
+
+        // The original selected-line module replaces circles with the small
+        // atlas signs. Names remain readable at an earlier zoom than signs.
+        CircleLayer stops = new CircleLayer(STOP_CIRCLE, STATIONS).withFilter(eq(get("selected"),false)).withProperties(
             circleRadius(4.1f), circleColor(edge), circleStrokeWidth(2.2f),
             circleStrokeColor(dark ? "#a6c9ff" : "#274583"));
         stops.setMinZoom(10f);
         style.addLayer(stops);
-        SymbolLayer labels = new SymbolLayer("trip-names", STATIONS).withProperties(
-            textField(get("name")), textFont(new String[]{"Noto Sans Regular"}), textSize(12f),
-            textColor(dark ? "#d4e3ff" : "#193967"), textHaloColor(edge), textHaloWidth(1.6f),
-            textAnchor("top"), textOffset(new Float[]{0f, .75f}), textMaxWidth(11f));
-        labels.setMinZoom(14f);
+
+        SymbolLayer labels = new SymbolLayer(STOP_NAMES, STATIONS).withFilter(neq(get("labelImage"),"")).withProperties(
+            iconImage(get("labelImage")), iconOffset(new Float[]{0f,16f}), iconAnchor("top"),
+            iconRotationAlignment("viewport"), iconPitchAlignment("viewport"),iconPadding(0f),
+            iconAllowOverlap(false), iconOpacity(.95f));
+        labels.setMinZoom(10f);
         style.addLayer(labels);
+
+        SymbolLayer navigationLabels=new SymbolLayer(NAVIGATION_STOP_NAMES,STATIONS)
+            .withFilter(eq(get("selected"),false)).withProperties(
+                textField(get("name")),textFont(new String[]{"Noto Sans Regular"}),textSize(12f),
+                textColor(dark?"#d4e3ff":"#193967"),textHaloColor(edge),textHaloWidth(1.6f),
+                textAnchor("top"),textOffset(new Float[]{0f,.75f}),textMaxWidth(11f));
+        navigationLabels.setMinZoom(14f);
+        style.addLayer(navigationLabels);
+
+        SymbolLayer icons=new SymbolLayer(STOP_ICON,STATIONS).withFilter(neq(get("icon"),"")).withProperties(
+            iconImage(get("icon")),iconSize(.7f),iconAnchor("center"),iconRotate(0f),
+            iconRotationAlignment("viewport"),iconPitchAlignment("viewport"),iconAllowOverlap(true),
+            iconIgnorePlacement(false),iconPadding(0f),iconOpacity(.95f));
+        icons.setMinZoom(15f);
+        style.addLayer(icons);
+
         style.addLayer(new CircleLayer("trip-ends", POINTS).withProperties(
             circleRadius(12f), circleStrokeWidth(2f), circleStrokeColor(edge), circleColor(toColor(get("color")))));
         style.addLayer(new SymbolLayer("trip-letters", POINTS).withProperties(
             textField(get("name")), textFont(new String[]{"Noto Sans Bold"}), textSize(14f),
             textColor("#ffffff"), textAllowOverlap(true), textIgnorePlacement(true)));
+        renderStations();
     }
 
-    void detach() { shape = points = stations = null; }
+    void detach() {
+        shape = points = stations = null;
+        style=null;
+        markerSprite=markerKey=null;
+        labelSprites.clear();
+    }
+
+    /** Selected public transport line, distinct from the legs of a planned journey. */
+    void showLine(String lines,List<LabTransit.Stop> stops,String type,String color) {
+        String kind=switch(type==null?"":type) {
+            case "tram" -> "tram";
+            case "trolley","trolleybus" -> "trolley";
+            default -> "bus";
+        };
+        String tint=color!=null&&color.matches("#[0-9a-fA-F]{6}")?color.toLowerCase(Locale.ROOT):defaultColor(kind);
+        show(lines,stops,null,null,null,kind,tint);
+    }
 
     void show(String lines, List<LabTransit.Stop> stops, LatLng from, LatLng to) {
         show(lines, stops, from, to, null);
     }
 
     void show(String lines, List<LabTransit.Stop> stops, LatLng from, LatLng to, LabRouter.Bounds extent) {
+        show(lines,stops,from,to,extent,null,"#305cc1");
+    }
+
+    private void show(String lines,List<LabTransit.Stop> stops,LatLng from,LatLng to,LabRouter.Bounds extent,
+                      String type,String color) {
         try {
             String next = lines == null ? EMPTY : lines;
             if (!pathData.equals(next)) {
                 pathData = next;
                 if (shape != null) shape.setGeoJson(next);
             }
-            JSONArray list = new JSONArray();
-            LatLngBounds.Builder builder = new LatLngBounds.Builder();
-            for (LabTransit.Stop stop : stops) {
-                list.put(point(stop.lon(), stop.lat(), stop.name(), "#305cc1"));
-                builder.include(new LatLng(stop.lat(), stop.lon()));
+            if (!java.util.Objects.equals(stationType,type)||!stationColor.equals(color)||!stationStops.equals(stops)) {
+                boolean paintChanged=!java.util.Objects.equals(stationType,type)||!stationColor.equals(color);
+                stationType=type;
+                stationColor=color;
+                stationStops=List.copyOf(stops);
+                if (style!=null) {
+                    if(paintChanged) {
+                        LineLayer ride=style.getLayerAs(RIDE);
+                        if(ride!=null)ride.setProperties(lineColor(rideColor()));
+                    }
+                    renderStations();
+                }
             }
-            stationData = collection(list);
-            if (stations != null) stations.setGeoJson(stationData);
-            list = new JSONArray();
+            LatLngBounds.Builder builder = new LatLngBounds.Builder();
+            for (LabTransit.Stop stop : stops) builder.include(new LatLng(stop.lat(),stop.lon()));
+            JSONArray list = new JSONArray();
             if (from != null) list.put(point(from.getLongitude(), from.getLatitude(), "А", "#245cc1"));
             if (to != null) list.put(point(to.getLongitude(), to.getLatitude(), "Б", "#b03952"));
-            pointData = collection(list);
-            if (points != null) points.setGeoJson(pointData);
+            String endpoints=collection(list);
+            if(!pointData.equals(endpoints)) {
+                pointData=endpoints;
+                if (points != null) points.setGeoJson(pointData);
+            }
             int count = stops.size();
             if (extent != null) {
                 builder.include(new LatLng(extent.south(), extent.west()));
@@ -111,6 +200,161 @@ final class LabPath {
             if (to != null) { builder.include(to); count++; }
             bounds = count > 1 ? builder.build() : null;
         } catch (JSONException invalid) { throw new IllegalArgumentException(invalid); }
+    }
+
+    private Expression rideColor() {
+        Expression own=toColor(get("color"));
+        return stationType==null?own:switchCase(eq(get("mode"),"line"),toColor(literal(stationColor)),own);
+    }
+
+    private static String defaultColor(String type) {
+        return switch(type) {
+            case "tram" -> "#eb5a2b";
+            case "trolley" -> "#c48900";
+            default -> "#1a73f0";
+        };
+    }
+
+    private void renderStations() {
+        if(style==null||stations==null)return;
+        try {
+            boolean selected=stationType!=null;
+            String previousMarker=markerSprite;
+            String nextKey=selected&&!stationStops.isEmpty()?stationType+stationColor:null;
+            if(!java.util.Objects.equals(markerKey,nextKey)) {
+                markerSprite=null;
+                markerKey=nextKey;
+                if(nextKey!=null) {
+                    markerSprite="trip-stop-marker-"+(++spriteSerial);
+                    style.addImage(markerSprite,stopSprite(stationType,Color.parseColor(stationColor)));
+                }
+            }
+            Map<LabelKey,String> wanted=new LinkedHashMap<>();
+            int tint=labelColor(Color.parseColor(stationColor),dark);
+            int generation=++stationGeneration;
+            JSONArray features=new JSONArray();
+            for(int i=0;i<stationStops.size();i++) {
+                LabTransit.Stop stop=stationStops.get(i);
+                JSONObject feature=point(stop.lon(),stop.lat(),stop.name(),stationColor);
+                String text=caption(stop.displayName());
+                String labelImage="";
+                if(selected&&!text.isEmpty()) {
+                    LabelKey key=new LabelKey(text,tint);
+                    String reused=wanted.get(key);
+                    if(reused!=null)labelImage=reused;
+                    else if(wanted.size()<LABEL_LIMIT) {
+                        labelImage=labelSprites.get(key);
+                        if(labelImage==null) {
+                            labelImage="trip-stop-caption-"+(++spriteSerial);
+                            style.addImage(labelImage,labelSprite(text,tint));
+                        }
+                        wanted.put(key,labelImage);
+                    }
+                }
+                feature.getJSONObject("properties").put("selected",selected)
+                    .put("icon",markerSprite==null?"":markerSprite).put("labelImage",labelImage)
+                    .put("name",selected?text:stop.name()).put("stopIndex",i).put("stationGeneration",generation);
+                features.put(feature);
+            }
+            stations.setGeoJson(collection(features));
+            if(previousMarker!=null&&!previousMarker.equals(markerSprite)) style.removeImage(previousMarker);
+            for(Map.Entry<LabelKey,String> retired:labelSprites.entrySet())
+                if(!wanted.containsKey(retired.getKey()))style.removeImage(retired.getValue());
+            labelSprites.clear();
+            labelSprites.putAll(wanted);
+        } catch(JSONException invalid) { throw new IllegalArgumentException(invalid); }
+    }
+
+    /** The canvas label in module-host.js has a 48-character limit. */
+    static String caption(String name) {
+        String text=name==null?"":name.trim();
+        if(text.length()<=48)return text;
+        int limit=Character.isHighSurrogate(text.charAt(47))?47:48;
+        return text.substring(0,limit);
+    }
+
+    static int labelColor(int color,boolean dark) {
+        int rgb=0;
+        for (int shift=16;shift>=0;shift-=8) {
+            int channel=(color>>>shift)&255;
+            int value=(int)Math.round(dark?channel*.58+255*.42:channel*.72);
+            rgb|=value<<shift;
+        }
+        return rgb|0xff000000;
+    }
+
+    private Bitmap image(int width,int height) {
+        Bitmap bitmap=Bitmap.createBitmap(width*spriteScale,height*spriteScale,Bitmap.Config.ARGB_8888);
+        bitmap.setDensity(160*spriteScale);
+        return bitmap;
+    }
+
+    private Bitmap stopSprite(String type,int color) {
+        Bitmap bitmap=image(40,40);
+        Canvas canvas=new Canvas(bitmap);
+        canvas.scale(spriteScale,spriteScale);
+        if(type.equals("bus")) {
+            ClassicMapIcons.draw(canvas,"MAP_BUS_STOP",color,9f,9f,22f);
+        }else {
+            Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setColor(color);
+            canvas.drawRoundRect(9,8,31,32,3,3,paint);
+            int ink=Color.luminance(color)>Math.sqrt(1.05*.05877)-.05?0xff111820:Color.WHITE;
+            ClassicMapIcons.draw(canvas,type.equals("tram")?"MAP_TRAM":"MAP_TROLLEY",ink,2.4f,2.4f,35.2f);
+        }
+        return bitmap;
+    }
+
+    private Bitmap labelSprite(String text,int color) {
+        Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setTypeface(Build.VERSION.SDK_INT>=28
+            ?Typeface.create(Typeface.create("sans-serif",Typeface.NORMAL),600,false)
+            :Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        paint.setTextSize(12);
+        paint.setTextAlign(Paint.Align.CENTER);
+        float textWidth=paint.measureText(text);
+        int width=Math.min(250,Math.max(20,(int)Math.ceil(textWidth)+8));
+        if(textWidth>width-8)paint.setTextScaleX((width-8)/textWidth);
+        Bitmap bitmap=image(width,17);
+        Canvas canvas=new Canvas(bitmap);
+        canvas.scale(spriteScale,spriteScale);
+        float baseline=9-(paint.ascent()+paint.descent())*.5f;
+        paint.setStrokeWidth(3f);
+        paint.setStrokeJoin(Paint.Join.ROUND);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setColor(dark?0xff24272d:Color.WHITE);
+        canvas.drawText(text,width*.5f,baseline,paint);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(color);
+        canvas.drawText(text,width*.5f,baseline,paint);
+        return bitmap;
+    }
+
+    /** A visible label or sign is a selectable stop; hidden/collided labels never intercept taps. */
+    LabTransit.Stop hitStop(MapLibreMap map,LatLng point) {
+        if(stationType==null||stationStops.isEmpty()||style==null||style!=map.getStyle()||map.getZoom()<10)return null;
+        PointF screen=map.getProjection().toScreenLocation(point);
+        LabTransit.Stop hit=nearestStop(map,screen,map.queryRenderedFeatures(screen,STOP_ICON,STOP_NAMES));
+        if(hit!=null||map.getZoom()<15)return hit;
+        float pad=6*density;
+        return nearestStop(map,screen,map.queryRenderedFeatures(new RectF(screen.x-pad,screen.y-pad,
+            screen.x+pad,screen.y+pad),STOP_ICON));
+    }
+
+    private LabTransit.Stop nearestStop(MapLibreMap map,PointF screen,List<Feature> hits) {
+        LabTransit.Stop nearest=null;
+        double best=Double.POSITIVE_INFINITY;
+        for(Feature hit:hits) {
+            if(!hit.hasProperty("stationGeneration")||!hit.hasProperty("stopIndex")
+                ||!(hit.geometry() instanceof Point geo)
+                ||hit.getNumberProperty("stationGeneration").intValue()!=stationGeneration)continue;
+            int index=hit.getNumberProperty("stopIndex").intValue();
+            if(index<0||index>=stationStops.size())continue;
+            PointF center=map.getProjection().toScreenLocation(new LatLng(geo.latitude(),geo.longitude()));
+            double distance=Math.hypot(center.x-screen.x,center.y-screen.y);
+            if(distance<best){nearest=stationStops.get(index);best=distance;}
+        }
+        return nearest;
     }
 
     void clear() { show(null, Collections.emptyList(), null, null); }

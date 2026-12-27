@@ -38,6 +38,6 @@ interface LabWidgets {
     }
 
     default void icon(TextView view, String name, int color, int sizePx) {
-        view.setCompoundDrawables(new LabIcon(LabIcon.Kind.valueOf(name), sizePx, color), null, null, null);
+        view.setCompoundDrawables(new LabIcon(name, sizePx, color), null, null, null);
     }
 }

@@ -8,6 +8,10 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PointF;
 import android.graphics.RectF;
+import android.graphics.Typeface;
+import org.maplibre.android.geometry.LatLng;
+import java.util.HashSet;
+import java.util.Set;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -31,21 +35,25 @@ import java.util.Objects;
 import static org.maplibre.android.style.expressions.Expression.get;
 import static org.maplibre.android.style.layers.PropertyFactory.*;
 
-/** One native symbol layer and a small, reusable sprite atlas for all road vehicles. */
+/** Rotate just the silhouette. The original city symbol and the route badge stay upright. */
 final class LabVehicles {
     static final String LAYER_ID = "live-vehicles";
+    static final String GLYPHS = LAYER_ID + "-symbols", BADGES = LAYER_ID + "-numbers";
+    static final String[] LAYERS = { LAYER_ID, BADGES, GLYPHS };
     private static final String[] TYPES = {"bus", "tram", "trolley"};
-    private static final int[] COLORS = {0xff1769dc, 0xffeb5a2b, 0xffc48900};
-    private static final int ICON_DP = 48;
-    private static final int ICON_SCALE = 2;
-
+    private static final int[] COLORS = {0xff1a73f0, 0xffeb5a2b, 0xffc48900};
+    private static final int[] LABELS = {0xff436abd, 0xffeb5a2b, 0xff71a73d};
+    private static final int ICON_DP = 40;
+    private final int scale;
+    private boolean preview;
+    private final Set<String> labels = new HashSet<>();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable frame = this::draw;
     private final float density;
     private Map<String, Track> tracks = new LinkedHashMap<>();
     private GeoJsonSource source;
     private Style style;
-    private boolean dark, paused, closed;
+    private boolean paused, closed;
     private String selected;
     private final Map<String, Integer> custom = new LinkedHashMap<>();
     private record Pressed(String id, float x, float y, long time, GeoJsonSource source) {}
@@ -53,49 +61,51 @@ final class LabVehicles {
 
     LabVehicles(Context context) {
         density = context.getResources().getDisplayMetrics().density;
+        scale = Math.max(2, Math.min(3, (int) Math.ceil(density)));
     }
 
     void attach(Style style, boolean dark) {
-        if (closed) return;
-        if (this.style == style && this.dark == dark) return;
-        if (this.style != style) {
-            pressed = null;
-            source = new GeoJsonSource(LAYER_ID, new GeoJsonOptions().withMaxZoom(16));
-            style.addSource(source);
-            style.addLayer(new SymbolLayer(LAYER_ID, LAYER_ID).withProperties(
-                iconImage(get("sprite")),
-                iconSize(get("iconScale")),
-                iconRotate(get("bearing")),
-                iconPitchAlignment("viewport"),
-                iconRotationAlignment("map"),
-                iconAllowOverlap(true),
-                iconIgnorePlacement(true),
-                textField(get("label")),
-                textFont(new String[] {"Noto Sans Bold"}),
-                textSize(get("size")),
-                textMaxWidth(40f),
-                textAnchor("center"),
-                textColor(get("ink")),
-                textAllowOverlap(true),
-                textIgnorePlacement(true),
-                textPitchAlignment("viewport"),
-                textRotationAlignment("viewport"),
-                symbolSortKey(get("priority"))
-            ));
-            this.style = style;
-        }
-        this.dark = dark;
-        // Theme changes regenerate only twelve tiny bitmap textures.
+        if (closed || this.style == style) return;
+        pressed = null;
+        labels.clear();
+        source = new GeoJsonSource(LAYER_ID, new GeoJsonOptions().withMaxZoom(16));
+        style.addSource(source);
+        style.addLayer(new SymbolLayer(LAYER_ID, LAYER_ID).withProperties(
+            iconImage(get("sprite")), iconSize(.95f), iconRotate(get("bearing")),
+            iconPitchAlignment("viewport"), iconRotationAlignment("map"), iconKeepUpright(false),
+            iconAllowOverlap(true), iconIgnorePlacement(true), symbolSortKey(get("priority"))));
+        style.addLayer(new SymbolLayer(BADGES, LAYER_ID).withProperties(
+            iconImage(get("badge")), iconAnchor("bottom-right"), iconOffset(new Float[]{-10f,-10f}),
+            iconPitchAlignment("viewport"), iconRotationAlignment("viewport"),
+            iconPadding(2f), iconAllowOverlap(false), symbolSortKey(get("badgePriority"))));
+        style.addLayer(new SymbolLayer(GLYPHS, LAYER_ID).withProperties(
+            iconImage(get("glyph")), iconSize(.95f), iconPadding(0f),
+            iconPitchAlignment("viewport"), iconRotationAlignment("viewport"),
+            iconAllowOverlap(true), iconIgnorePlacement(true), symbolSortKey(get("priority"))));
+        this.style = style;
+        applyZoom();
         for (int i = 0; i < TYPES.length; i++) {
-            for (boolean directional : new boolean[] {false, true}) {
-                for (boolean focus : new boolean[] {false, true}) {
-                    Bitmap sprite = sprite(COLORS[i], directional, focus, dark);
-                    style.addImage(spriteId(TYPES[i], directional, focus), sprite);
-                }
-            }
+            for (boolean directional : new boolean[]{false,true})
+                style.addImage(spriteId(TYPES[i], directional), sprite(COLORS[i], directional));
+            for (boolean light : new boolean[]{false,true})
+                style.addImage(glyphId(TYPES[i], light), glyph(TYPES[i], light));
         }
         paintPresets();
+        syncLabels();
         redraw();
+    }
+
+    void preview(boolean enabled) {
+        if (preview == enabled) return;
+        preview = enabled;
+        if (style != null && style.isFullyLoaded()) applyZoom();
+    }
+
+    private void applyZoom() {
+        for (String id : LAYERS) {
+            SymbolLayer layer = style.getLayerAs(id);
+            if (layer != null) layer.setMinZoom(BADGES.equals(id) ? (preview ? 10f : 13f) : (preview ? 8f : 12f));
+        }
     }
 
     void setPresetColors(Map<String,String> values) {
@@ -105,8 +115,9 @@ final class LabVehicles {
             if (value.getValue() != null && value.getValue().matches("#[0-9a-fA-F]{6}"))
                 custom.put(value.getKey(), Color.parseColor(value.getValue()));
         }
-        if (style != null && !paused) paintPresets();
+        if (style != null && style.isFullyLoaded()) paintPresets();
         for (Track track : tracks.values()) track.setFocus(track.target.id().equals(selected));
+        syncLabels();
         redraw();
     }
 
@@ -116,9 +127,13 @@ final class LabVehicles {
         for (int color : custom.values()) {
             String name = "preset-" + index++;
             for (boolean direction : new boolean[]{false,true})
-                for (boolean focus : new boolean[]{false,true})
-                    style.addImage(spriteId(name,direction,focus),sprite(color,direction,focus,dark));
+                style.addImage(spriteId(name,direction),sprite(color,direction));
         }
+    }
+
+    String lineColor(String type,String number) {
+        Integer tint = custom.get(type + ":" + number.toUpperCase(java.util.Locale.ROOT));
+        return tint == null ? LabTransit.color(type) : String.format(java.util.Locale.ROOT,"#%06x",tint & 0xffffff);
     }
 
     void update(List<LabTransit.Vehicle> vehicles) {
@@ -145,7 +160,7 @@ final class LabVehicles {
         }
         changed |= next.size() != tracks.size();
         tracks = next;
-        if (changed) redraw();
+        if (changed) { syncLabels(); redraw(); }
     }
 
     void select(String id) {
@@ -198,21 +213,27 @@ final class LabVehicles {
     }
 
     private String hitRendered(MapLibreMap map, PointF screen) {
-        String nearest = firstVisible(map.queryRenderedFeatures(screen, LAYER_ID));
+        String nearest = nearestVisible(map, screen, map.queryRenderedFeatures(screen, BADGES));
         if (nearest != null) return nearest;
-        // A forgiving hit target for fingers, especially on the directional tip.
-        float pad = 8 * density;
-        return firstVisible(map.queryRenderedFeatures(new RectF(
+        // Android reports the sprite rectangle, including its transparent inset.
+        // Use projected centers to distinguish adjacent vehicles on the same street.
+        float pad = 6 * density;
+        return nearestVisible(map, screen, map.queryRenderedFeatures(new RectF(
             screen.x - pad, screen.y - pad, screen.x + pad, screen.y + pad), LAYER_ID));
     }
 
-    private String firstVisible(List<Feature> hits) {
+    private String nearestVisible(MapLibreMap map, PointF screen, List<Feature> hits) {
+        String nearest = null;
+        double best = Double.POSITIVE_INFINITY;
         for (Feature hit : hits) {
-            if (!hit.hasProperty("vehicleId")) continue;
+            if (!hit.hasProperty("vehicleId") || !(hit.geometry() instanceof Point p)) continue;
             String id = hit.getStringProperty("vehicleId");
-            if (tracks.containsKey(id)) return id;
+            if (!tracks.containsKey(id)) continue;
+            PointF center = map.getProjection().toScreenLocation(new LatLng(p.latitude(),p.longitude()));
+            double distance = Math.hypot(center.x - screen.x, center.y - screen.y);
+            if (distance < best) { best = distance; nearest = id; }
         }
-        return null;
+        return nearest;
     }
 
     void pause() {
@@ -230,6 +251,7 @@ final class LabVehicles {
     void close() {
         closed = true;
         pause();
+        labels.clear();
         tracks.clear();
         source = null;
         style = null;
@@ -274,36 +296,76 @@ final class LabVehicles {
             && a.number().equals(b.number());
     }
 
-    private static String spriteId(String type, boolean directional, boolean focus) {
-        return "sloi-" + type + (directional ? "-heading" : "-fixed") + (focus ? "-selected" : "");
+    private static String spriteId(String type, boolean directional) {
+        return "sloi-" + type + (directional ? "-heading" : "-fixed");
     }
 
-    /** Native Canvas creates fixed-size textures in density-independent coordinates. */
-    private static Bitmap sprite(int color, boolean directional, boolean focus, boolean dark) {
-        Bitmap bitmap = Bitmap.createBitmap(ICON_DP * ICON_SCALE, ICON_DP * ICON_SCALE, Bitmap.Config.ARGB_8888);
-        bitmap.setDensity(160 * ICON_SCALE);
+    private static String glyphId(String type, boolean light) {
+        return "sloi-glyph-" + type + (light ? "-light" : "-dark");
+    }
+
+    private Bitmap image(int w,int h) {
+        Bitmap bitmap = Bitmap.createBitmap(w * scale, h * scale, Bitmap.Config.ARGB_8888);
+        bitmap.setDensity(160 * scale);
+        return bitmap;
+    }
+
+    private Bitmap glyph(String type,boolean light) {
+        Bitmap bitmap = image(ICON_DP,ICON_DP);
         Canvas canvas = new Canvas(bitmap);
-        canvas.scale(ICON_SCALE, ICON_SCALE);
+        canvas.scale(scale,scale);
+        ClassicMapIcons.draw(canvas, "MAP_" + type.toUpperCase(java.util.Locale.ROOT),
+                light ? Color.WHITE : 0xff1f2937, 2.4f,2.4f,35.2f);
+        return bitmap;
+    }
+
+    private Bitmap sprite(int color, boolean directional) {
+        Bitmap bitmap = image(ICON_DP,ICON_DP);
+        Canvas canvas = new Canvas(bitmap);
+        canvas.scale(scale,scale);
+        canvas.translate(2.4f,2.4f);
+        canvas.scale(.8f,.8f);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        if (focus) {
-            // A focus ring is reserved for the vehicle chosen by the user.
-            paint.setColor(dark ? 0xffebf2ff : 0xff203864);
-            canvas.drawCircle(24, 24, 17, paint);
-            paint.setColor(dark ? 0xff1d232b : 0xfff7f8fa);
-            canvas.drawCircle(24, 24, 15.4f, paint);
-        }
         paint.setColor(color);
         if (directional) {
             Path arrow = new Path();
-            arrow.moveTo(24, 1);
-            arrow.lineTo(33, 9.5f);
-            arrow.lineTo(24, 6.5f);
-            arrow.lineTo(15, 9.5f);
+            arrow.moveTo(22,7);
+            arrow.lineTo(33.5f,12.18f);
+            arrow.lineTo(22,2);
+            arrow.lineTo(10.5f,12.18f);
             arrow.close();
             canvas.drawPath(arrow, paint);
         }
-        canvas.drawCircle(24, 24, 14, paint);
+        canvas.drawCircle(22,22,15,paint);
         return bitmap;
+    }
+
+    private Bitmap label(String number, int ink) {
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setTextSize(12);
+        paint.setTypeface(Typeface.DEFAULT_BOLD);
+        paint.setTextAlign(Paint.Align.CENTER);
+        int width = Math.min(250,Math.max(16,(int)Math.ceil(paint.measureText(number))+8));
+        Bitmap bitmap = image(width,15);
+        Canvas canvas = new Canvas(bitmap);
+        canvas.scale(scale,scale);
+        paint.setColor(Color.WHITE);
+        canvas.drawRoundRect(0,0,width,15,3,3,paint);
+        paint.setColor(ink);
+        canvas.drawText(number,width*.5f,7.5f-(paint.ascent()+paint.descent())*.5f,paint);
+        return bitmap;
+    }
+
+    // Each route/color shares one bitmap across vehicles and movement frames.
+    private void syncLabels() {
+        if (style == null || !style.isFullyLoaded()) return;
+        Set<String> current = new HashSet<>();
+        for (Track track : tracks.values()) {
+            if (current.add(track.badge) && labels.add(track.badge))
+                style.addImage(track.badge,label(track.target.number(),track.tint));
+        }
+        for (String key : labels) if (!current.contains(key)) style.removeImage(key);
+        labels.retainAll(current);
     }
 
     private final class Track {
@@ -312,6 +374,8 @@ final class LabVehicles {
         private final long start, duration;
         private JsonObject properties;
         private Feature settled;
+        private String badge;
+        private int tint;
 
         Track(LabTransit.Vehicle vehicle, Track previous, long now, boolean focus) {
             target = vehicle;
@@ -329,23 +393,26 @@ final class LabVehicles {
 
         void setFocus(boolean focus) {
             JsonObject props = new JsonObject();
-            int length = target.number().length();
             props.addProperty("vehicleId", target.id());
             String sprite = target.type();
-            boolean light = target.type().equals("bus");
+            int index = sprite.equals("bus") ? 0 : sprite.equals("tram") ? 1 : 2;
+            tint = LABELS[index];
+            boolean light = true;
             if (!custom.isEmpty()) {
-                String key = target.type() + ":" + target.number().toUpperCase(java.util.Locale.ROOT);
+                String key = sprite + ":" + target.number().toUpperCase(java.util.Locale.ROOT);
                 Integer color = custom.get(key);
                 if (color != null) {
                     sprite = "preset-" + new ArrayList<>(custom.keySet()).indexOf(key);
-                    light = Color.luminance(color) < .21f;
+                    tint = color;
+                    light = color == COLORS[0] || color == COLORS[1] || color == COLORS[2]
+                        || color == 0xffe9a300 || Color.luminance(color) <= Math.sqrt(1.05 * .072) - .05;
                 }
             }
-            props.addProperty("sprite", spriteId(sprite, LabVehicleMotion.hasBearing(to.bearing()), focus));
-            props.addProperty("label", target.number());
-            props.addProperty("ink", light ? "#ffffff" : "#18212d");
-            props.addProperty("iconScale", length <= 3 ? 1 : length <= 5 ? 1.18 : 1.38);
-            props.addProperty("size", length <= 3 ? 12 : length <= 5 ? 10 : Math.max(6, 65.0 / length));
+            badge = "sloi-number-" + tint + "-" + target.number();
+            props.addProperty("sprite", spriteId(sprite, LabVehicleMotion.hasBearing(to.bearing())));
+            props.addProperty("glyph", glyphId(target.type(), light));
+            props.addProperty("badge", badge);
+            props.addProperty("badgePriority", focus ? 0 : 1);
             props.addProperty("priority", focus ? 1 : 0);
             props.addProperty("bearing", LabVehicleMotion.hasBearing(to.bearing()) ? to.bearing() : 0);
             properties = props;

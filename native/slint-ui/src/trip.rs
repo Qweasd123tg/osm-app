@@ -29,6 +29,7 @@ impl super::scene::Panel for Trip {
         };
         self.component.set_dark(dark);
         self.component.set_font_scale(font_scale);
+        self.component.set_simple(data["simple"].as_bool().unwrap_or(false));
         self.component
             .set_active(data["active"].as_bool().unwrap_or(false));
         self.component

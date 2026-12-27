@@ -24,7 +24,11 @@ final class SlintDock extends View implements LabPlatform.Dock {
         if (enabled) fail();
     };
     private int flags=-1;
-    private boolean failed, tracking;
+    private boolean failed, tracking, pendingFrame;
+    private final Runnable drawFrame=()->{
+        pendingFrame=false;
+        submit(-1,0,0);
+    };
     private ByteBuffer pixels;
     private Bitmap bitmap;
 
@@ -52,9 +56,14 @@ final class SlintDock extends View implements LabPlatform.Dock {
         setElevation(4*getResources().getDisplayMetrics().density);
     }
     public View view() { return this; }
-    public void update(boolean dark,boolean live,boolean trip,boolean enabled) {
+    public void update(boolean dark,boolean watching,boolean trip,boolean enabled) {
         setEnabled(enabled);
-        int next=(dark ? 1:0) | (live ? 2:0) | (trip ? 4:0);
+        if(!enabled&&tracking){
+            tracking=false;
+            submit(MotionEvent.ACTION_CANCEL,0,0);
+        }
+        int next=(dark ? 1:0) | (watching ? 2:0)
+            | (android.animation.ValueAnimator.areAnimatorsEnabled()?0:4);
         if (flags!=next) {
             flags=next;
             submit(-1,0,0);
@@ -66,6 +75,9 @@ final class SlintDock extends View implements LabPlatform.Dock {
     }
     @Override protected void onDetachedFromWindow() {
         if (accessibility!=null) accessibility.removeTouchExplorationStateChangeListener(exploration);
+        removeCallbacks(drawFrame);
+        pendingFrame=false;
+        tracking=false;
         try { release(handle); } catch (LinkageError ignored) {}
         pixels=null;
         bitmap=null;
@@ -101,8 +113,12 @@ final class SlintDock extends View implements LabPlatform.Dock {
             bitmap.copyPixelsFromBuffer(pixels);
             invalidate();
         }
+        if ((result&16)!=0&&!pendingFrame&&isAttachedToWindow()) {
+            pendingFrame=true;
+            postOnAnimation(drawFrame);
+        }
         if ((result&7)!=0 && isEnabled()) {
-            playSoundEffect(android.view.SoundEffectConstants.CLICK);
+            performHapticFeedback(android.view.HapticFeedbackConstants.KEYBOARD_TAP);
             action.accept(result&7);
         }
     }

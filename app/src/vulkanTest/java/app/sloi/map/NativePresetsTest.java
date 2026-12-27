@@ -29,6 +29,18 @@ public class NativePresetsTest {
         store.select("saved-2");assertEquals("saved-2",store.read().activeId());
         store.remove("saved-2");assertNull(store.read().activeId());assertNotNull(store.read().find("saved-1"));
     }
+    @Test public void saveAndSelectActivatesNewPresetInOneSuccessfulWrite(){
+        Backend backend=new Backend(CLASSIC);var store=new NativePresets.Store(backend);
+        var another=NativePresets.normalize("saved-2","Работа",List.of(new NativePresets.Route("tram","45","#123456")));
+        store.saveAndSelect(another,false);
+        assertEquals("saved-2",store.read().activeId());
+        assertNotNull(store.read().find("saved-1"));
+        backend.reject=true;
+        var edited=NativePresets.normalize("saved-1","Дом",List.of(new NativePresets.Route("bus","14","#123456")));
+        try{store.saveAndSelect(edited,true);fail("write failure ignored");}catch(IllegalStateException expected){}
+        assertEquals("saved-2",store.read().activeId());
+        assertEquals("Домой",store.read().find("saved-1").name());
+    }
     @Test(expected=IllegalArgumentException.class) public void rejectsDuplicateTypedNumbers(){
         NativePresets.normalize("new-1","Набор",List.of(new NativePresets.Route("bus","45а","#112233"),new NativePresets.Route("bus","45А","#445566")));
     }

@@ -8,7 +8,7 @@ slint::slint! {
     export { BookmarkEditor } from "places_editor.slint";
     export { PointPanel } from "point.slint";
     export { SheetScene, SheetRow } from "sheet.slint";
-    export { TransitPanel, TransitEntry } from "transport.slint";
+    export { TransitPanel, TransitEntry, TransitChip } from "transport.slint";
     export { TripScene } from "trip.slint";
     export { Surface, Stage } from "components.slint";
 }

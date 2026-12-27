@@ -49,7 +49,10 @@ fn rows(value: &Value, width: f32, font_scale: f32) -> Vec<PlaceRow> {
                 0 => {
                     let controls =
                         (number(row, "secondary") > 0) as u8 + (number(row, "tertiary") > 0) as u8;
-                    let labels = (width - 56. - controls as f32 * 44.).max(60.);
+                    let badge_width = if !text(row, "badge").is_empty()
+                        && text(row, "badge").chars().count() > 2
+                        && number(row, "color") != 0 {54.} else {36.};
+                    let labels = (width - 20. - badge_width - controls as f32 * 44.).max(60.);
                     let lines = |s: &str, average_width: f32, limit: f32| {
                         if s.is_empty() {
                             0.
@@ -88,6 +91,7 @@ fn rows(value: &Value, width: f32, font_scale: f32) -> Vec<PlaceRow> {
                 icon: text(row, "icon"),
                 badge: text(row, "badge"),
                 color: color(row, "color"),
+                accented: row["accented"].as_bool().unwrap_or_default(),
                 action: number(row, "action"),
                 secondary: number(row, "secondary"),
                 secondary_icon: text(row, "secondaryIcon"),
@@ -104,6 +108,7 @@ struct PlacesPanel {
     action: Rc<Cell<i32>>,
     previous_rows: RefCell<Value>,
     previous_size: Cell<(f32, f32)>,
+    previous_scroll: Cell<i32>,
 }
 impl Panel for PlacesPanel {
     fn update(&self, model: &str, dark: bool, font_scale: f32) {
@@ -128,10 +133,14 @@ impl Panel for PlacesPanel {
             *previous = value["rows"].clone();
             self.previous_size.set(size);
         }
+        self.component.set_scroll_start(number(&value, "scrollStart").max(0) as f32);
         self.component.set_revision(number(&value, "revision"));
     }
     fn action(&self) -> i32 {
-        self.action.take()
+        let action = self.action.take();
+        if action != 0 { return action; }
+        let scroll = self.component.get_scroll_position().round() as i32;
+        if self.previous_scroll.replace(scroll) != scroll { -scroll-1 } else { 0 }
     }
     fn hide(&self) {
         let _ = self.component.hide();
@@ -149,6 +158,7 @@ pub(super) fn create() -> Option<Box<dyn Panel>> {
         action,
         previous_rows: RefCell::new(Value::Null),
         previous_size: Cell::new((0., 0.)),
+        previous_scroll: Cell::new(0),
     }))
 }
 
@@ -160,7 +170,7 @@ mod tests {
         let model = serde_json::json!([{
             "kind":0,"title":"Дом","subtitle":"Невский проспект",
             "action":101,"secondary":102,"tertiary":103,"badge":"🏠",
-            "color": -16776961
+            "color": -16776961,"accented":true
         },{
             "kind":1,"chips":[{"title":"Работа","icon":"WORK","action":104,"plus":true}]
         }]);
@@ -169,6 +179,7 @@ mod tests {
         assert_eq!(got[0].badge, "🏠");
         assert_eq!(got[0].color, Color::from_argb_encoded(0xff0000ff));
         assert_eq!(got[0].secondary, 102);
+        assert!(got[0].accented);
         assert_eq!(got[1].chips.row_data(0).unwrap().title, "Работа");
         assert!(got[1].chips.row_data(0).unwrap().plus);
     }
@@ -244,7 +255,7 @@ mod tests {
             position: LogicalPosition::new(120., 170.),
             button,
         });
-        assert_eq!(panel.action(), 0);
+        assert!(panel.action() <= 0);
         // Settle the drag then wheel-scroll deeper to exercise the reused
         // viewport. The first source item cannot still be hit here.
         window.dispatch_event(WindowEvent::PointerScrolled {

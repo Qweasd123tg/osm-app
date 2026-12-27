@@ -137,7 +137,7 @@ final class SlintRender {
             int gravity=Gravity.getAbsoluteGravity(host.getGravity(),host.getLayoutDirection());
             int flags=0;
             Typeface face=host.getTypeface();
-            if (button || (face!=null && (face.isBold() || (Build.VERSION.SDK_INT>=28 && face.getWeight()>=500))))
+            if ((button && face!=Typeface.DEFAULT) || (face!=null && (face.isBold() || (Build.VERSION.SDK_INT>=28 && face.getWeight()>=500))))
                 flags|=MEDIUM;
             switch (gravity & Gravity.HORIZONTAL_GRAVITY_MASK) {
                 case Gravity.CENTER_HORIZONTAL -> flags|=CENTER;
@@ -194,13 +194,7 @@ final class SlintRender {
             Texture t=paint.texture();
             t.mark=name; t.iconColor=color; t.iconSize=size;
         }
-        Drawable placeholder;
-        String fallback=switch(name) {
-            case "CITYBUS","TRAM","TROLLEY" -> "BUS";
-            default -> name;
-        };
-        try {placeholder=new LabIcon(LabIcon.Kind.valueOf(fallback),size,color);}
-        catch(IllegalArgumentException unknown) {placeholder=new AndroidGlyph(name,color);}
+        Drawable placeholder=new LabIcon(name,size,color);
         // The Slint label starts 7 dp after the glyph. Android measures
         // WRAP_CONTENT using the compound drawable and its own font metrics.
         // Include that gap plus rounding room for medium-weight text.
@@ -209,25 +203,6 @@ final class SlintRender {
         placeholder.setBounds(0,0,size,size);
         v.setCompoundDrawables(placeholder,null,null,null);
         v.invalidate();
-    }
-    private static final class AndroidGlyph extends Drawable {
-        private final android.graphics.Paint p=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private final String mark;
-        AndroidGlyph(String name,int color) {
-            p.setColor(color);
-            p.setTextAlign(android.graphics.Paint.Align.CENTER);
-            mark=switch(name) {
-                case "BACK"->"←"; case "HISTORY","CLOCK"->"◷"; case "HOME"->"⌂";
-                case "MORE"->"⋮"; case "PLUS"->"+";case "MAP"->"▧"; case "METRO","METROTAB"->"M"; default->"◆";
-            };
-        }
-        public void draw(Canvas canvas){
-            p.setTextSize(getBounds().height());
-            canvas.drawText(mark,getBounds().exactCenterX(),getBounds().exactCenterY()-(p.ascent()+p.descent())/2,p);
-        }
-        public int getOpacity(){return android.graphics.PixelFormat.TRANSLUCENT;}
-        public void setColorFilter(android.graphics.ColorFilter f){p.setColorFilter(f);}
-        public void setAlpha(int a){p.setAlpha(a);}
     }
     static CheckBox toggle(Context c) {
         return new CheckBox(c) {
@@ -345,10 +320,7 @@ final class SlintRender {
                 if(encoded==null) {
                     StringBuilder body=new StringBuilder();
                     for(Part p:parts()) {
-                        String icon=switch(p.segment().mode()){
-                            case "wait"->"CLOCK"; case "walk"->"WALK"; case "bike"->"BIKE";
-                            case "metro"->"METRO"; case "tram"->"TRAM"; case "trolley"->"TROLLEY"; default->"BUS";
-                        };
+                        String icon=LabTimeline.mark(p.segment().mode());
                         body.append(p.segment().seconds()).append('\t').append(p.fill()).append('\t').append(p.ink())
                             .append('\t').append(icon).append('\t').append(clean(p.full()))
                             .append('\t').append(clean(p.shortLabel())).append('\n');

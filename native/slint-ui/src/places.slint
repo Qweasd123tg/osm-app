@@ -10,6 +10,7 @@ export struct PlaceRow {
     icon: string,
     badge: string,
     color: color,
+    accented: bool,
     action: int,
     secondary: int,
     secondary-icon: string,
@@ -44,9 +45,10 @@ component Badge inherits Rectangle {
     in property <color> fill;
     in property <color> ink;
     background: root.fill;
-    border-radius: 14px;
+    in property <bool> marker: false;
+    border-radius: root.marker ? self.height / 2 : 14px;
     if root.badge == "": Glyph {
-        name: root.icon; ink: root.ink; width: min(20px, parent.width - 4px);
+        name: root.icon; ink: root.ink; width: min(root.marker ? parent.height * 0.65 : 20px, parent.width - 4px);
         height: self.width;
     }
     if root.badge != "": Text {
@@ -80,7 +82,7 @@ component Shortcut inherits Rectangle {
         if root.chip.color != transparent: Rectangle {
             width: 24px;
             Badge {
-                width: 24px; height: 24px; border-radius: 9px;
+                width: 24px; height: 24px; marker: true;
                 icon: root.chip.icon; badge: root.chip.badge; ink: white; fill: root.chip.color;
             }
         }
@@ -92,7 +94,7 @@ component Shortcut inherits Rectangle {
         if root.chip.plus && root.width >= 101px: Rectangle {
             width: 14px;
             Glyph {
-                name: "PLUS"; ink: root.accent; width: 14px; height: 14px;
+                name: "PLUS"; ink: root.ink; width: 14px; height: 14px;
             }
         }
     }
@@ -111,20 +113,22 @@ component ResultRow inherits Rectangle {
     height: self.data.extent * 1px;
 
     private property <length> main-width: self.width - (self.data.secondary > 0 ? 44px : 0px) - (self.data.tertiary > 0 ? 44px : 0px);
+    private property <bool> marker: root.data.color != transparent && root.data.icon != "METRO";
+    private property <length> badge-width: root.marker && root.data.badge.character-count > 2 ? 54px : 36px;
     Rectangle {
         width: root.main-width; height: parent.height;
         background: hit.pressed ? root.container : transparent;
         border-radius: 14px;
         Badge {
-            x: 4px; y: (parent.height - 36px) / 2; width: 36px; height: 36px;
-            icon: root.data.icon;
+            x: 4px; y: (parent.height - 36px) / 2; width: root.badge-width; height: 36px;
+            marker: root.marker; icon: root.data.icon;
             badge: root.data.badge;
-            fill: root.data.color == transparent ? root.container : root.data.color;
-            ink: root.data.color == transparent ? root.muted : white;
+            fill: root.data.color == transparent ? (root.data.accented ? root.soft : root.container) : root.data.color;
+            ink: root.data.color == transparent ? (root.data.accented ? root.accent : root.muted) : white;
         }
         labels := VerticalLayout {
-            x: 52px;
-            width: max(0px, parent.width - 56px);
+            x: 16px + root.badge-width;
+            width: max(0px, parent.width - self.x - 4px);
             height: parent.height; y: 0px;
             alignment: center; spacing: 2px;
             PlaceLabel {
@@ -143,12 +147,12 @@ component ResultRow inherits Rectangle {
         x: root.main-width; width: 44px; height: 44px;
         icon: root.data.secondary-icon;
         ink: root.data.secondary-icon == "DIRECTIONS" ? root.accent : root.muted;
-        hover: root.container; icon-size: 20px;
+        hover: root.container; icon-size: root.data.secondary-icon == "DIRECTIONS" ? 22px : 19px;
         chosen => { root.chosen(root.data.secondary); }
     }
     if root.data.tertiary > 0: RoundIcon {
         x: parent.width - 44px; width: 44px; height: 44px;
-        icon: root.data.tertiary-icon; ink: root.muted; hover: root.container; icon-size: 20px;
+        icon: root.data.tertiary-icon; ink: root.muted; hover: root.container; icon-size: 19px;
         chosen => { root.chosen(root.data.tertiary); }
     }
 }
@@ -164,6 +168,8 @@ export component Places inherits Window {
     in property <bool> has-query;
     in property <bool> focused;
     in property <int> revision;
+    in property <float> scroll-start;
+    out property <float> scroll-position: max(0px,-results.content-y)/1px;
     callback chosen(int);
     private property <color> ink: dark ? #e7e9ed : #1e2430;
     private property <color> muted: dark ? #a6adb9 : #606a7b;
@@ -228,7 +234,7 @@ export component Places inherits Window {
         triggered => { root.entering = false; }
     }
     changed tab => { root.entering = true; }
-    changed revision => { results.content-y = 0px; }
+    changed revision => { results.content-y = -min(max(0px, results.content-height - results.height), root.scroll-start * 1px); }
     results := Flickable {
         x: 0px; width: parent.width; y: root.entering ? 114px : 109px;
         height: max(0px,parent.height - 109px);
@@ -250,6 +256,29 @@ export component Places inherits Window {
                 ink: root.ink; muted: root.muted; accent: root.accent; container: root.container;
                 soft: root.soft; font-scale: root.font-scale;
                 chosen(id) => { root.chosen(id); }
+            }
+            if row.kind == 8: Rectangle {
+                width: parent.width; height: parent.height;
+                background: route.pressed ? root.container : transparent;
+                HorizontalLayout {
+                    padding-left: 4px; padding-right: 4px; spacing: 8px;
+                    Rectangle {
+                        width: 20px;
+                        Glyph { name: row.icon; ink: root.muted; width: 20px; height: 20px; }
+                    }
+                    Text {
+                        text: row.title; font-size: 14px * root.font-scale;
+                        font-weight: 600; color: root.ink; vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text {
+                        text: row.subtitle; color: root.muted; font-size: 12px * root.font-scale;
+                        horizontal-alignment: right; vertical-alignment: center;
+                        max-width: parent.width * 0.65; overflow: elide;
+                    }
+                }
+                Rectangle { y: parent.height - 1px; height: 1px; width: parent.width; background: root.line; }
+                route := TouchArea { clicked => { root.chosen(row.action); } }
             }
             if row.kind == 1: Rectangle {
                 y: 7px; height: 44px; width: parent.width;

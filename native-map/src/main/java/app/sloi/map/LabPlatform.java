@@ -17,7 +17,7 @@ import okhttp3.Response;
 interface LabPlatform {
     interface Dock {
         android.view.View view();
-        void update(boolean dark,boolean live,boolean trip,boolean enabled);
+        void update(boolean dark,boolean watching,boolean trip,boolean enabled);
     }
     Dock dock(java.util.function.IntConsumer action,Runnable fallback);
     interface Provider {
@@ -39,18 +39,23 @@ interface LabPlatform {
     boolean tap(LatLng point);
     boolean pick(LatLng point);
     void place(LatLng point);
+    default void stop(LatLng point,String name,String type) { place(point); }
     void search();
     boolean transport();
     void pickPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected);
     void searchPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected);
     void locate();
+    default void cancelMapLocate() {}
+    default void beforeTrip() { cancelMapLocate(); }
+    default void addSkateMark() {}
     void origin(Consumer<LatLng> action);
     void bookmarks();
     void layers();
-    List<LabControls.Choice> quick();
+    List<LabControls.QuickChoice> quick();
     void fallback();
     int buildingLimit();
     void saveJourney(LatLng a, LatLng b, String mode);
+    default boolean journeySaved(LatLng a, LatLng b, String mode) { return false; }
     void navigate(LabRouter.Route route, LatLng destination);
     void stopNavigation();
     void watch(LabTransit.Vehicle vehicle, LabTransit.Line line, int direction);

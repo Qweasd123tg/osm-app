@@ -10,7 +10,6 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.maplibre.android.camera.CameraPosition;
-import org.maplibre.android.camera.CameraUpdateFactory;
 import org.maplibre.android.geometry.LatLng;
 import org.maplibre.android.maps.MapLibreMap;
 import org.maplibre.android.maps.Style;
@@ -67,7 +66,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     };
     private static final int[] LIMITS = {0,50,100,150,200,250,300,500,750,1000,1500,2000,3000,5000,10000,20000,-1};
     private static final String[] PATH = {"trip-background",LabPath.RIDE,LabPath.WALK,"trip-stops",
-        "trip-names","trip-ends","trip-letters"};
+        "trip-names",LabPath.STOP_ICON,LabPath.NAVIGATION_STOP_NAMES,"trip-ends","trip-letters"};
 
     NativeFeatures(NativeMapActivity screen, FrameLayout root, MapLibreMap map, LabMobility mobility) {
         this.screen = screen;
@@ -252,6 +251,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         if (intent.getBooleanExtra("watch",false)) { watches(); return; }
         Uri uri = intent.getData();
         if (uri == null || !"geo".equalsIgnoreCase(uri.getScheme())) return;
+        beforeTrip();
         String data = uri.getEncodedSchemeSpecificPart();
         if (data == null || data.length() > 4096) return;
         int split = data.indexOf('?');
@@ -263,7 +263,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         int zoom = 16;
         try { zoom = Math.max(1,Math.min(19,Integer.parseInt(params.getQueryParameter("z")))); }
         catch (NumberFormatException ignored) {}
-        map.animateCamera(CameraUpdateFactory.newLatLngZoom(point,zoom));
+        map.animateCamera(NativeMapActivity.centerPoint(map,point,zoom));
         places.place(point);
     }
     static LatLng coordinate(String raw) {
@@ -281,30 +281,42 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     public boolean tap(LatLng point) {
         return places.tap(point) || metro.tap(point) || imports.tap(point) || shadows.tap(point);
     }
-    public void place(LatLng point) { places.place(point); }
-    public void search() { places.search(); }
+    public void stop(LatLng point,String name,String type) { cancelMapLocate(); places.stop(point,name,type); }
+    public void place(LatLng point) { cancelMapLocate(); places.place(point); }
+    public void search() { beforeTrip(); places.search(); }
     public void pickPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected) {
+        beforeTrip();
         places.pickPoint(origin,selected);
     }
     public void searchPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected) {
+        beforeTrip();
         places.searchPoint(origin,selected);
     }
     public boolean transport() {
+        cancelMapLocate();
+        places.closePlace();
         if (transportPanel.visible()) transportPanel.back(); else transportPanel.open();
         return true;
     }
-    public void locate() { guidance.locate(); }
+    public void locate() { places.closePlace(); guidance.locate(); }
+    public void cancelMapLocate() { guidance.cancelMapLocate(); }
+    public void beforeTrip() { cancelMapLocate(); places.closePlace(); transportPanel.close(); }
+    public void addSkateMark() { beforeTrip(); outdoor.addSkateMark(); }
     public void origin(Consumer<LatLng> action) { guidance.origin(action); }
-    public void origin(LatLng point) { mobility.origin(point); }
-    public void destination(LatLng point) { mobility.destination(point); }
-    public void destination(LatLng point,Runnable returnTo) { mobility.destination(point,returnTo); }
-    public void journey(LatLng a,LatLng b,String mode) { mobility.journey(a,b,mode); }
+    public void origin(LatLng point) { origin(point,null); }
+    public void origin(LatLng point,Runnable returnTo) { beforeTrip(); mobility.origin(point,returnTo); }
+    public void destination(LatLng point) { destination(point,null); }
+    public void destination(LatLng point,Runnable returnTo) { beforeTrip(); mobility.destination(point,returnTo); }
+    public void journey(LatLng a,LatLng b,String mode) { beforeTrip(); mobility.journey(a,b,mode); }
     public void journeyPreferences(JSONObject value) { options.load(value); }
     public JSONObject preferences() { return options.json(); }
-    public void line(String id,String name) { mobility.openLine(id,name); }
+    public void line(String id,String name) { line(id,name,null); }
+    public void line(String id,String name,Runnable returnTo) { beforeTrip(); mobility.openLine(id,name,returnTo); }
     public void bookmarks() { places.bookmarks(); }
-    public List<LabControls.Choice> quick() { return places.quick(); }
+    public List<LabControls.QuickChoice> quick() { return places.quick(); }
     public void saveJourney(LatLng a,LatLng b,String mode) { places.saveJourney(a,b,mode); }
+    public boolean journeySaved(LatLng a,LatLng b,String mode) { return places.journeySaved(a,b,mode); }
+    public void journeysChanged() { mobility.journeysChanged(); }
     public void navigate(LabRouter.Route route,LatLng destination) { guidance.navigate(route,destination); }
     public void stopNavigation() { guidance.stopNavigation(); }
     public void watch(LabTransit.Vehicle vehicle,LabTransit.Line line,int direction) { guidance.watch(vehicle,line,direction); }
@@ -342,13 +354,14 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         sheet.section("Остановки");
         for (LabTransit.Stop stop:line.stops()) sheet.item(stop.name(),"",()->{
             LatLng point=new LatLng(stop.lat(),stop.lon());
-            map.animateCamera(CameraUpdateFactory.newLatLngZoom(point,17));
-            places.place(point);
+            map.animateCamera(NativeMapActivity.centerPoint(map,point,17));
+            stop(point,stop.name(),line.type());
         });
         sheet.show();
     }
 
     public void layers() {
+        beforeTrip();
         NativeSheet sheet=new NativeSheet(screen,"Слои карты");
         sheet.headerAction("Настройки",this::settings);
         sheet.section("Расширения");
@@ -427,7 +440,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         actions.add(metro::menu);actions.add(shadows::menu);
         if (outdoor.windAvailable()) { titles.add("Ветер");marks.add("WIND");actions.add(outdoor::wind); }
         if (outdoor.skateAvailable()) { titles.add("Покрытие для скейта");marks.add("SKATE");actions.add(outdoor::skate); }
-        if (imports.waterInstalled()) { titles.add("Питьевая вода · Петербург");marks.add("MAP");actions.add(imports::menu); }
+        if (imports.waterInstalled()) { titles.add("Питьевая вода · Петербург");marks.add("WATER");actions.add(imports::menu); }
         sheet.group(titles.toArray(new String[0]),marks.toArray(new String[0]),actions.toArray(new Runnable[0]));
         if (!imports.waterInstalled()) {
             sheet.section("Доступно");
@@ -539,6 +552,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         if (style!=null) updateLayers();
     }
     private void updateLayers() {
+        screen.controls().skateAction(outdoor.skateEnabled(),outdoor.skateEditing());
         boolean saved=prefs.getBoolean("show-places",true);
         screen.controls().updateCount((mobility.liveEnabled()?1:0)+(mobility.lineSelected()?1:0)+(shadows.enabled()?1:0)
             +(metro.enabled()?1:0)+(outdoor.windEnabled()?1:0)+(outdoor.skateEnabled()?1:0)
@@ -547,8 +561,8 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         CameraPosition camera=map.getCameraPosition();
         if (camera.target==null) return;
         double scale=NativeMetroLayer.scale(camera.target.getLatitude(),camera.zoom);
-        show(LabVehicles.LAYER_ID,inRange("spb-live",scale));
-        show(NativePlaces.LAYER,saved && inRange("bookmarks",scale));
+        for (String id:LabVehicles.LAYERS) show(id,inRange("spb-live",scale));
+        for (String id:NativePlaces.LAYERS) show(id,saved && inRange("bookmarks",scale));
         boolean path=overview || inRange(mobility.lineSelected()?"spb-bus":"journey",scale);
         for (String id:PATH) show(id,path);
     }

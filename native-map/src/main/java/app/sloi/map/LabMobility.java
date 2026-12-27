@@ -65,7 +65,7 @@ final class LabMobility {
     private long fitGeneration, fitStartedAt;
     private boolean fitInProgress;
     private boolean cameraHeld;
-    private Runnable journeyReturn;
+    private Runnable journeyReturn, lineReturn;
 
     private LabTransit.Line line;
     private int directionIndex;
@@ -121,7 +121,13 @@ final class LabMobility {
 
     void connect(LabPlatform features) { platform = features; }
 
-    void origin(LatLng start) { setEndpoint(true,start,null); }
+    void origin(LatLng start) { origin(start,null); }
+
+    void origin(LatLng start,Runnable returnTo) {
+        if(!interactive()||start==null)return;
+        setEndpoint(true,start,null);
+        journeyReturn=returnTo;
+    }
 
     void destination(LatLng target) { destination(target,null); }
 
@@ -225,14 +231,19 @@ final class LabMobility {
         return !navigating&&controls.collapsePanel();
     }
 
-    void openLine(String id, String name) {
+    void openLine(String id, String name) { openLine(id,name,null); }
+
+    void openLine(String id, String name,Runnable returnTo) {
         if (!interactive() || id == null || id.isEmpty()) return;
         reset();
         controls.expandPanel();
+        lineReturn = returnTo;
         lineId = id;
         lineName = name;
         requestPath();
     }
+
+    void journeysChanged() { if (interactive() && trip) card(); }
 
     void routeOptionsChanged() {
         if (interactive() && trip && a != null && b != null) requestPath();
@@ -422,6 +433,7 @@ final class LabMobility {
                 display.add(scene==null&&LabLivePreview.sameVehicle(selected,v)?selected:v);
             }
         }
+        markers.preview(selection.preview());
         markers.update(display);
         label(scene!=null||selection.enabled()?(selection.preview()?"Транспорт маршрута · ":"Транспорт · ")+display.size()
             :"Транспорт выкл.");
@@ -453,11 +465,20 @@ final class LabMobility {
         if (id != null) {
             for (Vehicle v : positions) if (id.equals(v.id()) && matches(v)) {
                 if (LabLivePreview.sameVehicle(selected,v) && !filters) { controls.expandPanel(); card(); return true; }
+                if(platform!=null)platform.beforeTrip();
                 reset();
                 selected = v;
                 markers.select(id);
                 if (v.routeId().isEmpty()) { error = "Нет схемы линии"; render(); card(); }
                 else requestPath();
+                return true;
+            }
+        }
+        if (platform != null && line != null) {
+            LabTransit.Stop stop = path.hitStop(map,point);
+            if (stop != null) {
+                holdCardCamera();
+                platform.stop(new LatLng(stop.lat(),stop.lon()),stop.name(),line.type());
                 return true;
             }
         }
@@ -491,7 +512,7 @@ final class LabMobility {
         if (filters) { filters = false; card(); return true; }
         if (!trip && selected == null && lineId == null) return false;
         if(trip&&!navigating&&!routes.isEmpty()&&controls.collapsePanel())return true;
-        Runnable callback=trip?journeyReturn:null;
+        Runnable callback=trip?journeyReturn:lineReturn;
         reset();
         controls.closePanel();
         if(callback!=null)callback.run();
@@ -509,7 +530,7 @@ final class LabMobility {
     }
 
     private void reset() {
-        journeyReturn=null;
+        journeyReturn=lineReturn=null;
         originRevision++;
         pickEndpoint=0;
         controls.pointPicking(null,null);
@@ -649,7 +670,8 @@ final class LabMobility {
     private void render() {
         if (line != null) {
             LabTransit.Direction direction=activeDirection();
-            path.show(direction==null?line.geoJson():direction.geoJson(), visibleStops(), null, null);
+            path.showLine(direction==null?line.geoJson():direction.geoJson(),visibleStops(),line.type(),
+                markers.lineColor(line.type(),line.number()));
         }
         else if (!routes.isEmpty()) {
             LabRouter.Route route = routes.get(index);
@@ -709,10 +731,10 @@ final class LabMobility {
         controls.transportStops(!filters&&!trip&&line!=null ? visibleStops() : emptyList(), stop -> {
             LatLng point=new LatLng(stop.lat(),stop.lon());
             holdCardCamera();
-            map.easeCamera(CameraUpdateFactory.newLatLngZoom(point,16.5),360);
+            NativeMapActivity.focusStop(map,view,point,controls.coveredHeight());
             // The classic line sheet remains visible while inspecting a stop.
             // Its row stays selected and the map focuses the stop.
-            if(platform!=null&&lineId==null)platform.place(point);
+            if(platform!=null&&lineId==null)platform.stop(point,stop.name(),line.type());
         });
         List<Choice> actions = new ArrayList<>();
         if (filters) {
@@ -738,11 +760,11 @@ final class LabMobility {
                 Arrays.asList(type("Автобусы", "bus"), type("Трамваи", "tram"), type("Троллейбусы", "trolley")), actions);
         } else if (lineId != null) {
             if (line != null) {
-                actions.add(option("Вся линия", this::fit));
+                if (platform == null) actions.add(option("Вся линия", this::fit));
                 if (platform != null && line.directions().isEmpty()) actions.add(option("Остановки", () -> platform.stops(line)));
             } else if (!busy) actions.add(option("Повторить", this::requestPath));
-            controls.showPanel(false, lineName, busy ? "Загружаю линию…" : line == null ? error
-                : "Остановок на линии · " + visibleStops().size(), emptyList(), actions);
+            controls.showPanel(false, line == null ? lineName : line.name(), busy ? "Загружаю линию…" : line == null ? error
+                : platform == null ? "Остановок на линии · " + visibleStops().size() : "", emptyList(), actions);
         } else if (selected != null) {
             String title = switch (selected.type()) {
                 case "tram" -> "Трамвай "; case "trolley" -> "Троллейбус "; default -> "Автобус ";
@@ -803,7 +825,7 @@ final class LabMobility {
                     if (b != null) body = "Выберите начало на карте или нажмите «Моё место».";
                 }
                 if (!routes.isEmpty()) {
-                    actions.add(option("Сохранить", () -> platform.saveJourney(a, b, mode)));
+                    actions.add(new Choice("Сохранить", platform.journeySaved(a,b,mode), () -> platform.saveJourney(a,b,mode)));
                     actions.add(new Choice("В путь", true, () -> {
                         if(navigating)return;
                         navigating = true;
@@ -842,8 +864,10 @@ final class LabMobility {
     boolean lineSelected() { return lineId != null || selected!=null; }
     void hideLine() {
         if(lineId!=null||selected!=null) {
+            Runnable callback=lineReturn;
             reset();
             controls.closePanel();
+            if(callback!=null)callback.run();
         }
     }
     boolean liveEnabled() { return live; }

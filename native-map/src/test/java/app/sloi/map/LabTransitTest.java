@@ -15,6 +15,16 @@ public class LabTransitTest {
     private static final long NOW = Instant.parse("2026-12-27T07:59:00Z").toEpochMilli();
     private static final LabTransit.Bounds CENTER = new LabTransit.Bounds(30.30, 59.90, 30.40, 60.00);
 
+    @Test public void stopDisplayNamesKeepBoardingRestrictionsAndRawIdentity() {
+        String original="Конечная станция «Ст. метро Купчино» (посадки нет)";
+        LabTransit.Stop stop=new LabTransit.Stop(original,30.0,59.0);
+        assertEquals("Ст. метро Купчино (посадки нет)",stop.displayName());
+        assertEquals(original,stop.name());
+        assertEquals("Малая Балканская ул.",LabTransit.displayName("МАЛАЯ БАЛКАНСКАЯ УЛ."));
+        assertEquals("ЦПКиО",LabTransit.displayName("ЦПКИО"));
+        assertEquals("Метро «Лесная»",LabTransit.displayName("Ст. метро \"Лесная\""));
+    }
+
     private JSONObject vehicle(int id, String type, String time, double lon, double lat) throws Exception {
         return new JSONObject().put("VehicleId", id).put("TransportType", type).put("RouteId", 1105)
             .put("RouteShortName", "6").put("Direction", 53).put("DateTime", time)
