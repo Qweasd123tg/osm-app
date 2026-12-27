@@ -3,7 +3,6 @@ package app.sloi.map;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -71,10 +70,7 @@ final class NativeGuidance {
     private final Runnable expireFix = this::locationExpired;
     private final Runnable originTimeout = this::locationTimeout;
     private final MapLibreMap.OnCameraMoveStartedListener cameraListener = reason -> {
-        if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE && this.following) {
-            following = false;
-            followButtonState();
-        }
+        if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) manualMove();
     };
     private final LocationListener listener = new LocationListener() {
         @Override public void onLocationChanged(Location position) { fix(position); }
@@ -101,7 +97,7 @@ final class NativeGuidance {
     private Future<?> preparing;
     private int generation;
     private String navMessage = "";
-    private AlertDialog dialog;
+    private SlintAlert dialog;
 
     NativeGuidance(Activity activity, MapLibreMap map, FrameLayout container) {
         this.activity = activity;
@@ -200,6 +196,12 @@ final class NativeGuidance {
         detach();
     }
 
+    void manualMove() {
+        if (!following) return;
+        following = false;
+        followButtonState();
+    }
+
     void locate() {
         if (closed) return;
         locating = true;
@@ -244,8 +246,12 @@ final class NativeGuidance {
         requestLocation();
     }
 
+    private Runnable onNavigationEnded;
+    void setOnNavigationEnded(Runnable callback) { onNavigationEnded=callback; }
+
     void stopNavigation() {
         if (closed) return;
+        boolean active=guidance;
         generation++;
         if (preparing != null) preparing.cancel(true);
         preparing = null;
@@ -254,6 +260,7 @@ final class NativeGuidance {
         navMessage = "";
         stopLocationIfIdle();
         updatePanel();
+        if (active && onNavigationEnded!=null) onNavigationEnded.run();
     }
 
     private void follow() {
@@ -301,7 +308,7 @@ final class NativeGuidance {
             stopProviderUpdates();
             navMessage = "Включите геолокацию";
             updatePanel();
-            showDialog(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Геолокация отключена")
+            showDialog(new SlintAlert.Builder(activity, dark).setTitle("Геолокация отключена")
                 .setMessage("Включите определение местоположения в Android.")
                 .setPositiveButton("Настройки", (d, which) -> activity.startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)))
                 .setNegativeButton("Отмена", (d, which) -> cancelUnavailableLocation())
@@ -508,22 +515,55 @@ final class NativeGuidance {
     }
 
     void watch(LabTransit.Vehicle vehicle, List<LabTransit.Stop> stops) {
+        chooseWatch(vehicle,stops,java.util.Collections.emptyList(),0);
+    }
+
+    void watch(LabTransit.Vehicle vehicle, LabTransit.Line line, int direction) {
+        if(line==null){watch(vehicle,java.util.Collections.emptyList());return;}
+        chooseWatch(vehicle,line.stops(),line.directions(),direction);
+    }
+
+    private void chooseWatch(LabTransit.Vehicle vehicle,List<LabTransit.Stop> stops,
+                             List<LabTransit.Direction> directions,int direction) {
         if (closed || !resumed || vehicle == null) return;
         draft = vehicle;
         updatePanel();
-        List<LabTransit.Stop> candidates = new ArrayList<>(stops == null ? java.util.Collections.emptyList() : stops);
+        List<LabTransit.Stop> candidates = new ArrayList<>();
         List<String> names = new ArrayList<>();
-        names.add("Выбрать точку на карте");
-        for (LabTransit.Stop stop : candidates) names.add(stop.name());
-        showDialog(new AlertDialog.Builder(activity, NativeSheet.theme(dark))
-            .setTitle(step(vehicle.type(), vehicle.number()) + " · Уведомление")
-            .setItems(names.toArray(new String[0]), (d, which) -> {
-                if (which > 0 && which <= candidates.size()) {
-                    LabTransit.Stop stop = candidates.get(which - 1);
-                    confirmWatch(new LatLng(stop.lat(), stop.lon()), stop.name());
-                } else updatePanel();
-            }).setNegativeButton("Отмена", (d, which) -> clearDraft())
-            .setOnCancelListener(d -> clearDraft()));
+        List<String> terminals = new ArrayList<>();
+        List<Integer> groups = new ArrayList<>();
+        if (directions.size()>1) {
+            for (int i=0;i<directions.size();i++) {
+                LabTransit.Direction path = directions.get(i);
+                terminals.add(path.terminal());
+                for(LabTransit.Stop stop:path.stops()) {
+                    candidates.add(stop);
+                    names.add(stop.name());
+                    groups.add(i);
+                }
+            }
+        } else if(stops!=null) {
+            for(LabTransit.Stop stop:stops) {
+                candidates.add(stop);names.add(stop.name());
+            }
+        }
+        SlintAlert.Builder builder = new SlintAlert.Builder(activity,dark)
+            .setTitle(step(vehicle.type(), vehicle.number())+" · Уведомление")
+            .setFilterable("Поиск остановки")
+            .setItems(names.toArray(new String[0]),(d,which)->{
+                if(which>=0 && which<candidates.size()){
+                    LabTransit.Stop chosen=candidates.get(which);
+                    confirmWatch(new LatLng(chosen.lat(),chosen.lon()),chosen.name());
+                }
+            }).setPositiveButton("Выбрать точку на карте",(d,which)->updatePanel())
+            .setNegativeButton("Отмена",(d,which)->clearDraft())
+            .setOnCancelListener(d->clearDraft());
+        if(!terminals.isEmpty()){
+            int[] rowGroups=new int[groups.size()];
+            for(int i=0;i<rowGroups.length;i++)rowGroups[i]=groups.get(i);
+            builder.setItemGroups(terminals.toArray(new String[0]),rowGroups,direction);
+        }
+        showDialog(builder);
     }
 
     private void confirmWatch(LatLng point, String name) {
@@ -535,7 +575,7 @@ final class NativeGuidance {
                 .put("type", vehicle.type()).put("number", vehicle.number()).put("name", name)
                 .put("coordinates", new JSONArray().put(point.getLongitude()).put(point.getLatitude()))
                 .put("fleetNumber", vehicle.fleet()).put("plateNumber", vehicle.plate()));
-            showDialog(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Сообщить о приближении")
+            showDialog(new SlintAlert.Builder(activity, dark).setTitle("Сообщить о приближении")
                 .setMessage(request.title() + "\n" + request.name() + "\n\nУведомление при приближении на "
                     + VehicleWatchFeed.RADIUS_METRES + " м. Наблюдение до двух часов. Возможны задержки GPS."
                     + (activeWatch() ? "\nНовое наблюдение заменит текущее." : ""))
@@ -608,14 +648,14 @@ final class NativeGuidance {
         if (closed || !resumed) return;
         JSONObject request = watchState.optJSONObject("watch");
         if (request == null) {
-            showDialog(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Наблюдение за транспортом")
+            showDialog(new SlintAlert.Builder(activity, dark).setTitle("Наблюдение за транспортом")
                 .setMessage("Выберите конкретную машину на карте, затем остановку или точку для уведомления.")
                 .setPositiveButton("Понятно", null));
             return;
         }
         try {
             VehicleWatchFeed.Request data = VehicleWatchFeed.Request.parse(request);
-            AlertDialog.Builder builder = new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle(data.title())
+            SlintAlert.Builder builder = new SlintAlert.Builder(activity, dark).setTitle(data.title())
                 .setMessage(data.name() + "\n" + watchStatus());
             if (activeWatch()) builder
                 .setPositiveButton("На карте", (d, which) -> showWatchOnMap(data))
@@ -765,7 +805,7 @@ final class NativeGuidance {
     }
 
     private TextView text() {
-        TextView result = new TextView(activity);
+        TextView result = SlintRender.text(activity);
         result.setTextSize(13);
         result.setTypeface(Typeface.DEFAULT, Typeface.NORMAL);
         result.setMaxLines(3);
@@ -774,7 +814,7 @@ final class NativeGuidance {
     }
 
     private Button button(String label, View.OnClickListener listener) {
-        Button result = new Button(activity);
+        Button result = SlintRender.button(activity);
         result.setText(label);
         result.setTextSize(12);
         result.setAllCaps(false);
@@ -804,10 +844,10 @@ final class NativeGuidance {
         return result;
     }
 
-    private void showDialog(AlertDialog.Builder builder) {
+    private void showDialog(SlintAlert.Builder builder) {
         if (dialog != null) dialog.dismiss();
         dialog = builder.create();
-        NativeSheet.present(activity, dialog, dark);
+        dialog.show();
     }
 
     private int dp(float n) { return Math.round(n * activity.getResources().getDisplayMetrics().density); }

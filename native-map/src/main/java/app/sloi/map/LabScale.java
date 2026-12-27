@@ -9,7 +9,8 @@ import android.view.View;
 import java.util.Locale;
 
 /** Same 100 dp span as the classic map and its layer distance controls. */
-final class LabScale extends View {
+class LabScale extends View {
+    private static final Locale RU = Locale.forLanguageTag("ru");
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float d;
     private int meters;
@@ -26,12 +27,21 @@ final class LabScale extends View {
         int m = Math.max(1, (int)Math.round(next));
         if (meters == m) return;
         meters = m;
-        label = m < 1000 ? m + " м" : m < 10_000 ?
-            String.format(Locale.forLanguageTag("ru"), "%.1f км", m / 1000.0) : Math.round(m / 1000.0) + " км";
+        String value = m < 1000 ? m + " м" : m < 10_000 ?
+            String.format(RU, "%.1f км", m / 1000.0) : Math.round(m / 1000.0) + " км";
+        if (value.equals(label)) return;
+        label = value;
         setContentDescription("Масштаб " + label);
         invalidate();
     }
-    void color(int value) { paint.setColor(value); invalidate(); }
+    String label() { return label; }
+    int ink() { return paint.getColor(); }
+
+    void color(int value) {
+        if (paint.getColor() == value) return;
+        paint.setColor(value);
+        invalidate();
+    }
     @Override protected void onDraw(Canvas c) {
         c.drawText(label, d * 7, d * 13, paint);
         c.drawLine(7*d, 22*d, 107*d, 22*d, paint);

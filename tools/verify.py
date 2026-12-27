@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -11,7 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile, ZipFile, ZIP_DEFLATED
 
 TOOLS = Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -110,11 +111,15 @@ def check_elf(data, abi, entry):
         raise ValueError(f"Invalid ELF load alignment (minimum {minimum} bytes): {entry}")
 
 
-def check_vulkan_libraries(apk, names, require_slint=False):
+def check_vulkan_libraries(apk, names, require_slint=False, expected_abis=None,
+                           require_compressed_native=False):
     libraries = {name for name in names if name.startswith("lib/") and not name.endswith("/")}
     abis = {name.split("/")[1] for name in libraries}
     if not abis or not abis.issubset(ANDROID_ELF):
         raise ValueError("Missing or unsupported Vulkan ABI")
+    if expected_abis is not None and abis != set(expected_abis):
+        raise ValueError(f"APK ABIs differ: expected {', '.join(sorted(expected_abis))}, "
+                         f"found {', '.join(sorted(abis))}")
     components = {MAP_LIBRARY, RUST_LIBRARY}
     if require_slint or any(name.endswith("/" + SLINT_LIBRARY) for name in libraries):
         components.add(SLINT_LIBRARY)
@@ -124,6 +129,8 @@ def check_vulkan_libraries(apk, names, require_slint=False):
     if extra := sorted(libraries - expected):
         raise ValueError("Unexpected Vulkan libraries: " + ", ".join(extra))
     for entry in sorted(expected):
+        if require_compressed_native and apk.getinfo(entry).compress_type != ZIP_DEFLATED:
+            raise ValueError("Native library is not DEFLATE-compressed: " + entry)
         abi = entry.split("/")[1]
         binary = apk.read(entry)
         check_elf(binary, abi, entry)
@@ -132,21 +139,50 @@ def check_vulkan_libraries(apk, names, require_slint=False):
                 if f"Java_app_sloi_map_StopNameLayer_{symbol}\0".encode() not in binary:
                     raise ValueError("Missing Rust stop layer JNI symbol: " + entry)
         if entry.endswith("/" + SLINT_LIBRARY):
-            for symbol in ("frame", "release"):
-                if f"Java_app_sloi_map_SlintDock_{symbol}\0".encode() not in binary:
-                    raise ValueError(f"Missing Slint JNI symbol {symbol}: {entry}")
+            for owner, symbol in (("SlintDock", "frame"), ("SlintDock", "release"),
+                                  ("SlintRender", "draw")):
+                if f"Java_app_sloi_map_{owner}_{symbol}\0".encode() not in binary:
+                    raise ValueError(f"Missing Slint JNI symbol {symbol} ({owner}): {entry}")
 
 
-def check_apk(path, require_vulkan=False, require_slint=False):
+def check_apk_size(path, max_apk_mib=None):
+    file_size = path.stat().st_size
+    if max_apk_mib is not None:
+        limit = int(max_apk_mib * 1024**2)
+        if file_size > limit:
+            raise ValueError(f"APK size {file_size / 1024**2:.2f} MiB exceeds {max_apk_mib:g} MiB")
+    return file_size
+
+
+def check_standalone_manifest(manifest, require_compressed_native=False):
+    # A downloadable ABI APK must be installable by itself, with no base or config APK.
+    if re.search(r"^\s*A: split=", manifest, re.M):
+        raise ValueError("APK manifest requires a separate base APK")
+    for flag in ("isSplitRequired", "isFeatureSplit"):
+        if re.search(rf":{flag}\(0x[0-9a-fA-F]+\)=(?:true|0xffffffff|1)\b", manifest):
+            raise ValueError(f"APK manifest has android:{flag}=true")
+    if require_compressed_native:
+        extraction = re.search(r":extractNativeLibs\(0x[0-9a-fA-F]+\)=(\S+)", manifest)
+        # Omission defaults to extraction. An explicit false is incompatible
+        # with compressed .so entries because the linker cannot map them in-place.
+        if extraction and extraction.group(1) not in ("true", "0xffffffff", "1"):
+            raise ValueError("Compressed native libraries require android:extractNativeLibs=true")
+
+
+def check_apk(path, require_vulkan=False, require_slint=False, expected_abis=None,
+              require_compressed_native=False, max_apk_mib=None):
+    file_size = check_apk_size(path, max_apk_mib)
     with ZipFile(path) as apk:
         names = archive_entries(apk)
         if "assets/map-data.js" in names or any(n.startswith("assets/fixtures/") for n in names):
             raise ValueError("Test district bundled with the APK")
-        vulkan = require_vulkan or require_slint or any(
+        vulkan = require_vulkan or require_slint or expected_abis is not None or require_compressed_native or any(
             re.fullmatch(r"lib/[^/]+/(?:libmaplibre|libsloi_ui)\.so", name) for name in names
         )
         if vulkan:
-            check_vulkan_libraries(apk, names, require_slint=require_slint)
+            check_vulkan_libraries(apk, names, require_slint=require_slint,
+                                   expected_abis=expected_abis,
+                                   require_compressed_native=require_compressed_native)
             with tempfile.TemporaryDirectory(prefix="sloi-verify-style-") as directory:
                 output = Path(directory)
                 subprocess.run(["node", str(TOOLS / "prepare_native_map_style.mjs"), str(output)],
@@ -157,7 +193,23 @@ def check_apk(path, require_vulkan=False, require_slint=False):
         else:
             asset_count = check_assets(apk, names, ASSETS)
         check_integrity(apk)
+        native = [entry for entry in apk.infolist()
+                  if entry.filename.startswith("lib/") and not entry.is_dir()]
+        archive_native_size = sum(entry.compress_size for entry in native)
+        unpacked_native_size = sum(entry.file_size for entry in native)
+    if expected_abis is not None or require_compressed_native:
+        aapt2 = find_build_tool("aapt2")
+        if not aapt2:
+            raise ValueError("Standalone APK verification requires aapt2 from Android SDK build-tools")
+        manifest = subprocess.run(
+            [aapt2, "dump", "xmltree", "--file", "AndroidManifest.xml", str(path.resolve())],
+            capture_output=True, text=True, timeout=30, check=True,
+        ).stdout
+        check_standalone_manifest(manifest, require_compressed_native=require_compressed_native)
     print_apk_result(path, asset_count)
+    print(f"APK download: {file_size / 1024**2:.2f} MiB; "
+          f"native libraries within APK: {archive_native_size / 1024**2:.2f} MiB; "
+          f"native libraries uncompressed (all included ABIs): {unpacked_native_size / 1024**2:.2f} MiB.")
 
 
 def find_build_tool(name):
@@ -235,6 +287,12 @@ def main():
     parser.add_argument("--apk", type=Path, help="Also check a built APK against this checkout")
     parser.add_argument("--vulkan", action="store_true", help="Require the integrated Vulkan build when checking --apk")
     parser.add_argument("--slint", action="store_true", help="Require Vulkan with Slint when checking --apk")
+    parser.add_argument("--abi", choices=tuple(ANDROID_ELF), action="append",
+                        help="Require precisely these ABIs in a standalone --apk; repeat for several ABIs")
+    parser.add_argument("--compressed-native", action="store_true",
+                        help="Require compressed .so entries and native library extraction in --apk")
+    parser.add_argument("--max-apk-mib", type=float, metavar="MIB",
+                        help="Fail if --apk is larger than this many MiB on disk")
     parser.add_argument("--extension-apks", type=Path, nargs=2, metavar=("WIND_APK", "SKATE_APK"),
                         help="Also check the wind and skate APKs (requires Android SDK build-tools)")
     args = parser.parse_args()
@@ -242,10 +300,19 @@ def main():
         parser.error("--vulkan requires --apk")
     if args.slint and not args.apk:
         parser.error("--slint requires --apk")
-    commands = [
+    if (args.abi or args.compressed_native or args.max_apk_mib is not None) and not args.apk:
+        parser.error("--abi, --compressed-native and --max-apk-mib require --apk")
+    if args.abi and len(set(args.abi)) != len(args.abi):
+        parser.error("--abi must list distinct ABIs")
+    if args.max_apk_mib is not None and (not math.isfinite(args.max_apk_mib) or args.max_apk_mib <= 0):
+        parser.error("--max-apk-mib must be finite and positive")
+    asset_checks = [
         ["node", "tools/check_assets.mjs"],
         ["node", "tools/patch_maplibre_placement.mjs", "--check"],
         ["node", "tools/prepare_map_fonts.mjs", "--check"],
+        [sys.executable, "tools/prepare_slint_icons.py", "--check"],
+    ]
+    commands = asset_checks + [
         [sys.executable, "tools/test_surface_frames.py"],
         [sys.executable, "tools/test_android_libraries.py"],
     ]
@@ -273,7 +340,9 @@ def main():
             failed.append(name)
     if args.apk:
         try:
-            check_apk(args.apk, require_vulkan=args.vulkan, require_slint=args.slint)
+            check_apk(args.apk, require_vulkan=args.vulkan, require_slint=args.slint,
+                      expected_abis=args.abi, require_compressed_native=args.compressed_native,
+                      max_apk_mib=args.max_apk_mib)
         except (BadZipFile, OSError, ValueError, subprocess.SubprocessError) as error:
             failed.append(f"{args.apk}: {error}")
     if args.extension_apks:
@@ -292,7 +361,7 @@ def main():
                 failed.append(f"{path}: {error}")
     if failed:
         raise SystemExit("Failed: " + ", ".join(failed))
-    print(f"Passed 3 asset checks, SurfaceFlinger sampler tests, Android library tests, {len(js)} JS suites and {len(browsers)} browser suites.")
+    print(f"Passed {len(asset_checks)} asset checks, SurfaceFlinger sampler tests, Android library tests, {len(js)} JS suites and {len(browsers)} browser suites.")
 
 
 if __name__ == "__main__":

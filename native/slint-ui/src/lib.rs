@@ -1,5 +1,7 @@
-//! Event-driven Slint toolbar embedded in an Android View over a MapLibre surface.
+//! Slint surfaces for map controls, sheets, forms and route cards.
 //! The UI thread owns the components. The map never goes through this buffer.
+
+mod widgets;
 
 use slint::platform::{
     software_renderer::{
@@ -13,20 +15,21 @@ use std::rc::Rc;
 
 slint::slint! {
     #[edition = "1.19"]
+    import { MarkSEARCH, MarkROUTE, MarkBUS } from "icons.slint";
     export component Dock inherits Window {
         in property <bool> dark;
         in property <bool> live;
         in property <bool> trip;
         in property <float> font-scale: 1;
         callback chosen(int);
-        private property <color> primary: dark ? #acc8ff : #2856bb;
-        private property <color> on-primary: dark ? #0c2c64 : #fff;
-        private property <color> selected: dark ? #394c6b : #dae6ff;
-        private property <color> selected-ink: dark ? #d9e6ff : #204394;
-        private property <color> surface: dark ? rgb(32,37,46) : #fff;
-        private property <color> muted: dark ? #303741 : #eff3f9;
-        private property <color> ink: dark ? #f1f3f8 : #1b2636;
-        private property <length> route-width: self.width < 324px ? 90px : 114px;
+        private property <color> primary: dark ? #9abbf5 : #305fbc;
+        private property <color> on-primary: dark ? #142d54 : #fff;
+        private property <color> selected: dark ? #2c3b54 : #e4edff;
+        private property <color> selected-ink: dark ? #bdd2f8 : #224f9e;
+        private property <color> surface: dark ? rgb(30,33,39) : #fff;
+        private property <color> muted: dark ? #343a45 : #e7ebf2;
+        private property <color> ink: dark ? #e7e9ed : #1e2430;
+        private property <length> route-width: self.width < 324px ? 90px : 118px;
         background: transparent;
         default-font-family: "Roboto";
         Rectangle {
@@ -37,52 +40,45 @@ slint::slint! {
             x: 5px; y: 5px; height: parent.height - 10px; width: route.x - 8px;
             border-radius: self.height / 2;
             background: search.pressed ? root.selected : transparent;
-            Path {
-                x: 14px; y: (parent.height - 22px) / 2; width: 22px; height: 22px;
-                viewbox-width: 24; viewbox-height: 24;
-                commands: "M 17.5 10.5 A 7 7 0 1 1 3.5 10.5 A 7 7 0 1 1 17.5 10.5 M 15.6 15.6 L 21 21";
-                stroke: root.primary; stroke-width: 2px;
+            MarkSEARCH {
+                x: 11px; y: (parent.height - 24px) / 2; width: 24px; height: 24px;
+                fill: root.selected-ink;
             }
             Text {
                 x: 46px; width: parent.width - self.x - 3px; height: parent.height;
                 text: "Поиск"; color: root.ink;
-                font-weight: 500; font-size: 15px * root.font-scale;
+                font-weight: 500; font-size: 16px * root.font-scale;
                 vertical-alignment: center; overflow: elide;
             }
             search := TouchArea { clicked => { root.chosen(1); } }
         }
         route := Rectangle {
-            x: bus.x - self.width - 5px; y: 6px;
+            x: bus.x - self.width - 4px; y: 6px;
             width: root.route-width; height: parent.height - 12px;
             border-radius: self.height / 2;
             background: plan.pressed ? root.primary.darker(12%) : root.trip ? root.selected : root.primary;
             private property <color> foreground: (root.trip && !plan.pressed) ? root.selected-ink : root.on-primary;
-            if root.route-width >= 110px : Path {
-                x: 13px; y: (parent.height - 20px) / 2; width: 20px; height: 20px;
-                viewbox-width: 24; viewbox-height: 24;
-                commands: "M 5 16 L 5 9 C 5 4 12 4 12 9 L 12 15 C 12 20 19 20 19 15 L 19 8 M 7 18 A 2 2 0 1 1 3 18 A 2 2 0 1 1 7 18 M 21 6 A 2 2 0 1 1 17 6 A 2 2 0 1 1 21 6";
-                stroke: route.foreground; stroke-width: 1.8px;
+            if root.route-width >= 110px : MarkROUTE {
+                x: 13px; y: (parent.height - 22px) / 2; width: 22px; height: 22px;
+                fill: route.foreground;
             }
             Text {
                 x: parent.width >= 110px ? 29px : 0px;
                 width: parent.width - self.x - (self.x > 0px ? 6px : 0px); height: parent.height;
                 text: "Маршрут"; color: route.foreground;
-                font-weight: 600; font-size: 13px * root.font-scale;
+                font-weight: 600; font-size: 14px * root.font-scale;
                 horizontal-alignment: center; vertical-alignment: center; overflow: elide;
             }
             plan := TouchArea { clicked => { root.chosen(2); } }
         }
         bus := Rectangle {
-            x: parent.width - self.width - 5px; y: 5px;
-            height: parent.height - 10px; width: self.height;
-            border-radius: self.height / 2;
-            background: vehicle.pressed ? root.primary : root.live ? root.selected : root.muted;
-            Path {
-                x: (parent.width - 22px) / 2; y: self.x; width: 22px; height: 22px;
-                viewbox-width: 24; viewbox-height: 24;
-                commands: "M 4 7 Q 4 2 9 2 L 15 2 Q 20 2 20 7 L 20 16 Q 20 19 18 19 L 18 22 L 15 22 L 15 19 L 9 19 L 9 22 L 6 22 L 6 19 Q 4 19 4 16 Z M 6 6 L 6 12 L 18 12 L 18 6 Z M 9 16 A 1.3 1.3 0 1 0 6.4 16 A 1.3 1.3 0 1 0 9 16 M 17.6 16 A 1.3 1.3 0 1 0 15 16 A 1.3 1.3 0 1 0 17.6 16";
-                fill-rule: evenodd;
-                fill: vehicle.pressed ? root.on-primary : root.primary;
+            x: parent.width - self.width - 6px; y: 6px;
+            height: parent.height - 12px; width: self.height;
+            border-radius: 19px;
+            background: vehicle.pressed ? root.primary : root.live ? root.muted : root.selected;
+            MarkBUS {
+                x: (parent.width - 24px) / 2; y: self.x; width: 24px; height: 24px;
+                fill: vehicle.pressed ? root.on-primary : root.selected-ink;
             }
             vehicle := TouchArea { clicked => { root.chosen(3); } }
         }
@@ -92,16 +88,26 @@ slint::slint! {
 thread_local! {
     static CURRENT: RefCell<Option<Toolbar>> = const { RefCell::new(None) };
     static ALLOCATED: RefCell<Option<Rc<MinimalSoftwareWindow>>> = const { RefCell::new(None) };
+    static BUFFER_MODE: Cell<RepaintBufferType> = const { Cell::new(RepaintBufferType::ReusedBuffer) };
     static INITIALIZED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Host;
 impl Platform for Host {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
-        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        let window = MinimalSoftwareWindow::new(BUFFER_MODE.get());
         ALLOCATED.set(Some(window.clone()));
         Ok(window)
     }
+}
+
+fn platform(mode: RepaintBufferType) -> Option<()> {
+    if !INITIALIZED.get() {
+        slint::platform::set_platform(Box::new(Host)).ok()?;
+        INITIALIZED.set(true);
+    }
+    BUFFER_MODE.set(mode);
+    Some(())
 }
 
 struct Toolbar {
@@ -114,10 +120,7 @@ struct Toolbar {
 
 impl Toolbar {
     fn new(id: i32) -> Option<Self> {
-        if !INITIALIZED.get() {
-            slint::platform::set_platform(Box::new(Host)).ok()?;
-            INITIALIZED.set(true);
-        }
+        platform(RepaintBufferType::ReusedBuffer)?;
         let dock = Dock::new().ok()?;
         let window = ALLOCATED.take()?;
         let action = Rc::new(Cell::new(0));

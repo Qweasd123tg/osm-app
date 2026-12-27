@@ -55,6 +55,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
     private LabMobility mobility;
     private volatile LabPlatform platform;
     private boolean pendingReload, failed;
+    private Boolean pendingTilt;
     private Intent opening;
     private String scene = "base";
     private boolean preparing;
@@ -78,12 +79,13 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         getWindow().setStatusBarColor(Color.TRANSPARENT);
         getWindow().setNavigationBarColor(Color.TRANSPARENT);
         android.content.SharedPreferences prefs = getSharedPreferences("vulkan-map", MODE_PRIVATE);
-        dark = saved != null ? saved.getBoolean("dark") : prefs.getBoolean("dark", false);
+        dark = systemTheme(prefs);
         FrameLayout root = new FrameLayout(this);
         view = new MapView(this, new MapLibreMapOptions().textureMode(false)
             .camera(new CameraPosition.Builder().target(new org.maplibre.android.geometry.LatLng(
-                prefs.getFloat("lat", 59.9344f), prefs.getFloat("lon", 30.334f)))
-                .zoom(prefs.getFloat("zoom", 14.5f)).tilt(prefs.getFloat("tilt", 0))
+                prefs.getFloat("lat", getApplication() instanceof LabPlatform.Provider ? 20f : 59.9344f),
+                prefs.getFloat("lon", getApplication() instanceof LabPlatform.Provider ? 0f : 30.334f)))
+                .zoom(prefs.getFloat("zoom", getApplication() instanceof LabPlatform.Provider ? 2f : 14.5f)).tilt(prefs.getFloat("tilt", 0))
                 .bearing(prefs.getFloat("bearing", 0)).build()).minZoomPreference(1).maxZoomPreference(19)
             .maxPitchPreference(60).foregroundLoadColor(Color.rgb(237, 240, 244)));
         view.onCreate(saved);
@@ -95,6 +97,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         setContentView(root);
         root.setOnApplyWindowInsetsListener((parent, insets) -> {
             int bottom = insets.getSystemWindowInsetBottom();
+            if (Build.VERSION.SDK_INT>=30) bottom=Math.max(bottom,insets.getInsets(WindowInsets.Type.ime()).bottom);
             parent.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
                 insets.getSystemWindowInsetRight(), 0);
             controls.setPadding(0, 0, 0, bottom);
@@ -188,6 +191,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         opacity = -1;
         int token = ++revision;
         String name = dark ? "dark" : "light";
+        if(integrated) dark=systemTheme(getSharedPreferences("vulkan-map",MODE_PRIVATE));
         controls.setTheme(dark);
         controls.setReady(false);
         controls.setStatus("Загрузка карты");
@@ -230,7 +234,10 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
                             platform.open(opening);
                             opening = null;
                         }
+                        if(integrated && systemTheme(getSharedPreferences("vulkan-map",MODE_PRIVATE))!=dark)
+                            pendingReload=true;
                         if (pendingReload && resumed) { loadTheme(); return; }
+                        if(pendingTilt!=null) setTilt(pendingTilt);
                         startPending();
                     });
                 });
@@ -261,7 +268,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         controls.updateScale(meters);
         double limit = platform != null ? platform.buildingLimit() : 250;
         double t = limit <= 0 ? 0 : Math.min(1, Math.max(0, (limit - meters) / (limit * .2)));
-        float next = tilted ? .65f * Math.round(48 * t * t * (3 - 2 * t)) / 48f : 0;
+        float next = tilted ? (platform!=null?platform.buildingOpacity():.65f) * Math.round(48 * t * t * (3 - 2 * t)) / 48f : 0;
         if (next != opacity) {
             opacity = next;
             volumes.setProperties(PropertyFactory.fillExtrusionOpacity(next));
@@ -270,9 +277,34 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
 
     @Override public void toggleTilt() {
         if (!ready || trial != null) return;
+        setTilt(map.getCameraPosition().tilt<=.1);
+    }
+
+    void setTilt(boolean on) {
+        if(!ready){pendingTilt=on;return;}
+        pendingTilt=null;
+        if(trial!=null)return;
         CameraPosition camera = map.getCameraPosition();
-        CameraPosition next = new CameraPosition.Builder(camera).tilt(camera.tilt > .1 ? 0 : 45).build();
+        CameraPosition next = new CameraPosition.Builder(camera).tilt(on?45:0).build();
         map.easeCamera(CameraUpdateFactory.newCameraPosition(next), 360);
+    }
+
+    private boolean systemTheme(android.content.SharedPreferences prefs) {
+        int selection=prefs.getInt("appearance",prefs.contains("dark")?(prefs.getBoolean("dark",false)?2:1):0);
+        return selection==0 ? (getResources().getConfiguration().uiMode
+            & android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES
+            : selection==2;
+    }
+
+    void appearance(int value) {
+        android.content.SharedPreferences prefs=getSharedPreferences("vulkan-map",MODE_PRIVATE);
+        prefs.edit().putInt("appearance",value).apply();
+        if (systemTheme(prefs)!=dark) toggleTheme();
+    }
+
+    @Override public void onConfigurationChanged(android.content.res.Configuration value) {
+        super.onConfigurationChanged(value);
+        if (ready && systemTheme(getSharedPreferences("vulkan-map",MODE_PRIVATE))!=dark) toggleTheme();
     }
 
     @Override public void toggleTheme() {
@@ -299,7 +331,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
     @Override public void onBackPressed() {
         if (trial != null || preparing) toggleBenchmark();
         else if (!controls.hideResults() && (platform == null || !platform.back())
-                && (mobility == null || !mobility.dismiss())) super.onBackPressed();
+                && (mobility == null || (!mobility.collapsePanel() && !mobility.dismiss()))) super.onBackPressed();
     }
 
     void classic() {
@@ -414,7 +446,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
                 .putFloat("lat", (float) camera.target.getLatitude())
                 .putFloat("lon", (float) camera.target.getLongitude())
                 .putFloat("zoom", (float) camera.zoom).putFloat("tilt", (float) camera.tilt)
-                .putFloat("bearing", (float) camera.bearing).putBoolean("dark", dark).apply();
+                .putFloat("bearing", (float) camera.bearing).apply();
         }
         view.onPause();
         super.onPause();

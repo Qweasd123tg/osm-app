@@ -7,14 +7,15 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-from zipfile import ZipFile
+from zipfile import ZipFile, ZIP_DEFLATED, ZIP_STORED
 
 import build_android_layers as build
 import verify
 
 
 STOP_SYMBOLS = b"Java_app_sloi_map_StopNameLayer_initialize\0Java_app_sloi_map_StopNameLayer_visible\0"
-SLINT_SYMBOLS = b"Java_app_sloi_map_SlintDock_frame\0Java_app_sloi_map_SlintDock_release\0"
+SLINT_SYMBOLS = (b"Java_app_sloi_map_SlintDock_frame\0Java_app_sloi_map_SlintDock_release\0"
+                 b"Java_app_sloi_map_SlintRender_draw\0")
 
 
 def elf(abi, alignment=16384, symbols=b""):
@@ -46,12 +47,16 @@ def libraries(with_slint):
 
 
 class ApkTests(unittest.TestCase):
-    def verify(self, entries, require_slint=False):
+    def verify(self, entries, require_slint=False, expected_abis=None,
+               require_compressed_native=False, compressed=False):
         buffer = io.BytesIO()
-        with ZipFile(buffer, "w") as archive:
+        with ZipFile(buffer, "w", compression=ZIP_DEFLATED if compressed else ZIP_STORED) as archive:
             for name, data in entries.items():
                 archive.writestr(name, data)
-            verify.check_vulkan_libraries(archive, set(entries), require_slint=require_slint)
+            verify.check_vulkan_libraries(
+                archive, set(entries), require_slint=require_slint, expected_abis=expected_abis,
+                require_compressed_native=require_compressed_native,
+            )
 
     def test_vulkan_without_slint(self):
         self.verify(libraries(False))
@@ -84,6 +89,45 @@ class ApkTests(unittest.TestCase):
         entries[path] = elf("x86", symbols=b"Java_app_sloi_map_SlintDock_frame\0")
         with self.assertRaisesRegex(ValueError, "Missing Slint JNI symbol release"):
             self.verify(entries)
+
+        entries[path] = elf("x86", symbols=(b"Java_app_sloi_map_SlintDock_frame\0"
+                                            b"Java_app_sloi_map_SlintDock_release\0"))
+        with self.assertRaisesRegex(ValueError, "Missing Slint JNI symbol draw"):
+            self.verify(entries)
+
+    def test_exact_abi_and_compression(self):
+        entries = libraries(True)
+        arm64 = {name: data for name, data in entries.items() if name.startswith("lib/arm64-v8a/")}
+        self.verify(arm64, require_slint=True, expected_abis=["arm64-v8a"],
+                    compressed=True, require_compressed_native=True)
+        self.verify(entries, expected_abis=["arm64-v8a", "x86"], compressed=True,
+                    require_compressed_native=True)
+        with self.assertRaisesRegex(ValueError, "APK ABIs differ"):
+            self.verify(entries, expected_abis=["arm64-v8a"])
+        with self.assertRaisesRegex(ValueError, "APK ABIs differ"):
+            self.verify(arm64, expected_abis=["x86_64"])
+        with self.assertRaisesRegex(ValueError, "DEFLATE-compressed"):
+            self.verify(arm64, require_compressed_native=True)
+
+    def test_standalone_manifest_extraction(self):
+        plain = '  E: manifest\n    A: package="app.sloi.map"\n    E: application\n'
+        self.assertIsNone(verify.check_standalone_manifest(plain, require_compressed_native=True))
+        attribute = "      A: http://schemas.android.com/apk/res/android:extractNativeLibs(0x010104ea)="
+        verify.check_standalone_manifest(plain + attribute + "true", require_compressed_native=True)
+        with self.assertRaisesRegex(ValueError, "extractNativeLibs=true"):
+            verify.check_standalone_manifest(plain + attribute + "false", require_compressed_native=True)
+        with self.assertRaisesRegex(ValueError, "separate base APK"):
+            verify.check_standalone_manifest(plain + '    A: split="config.arm64_v8a"')
+        with self.assertRaisesRegex(ValueError, "isSplitRequired"):
+            verify.check_standalone_manifest(plain + "    A: android:isSplitRequired(0x01010591)=true")
+
+    def test_apk_size_limit(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "size.apk"
+            path.write_bytes(bytes(1024))
+            self.assertEqual(verify.check_apk_size(path, 1), 1024)
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                verify.check_apk_size(path, 0.0001)
 
 
 class BuildTests(unittest.TestCase):

@@ -4,7 +4,20 @@ import android.app.Application;
 import android.widget.FrameLayout;
 import org.maplibre.android.maps.MapLibreMap;
 
-public final class VulkanApplication extends Application implements LabPlatform.Provider {
+public final class VulkanApplication extends Application implements LabPlatform.Provider, LabWidgets {
+    @Override public android.widget.TextView text(android.content.Context c) { return SlintRender.text(c); }
+    @Override public android.widget.Button button(android.content.Context c) { return SlintRender.button(c); }
+    @Override public LabTimeline timeline(android.content.Context c,java.util.List<LabTimeline.Segment> rows,boolean dark) {
+        return SlintRender.timeline(c,rows,dark);
+    }
+    @Override public LabScale scale(android.content.Context c) { return SlintRender.scale(c); }
+    @Override public void icon(android.widget.TextView v,String name,int color,int sizePx) {
+        SlintRender.icon(v,name,color,sizePx);
+    }
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level>=TRIM_MEMORY_UI_HIDDEN) SlintRender.trim();
+    }
     @Override public LabPlatform create(NativeMapActivity activity, FrameLayout root, MapLibreMap map, LabMobility mobility) {
         return new NativeFeatures(activity, root, map, mobility);
     }

@@ -1,0 +1,36 @@
+package app.sloi.map;
+
+import android.content.Context;
+import android.widget.Button;
+import android.widget.TextView;
+import java.util.List;
+
+/** Supplies shared widgets to the integrated app and the standalone map laboratory. */
+interface LabWidgets {
+    LabWidgets ANDROID = new LabWidgets() {};
+
+    static LabWidgets from(Context context) {
+        Object application = context.getApplicationContext();
+        return application instanceof LabWidgets factory ? factory : ANDROID;
+    }
+
+    default TextView text(Context context) {
+        return new TextView(context);
+    }
+
+    default Button button(Context context) {
+        return new Button(context);
+    }
+
+    default LabTimeline timeline(Context context, List<LabTimeline.Segment> segments, boolean dark) {
+        return new LabTimeline(context, segments, dark);
+    }
+
+    default LabScale scale(Context context) {
+        return new LabScale(context);
+    }
+
+    default void icon(TextView view, String name, int color, int sizePx) {
+        view.setCompoundDrawables(new LabIcon(LabIcon.Kind.valueOf(name), sizePx, color), null, null, null);
+    }
+}

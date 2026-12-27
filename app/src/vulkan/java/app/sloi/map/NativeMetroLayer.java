@@ -1,7 +1,7 @@
 package app.sloi.map;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.widget.CheckBox;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
@@ -16,7 +16,6 @@ import android.os.Looper;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -73,7 +72,7 @@ final class NativeMetroLayer {
     private String chosen="";
     private int limit,generation;
     private Future<?> pending;
-    private AlertDialog dialog;
+    private SlintAlert dialog;
 
     NativeMetroLayer(Activity activity,MapLibreMap map,Consumer<LatLng> place){
         this.activity=activity;this.map=map;this.place=place;
@@ -238,10 +237,10 @@ final class NativeMetroLayer {
         ScrollView scroll=new ScrollView(activity);
         scroll.addView(content);
         scroll.setFillViewport(false);
-        AlertDialog next=new AlertDialog.Builder(activity,NativeSheet.theme(dark)).setTitle(title).setView(scroll)
+        SlintAlert next=new SlintAlert.Builder(activity, dark).setTitle(title).setView(scroll)
             .setNegativeButton("Закрыть",null).create();
         dialog=next;next.setOnDismissListener(v->{if(dialog==next)dialog=null;});
-        NativeSheet.present(activity,next,dark);
+        next.show();
     }
     private void dismiss(){if(dialog!=null){dialog.dismiss();dialog=null;}}
     private int dp(float unit){return Math.round(activity.getResources().getDisplayMetrics().density*unit);}
@@ -250,16 +249,16 @@ final class NativeMetroLayer {
         view.setOrientation(LinearLayout.VERTICAL);view.setPadding(dp(18),dp(8),dp(18),dp(12));return view;
     }
     private void hint(LinearLayout list,String text){
-        TextView label=new TextView(activity);label.setText(text);label.setTextColor(dark?0xffbbc8de:0xff526174);
+        TextView label=SlintRender.text(activity);label.setText(text);label.setTextColor(dark?0xffbbc8de:0xff526174);
         label.setTextSize(13);label.setPadding(dp(8),dp(7),dp(8),dp(7));list.addView(label);
     }
     private void row(LinearLayout list,String title,String subtitle,String color,Runnable action){
         LinearLayout row=new LinearLayout(activity);row.setOrientation(LinearLayout.VERTICAL);row.setPadding(dp(12),dp(9),dp(12),dp(9));
         GradientDrawable shape=new GradientDrawable();shape.setCornerRadius(dp(14));shape.setColor(dark?0xff303944:0xffedf1f8);
         row.setBackground(shape);row.setMinimumHeight(dp(48));
-        TextView name=new TextView(activity);name.setText(title);name.setTextSize(16);name.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
+        TextView name=SlintRender.text(activity);name.setText(title);name.setTextSize(16);name.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
         name.setTextColor(color==null?(dark?0xffecf0f7:0xff212934):colorText(color));row.addView(name);
-        if(!subtitle.isEmpty()){TextView sub=new TextView(activity);sub.setText(subtitle);sub.setTextSize(12);
+        if(!subtitle.isEmpty()){TextView sub=SlintRender.text(activity);sub.setText(subtitle);sub.setTextSize(12);
             sub.setTextColor(dark?0xffbdc9da:0xff526174);row.addView(sub);}
         LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT);
         p.bottomMargin=dp(6);list.addView(row,p);row.setOnClickListener(v->action.run());row.setFocusable(true);
@@ -273,6 +272,47 @@ final class NativeMetroLayer {
         return Color.rgb(Color.red(parsed)+(255-Color.red(parsed))/3,Color.green(parsed)+(255-Color.green(parsed))/3,
             Color.blue(parsed)+(255-Color.blue(parsed))/3);
     }
+    String panelSelected() { return chosen; }
+    void panelHide() {
+        chosen="";
+        if(on)enable(false);else persist();
+    }
+    void panelLines(Consumer<List<Line>> callback) {
+        if(closed) return;
+        NativeMetroLayerData existing=catalog;
+        if(existing!=null){callback.accept(new ArrayList<>(existing.lines.values()));return;}
+        worker.execute(()->{
+            try {
+                NativeMetroLayerData loaded=catalog;
+                if(loaded==null) {
+                    try(InputStream stream=activity.getAssets().open("modules/metro-spb.json")) {
+                        loaded=new NativeMetroLayerData(new JSONObject(OnDeviceSceneEngine.readUtf8Limited(stream,256*1024)));
+                        catalog=loaded;
+                    }
+                }
+                List<Line> lines=new ArrayList<>(loaded.lines.values());
+                main.post(()->{if(!closed)callback.accept(lines);});
+            } catch(Exception error) {
+                main.post(()->{if(!closed)callback.accept(Collections.emptyList());});
+            }
+        });
+    }
+    void panelChoose(String id,int bottomPadding, boolean fit) {
+        if(closed||catalog==null||(!id.isEmpty()&&!catalog.lines.containsKey(id)))return;
+        chosen=id;
+        on=true;
+        persist();
+        updateVisibility();
+        rebuild(false);
+        if(fit) {
+            LatLngBounds.Builder bounds=new LatLngBounds.Builder();
+            for(Line line:catalog.lines.values()) if(id.isEmpty()||id.equals(line.id())) {
+                bounds.include(latLng(line.sw())).include(latLng(line.ne()));
+            }
+            map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(),
+                dp(30),dp(70),dp(30),Math.max(dp(64),bottomPadding)),450);
+        }
+    }
     void menu(){
         if(closed)return;
         if(catalog==null){
@@ -281,9 +321,9 @@ final class NativeMetroLayer {
             return;
         }
         LinearLayout list=content();
-        Switch toggle=new Switch(activity);toggle.setText("Метро Петербурга");toggle.setChecked(on);list.addView(toggle);
+        CheckBox toggle=SlintRender.toggle(activity);toggle.setText("Метро Петербурга");toggle.setChecked(on);list.addView(toggle);
         toggle.setOnCheckedChangeListener((v,checked)->enable(checked));
-        Switch accesses=new Switch(activity);accesses.setText("Показывать входы");accesses.setChecked(showEntrances);list.addView(accesses);
+        CheckBox accesses=SlintRender.toggle(activity);accesses.setText("Показывать входы");accesses.setChecked(showEntrances);list.addView(accesses);
         accesses.setOnCheckedChangeListener((v,checked)->{showEntrances=checked;persist();configureZoom();rebuild(false);});
         hint(list,"Схема, станции и входы доступны без сети.");
         row(list,"Все линии",chosen.isEmpty()?"Выбрано":"Показать всю схему",null,()->{

@@ -1,7 +1,7 @@
 package app.sloi.map;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.widget.CheckBox;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -13,7 +13,6 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -60,7 +59,7 @@ final class NativeImports {
     private Map<String, Entry> workerEntries = Collections.emptyMap();
     private boolean closed, dark, migrated, loading = true;
     private Style style;
-    private AlertDialog dialog;
+    private SlintAlert dialog;
     private Runnable changed;
     private record Entry(JSONObject record, String id, String data) {
         Entry(JSONObject raw) { this(raw, raw.optString("id"), raw.optJSONObject("data").toString()); }
@@ -97,6 +96,9 @@ final class NativeImports {
         worker.shutdownNow();
     }
 
+    boolean waterInstalled() {
+        return entries.stream().anyMatch(entry -> entry.id.equals("custom-extension-spb-drinking-water"));
+    }
     int count() { int count=0; for (Entry entry:entries) if (entry.enabled()) count++; return count; }
     void setChanged(Runnable callback) { changed = callback; }
 
@@ -187,7 +189,7 @@ final class NativeImports {
         }
         if (entries.size() < NativeImportsStore.MAX_LAYERS) {
             button(body,"Импорт GeoJSON или .sloi.json",this::picker);
-            if (entries.stream().noneMatch(entry -> entry.id.equals("custom-extension-spb-drinking-water"))) {
+            if (!waterInstalled()) {
                 button(body,"Каталог · Питьевая вода Петербурга",() -> importCatalog());
             }
         }
@@ -207,26 +209,26 @@ final class NativeImports {
             label(body,metadata.optString("description"));
             label(body,metadata.optString("attribution")+"  "+metadata.optString("license"));
         }
-        Switch enabled = toggle(body,"Показывать на карте",entry.enabled());
+        CheckBox enabled = toggle(body,"Показывать на карте",entry.enabled());
         label(body,"Прозрачность");
         SeekBar alpha = seek(body,100,(int)Math.round(record.optDouble("opacity",.7)*100));
-        EditText color = new EditText(activity);
+        EditText color = SlintRender.edit(activity);
         color.setSingleLine();
         color.setText(record.optString("color"));
         color.setHint("#7856bd");
         color.setContentDescription("Цвет");
         label(body,"Цвет");
         body.addView(color);
-        Button palette = new Button(activity);
+        Button palette = SlintRender.button(activity);
         palette.setText("Выбрать цвет");
         palette.setAllCaps(false);
         body.addView(palette);
         String[] colors = {"#7856bd","#0984a4","#206d3b","#dd6f36","#c53646","#326ad9","#424b59"};
         String[] names = {"Фиолетовый","Бирюзовый","Зелёный","Оранжевый","Красный","Синий","Серый"};
-        palette.setOnClickListener(v->new AlertDialog.Builder(activity,NativeSheet.theme(dark))
+        palette.setOnClickListener(v->new SlintAlert.Builder(activity, dark)
             .setTitle("Цвет").setSingleChoiceItems(names,-1,(d,i)->{color.setText(colors[i]);d.dismiss();}).show());
         SeekBar minZoom;
-        Switch filtered;
+        CheckBox filtered;
         if (metadata != null) {
             label(body,"Минимальное приближение карты");
             minZoom = seek(body,19,metadata.optInt("minZoom",13));
@@ -277,10 +279,10 @@ final class NativeImports {
     }
 
     private void confirmDelete(Entry entry) {
-        dialog = new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Удалить слой?")
+        dialog = new SlintAlert.Builder(activity, dark).setTitle("Удалить слой?")
             .setMessage(entry.name()).setNegativeButton("Отмена",null)
             .setPositiveButton("Удалить",(d,w)->work(()->store.delete(entry.id),this::menu)).create();
-        NativeSheet.present(activity,dialog,dark);
+        dialog.show();
     }
 
     private void picker() {
@@ -307,7 +309,7 @@ final class NativeImports {
         },this::menu);
     }
 
-    private void importCatalog() {
+    void importCatalog() {
         work(()-> {
             try (InputStream input = activity.getAssets().open(CATALOG_FILE)) {
                 store.put(NativeImportsStore.importFile(CATALOG_FILE,NativeImportsStore.readText(input,NativeImportsStore.MAX_BYTES)).toString());
@@ -386,7 +388,7 @@ final class NativeImports {
     private LinearLayout column(){LinearLayout body=new LinearLayout(activity);body.setOrientation(LinearLayout.VERTICAL);body.setPadding(dp(16),0,dp(16),dp(12));return body;}
     private void label(LinearLayout body,String value) {
         if(value.trim().isEmpty()) return;
-        TextView label=new TextView(activity);
+        TextView label=SlintRender.text(activity);
         label.setText(value);
         label.setTextSize(14);
         label.setTextColor(dark?0xffe3e8ef:0xff273140);
@@ -394,16 +396,16 @@ final class NativeImports {
         body.addView(label);
     }
     private void button(LinearLayout body,String text,Runnable action){
-        Button btn=new Button(activity);btn.setText(text);btn.setAllCaps(false);
+        Button btn=SlintRender.button(activity);btn.setText(text);btn.setAllCaps(false);
         btn.setOnClickListener(v->{if(dialog!=null)dialog.dismiss();action.run();});
         body.addView(btn);
     }
-    private Switch toggle(LinearLayout body,String title,boolean checked){
-        Switch sw=new Switch(activity);sw.setText(title);sw.setChecked(checked);sw.setMinHeight(dp(48));
+    private CheckBox toggle(LinearLayout body,String title,boolean checked){
+        CheckBox sw=SlintRender.toggle(activity);sw.setText(title);sw.setChecked(checked);sw.setMinHeight(dp(48));
         sw.setTextColor(dark?Color.WHITE:Color.DKGRAY);body.addView(sw); return sw;
     }
     private SeekBar seek(LinearLayout body,int max,int value) {
-        SeekBar slider=new SeekBar(activity);slider.setMax(max);slider.setProgress(value);body.addView(slider);return slider;
+        SeekBar slider=SlintRender.slider(activity);slider.setMax(max);slider.setProgress(value);body.addView(slider);return slider;
     }
     private void show(String title,LinearLayout body){
         if(closed)return;
@@ -413,9 +415,9 @@ final class NativeImports {
             super.onMeasure(width,MeasureSpec.makeMeasureSpec(Math.min(max,MeasureSpec.getSize(height)),MeasureSpec.AT_MOST));
         }};
         scroll.addView(body);
-        dialog=new AlertDialog.Builder(activity,NativeSheet.theme(dark)).setTitle(title).setView(scroll)
+        dialog=new SlintAlert.Builder(activity, dark).setTitle(title).setView(scroll)
             .setPositiveButton("Закрыть",null).create();
-        NativeSheet.present(activity,dialog,dark);
+        dialog.show();
     }
     private void toast(String message){Toast.makeText(activity,message,Toast.LENGTH_LONG).show();}
 }

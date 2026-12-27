@@ -1,154 +1,178 @@
 package app.sloi.map;
 
-import android.app.Activity;
-import android.app.AlertDialog;
 import android.app.Dialog;
-import android.graphics.Canvas;
 import android.graphics.Color;
-import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.CompoundButton;
 import android.widget.TextView;
 
 import java.util.function.Consumer;
 
-/** Material surfaces shared by the map layers, settings and picker dialogs. */
+/** Full-screen preference pages and the classic layers sheet, using the same Slint controls. */
 final class NativeSheet {
-    private static final int MATCH = -1, WRAP = -2;
+    private static final int MATCH=-1, WRAP=-2;
     private final NativeMapActivity screen;
     private final Dialog dialog;
-    private final LinearLayout body;
-    private final LinearLayout header;
-    private final boolean dark;
-    private final int ink, muted, accent, surface, container;
+    private final LinearLayout body,header,root;
+    private final boolean dark,page;
+    private final int ink,muted,accent,surface,container;
     private final float density;
 
-    NativeSheet(NativeMapActivity screen, String title) {
-        this.screen = screen;
-        density = screen.getResources().getDisplayMetrics().density;
-        dark = screen.night();
-        ink = dark ? 0xffeef1f7 : 0xff202735;
-        muted = dark ? 0xffb8c5d8 : 0xff54637b;
-        accent = dark ? 0xffa8c5ff : 0xff2457bb;
-        surface = dark ? 0xff1b2029 : Color.WHITE;
-        container = dark ? 0xff2b3543 : 0xffeff3fa;
-        dialog = new Dialog(screen, theme(dark));
+    NativeSheet(NativeMapActivity screen,String title) { this(screen,title,null); }
+    NativeSheet(NativeMapActivity screen,String title,Runnable back) {
+        this.screen=screen;
+        page=back!=null;
+        boolean layers=title.equals("Слои карты");
+        density=screen.getResources().getDisplayMetrics().density;
+        dark=screen.night();
+        ink=dark?0xffe7eaf1:0xff1e2430;
+        muted=dark?0xffabb6c6:0xff606a7b;
+        accent=dark?0xffa5c4ff:0xff224f9e;
+        surface=dark?0xff1f232b:Color.WHITE;
+        container=dark?0xff2b323d:0xfff0f3f8;
+        dialog=new Dialog(screen,theme(dark));
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-        LinearLayout root = column();
-        root.setBackground(background(surface,dp(27)));
-        root.setPadding(dp(16),dp(10),dp(16),dp(14));
-        View handle = new View(screen);
-        handle.setBackground(background(dark ? 0xff62708a : 0xffc0c8d5,dp(3)));
-        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(dp(36),dp(4));
-        hp.gravity = Gravity.CENTER_HORIZONTAL;
-        root.addView(handle,hp);
-        header = row();
-        TextView label = text(title,21,ink,true);
-        header.addView(label, weight());
-        root.addView(header, MATCH,dp(56));
-        header.setOnTouchListener(new View.OnTouchListener() {
-            float start;
-            public boolean onTouch(View v,MotionEvent event) {
-                switch(event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN -> start = event.getRawY();
-                    case MotionEvent.ACTION_MOVE -> root.setTranslationY(Math.max(0,event.getRawY()-start));
-                    case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        if (event.getActionMasked()==MotionEvent.ACTION_UP && event.getRawY()-start>dp(65)) dialog.dismiss();
-                        else root.animate().translationY(0).setDuration(140).start();
+        root=column();
+        root.setBackground(page?new ColorDrawable(surface):roundedTop(surface,dp(26)));
+        root.setPadding(dp(16),page?0:dp(7),dp(16),page?0:dp(9));
+        header=row();
+        if (page) {
+            dialog.setOnCancelListener(d->{
+                if (!screen.isFinishing() && !screen.isDestroyed()) back.run();
+            });
+            TextView prev=icon("BACK","Назад",ink,22);
+            prev.setOnClickListener(v->dialog.cancel());
+            header.addView(prev,dp(42),dp(48));
+        } else {
+            LinearLayout grip=row();
+            grip.setGravity(Gravity.CENTER);
+            View handle=new View(screen);
+            handle.setBackground(background(dark?0xff424a58:0xffdee4ee,dp(3)));
+            grip.addView(handle,dp(32),dp(4));
+            root.addView(grip,MATCH,dp(6));
+            View.OnTouchListener drag=new View.OnTouchListener(){
+                float start;
+                public boolean onTouch(View v,MotionEvent e){
+                    switch(e.getActionMasked()){
+                        case MotionEvent.ACTION_DOWN -> {root.animate().cancel();start=e.getRawY();}
+                        case MotionEvent.ACTION_MOVE -> root.setTranslationY(Math.max(0,e.getRawY()-start));
+                        case MotionEvent.ACTION_UP,MotionEvent.ACTION_CANCEL -> {
+                            if(e.getActionMasked()==MotionEvent.ACTION_UP && e.getRawY()-start>dp(64))dialog.cancel();
+                            else root.animate().translationY(0).setDuration(150).start();
+                        }
                     }
+                    return true;
                 }
-                return true;
-            }
-        });
-        ScrollView scroll = new ScrollView(screen) {
-            @Override protected void onMeasure(int w,int h) {
-                int max = Math.max(dp(100), screen.mapView().getHeight() * 72 / 100);
-                super.onMeasure(w, MeasureSpec.makeMeasureSpec(Math.min(MeasureSpec.getSize(h),max), MeasureSpec.AT_MOST));
+            };
+            grip.setOnTouchListener(drag);
+            header.setOnTouchListener(drag);
+        }
+        TextView caption=text(title,20,ink,true);
+        if(page) caption.setPadding(dp(11),0,0,0);
+        header.addView(caption,weight());
+        root.addView(header,MATCH,dp(page?64:50));
+        if(page) divider();
+        ScrollView scroll=new ScrollView(screen) {
+            @Override protected void onMeasure(int w,int h){
+                if(page){super.onMeasure(w,h);return;}
+                int limit=Math.round(screen.mapView().getHeight()*(layers?.55f:.72f));
+                int max=Math.max(dp(96),Math.min(MeasureSpec.getSize(h),limit));
+                super.onMeasure(w,MeasureSpec.makeMeasureSpec(max,MeasureSpec.AT_MOST));
             }
         };
         scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
-        body = column();
+        scroll.setVerticalScrollBarEnabled(false);
+        body=column();
+        body.setPadding(0,page?dp(11):0,0,page?dp(32):dp(3));
         scroll.addView(body);
-        root.addView(scroll,MATCH,WRAP);
+        root.addView(scroll,new LinearLayout.LayoutParams(MATCH,page?0:WRAP,page?1:0));
+        if(layers) {
+            divider();
+            TextView note=text("OpenStreetMap",10,muted,false);
+            note.setPadding(dp(2),dp(7),0,0);
+            root.addView(note);
+        }
+        if(!page) attachScrim(screen,root,dark);
         dialog.setContentView(root);
-        dialog.setCanceledOnTouchOutside(true);
+        dialog.setCanceledOnTouchOutside(!page);
     }
-
-    static int theme(boolean dark) {
-        return dark ? android.R.style.Theme_Material_Dialog_Alert : android.R.style.Theme_Material_Light_Dialog_Alert;
+    // Keep the system bars clear and tint only the map, just like .scrim in
+    // app.css. A separate WindowManager dim layer also darkens the bars and
+    // can be composited differently from the activity on a Vulkan surface.
+    static void attachScrim(android.app.Activity activity,View sheet,boolean dark) {
+        android.view.ViewGroup content=activity.findViewById(android.R.id.content);
+        View shade=new View(activity);
+        shade.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        shade.setBackgroundColor(dark?0x94000000:0x4714181f);
+        sheet.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
+            @Override public void onViewAttachedToWindow(View view){
+                if(shade.getParent()==null) content.addView(shade,MATCH,MATCH);
+            }
+            @Override public void onViewDetachedFromWindow(View view){
+                content.removeView(shade);
+            }
+        });
     }
-
-    static void present(Activity a, AlertDialog dialog, boolean dark) {
-        if (a.isFinishing() || a.isDestroyed()) return;
-        dialog.show();
-        Window w = dialog.getWindow();
-        if (w == null) return;
-        int radius = Math.round(26 * a.getResources().getDisplayMetrics().density);
-        w.setBackgroundDrawable(background(dark ? 0xff20252e : Color.WHITE, radius));
-        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        configure(a,w);
-        for (int which : new int[]{-1,-2,-3}) if (dialog.getButton(which)!=null) {
-            android.widget.Button b = dialog.getButton(which);
-            b.setTextColor(dark ? 0xffb6ceff : 0xff2457bb);
-            b.setAllCaps(false);
-        }
+    private void divider(){
+        View rule=new View(screen);
+        rule.setBackgroundColor(dark?0xff353e4b:0xffe0e6f0);
+        root.addView(rule,MATCH,Math.max(1,dp(1)));
     }
-
-    private static void configure(Activity a, Window w) {
-        w.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        w.setDimAmount(.28f);
-        w.setWindowAnimations(android.R.style.Animation_Dialog);
-        w.setLayout(Math.min(a.getResources().getDisplayMetrics().widthPixels,
-            Math.round(560*a.getResources().getDisplayMetrics().density)), WRAP);
+    static int theme(boolean dark){
+        return dark?android.R.style.Theme_Material_Dialog_Alert:android.R.style.Theme_Material_Light_Dialog_Alert;
     }
-
-    void headerAction(String title, Runnable callback) {
-        if ("Настройки".equals(title)) {
-            View settings = new Pictogram(screen,title,muted);
-            settings.setContentDescription(title);
-            click(settings,callback);
-            header.addView(settings,dp(37),dp(37));
-            return;
-        }
-        TextView b = text(title,14,accent,true);
+    private TextView icon(String name,String description,int color,int size){
+        TextView b=text("",14,color,false);
         b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(7),0,dp(7),0);
-        b.setMinWidth(dp(44));
-        click(b,callback);
-        header.addView(b, WRAP,dp(48));
+        b.setContentDescription(description);
+        SlintRender.icon(b,name,color,dp(size));
+        return b;
     }
-
-    void show() {
+    void headerAction(String title,Runnable action){
+        boolean settings="Настройки".equals(title);
+        TextView b=settings?icon("FILTERS",title,muted,20):text(title,14,accent,true);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(6),0,dp(6),0);
+        click(b,action);
+        header.addView(b,settings?dp(47):WRAP,dp(44));
+    }
+    void show(){
         if (screen.isFinishing() || screen.isDestroyed()) return;
-        TextView close = text("×",26,muted,false);
-        close.setContentDescription("Закрыть");
-        close.setGravity(Gravity.CENTER);
-        click(close,()->{});
-        header.addView(close,dp(40),dp(48));
-        dialog.show();
-        Window w=dialog.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            configure(screen,w);
-            w.getDecorView().setTranslationY(dp(36));
-            w.getDecorView().animate().translationY(0).setDuration(210).setInterpolator(
-                new android.view.animation.DecelerateInterpolator()).start();
+        if(!page){
+            TextView close=icon("CLOSE","Закрыть",ink,18);
+            close.setOnClickListener(v->dialog.cancel());
+            header.addView(close,dp(44),dp(44));
         }
+        Window w=dialog.getWindow();
+        if(w==null)return;
+        w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        w.setGravity(Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        w.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        dialog.show();
+        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE|WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        w.setLayout(page?MATCH:Math.min(screen.getResources().getDisplayMetrics().widthPixels,dp(560)),page?MATCH:WRAP);
+        View decor=w.getDecorView();
+        int mask=View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        decor.setSystemUiVisibility(dark?decor.getSystemUiVisibility()&~mask:decor.getSystemUiVisibility()|mask);
+        if (page) w.setStatusBarColor(surface);
+        w.setNavigationBarColor(surface);
+        if (page) root.setTranslationX(dp(18)); else root.setTranslationY(dp(28));
+        root.animate().translationX(0).translationY(0).setDuration(180)
+            .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
     }
+    void dismiss(){dialog.dismiss();}
 
     void routes(java.util.List<LabRouter.Route> routes,int selected,java.util.function.IntConsumer select) {
-        android.widget.EditText search=new android.widget.EditText(screen);
+        android.widget.EditText search=SlintRender.edit(screen);
         search.setSingleLine();
         search.setHint("Номер или вид транспорта");
         search.setTextColor(ink);
@@ -171,7 +195,7 @@ final class NativeSheet {
             row.addView(text(r.title()+(i==selected?"  ·  На карте":""),15,ink,true));
             LinearLayout.LayoutParams line=new LinearLayout.LayoutParams(MATCH,dp(32));
             line.setMargins(0,dp(6),0,dp(5));
-            row.addView(new LabTimeline(screen,r.timeline(),dark),line);
+            row.addView(LabTimeline.create(screen,r.timeline(),dark),line);
             String description=r.description().split("\\n",2)[0];
             row.addView(text(description,13,muted,false));
             StringBuilder filter=new StringBuilder(description);
@@ -200,187 +224,177 @@ final class NativeSheet {
     }
 
     void section(String label) {
-        TextView v = text(label,13,muted,true);
-        v.setPadding(dp(2),dp(14),0,dp(7));
-        body.addView(v);
+        TextView item=text(label,page?13:12,page?accent:muted,!page);
+        item.setPadding(dp(page?4:2),dp(page?(body.getChildCount()==0?2:22):body.getChildCount()==0?2:12),0,dp(6));
+        body.addView(item,MATCH,WRAP);
     }
-
-    void note(String label) {
-        TextView v = text(label,13,muted,false);
-        v.setPadding(dp(2),dp(9),dp(4),dp(8));
-        body.addView(v);
+    void note(String label){
+        TextView item=text(label,13,muted,false);
+        item.setPadding(dp(4),dp(8),dp(4),dp(10));
+        body.addView(item);
     }
-
-    void segment(String[] values, int index, java.util.function.IntConsumer select) {
-        LinearLayout group = row();
+    void install(String title,String info,Runnable action){
+        LinearLayout row=row();
+        row.setPadding(dp(13),dp(13),dp(12),dp(13));
+        row.setBackground(background(container,dp(20)));
+        LinearLayout labels=column();
+        labels.addView(text(title,14,ink,true));
+        TextView description=text(info,12,muted,false);
+        description.setPadding(0,dp(5),0,0);labels.addView(description);
+        row.addView(labels,weight());
+        TextView button=text("Установить",13,dark?0xff1d345b:Color.WHITE,true);
+        button.setGravity(Gravity.CENTER);
+        button.setBackground(background(accent,dp(17)));
+        click(button,action);
+        row.addView(button,dp(101),dp(44));
+        body.addView(row,MATCH,WRAP);
+    }
+    void version(Runnable action){
+        TextView item=text("Слои · "+BuildConfig.VERSION_NAME+"   ›",12,muted,false);
+        item.setGravity(Gravity.CENTER);
+        item.setPadding(0,dp(24),0,dp(20));
+        item.setContentDescription("Слои "+BuildConfig.VERSION_NAME+". Дополнительные настройки");
+        click(item,action);
+        body.addView(item,MATCH,WRAP);
+    }
+    void segment(String[] values,int selected,java.util.function.IntConsumer select){
+        LinearLayout group=row();
         group.setBackground(background(container,dp(19)));
-        group.setPadding(dp(5),dp(5),dp(5),dp(5));
-        for (int i=0; i<values.length; i++) {
-            int n=i;
-            TextView v=text(values[i],14,i==index?accent:muted,true);
-            v.setGravity(Gravity.CENTER);
-            if (i==index) { v.setBackground(background(surface,dp(15))); v.setElevation(dp(2)); }
-            click(v,()->select.accept(n));
-            group.addView(v,new LinearLayout.LayoutParams(0,dp(44),1));
+        group.setPadding(dp(4),dp(4),dp(4),dp(4));
+        for (int i=0;i<values.length;i++) {
+            int index=i;
+            TextView item=text(values[i],13,i==selected?accent:muted,true);
+            item.setGravity(Gravity.CENTER);
+            item.setSelected(i==selected);
+            if(i==selected){ item.setBackground(background(surface,dp(15))); item.setElevation(dp(2)); }
+            if(page&&values.length==2) {
+                item.setOnClickListener(v->{
+                    for(int j=0;j<group.getChildCount();j++){
+                        TextView tab=(TextView)group.getChildAt(j);
+                        tab.setSelected(j==index);
+                        tab.setTextColor(j==index?accent:muted);
+                        tab.setElevation(j==index?dp(2):0);
+                        tab.setBackground(j==index?background(surface,dp(15)):null);
+                    }
+                    select.accept(index);
+                });
+            } else click(item,()->select.accept(index));
+            group.addView(item,new LinearLayout.LayoutParams(0,dp(44),1));
         }
         body.addView(group,MATCH,WRAP);
     }
-
-    void item(String title,String description, Runnable action) { item(title,description,null,action,null); }
-
-    void item(String title,String description,Boolean checked,Runnable action,Consumer<Boolean> changed) {
-        LinearLayout line = row();
-        line.setPadding(dp(4),dp(7),dp(6),dp(7));
-        line.setMinimumHeight(dp(53));
-        View icon = new Pictogram(screen,title,checked!=null && !checked ? muted : accent);
-        icon.setBackground(background(checked!=null && checked ? (dark?0xff304568:0xffdae7ff) : container,dp(11)));
-        line.addView(icon,dp(34),dp(34));
-        LinearLayout labels=column();
-        labels.setPadding(dp(12),0,dp(5),0);
-        labels.addView(text(title,15,ink,true));
-        if (!description.isEmpty()) {
-            TextView subtitle=text(description,12,muted,false);
-            subtitle.setPadding(0,dp(3),0,0);
-            labels.addView(subtitle);
+    void group(String[] titles,String[] symbols,Runnable... actions){
+        for (int i=0;i<titles.length;i++){
+            LinearLayout line=row();
+            int t=dp(i==0?19:5), b=dp(i==titles.length-1?19:5);
+            GradientDrawable bg=background(container,0);
+            bg.setCornerRadii(new float[]{t,t,t,t,b,b,b,b});
+            line.setBackground(bg);
+            line.setPadding(dp(13),0,dp(13),0);
+            line.addView(icon(symbols[i],titles[i],accent,20),dp(22),dp(32));
+            TextView copy=text(titles[i],15,ink,true);
+            copy.setPadding(dp(12),dp(9),0,dp(9));
+            line.addView(copy,weight());
+            line.addView(icon("CHEVRON","Открыть",muted,12),dp(18),dp(22));
+            line.setMinimumHeight(dp(56));
+            click(line,actions[i]);
+            LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(MATCH,WRAP);
+            p.topMargin=dp(3);
+            body.addView(line,p);
         }
-        line.addView(labels,weight());
-        if (checked!=null) {
-            Toggle sw = new Toggle(screen,dark);
+    }
+    void setting(String title,boolean initial,Consumer<Boolean> changed){
+        LinearLayout line=row();
+        line.setPadding(dp(5),dp(8),dp(4),0);
+        TextView label=text(title,15,ink,false);
+        line.addView(label,weight());
+        CheckBox sw=SlintRender.toggle(screen);
+        sw.setContentDescription(title); sw.setChecked(initial);
+        sw.setOnCheckedChangeListener((v,b)->changed.accept(b));
+        line.addView(sw,dp(48),dp(48));
+        line.setOnClickListener(v->sw.toggle());
+        body.addView(line,MATCH,WRAP);
+    }
+    void range(String title,int min,int max,int initial,java.util.function.IntConsumer changed){
+        section(title);
+        LinearLayout line=row();
+        android.widget.SeekBar slider=SlintRender.slider(screen);
+        slider.setContentDescription(title);
+        slider.setMin(min);
+        slider.setMax(max);
+        slider.setProgress(initial);
+        TextView value=text(initial+"%",14,ink,true);
+        slider.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            public void onProgressChanged(android.widget.SeekBar b,int percent,boolean user){
+                value.setText(percent+"%");
+                if(user)changed.accept(percent);
+            }
+            public void onStartTrackingTouch(android.widget.SeekBar b){}
+            public void onStopTrackingTouch(android.widget.SeekBar b){}
+        });
+        line.addView(slider,weight());
+        line.addView(value,dp(48),WRAP);
+        body.addView(line,MATCH,WRAP);
+    }
+    void item(String title,String description,Runnable action){item(title,description,null,action,null);}
+    void item(String title,String description,Boolean checked,Runnable action,Consumer<Boolean> changed){
+        LinearLayout line=row();
+        line.setMinimumHeight(dp(53));
+        String glyph=mark(title);
+        SlintRender.Item label=new SlintRender.Item(screen,title,description,glyph,Boolean.TRUE.equals(checked));
+        line.addView(label,weight());
+        if(checked!=null) {
+            CheckBox sw=SlintRender.toggle(screen);
             sw.setContentDescription(title);
             sw.setChecked(checked);
-            sw.setMinimumHeight(dp(40));
-            sw.setOnCheckedChangeListener((button,next)->changed.accept(next));
+            sw.setOnCheckedChangeListener((button,next)->{
+                label.setActivated(next);
+                label.invalidate();
+                changed.accept(next);
+            });
             line.addView(sw,dp(48),dp(44));
-            if(action==null) line.setOnClickListener(v->sw.toggle());
+            if(action==null)line.setOnClickListener(v->sw.toggle());
         } else {
-            TextView next=text("›",22,muted,false);
-            next.setGravity(Gravity.CENTER);
-            line.addView(next,dp(26),dp(38));
+            line.addView(icon("CHEVRON","Открыть",muted,14),dp(28),dp(44));
         }
         if(action!=null) click(line,action);
         body.addView(line,MATCH,WRAP);
     }
-
-    private void click(View v, Runnable action) {
-        v.setOnClickListener(b -> { dialog.dismiss(); action.run(); });
+    private String mark(String title){
+        if(title.contains("Слежение")) return "CLOCK";
+        if(title.contains("Метро"))return "METRO";
+        if(title.contains("транспорт") || title.contains("Транспорт") || title.contains("Автобус"))return "CITYBUS";
+        if(title.contains("Маршрут") || title.contains("пути"))return "ROUTE";
+        if(title.contains("Здания") || title.contains("здания"))return "BUILDING";
+        if(title.contains("Тени"))return "SHADOW";
+        if(title.contains("Ветер"))return "WIND";
+        if(title.contains("скейта"))return "SKATE";
+        if(title.contains("Закладки"))return "BOOKMARK";
+        if(title.contains("интернета") || title.contains("Офлайн"))return "DOWNLOAD";
+        if(title.contains("Время") || title.contains("Отправление"))return "CLOCK";
+        if(title.contains("Сортировка") || title.contains("Фильтры"))return "FILTERS";
+        if(title.contains("Выбрано"))return "CHECK";
+        return "MAP";
     }
-    private LinearLayout.LayoutParams weight(){ return new LinearLayout.LayoutParams(0,WRAP,1); }
-    private int dp(int d){return Math.round(d*density);}
+    private void click(View v,Runnable action){
+        v.setOnClickListener(b->{dialog.dismiss();action.run();});
+    }
+    private LinearLayout.LayoutParams weight(){return new LinearLayout.LayoutParams(0,WRAP,1);}
+    private int dp(int n){return Math.round(density*n);}
     private LinearLayout column(){LinearLayout v=new LinearLayout(screen);v.setOrientation(LinearLayout.VERTICAL);return v;}
     private LinearLayout row(){LinearLayout v=new LinearLayout(screen);v.setGravity(Gravity.CENTER_VERTICAL);return v;}
     private TextView text(String s,int size,int color,boolean medium){
-        TextView v=new TextView(screen);
-        v.setText(s); v.setTextColor(color);v.setTextSize(size);
+        TextView v=SlintRender.text(screen);
+        v.setText(s);v.setTextColor(color);v.setTextSize(size);
         v.setTypeface(Typeface.create(medium?"sans-serif-medium":"sans-serif",Typeface.NORMAL));
         v.setIncludeFontPadding(false);
         return v;
     }
-    private static GradientDrawable background(int color,int radius){
-        GradientDrawable d=new GradientDrawable();d.setColor(color);
-        d.setCornerRadii(new float[]{radius,radius,radius,radius,0,0,0,0});
-        if (radius<24 || color!=Color.WHITE && color!=0xff1b2029 && color!=0xff20252e)
-            d.setCornerRadius(radius);
-        return d;
+    private static GradientDrawable roundedTop(int color,int r){
+        GradientDrawable d=background(color,0);
+        d.setCornerRadii(new float[]{r,r,r,r,0,0,0,0});return d;
     }
-
-    /** Retain the system switch semantics with the shape and colour of the map controls. */
-    private static final class Toggle extends CompoundButton {
-        private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final boolean dark;
-        private float progress;
-        private final android.animation.ArgbEvaluator colors=new android.animation.ArgbEvaluator();
-        private android.animation.ValueAnimator animation;
-        Toggle(Activity activity,boolean dark) {
-            super(activity);
-            this.dark=dark;
-            setButtonDrawable((android.graphics.drawable.Drawable)null);
-            setBackground(null);
-            setClickable(true);
-            setFocusable(true);
-        }
-        @Override public CharSequence getAccessibilityClassName() { return "android.widget.Switch"; }
-        @Override public void setChecked(boolean checked) {
-            if (isChecked()==checked) return;
-            super.setChecked(checked);
-            float target=checked?1:0;
-            if (animation!=null) animation.cancel();
-            if (!isLaidOut()) { progress=target; return; }
-            animation=android.animation.ValueAnimator.ofFloat(progress,target);
-            animation.setDuration(165);
-            animation.addUpdateListener(a->{progress=(float)a.getAnimatedValue();invalidate();});
-            animation.start();
-        }
-        private int tint(int off,int on) {
-            return (int)colors.evaluate(progress,off,on);
-        }
-        @Override protected void onDraw(Canvas c) {
-            float d=getWidth()/48f;
-            c.save();c.translate(0,getHeight()/2f);c.scale(d,d);
-            p.setColor(tint(dark?0xff404955:0xffdce2ec,dark?0xffa8c5ff:0xff2856bb));
-            c.drawRoundRect(3,-13,45,13,13,13,p);
-            p.setColor(tint(dark?0xffc0cadb:0xff687689,dark?0xff172e57:Color.WHITE));
-            c.drawCircle(16+16*progress,0,7+2.7f*progress,p);
-            c.restore();
-        }
-    }
-    private static final class Pictogram extends View {
-        final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        final Path path = new Path();
-        final LabIcon icon;
-        final String title;
-        Pictogram(Activity screen,String title,int color) {
-            super(screen);this.title=title;paint.setColor(color);
-            paint.setStrokeWidth(2);paint.setStrokeCap(Paint.Cap.ROUND); paint.setStrokeJoin(Paint.Join.ROUND);
-            LabIcon.Kind kind = title.contains("Транспорт") || title.contains("транспорт") ? LabIcon.Kind.BUS
-                : title.contains("Параметры пути") || title.contains("Маршрут") || title.contains("маршрут") ? LabIcon.Kind.ROUTE
-                : title.contains("Закладки") ? LabIcon.Kind.BOOKMARK : title.contains("Поиск") ? LabIcon.Kind.SEARCH
-                : title.contains("место") ? LabIcon.Kind.LOCATION : null;
-            icon=kind==null?null:new LabIcon(kind,22,color);
-        }
-        @Override protected void onDraw(Canvas c) {
-            float d=getWidth()/34f; c.save(); c.scale(d,d); c.translate(6,6);
-            paint.setStyle(Paint.Style.STROKE);
-            path.rewind();
-            if(icon!=null) icon.draw(c);
-            else if(title.contains("Метро")) {
-                path.moveTo(2,17);path.lineTo(6,5);path.lineTo(11,14);path.lineTo(16,5);path.lineTo(20,17);c.drawPath(path,paint);
-            } else if(title.contains("Здания")||title.contains("здания")) {
-                paint.setStyle(Paint.Style.FILL);
-                c.drawRect(3,7,9,19,paint);c.drawRect(11,2,16,19,paint);c.drawRect(17,12,20,19,paint);
-            } else if(title.contains("Тени")||title.contains("Солнце")){
-                c.drawCircle(11,11,8,paint);paint.setStyle(Paint.Style.FILL);c.drawArc(3,3,19,19,90,180,true,paint);
-            } else if(title.contains("Ветер")){
-                path.moveTo(2,7); path.lineTo(12,7); path.cubicTo(18,7,14,-1,10,4);
-                path.moveTo(4,11); path.lineTo(17,11); path.cubicTo(22,11,21,5,18,6);
-                path.moveTo(2,15); path.lineTo(12,15); path.cubicTo(18,15,14,23,10,18);
-                c.drawPath(path,paint);
-            } else if(title.contains("скейта")) {
-                path.moveTo(1,11); path.quadTo(3,15,7,15); path.lineTo(15,15); path.quadTo(19,15,21,11);
-                c.drawPath(path,paint);
-                c.drawCircle(6,18,1.3f,paint); c.drawCircle(16,18,1.3f,paint);
-                c.drawLine(11,2,11,10,paint);c.drawLine(7,6,15,6,paint);
-            } else if(title.contains("энергии")) {
-                c.drawRoundRect(2,6,18,16,2,2,paint); c.drawLine(21,9,21,13,paint);
-                paint.setStyle(Paint.Style.FILL);c.drawRect(5,9,11,13,paint);
-            } else if(title.contains("плавность")) {
-                path.moveTo(2,12);path.lineTo(6,12);path.lineTo(9,4);path.lineTo(13,18);
-                path.lineTo(16,12);path.lineTo(20,12);c.drawPath(path,paint);
-            } else if(title.contains("Офлайн") || title.contains("без интернета")){
-                c.drawLine(11,2,11,14,paint);path.moveTo(6,9);path.lineTo(11,14);path.lineTo(16,9);
-                c.drawPath(path,paint);c.drawLine(4,19,18,19,paint);
-            } else if(title.contains("Настройки")||title.contains("Дальность")){
-                for(int i=0;i<2;i++) {
-                    int x=i==0?8:14, y=7+i*8;
-                    c.drawLine(3,y,x-2,y,paint); c.drawLine(x+2,y,19,y,paint); c.drawCircle(x,y,2.3f,paint);
-                }
-            } else if(title.contains("Слежение")){
-                c.drawCircle(11,11,8,paint); c.drawLine(11,11,11,5,paint);c.drawLine(11,11,15,13,paint);
-            } else {
-                path.moveTo(3,5);path.lineTo(9,3);path.lineTo(14,6);path.lineTo(19,4);
-                path.lineTo(19,17);path.lineTo(14,19);path.lineTo(9,16);path.lineTo(3,18);path.close();
-                c.drawPath(path,paint);c.drawLine(9,3,9,16,paint);c.drawLine(14,6,14,19,paint);
-            }
-            c.restore();
-        }
+    private static GradientDrawable background(int color,int r){
+        GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(r);return d;
     }
 }

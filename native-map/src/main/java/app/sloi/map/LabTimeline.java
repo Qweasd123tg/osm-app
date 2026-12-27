@@ -19,19 +19,27 @@ import java.util.Collections;
 import java.util.List;
 
 /** Compact, duration-weighted route overview with a single native drawing surface. */
-final class LabTimeline extends View {
+class LabTimeline extends View {
     record Segment(String mode, String number, String color, double seconds) {}
 
-    private record Part(Segment segment, int fill, int ink, String full, String compact, String shortLabel) {}
+    record Part(Segment segment, int fill, int ink, String full, String compact, String shortLabel) {}
     private static final int DEFAULT_FILL = 0xff737e92;
 
     private final float density;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path outline = new Path();
     private final RectF bar = new RectF();
-    private final List<Part> parts = new ArrayList<>();
+    private final List<Part> parts;
     private final double totalSeconds;
     private final boolean dark;
+
+    static LabTimeline create(Context context, List<Segment> segments, boolean dark) {
+        return LabWidgets.from(context).timeline(context, segments, dark);
+    }
+
+    List<Part> parts() { return parts; }
+    double totalSeconds() { return totalSeconds; }
+    boolean dark() { return dark; }
 
     LabTimeline(Context context, String geoJson, boolean dark) {
         this(context, parse(geoJson), dark);
@@ -47,6 +55,7 @@ final class LabTimeline extends View {
         paint.setTextAlign(Paint.Align.CENTER);
 
         double total = 0;
+        List<Part> rows = new ArrayList<>();
         List<String> spoken = new ArrayList<>();
         for (Segment segment : segments) {
             if (!validDuration(segment.seconds())) continue;
@@ -56,11 +65,12 @@ final class LabTimeline extends View {
             boolean numbered = !number.isEmpty();
             String full = numbered ? number + " · " + minute + " мин" : minute + " мин";
             String compact = numbered ? number + " · " + minute + "′" : minute + "′";
-            parts.add(new Part(segment, fill, ink(fill), full, compact, numbered ? number : minute + "′"));
+            rows.add(new Part(segment, fill, ink(fill), full, compact, numbered ? number : minute + "′"));
             total += segment.seconds();
             spoken.add(name(segment.mode()) + (numbered ? " " + number : "") + ", " + minute + " мин");
         }
         totalSeconds = total;
+        parts = Collections.unmodifiableList(rows);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         setContentDescription(spoken.isEmpty() ? "Время участков неизвестно" : String.join(". ", spoken));
     }

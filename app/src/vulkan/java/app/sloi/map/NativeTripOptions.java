@@ -142,6 +142,20 @@ final class NativeTripOptions {
         return sorted;
     }
 
+    void sortMenu() {
+        String[] titles={"Рекомендуемые","Быстрее","Меньше пешком","Меньше пересадок"};
+        NativeSheet sheet=new NativeSheet(activity,"Порядок");
+        for (int i=0;i<titles.length;i++){
+            String next=SORTS.get(i);
+            sheet.item(titles[i],next.equals(options.sort)?"Выбрано":"",()->{
+                Options current=options;
+                options=new Options(current.direct,current.local,next,current.types);
+                prefs.edit().putString("trip-options",json().toString()).apply();
+                changed.run();
+            });
+        }
+        sheet.show();
+    }
     void menu() { menu(options,departure); }
 
     private void menu(Options current,Instant when) {

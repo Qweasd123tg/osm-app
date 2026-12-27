@@ -1,7 +1,7 @@
 package app.sloi.map;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.widget.CheckBox;
 import android.app.DatePickerDialog;
 import android.app.TimePickerDialog;
 import android.content.SharedPreferences;
@@ -13,7 +13,6 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
-import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -87,7 +86,7 @@ final class NativeShadows {
     private Future<?> job;
     private Request pending, applied, failed;
     private String status = "";
-    private AlertDialog menu;
+    private SlintAlert menu;
     private TextView summary, timeLabel, statusLabel;
     private Button dateButton, timeButton;
     private SeekBar alpha;
@@ -342,18 +341,18 @@ final class NativeShadows {
         if(menu!=null)menu.dismiss();
         LinearLayout content=new LinearLayout(activity);content.setOrientation(LinearLayout.VERTICAL);
         int edge=Math.round(density*22);content.setPadding(edge,Math.round(density*8),edge,edge);
-        Switch cast=new Switch(activity);cast.setText("Тени от зданий");cast.setChecked(enabled);content.addView(cast);
-        Switch arrow=new Switch(activity);arrow.setText("Направление на солнце");arrow.setChecked(sun);content.addView(arrow);
-        Switch live=new Switch(activity);live.setText("Сейчас");live.setChecked(automatic);content.addView(live);
-        timeLabel=new TextView(activity);content.addView(timeLabel);
-        dateButton=new Button(activity);content.addView(dateButton);
-        timeButton=new Button(activity);content.addView(timeButton);
-        summary=new TextView(activity);summary.setPadding(0,edge/2,0,edge/2);content.addView(summary);
-        TextView opacityLabel=new TextView(activity);content.addView(opacityLabel);
-        alpha=new SeekBar(activity);alpha.setMax(67);alpha.setProgress(Math.round(opacity*100)-8);content.addView(alpha);
+        CheckBox cast=SlintRender.toggle(activity);cast.setText("Тени от зданий");cast.setChecked(enabled);content.addView(cast);
+        CheckBox arrow=SlintRender.toggle(activity);arrow.setText("Направление на солнце");arrow.setChecked(sun);content.addView(arrow);
+        CheckBox live=SlintRender.toggle(activity);live.setText("Сейчас");live.setChecked(automatic);content.addView(live);
+        timeLabel=SlintRender.text(activity);content.addView(timeLabel);
+        dateButton=SlintRender.button(activity);content.addView(dateButton);
+        timeButton=SlintRender.button(activity);content.addView(timeButton);
+        summary=SlintRender.text(activity);summary.setPadding(0,edge/2,0,edge/2);content.addView(summary);
+        TextView opacityLabel=SlintRender.text(activity);content.addView(opacityLabel);
+        alpha=SlintRender.slider(activity);alpha.setMax(67);alpha.setProgress(Math.round(opacity*100)-8);content.addView(alpha);
         opacityLabel.setText("Прозрачность · "+Math.round(opacity*100)+"%");
-        statusLabel=new TextView(activity);statusLabel.setPadding(0,edge/2,0,edge/2);statusLabel.setText(status);content.addView(statusLabel);
-        Button retry=new Button(activity);retry.setText("Обновить расчёт");content.addView(retry);
+        statusLabel=SlintRender.text(activity);statusLabel.setPadding(0,edge/2,0,edge/2);statusLabel.setText(status);content.addView(statusLabel);
+        Button retry=SlintRender.button(activity);retry.setText("Обновить расчёт");content.addView(retry);
         dateButton.setOnClickListener(v -> {
             LatLng p=map.getCameraPosition().target;
             Moment now=moment(p==null?30.3:p.getLongitude(),p==null?59.93:p.getLatitude());
@@ -380,11 +379,11 @@ final class NativeShadows {
             public void onStopTrackingTouch(SeekBar bar){persist();}
         });
         retry.setOnClickListener(v->{cancel();clearShadows();failed=null;apply();});
-        AlertDialog current=new AlertDialog.Builder(activity,NativeSheet.theme(dark))
+        SlintAlert current=new SlintAlert.Builder(activity, dark)
             .setTitle("Солнце и тени").setView(content).setNegativeButton("Готово",(d,w)->{}).create();
         menu=current;
         current.setOnDismissListener(v->{if(menu==current){menu=null;summary=timeLabel=statusLabel=null;dateButton=timeButton=null;alpha=null;}});
-        NativeSheet.present(activity,current,dark);
+        current.show();
         update();
     }
     boolean tap(LatLng point){
@@ -428,10 +427,10 @@ final class NativeShadows {
             if(!use.isEmpty()&&!title.equals(use))details.add(use);
             if(details.isEmpty())details.add("В источнике нет сведений о высоте и адресе");
             if(selectionSource!=null)selectionSource.setGeoJson(building);
-            AlertDialog popup=new AlertDialog.Builder(activity,NativeSheet.theme(dark))
+            SlintAlert popup=new SlintAlert.Builder(activity, dark)
                 .setTitle(title).setMessage(String.join("\n",details)).setPositiveButton("Закрыть",null).create();
             popup.setOnDismissListener(v->{if(selectionSource!=null)selectionSource.setGeoJson(EMPTY);});
-            NativeSheet.present(activity,popup,dark);
+            popup.show();
             return true;
         }
         return false;

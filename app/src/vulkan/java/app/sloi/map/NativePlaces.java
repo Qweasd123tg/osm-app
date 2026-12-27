@@ -1,7 +1,7 @@
 package app.sloi.map;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.widget.CheckBox;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
@@ -18,6 +18,7 @@ import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Gravity;
 import android.widget.*;
 
 import org.json.JSONObject;
@@ -47,6 +48,8 @@ import static org.maplibre.android.style.layers.PropertyFactory.*;
 final class NativePlaces {
     interface Actions {
         void origin(LatLng point);
+        void origin(java.util.function.Consumer<LatLng> callback);
+        void locate();
         void destination(LatLng point);
         void journey(LatLng a, LatLng b, String mode);
         void line(String id, String name);
@@ -62,7 +65,10 @@ final class NativePlaces {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService worker = PlaceSearchService.newSearchExecutor();
     private final float density;
-    private AlertDialog dialog;
+    private SlintAlert dialog;
+    private boolean editingEndpoint;
+    private FrameLayout picker;
+    private SearchMode pickingMode;
     private Style style;
     private GeoJsonSource source;
     private boolean dark, closed;
@@ -104,6 +110,7 @@ final class NativePlaces {
         refresh();
     }
     void detach() {
+        closeMapPick();
         style = null;
         source = null;
         images.clear();
@@ -205,41 +212,257 @@ final class NativePlaces {
         } catch (RuntimeException ignored) { /* Corrupt records remain untouched. */ }
         return items;
     }
+    private record SearchMode(String title, String role, java.util.function.BiConsumer<LatLng,String> point) {
+        boolean placesOnly() { return point != null || role != null; }
+    }
+
+    List<JSONObject> recentTransport() {
+        List<JSONObject> recent = new ArrayList<>();
+        for (JSONObject entry : store.history()) {
+            if ("transport".equals(entry.optString("kind")) && entry.has("routeId")) recent.add(entry);
+            if (recent.size() == 6) break;
+        }
+        return recent;
+    }
+    void openRecentTransport(JSONObject entry) { history(entry,new SearchMode("Поиск",null,null)); }
+    void transportSearch() { openSearch("",0,new SearchMode("Номер маршрута или остановка",null,null)); }
     void search() { search(""); }
-    void search(String query) {
-        if (closed) return;
-        LinearLayout content = column();
-        EditText field = edit("Адрес, остановка, название или №", query, 160);
-        field.setSingleLine();
+    void search(String query) { openSearch(query, 0, new SearchMode("Поиск", null, null)); }
+    void pickPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected) {
+        pickOnMap(new SearchMode(origin?"Откуда":"Куда",null,selected));
+    }
+    void searchPoint(boolean origin, java.util.function.BiConsumer<LatLng,String> selected) {
+        dismiss();
+        SearchMode mode=new SearchMode(origin?"Откуда":"Куда",null,selected);
+        if (!(activity instanceof NativeMapActivity screen)) { openSearch("",0,mode);return; }
+        EditText field=edit(mode.title,"",160);
+        field.setSingleLine(true);
+        field.setBackground(null);
+        field.setMinHeight(0);
+        field.setTextSize(14);
+        field.setPadding(dp(8),0,dp(2),0);
         field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
-        content.addView(field);
-        TextView status = text("", 13);
-        content.addView(status);
-        LinearLayout list = column();
-        ScrollView scroll = new ScrollView(activity);
-        scroll.setFillViewport(false);
-        scroll.addView(list);
-        content.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(320)));
-        AlertDialog current = show("Поиск", content);
-        Runnable update = () -> schedule(field.getText().toString().trim(), list, status, current);
-        field.addTextChangedListener(new TextWatcher() {
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            public void onTextChanged(CharSequence s, int start, int before, int count) { update.run(); }
-            public void afterTextChanged(Editable e) {}
+        LinearLayout box=column(),list=column();
+        TextView status=text("",13);
+        status.setPadding(dp(10),dp(8),dp(10),dp(8));
+        box.addView(status);
+        box.addView(list);
+        Runnable update=()->{
+            if(!editingEndpoint)return;
+            cancelSearch();
+            list.removeAllViews();
+            status.setVisibility(View.GONE);
+            String q=field.getText().toString().trim();
+            if(q.isEmpty()){
+                int count=0;
+                for(JSONObject entry:store.places()){
+                    if(count++==4)break;
+                    searchRow(list,"⌖",entry.optString("name"),entry.optString("address"),
+                        ()->pickSaved(entry,mode),null,null);
+                }
+                for(JSONObject item:store.history()){
+                    if(count>=6)break;
+                    if(!"place".equals(item.optString("kind")))continue;
+                    searchRow(list,"◷",item.optString("title"),item.optString("query"),
+                        ()->history(item,mode),null,null);
+                    count++;
+                }
+            } else schedule(q,list,status,null,mode);
+        };
+        editingEndpoint=screen.controls().editEndpoint(origin,field,box,()->{
+            editingEndpoint=false;
+            cancelSearch();
         });
-        field.setOnEditorActionListener((v, action, event) -> { update.run(); return true; });
+        if(!editingEndpoint){openSearch("",0,mode);return;}
+        field.addTextChangedListener(new TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            public void onTextChanged(CharSequence s,int start,int before,int count){}
+            public void afterTextChanged(android.text.Editable e){update.run();}
+        });
+        field.setOnEditorActionListener((v,id,e)->{
+            if(id!=android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH)return false;
+            if(list.getChildCount()>0)list.getChildAt(0).performClick();
+            return true;
+        });
         update.run();
     }
-    private void schedule(String query, LinearLayout list, TextView status, AlertDialog current) {
-        cancelSearch();
-        list.removeAllViews();
+    private boolean endPointSearch(){
+        return editingEndpoint && activity instanceof NativeMapActivity screen && screen.controls().finishInput();
+    }
+
+    private void openSearch(String query, int startTab, SearchMode mode) {
+        if (closed) return;
+        dismiss();
+        LinearLayout content = column();
+        int muted = dark ? 0xffb6c2d7 : 0xff536276;
+        int accent = dark ? 0xffb6ceff : 0xff2457bb;
+        int soft = dark ? 0xff303944 : 0xffedf1f8;
+        LinearLayout header = new LinearLayout(activity);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        Button close = iconControl("BACK", "Закрыть поиск",dark?0xffe5e9f0:0xff202934,this::dismiss);
+        header.addView(close, dp(40), dp(48));
+        LinearLayout fieldBar = new LinearLayout(activity);
+        fieldBar.setGravity(Gravity.CENTER_VERTICAL);
+        fieldBar.setBackground(round(dark?0xff303944:0xffe6eaf1, 24));
+        TextView searchIcon = SlintRender.text(activity);
+        searchIcon.setGravity(Gravity.CENTER);
+        searchIcon.setPadding(dp(11),0,0,0);
+        SlintRender.icon(searchIcon,"SEARCH",muted,dp(19));
+        searchIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        fieldBar.addView(searchIcon,dp(37),dp(48));
+        String placeholder = mode.title;
+        if ("home".equals(mode.role)) placeholder = "Адрес дома";
+        else if ("work".equals(mode.role)) placeholder = "Адрес работы";
+        else if ("favorite".equals(mode.role)) placeholder = "Добавить место";
+        EditText field = edit(placeholder, query, 160);
+        field.setSingleLine(true);
+        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        field.setPadding(0, 0, dp(4), 0);
+        field.setBackgroundColor(Color.TRANSPARENT);
+        fieldBar.addView(field, new LinearLayout.LayoutParams(0, dp(48), 1));
+        Button clear = iconControl("CLOSE", "Очистить поиск", accent, () -> field.setText(""));
+        fieldBar.addView(clear, dp(38), dp(44));
+        header.addView(fieldBar, new LinearLayout.LayoutParams(0, dp(48), 1));
+        Button location = iconControl("LOCATION", "Моё место", accent, () -> {
+            dismiss();
+            if (mode.point != null) actions.origin(point -> mode.point.accept(point, "Моё место"));
+            else if (mode.role != null) actions.origin(point ->
+                editPicked(point, "Моё место", NativePlacesSearch.coordinateLabel(point.getLatitude(),point.getLongitude()), mode.role));
+            else actions.locate();
+        });
+        header.addView(location, dp(44), dp(48));
+        content.addView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,dp(52)));
+
+        LinearLayout tabs = new LinearLayout(activity);
+        Button[] tabButtons = new Button[3];
+        View[] tabIndicators = new View[3];
+        String[] tabNames = {"Поиск", "Закладки", "История"};
+        for (int i = 0; i < tabNames.length; i++) {
+            LinearLayout tab = column();
+            Button button = SlintRender.button(activity);
+            button.setText(tabNames[i]);
+            button.setTextSize(14);
+            button.setAllCaps(false);
+            button.setPadding(0,0,0,0);
+            button.setMinWidth(0);
+            button.setMinimumWidth(0);
+            button.setBackgroundColor(Color.TRANSPARENT);
+            button.setGravity(Gravity.CENTER);
+            button.setElevation(0);
+            button.setStateListAnimator(null);
+            tab.addView(button,ViewGroup.LayoutParams.MATCH_PARENT,dp(42));
+            View indicator = new View(activity);
+            LinearLayout.LayoutParams indicatorLayout = new LinearLayout.LayoutParams(dp(70),dp(3));
+            indicatorLayout.gravity = Gravity.CENTER_HORIZONTAL;
+            tab.addView(indicator,indicatorLayout);
+            tabButtons[i] = button;
+            tabIndicators[i] = indicator;
+            tabs.addView(tab,new LinearLayout.LayoutParams(0,dp(45),1));
+        }
+        LinearLayout.LayoutParams tabLayout=new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,dp(45));
+        tabLayout.topMargin=dp(4);
+        content.addView(tabs,tabLayout);
+        View divider = new View(activity);
+        divider.setBackgroundColor(soft);
+        content.addView(divider,ViewGroup.LayoutParams.MATCH_PARENT,dp(1));
+
+        LinearLayout fieldBody = column();
+        TextView status = text("",13);
+        status.setTextColor(muted);
+        status.setVisibility(View.GONE);
+        fieldBody.addView(status);
+        LinearLayout list = column();
+        fieldBody.addView(list);
+        ScrollView scroll = new ScrollView(activity);
+        scroll.setFillViewport(true);
+        scroll.addView(fieldBody,ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT);
+        FrameLayout bodyHost = new FrameLayout(activity);
+        bodyHost.addView(scroll,new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout savedScreen = column();
+        savedScreen.setVisibility(View.GONE);
+        bodyHost.addView(savedScreen,new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+        content.addView(bodyHost,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1));
+        SlintAlert current = own(new SlintAlert.Builder(activity,dark).setTitle(mode.title)
+            .setView(content).setFullScreen(true).setScrollContent(false).create());
+
+        int[] activeTab = {startTab};
+        Runnable refresh = () -> {
+            clear.setVisibility(field.length() > 0 ? View.VISIBLE : View.GONE);
+            cancelSearch();
+            list.removeAllViews();
+            status.setText("");
+            status.setVisibility(View.GONE);
+            for (int i = 0; i < tabs.getChildCount(); i++) {
+                boolean chosen = i == activeTab[0];
+                tabButtons[i].setTextColor(chosen ? accent : muted);
+                tabButtons[i].setSelected(chosen);
+                tabIndicators[i].setBackground(round(chosen ? accent : Color.TRANSPARENT,2));
+            }
+            scroll.setVisibility(activeTab[0] == 1 ? View.GONE : View.VISIBLE);
+            savedScreen.setVisibility(activeTab[0] == 1 ? View.VISIBLE : View.GONE);
+            savedScreen.removeAllViews();
+            if (activeTab[0] == 0) {
+                schedule(field.getText().toString().trim(),list,status,current,mode);
+            } else if (activeTab[0] == 1) {
+                renderSaved(savedScreen,mode);
+            } else {
+                renderHistory(list,mode,true);
+            }
+            scroll.scrollTo(0,0);
+        };
+        for (int i = 0; i < tabButtons.length; i++) {
+            final int tab = i;
+            tabButtons[i].setOnClickListener(view -> {
+                activeTab[0] = tab;
+                if (tab != 0) {
+                    field.clearFocus();
+                    android.view.inputmethod.InputMethodManager ime =
+                        activity.getSystemService(android.view.inputmethod.InputMethodManager.class);
+                    if (ime != null) ime.hideSoftInputFromWindow(field.getWindowToken(),0);
+                }
+                refresh.run();
+            });
+        }
+        field.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            public void onTextChanged(CharSequence s, int start, int before, int count) {
+                activeTab[0] = 0;
+                refresh.run();
+            }
+            public void afterTextChanged(Editable e) {}
+        });
+        field.setOnFocusChangeListener((view,focused) -> {
+            if (focused && activeTab[0] != 0) {
+                activeTab[0] = 0;
+                refresh.run();
+            }
+        });
+        field.setOnEditorActionListener((v, action, event) -> { refresh.run(); return true; });
+        refresh.run();
+        if (startTab == 0) {
+            android.view.Window window=current.getWindow();
+            if(window!=null)window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                |android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+            field.requestFocus();
+            field.setSelection(field.length());
+            field.postDelayed(()->{
+                if(closed||dialog!=current||!current.isShowing()||!field.hasFocus()||activeTab[0]!=0)return;
+                android.view.inputmethod.InputMethodManager keyboard=
+                    activity.getSystemService(android.view.inputmethod.InputMethodManager.class);
+                if(keyboard!=null)keyboard.showSoftInput(field,android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+            },100);
+        }
+    }
+
+    private void schedule(String query, LinearLayout list, TextView status, SlintAlert current, SearchMode mode) {
         if (query.length() < 2 && NativePlacesSearch.routeQuery(query) == null) {
-            status.setText("Недавние запросы");
-            for (JSONObject row : store.history()) addRow(list, row.optString("title"), row.optString("query"), () -> history(row));
-            if (list.getChildCount() == 0) status.setText("Введите адрес или номер маршрута");
+            renderShortcuts(list,mode);
+            renderHistory(list,mode,false);
             return;
         }
         status.setText("Поиск…");
+        status.setVisibility(View.VISIBLE);
         int request = searchRevision;
         var camera = map.getCameraPosition();
         LatLng center = camera.target == null ? new LatLng(59.934, 30.335) : camera.target;
@@ -248,9 +471,16 @@ final class NativePlaces {
                 List<NativePlacesSearch.Hit> found = search.search(query, center.getLatitude(), center.getLongitude(), camera.zoom);
                 main.post(() -> {
                     if (!active(current, request)) return;
-                    status.setText(found.isEmpty() ? "Ничего не найдено" : "");
                     list.removeAllViews();
-                    for (NativePlacesSearch.Hit hit : found) addRow(list, hit.title(), hit.subtitle(), () -> select(query, hit));
+                    int count = 0;
+                    for (NativePlacesSearch.Hit hit : found) {
+                        if (mode.placesOnly() && hit.route()) continue;
+                        searchRow(list, hit.route() ? "↔" : "⌖", hit.title(), hit.subtitle(),
+                            () -> select(query, hit, mode), null, null);
+                        count++;
+                    }
+                    status.setText(count == 0 ? "Ничего не найдено" : "");
+                    status.setVisibility(count == 0 ? View.VISIBLE : View.GONE);
                 });
             } catch (Exception error) {
                 main.post(() -> {
@@ -260,8 +490,395 @@ final class NativePlaces {
         });
         main.postDelayed(pending, 350);
     }
-    private boolean active(AlertDialog current, int request) {
-        return !closed && dialog == current && current.isShowing() && request == searchRevision;
+
+    private void renderShortcuts(LinearLayout list,SearchMode mode) {
+        if (!mode.placesOnly()) {
+            LinearLayout shortcuts = new LinearLayout(activity);
+            shortcuts.setPadding(0,dp(14),0,0);
+            List<JSONObject> places = store.places();
+            for (String role : Arrays.asList("home","work")) {
+                JSONObject saved = null;
+                for (JSONObject candidate : places) if (role.equals(candidate.optString("role"))) {
+                    saved = candidate;
+                    break;
+                }
+                JSONObject target = saved;
+                String label = role.equals("home") ? "Дом" : "Работа";
+                Button button = actionButton(label + (target == null ? "  +" : ""), () -> {
+                    if (target == null) openSearch("",0,new SearchMode(label,role,null));
+                    else pickSaved(target,mode);
+                });
+                SlintRender.icon(button,role.equals("home")?"HOME":"WORK",dark?0xffc1d4ff:0xff2457bb,dp(18));
+                button.setTextColor(dark?0xffe5e9f0:0xff202934);
+                button.setGravity(Gravity.CENTER);
+                button.setCompoundDrawablePadding(dp(5));
+                LinearLayout.LayoutParams chip = new LinearLayout.LayoutParams(0,dp(44),1);
+                chip.rightMargin = dp(6);
+                shortcuts.addView(button,chip);
+            }
+            Button mapButton = actionButton("На карте", () -> pickOnMap(mode));
+            SlintRender.icon(mapButton,"MAP",dark?0xffc1d4ff:0xff2457bb,dp(18));
+            mapButton.setTextColor(dark?0xffe5e9f0:0xff202934);
+            mapButton.setGravity(Gravity.CENTER);
+            mapButton.setCompoundDrawablePadding(dp(5));
+            shortcuts.addView(mapButton,new LinearLayout.LayoutParams(0,dp(44),1));
+            list.addView(shortcuts);
+        } else {
+            list.addView(actionButton("Указать на карте", () -> pickOnMap(mode)));
+        }
+    }
+
+    private void renderHistory(LinearLayout list,SearchMode mode,boolean full) {
+        List<JSONObject> entries = new ArrayList<>();
+        for (JSONObject entry : store.history()) {
+            if (!mode.placesOnly() || "place".equals(entry.optString("kind"))) entries.add(entry);
+        }
+        if (full && !entries.isEmpty()) {
+            list.addView(actionButton("Очистить историю", () -> new SlintAlert.Builder(activity,dark)
+                .setTitle("Очистить историю поиска?").setNegativeButton("Отмена",null)
+                .setPositiveButton("Очистить",(d,w) -> {
+                    if (!store.clearHistory()) notifyMessage("Не удалось очистить историю");
+                    list.removeAllViews();
+                    renderHistory(list,mode,true);
+                }).show()));
+        }
+        if (entries.isEmpty()) {
+            if (full) list.addView(text("История пока пуста",14));
+            return;
+        }
+        if (!full) list.addView(text("Недавние",12));
+        int limit = full ? entries.size() : Math.min(entries.size(),5);
+        for (int i = 0; i < limit; i++) {
+            JSONObject entry = entries.get(i);
+            searchRow(list,"◷",entry.optString("title"),entry.optString("query"),
+                () -> history(entry,mode),null,full ? () -> {
+                    if (!store.removeHistory(entry)) notifyMessage("Не удалось удалить запрос");
+                    list.removeAllViews();
+                    renderHistory(list,mode,true);
+                } : null);
+        }
+    }
+
+    private record SavedRow(JSONObject entry, boolean journey, String subtitle, String heading) {}
+    private void renderSaved(LinearLayout screen,SearchMode mode) {
+        List<JSONObject> groups = store.categories();
+        LinearLayout chips = new LinearLayout(activity);
+        HorizontalScrollView categoryScroll = new HorizontalScrollView(activity);
+        categoryScroll.setHorizontalScrollBarEnabled(false);
+        categoryScroll.addView(chips);
+        screen.addView(categoryScroll);
+        ListView list = new ListView(activity);
+        list.setDivider(null);
+        list.setSelector(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        screen.addView(list,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,0,1));
+        Runnable all = () -> fillSaved(list,null,mode);
+        chips.addView(actionButton("Все",all));
+        chips.addView(actionButton("Без категории",()->fillSaved(list,"",mode)));
+        for (JSONObject group : groups) chips.addView(actionButton(group.optString("name"),
+            () -> fillSaved(list,group.optString("id"),mode)));
+        if (!mode.placesOnly()) chips.addView(actionButton("Настройки",this::categories));
+        all.run();
+    }
+
+    private void fillSaved(ListView list,String category,SearchMode mode) {
+        List<SavedRow> rows = new ArrayList<>();
+        List<JSONObject> groups = store.categories();
+        for (JSONObject entry : store.places()) {
+            if (category != null && !category.equals(entry.optString("categoryId"))) continue;
+            JSONObject group = find(groups,entry.optString("categoryId"));
+            String subtitle = (group == null ? "" : group.optString("name") + " · ") + entry.optString("address");
+            rows.add(new SavedRow(entry,false,subtitle,null));
+        }
+        if (!mode.placesOnly()) {
+            rows.add(new SavedRow(null,false,"",null));
+            List<JSONObject> journeys = store.journeys();
+            boolean heading = false;
+            for (JSONObject entry : journeys) {
+                if (category != null && !category.equals(entry.optString("categoryId"))) continue;
+                if (!heading) rows.add(new SavedRow(null,true,"","Маршруты"));
+                heading = true;
+                rows.add(new SavedRow(entry,true,mode(entry.optString("mode")),null));
+            }
+        }
+        if (rows.isEmpty()) rows.add(new SavedRow(null,false,"","Сохранённых мест пока нет"));
+
+        list.setAdapter(new BaseAdapter() {
+            @Override public int getCount() { return rows.size(); }
+            @Override public SavedRow getItem(int position) { return rows.get(position); }
+            @Override public long getItemId(int position) { return position; }
+            @Override public int getViewTypeCount() { return 3; }
+            @Override public int getItemViewType(int position) {
+                SavedRow row = getItem(position);
+                return row.entry != null ? 0 : row.heading == null ? 1 : 2;
+            }
+            @Override public boolean isEnabled(int position) { return getItemViewType(position) != 2; }
+            @Override public boolean areAllItemsEnabled() { return false; }
+            @Override public View getView(int position,View recycled,ViewGroup parent) {
+                SavedRow row = getItem(position);
+                switch (getItemViewType(position)) {
+                    case 0 -> {
+                        SavedTile tile = recycled instanceof SavedTile existing ? existing : new SavedTile();
+                        tile.bind(row,mode);
+                        return tile;
+                    }
+                    case 1 -> {
+                        Button add = recycled instanceof Button existing ? existing :
+                            actionButton("Добавить место",()->openSearch("",0,new SearchMode("Добавить место","favorite",null)));
+                        add.setFocusable(false);
+                        return add;
+                    }
+                    default -> {
+                        TextView caption = recycled instanceof TextView existing ? existing : text("",12);
+                        caption.setText(row.heading);
+                        return caption;
+                    }
+                }
+            }
+        });
+        list.setOnItemClickListener((parent,view,position,id) -> {
+            SavedRow row=rows.get(position);
+            if (row.entry!=null) {
+                if (row.journey) openJourney(row.entry);
+                else pickSaved(row.entry,mode);
+            } else if (row.heading==null) openSearch("",0,new SearchMode("Добавить место","favorite",null));
+        });
+    }
+
+    /** Recycling keeps the Slint textures of long saved-route lists bounded by viewport size. */
+    private final class SavedTile extends LinearLayout {
+        private final TextView icon;
+        private final TextView title;
+        private final TextView subtitle;
+        private final Button edit;
+
+        SavedTile() {
+            super(activity);
+            setOrientation(HORIZONTAL);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setPadding(dp(3),dp(5),dp(3),dp(5));
+            setMinimumHeight(dp(56));
+            icon=text("",17);
+            icon.setGravity(Gravity.CENTER);
+            icon.setBackground(round(dark?0xff303944:0xffedf1f8,14));
+            addView(icon,dp(36),dp(36));
+            LinearLayout labels=column();
+            title=text("",15);
+            title.setMaxLines(2);
+            title.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+            labels.addView(title);
+            subtitle=text("",13);
+            subtitle.setMaxLines(2);
+            subtitle.setTextColor(dark?0xffc3cedc:0xff526174);
+            labels.addView(subtitle);
+            LinearLayout.LayoutParams labelParams=new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1);
+            labelParams.leftMargin=dp(8);
+            addView(labels,labelParams);
+            edit=iconControl("MORE","Изменить",dark?0xffb6c2d7:0xff536276,()->{});
+            edit.setFocusable(false);
+            addView(edit,dp(42),dp(48));
+        }
+        void bind(SavedRow row,SearchMode mode) {
+            icon.setText(glyph(row.entry,row.journey));
+            title.setText(row.entry.optString("name"));
+            subtitle.setText(row.subtitle);
+            subtitle.setVisibility(row.subtitle.isEmpty()?View.GONE:View.VISIBLE);
+            edit.setVisibility(mode.placesOnly()?View.GONE:View.VISIBLE);
+            edit.setOnClickListener(v -> {
+                if (row.journey) saved(row.entry,true);
+                else editor(row.entry,false,true);
+            });
+        }
+    }
+
+    boolean pick(LatLng point) {
+        if(endPointSearch())return true;
+        if (pickingMode == null || closed) return false;
+        map.animateCamera(CameraUpdateFactory.newLatLng(point),250);
+        return true;
+    }
+
+    boolean back() {
+        if(endPointSearch())return true;
+        if (pickingMode == null) return false;
+        SearchMode mode = pickingMode;
+        closeMapPick();
+        if(mode.point==null)openSearch("",0,mode);
+        return true;
+    }
+
+    private void closeMapPick() {
+        pickingMode = null;
+        if (picker == null) return;
+        if (picker.getParent() instanceof ViewGroup parent) parent.removeView(picker);
+        picker = null;
+        if (activity instanceof NativeMapActivity screen) screen.controls().setVisibility(View.VISIBLE);
+    }
+
+    private void pickOnMap(SearchMode mode) {
+        dismiss();
+        if (!(activity.findViewById(android.R.id.content) instanceof FrameLayout root)) return;
+        closeMapPick();
+        pickingMode = mode;
+        picker = new FrameLayout(activity);
+        TextView crosshair = text("+",36);
+        crosshair.setTextColor(dark?0xffcee2ff:0xff2856bb);
+        crosshair.setGravity(Gravity.CENTER);
+        crosshair.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        picker.addView(crosshair,new FrameLayout.LayoutParams(dp(48),dp(48),Gravity.CENTER));
+
+        LinearLayout panel = column();
+        panel.setPadding(dp(14),dp(10),dp(14),dp(12));
+        panel.setBackground(round(dark?0xff20252e:Color.WHITE,26));
+        panel.setElevation(dp(5));
+        TextView title = text(mode.point==null?"Выберите точку на карте":mode.title,16);
+        title.setGravity(Gravity.CENTER);
+        panel.addView(title,ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout actions = new LinearLayout(activity);
+        Button cancel = actionButton("Отмена", () -> back());
+        Button confirm = actionButton("Выбрать точку",()-> {
+            android.graphics.PointF target=new android.graphics.PointF(picker.getWidth()/2f,picker.getHeight()/2f);
+            if(activity instanceof NativeMapActivity screen){
+                int[] base=new int[2],overlay=new int[2];
+                screen.mapView().getLocationOnScreen(base);picker.getLocationOnScreen(overlay);
+                target.offset(overlay[0]-base[0],overlay[1]-base[1]);
+            }
+            LatLng point = map.getProjection().fromScreenLocation(target);
+            if (point == null) return;
+            closeMapPick();
+            choosePoint(point,"Точка на карте",NativePlacesSearch.coordinateLabel(point.getLatitude(),point.getLongitude()),mode);
+        });
+        confirm.setTextColor(dark?0xff183058:Color.WHITE);
+        confirm.setBackground(round(dark?0xffa8c5ff:0xff2856bb,23));
+        actions.addView(cancel,new LinearLayout.LayoutParams(0,dp(48),1));
+        LinearLayout.LayoutParams confirmParams = new LinearLayout.LayoutParams(0,dp(48),1);
+        confirmParams.leftMargin = dp(8);
+        actions.addView(confirm,confirmParams);
+        panel.addView(actions);
+        FrameLayout.LayoutParams panelParams = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,Gravity.BOTTOM);
+        panelParams.setMargins(dp(14),0,dp(14),dp(30));
+        picker.addView(panel,panelParams);
+        if (activity instanceof NativeMapActivity screen) screen.controls().setVisibility(View.INVISIBLE);
+        root.addView(picker,new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    private void pickSaved(JSONObject entry,SearchMode mode) {
+        if (mode.placesOnly()) {
+            choosePoint(point(entry),entry.optString("name"),entry.optString("address"),mode);
+        } else {
+            LatLng point = point(entry);
+            dismiss();
+            center(point);
+            saved(entry,false);
+        }
+    }
+
+    private void select(String query, NativePlacesSearch.Hit hit, SearchMode mode) {
+        store.remember(hit.history(query));
+        if (hit.route()) {
+            dismiss();
+            actions.line(hit.id(), hit.title());
+        } else choosePoint(new LatLng(hit.latitude(), hit.longitude()),hit.title(),hit.subtitle(),mode);
+    }
+
+    private void history(JSONObject row, SearchMode mode) {
+        String kind = row.optString("kind");
+        if (!mode.placesOnly() && "transport".equals(kind) && row.has("routeId")) {
+            dismiss();
+            actions.line(row.optString("routeId"), row.optString("title"));
+        } else if ("place".equals(kind)) {
+            LatLng point = point(row);
+            choosePoint(point,row.optString("title"),NativePlacesSearch.coordinateLabel(point.getLatitude(),point.getLongitude()),mode);
+        } else openSearch(row.optString("query"),0,mode);
+    }
+
+    private void choosePoint(LatLng point,String name,String subtitle,SearchMode mode) {
+        dismiss();
+        if (mode.point != null) {
+            mode.point.accept(point,name);
+        } else {
+            center(point);
+            if (mode.role != null) editPicked(point,name,subtitle,mode.role);
+            else details(point,name,subtitle);
+        }
+    }
+
+    private void editPicked(LatLng point,String name,String subtitle,String role) {
+        editor(object("id",id(),"role",role,"name",clip(name,80),"address",clip(subtitle,240),
+            "latitude",point.getLatitude(),"longitude",point.getLongitude(),"categoryId","","pinned",false),false,false);
+    }
+
+    private Button actionButton(String name,Runnable action) {
+        Button button = SlintRender.button(activity);
+        button.setText(name);
+        button.setAllCaps(false);
+        button.setTextSize(13);
+        button.setPadding(dp(8),0,dp(8),0);
+        button.setTextColor(dark?0xffc1d4ff:0xff2457bb);
+        button.setElevation(0);
+        button.setStateListAnimator(null);
+        button.setBackground(round(dark?0xff303944:0xffedf1f8,18));
+        button.setOnClickListener(v -> action.run());
+        return button;
+    }
+
+    private Button iconControl(String icon,String label,int color,Runnable callback) {
+        Button button = actionButton("",callback);
+        SlintRender.icon(button,icon,color,dp(21));
+        button.setGravity(Gravity.CENTER);
+        button.setContentDescription(label);
+        button.setTextColor(color);
+        button.setBackgroundColor(Color.TRANSPARENT);
+        button.setMinWidth(0);
+        button.setMinimumWidth(0);
+        button.setPadding(0,0,0,0);
+        return button;
+    }
+
+    private GradientDrawable round(int color,int radius) {
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(color);
+        background.setCornerRadius(dp(radius));
+        return background;
+    }
+
+    private void searchRow(LinearLayout list,String glyph,String title,String subtitle,Runnable action,Runnable edit,Runnable remove) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setMinimumHeight(dp(56));
+        row.setPadding(dp(3),dp(5),dp(3),dp(5));
+        TextView icon = text(glyph,17);
+        if ("↔".equals(glyph) || "⌖".equals(glyph) || "◷".equals(glyph)) {
+            icon.setText("");
+            SlintRender.icon(icon,"↔".equals(glyph)?"BUS":"⌖".equals(glyph)?"LOCATION":"HISTORY",
+                dark?0xffb6c2d7:0xff536276,dp(20));
+        }
+        icon.setGravity(Gravity.CENTER);
+        icon.setBackground(round(dark?0xff303944:0xffedf1f8,14));
+        row.addView(icon,dp(36),dp(36));
+        LinearLayout labels = column();
+        TextView name = text(title,15);
+        name.setMaxLines(2);
+        name.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        labels.addView(name);
+        if (!subtitle.isEmpty()) {
+            TextView description = text(subtitle,13);
+            description.setMaxLines(2);
+            description.setTextColor(dark?0xffc3cedc:0xff526174);
+            labels.addView(description);
+        }
+        LinearLayout.LayoutParams labelParams = new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1);
+        labelParams.leftMargin = dp(8);
+        row.addView(labels,labelParams);
+        if (edit != null) row.addView(iconControl("MORE","Изменить",dark?0xffb6c2d7:0xff536276,edit),dp(42),dp(48));
+        if (remove != null) row.addView(iconControl("CLOSE","Удалить из истории",dark?0xffb6c2d7:0xff536276,remove),dp(42),dp(48));
+        row.setFocusable(true);
+        row.setOnClickListener(v -> action.run());
+        list.addView(row);
+    }
+    private boolean active(SlintAlert current, int request) {
+        return !closed && request==searchRevision &&
+            (current==null ? editingEndpoint : dialog==current && current.isShowing());
     }
     private void cancelSearch() {
         searchRevision++;
@@ -269,32 +886,11 @@ final class NativePlaces {
         pending = null;
         search.cancel();
     }
-    private void select(String query, NativePlacesSearch.Hit hit) {
-        store.remember(hit.history(query));
-        dismiss();
-        if (hit.route()) actions.line(hit.id(), hit.title());
-        else {
-            LatLng point = new LatLng(hit.latitude(), hit.longitude());
-            center(point);
-            details(point, hit.title(), hit.subtitle());
-        }
-    }
-    private void history(JSONObject row) {
-        String kind = row.optString("kind");
-        if ("transport".equals(kind) && row.has("routeId")) {
-            dismiss();
-            actions.line(row.optString("routeId"), row.optString("title"));
-        } else if ("place".equals(kind)) {
-            LatLng point = point(row);
-            dismiss();
-            center(point);
-            details(point, row.optString("title"), NativePlacesSearch.coordinateLabel(point.getLatitude(), point.getLongitude()));
-        } else search(row.optString("query"));
-    }
     private void center(LatLng point) {
         map.animateCamera(CameraUpdateFactory.newLatLngZoom(point, Math.max(15, map.getCameraPosition().zoom)), 350);
     }
     void place(LatLng point) {
+        if (pick(point)) return;
         if (Math.abs(point.getLatitude()) > 85) return;
         details(point, "Точка на карте", NativePlacesSearch.coordinateLabel(point.getLatitude(), point.getLongitude()));
     }
@@ -353,29 +949,7 @@ final class NativePlaces {
             "bicycle".equals(entry.optString("mode")) ? "bike" : entry.optString("mode"));
     }
     void bookmarks() {
-        if (closed) return;
-        try {
-            JSONObject snapshot = store.read(PLACES);
-            List<JSONObject> groups = store.categories(), places = store.places(), journeys = store.journeys();
-            LinearLayout content = column();
-            addRow(content, "Категории и видимость", "", this::categories);
-            ScrollView scroll = new ScrollView(activity);
-            LinearLayout list = column();
-            scroll.addView(list);
-            content.addView(scroll,new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,dp(410)));
-            for (JSONObject entry : places) {
-                JSONObject group = find(groups,entry.optString("categoryId"));
-                String subtitle = (group == null ? "" : group.optString("name") + " · ") + entry.optString("address");
-                addRow(list,glyph(entry,false) + "   " + entry.optString("name"),subtitle,() -> saved(entry,false));
-            }
-            for (JSONObject entry : journeys) {
-                JSONObject group = find(groups,entry.optString("categoryId"));
-                addRow(list,glyph(entry,true) + "   " + entry.optString("name"),mode(entry.optString("mode")) +
-                    (group == null ? "" : " · " + group.optString("name")),() -> saved(entry,true));
-            }
-            if (places.isEmpty() && journeys.isEmpty()) list.addView(text("Сохранённых мест и маршрутов пока нет",14));
-            show("Закладки",content);
-        } catch (RuntimeException e) { notifyMessage("Не удалось прочитать закладки"); }
+        openSearch("",1,new SearchMode("Поиск",null,null));
     }
     private void saved(JSONObject entry, boolean journey) {
         LinearLayout content = column();
@@ -394,7 +968,7 @@ final class NativePlaces {
         addRow(content,"Изменить","Цвет, значок, название и категория",() -> editor(entry,journey,true));
         addRow(content,"Удалить","",() -> {
             dismiss();
-            new AlertDialog.Builder(activity).setTitle("Удалить «" + entry.optString("name") + "»?")
+            new SlintAlert.Builder(activity).setTitle("Удалить «" + entry.optString("name") + "»?")
                 .setNegativeButton("Отмена",null).setPositiveButton("Удалить",(d,w) -> change(() -> store.remove(entry.optString("id"),journey))).show();
         });
         show(entry.optString("name"),content);
@@ -403,7 +977,7 @@ final class NativePlaces {
         try {
             JSONObject snapshot = store.read(PLACES);
             LinearLayout content = column();
-            Switch visible = new Switch(activity);
+            CheckBox visible = SlintRender.toggle(activity);
             visible.setText("Показывать закладки на карте");
             visible.setChecked(snapshot.optBoolean("mapEnabled",true));
             visible.setOnCheckedChangeListener((v,checked) -> change(() -> store.mapEnabled(checked)));
@@ -426,7 +1000,7 @@ final class NativePlaces {
         Spinner colors = spinner(COLOR_NAMES,Math.max(0,Arrays.asList(COLORS).indexOf(color)));
         content.addView(text("Цвет",13));
         content.addView(colors);
-        CheckBox show = new CheckBox(activity);
+        CheckBox show = SlintRender.toggle(activity);
         show.setText("Видна на карте"); show.setChecked(visible); content.addView(show);
         editDialog("Категория",content,() -> {
             String value = id.isEmpty() ? "Без категории" : clip(name.getText().toString(),48);
@@ -472,7 +1046,7 @@ final class NativePlaces {
             System.arraycopy(COLOR_NAMES,0,palette,1,COLOR_NAMES.length);
             Spinner colors=spinner(palette,marker==null?0:Math.max(0,Arrays.asList(COLORS).indexOf(marker.optString("color"))+1));
             content.addView(text("Цвет",13)); content.addView(colors);
-            CheckBox pin=new CheckBox(activity); pin.setText("На главный экран"); pin.setChecked(old.optBoolean("pinned"));
+            CheckBox pin=SlintRender.toggle(activity); pin.setText("На главный экран"); pin.setChecked(old.optBoolean("pinned"));
             content.addView(pin);
             ScrollView scroll=new ScrollView(activity); scroll.addView(content);
             editDialog(existing?"Изменить закладку":"Новая закладка",scroll,() -> {
@@ -528,16 +1102,16 @@ final class NativePlaces {
     private int dp(float value){return Math.round(density*value);}
     private LinearLayout column(){LinearLayout view=new LinearLayout(activity);view.setOrientation(LinearLayout.VERTICAL);return view;}
     private TextView text(String value,float size){
-        TextView label=new TextView(activity);label.setText(value);label.setTextSize(size);
+        TextView label=SlintRender.text(activity);label.setText(value);label.setTextSize(size);
         label.setTextColor(dark?0xffe5e9f0:0xff202934); label.setPadding(dp(4),dp(4),dp(4),dp(4));return label;
     }
     private EditText edit(String hint,String value,int max){
-        EditText field=new EditText(activity);field.setHint(hint);field.setText(value);field.setTextSize(16);
+        EditText field=SlintRender.edit(activity);field.setHint(hint);field.setText(value);field.setTextSize(16);
         field.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(max)});
         return field;
     }
     private Spinner spinner(String[] rows,int selection){
-        Spinner spinner=new Spinner(activity);
+        Spinner spinner=SlintRender.spinner(activity);
         ArrayAdapter<String> adapter=new ArrayAdapter<>(activity,android.R.layout.simple_spinner_dropdown_item,rows);
         spinner.setAdapter(adapter);spinner.setSelection(selection);return spinner;
     }
@@ -550,23 +1124,25 @@ final class NativePlaces {
         LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,ViewGroup.LayoutParams.WRAP_CONTENT);
         layout.bottomMargin=dp(6);list.addView(row,layout);row.setOnClickListener(v -> action.run());row.setFocusable(true);
     }
-    private void dismiss(){revision++;cancelSearch();if(dialog!=null){AlertDialog prior=dialog;dialog=null;prior.dismiss();}}
-    private AlertDialog.Builder builder(String title,View view){
+    private void dismiss(){endPointSearch();revision++;cancelSearch();if(dialog!=null){SlintAlert prior=dialog;dialog=null;prior.dismiss();}}
+    private SlintAlert.Builder builder(String title,View view){
         dismiss();
         LinearLayout wrapper=column();wrapper.setPadding(dp(18),dp(8),dp(18),dp(8));wrapper.addView(view);
-        return new AlertDialog.Builder(activity,dark?android.R.style.Theme_Material_Dialog_Alert:android.R.style.Theme_Material_Light_Dialog_Alert).setTitle(title).setView(wrapper);
+        return new SlintAlert.Builder(activity, dark).setTitle(title).setView(wrapper);
     }
-    private AlertDialog show(String title,View view){
+    private SlintAlert show(String title,View view){
         return own(builder(title,view).setNegativeButton("Закрыть",null).create());
     }
-    private AlertDialog own(AlertDialog next){
+    private SlintAlert own(SlintAlert next){
         dialog=next;
         next.setOnDismissListener(v -> {if(dialog==next){dialog=null;cancelSearch();}});
-        NativeSheet.present(activity,next,dark);return next;
+        next.show();return next;
     }
     private void editDialog(String title,View view,Runnable save,Runnable after){
-        AlertDialog next=own(builder(title,view).setNegativeButton("Отмена",null).setPositiveButton("Сохранить",null).create());
-        next.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+        SlintAlert next=own(builder(title,view).setNegativeButton("Отмена",null).setPositiveButton("Сохранить",null).create());
+        Button saveButton = next.getButton(SlintAlert.BUTTON_POSITIVE);
+        if (saveButton == null) return;
+        saveButton.setOnClickListener(v -> {
             try{save.run();next.dismiss();if(after!=null)after.run();}
             catch(RuntimeException error){notifyMessage(error.getMessage()==null?"Не удалось сохранить":error.getMessage());}
         });

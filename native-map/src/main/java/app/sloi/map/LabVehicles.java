@@ -48,6 +48,8 @@ final class LabVehicles {
     private boolean dark, paused, closed;
     private String selected;
     private final Map<String, Integer> custom = new LinkedHashMap<>();
+    private record Pressed(String id, float x, float y, long time, GeoJsonSource source) {}
+    private Pressed pressed;
 
     LabVehicles(Context context) {
         density = context.getResources().getDisplayMetrics().density;
@@ -57,6 +59,7 @@ final class LabVehicles {
         if (closed) return;
         if (this.style == style && this.dark == dark) return;
         if (this.style != style) {
+            pressed = null;
             source = new GeoJsonSource(LAYER_ID, new GeoJsonOptions().withMaxZoom(16));
             style.addSource(source);
             style.addLayer(new SymbolLayer(LAYER_ID, LAYER_ID).withProperties(
@@ -165,7 +168,36 @@ final class LabVehicles {
     }
 
     String hit(MapLibreMap map, PointF screen) {
-        if (closed || style == null || map.getStyle() != style) return null;
+        Pressed saved = pressed;
+        pressed = null;
+        if (!layerVisible(map)) return null;
+        if (saved != null && saved.source() == source && tracks.containsKey(saved.id())
+                && SystemClock.uptimeMillis() - saved.time() <= 800
+                && Math.hypot(screen.x - saved.x(), screen.y - saved.y()) <= 8 * density) {
+            // A vehicle may travel beyond the hit box before Android delivers
+            // the confirmed single tap. Preserve only the original short hit.
+            return saved.id();
+        }
+        return hitRendered(map, screen);
+    }
+
+    void remember(MapLibreMap map, PointF point) {
+        pressed = null;
+        if (point == null || !layerVisible(map)) return;
+        String id = hitRendered(map, point);
+        if (id != null) pressed = new Pressed(id, point.x, point.y, SystemClock.uptimeMillis(), source);
+    }
+
+    private boolean layerVisible(MapLibreMap map) {
+        if (closed || paused || tracks.isEmpty() || style == null || source == null || map.getStyle() != style)
+            return false;
+        SymbolLayer layer = style.getLayerAs(LAYER_ID);
+        double zoom = map.getZoom();
+        return layer != null && !"none".equals(layer.getVisibility().getValue())
+                && zoom >= layer.getMinZoom() && zoom < layer.getMaxZoom();
+    }
+
+    private String hitRendered(MapLibreMap map, PointF screen) {
         String nearest = firstVisible(map.queryRenderedFeatures(screen, LAYER_ID));
         if (nearest != null) return nearest;
         // A forgiving hit target for fingers, especially on the directional tip.
@@ -185,6 +217,7 @@ final class LabVehicles {
 
     void pause() {
         paused = true;
+        pressed = null;
         main.removeCallbacks(frame);
     }
 

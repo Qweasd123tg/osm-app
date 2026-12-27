@@ -40,6 +40,9 @@ interface LabPlatform {
     boolean pick(LatLng point);
     void place(LatLng point);
     void search();
+    boolean transport();
+    void pickPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected);
+    void searchPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected);
     void locate();
     void origin(Consumer<LatLng> action);
     void bookmarks();
@@ -50,11 +53,13 @@ interface LabPlatform {
     void saveJourney(LatLng a, LatLng b, String mode);
     void navigate(LabRouter.Route route, LatLng destination);
     void stopNavigation();
-    void watch(LabTransit.Vehicle vehicle, List<LabTransit.Stop> stops);
+    void watch(LabTransit.Vehicle vehicle, LabTransit.Line line, int direction);
     void watches();
     void stops(LabTransit.Line line);
     LabTransit.Line line(LabTransit lines, String id) throws IOException;
     void options();
+    void sortOptions();
+    float buildingOpacity();
     void alternatives(List<LabRouter.Route> routes,int selected,java.util.function.IntConsumer select);
     void presets();
     String sourceUrl();

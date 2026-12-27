@@ -56,6 +56,26 @@ public class NativePlacesStoreTest {
         assertEquals("45",store.history().get(0).optString("query"));
     }
 
+    @Test public void historyCanRemoveOneOrAllWithoutAffectingBookmarks() {
+        Memory memory = new Memory();
+        NativePlacesStore store = new NativePlacesStore(memory);
+        JSONObject route = object("query","45","title","Трамвай 45","kind","transport",
+            "routeId","123","number","45","transportType","tram");
+        JSONObject address = object("query","Невский","title","Невский проспект","kind","place",
+            "latitude",59.93,"longitude",30.33);
+        store.remember(route);
+        store.remember(address);
+        assertEquals(2,store.history().size());
+        assertTrue(store.removeHistory(route));
+        assertEquals(1,store.history().size());
+        assertEquals("Невский проспект",store.history().get(0).optString("title"));
+        assertTrue(store.clearHistory());
+        assertTrue(store.history().isEmpty());
+        memory.values.put(HISTORY, "broken");
+        assertFalse(store.clearHistory());
+        assertEquals("broken",memory.values.get(HISTORY));
+    }
+
     @Test public void invalidSnapshotIsNotSilentlyReplaced() {
         Memory memory = new Memory();
         memory.values.put(PLACES,"broken");

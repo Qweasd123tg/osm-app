@@ -41,7 +41,12 @@ final class LabTransit {
     record Vehicle(String id, String routeId, String type, String number, String fleet, String plate,
                    double lon, double lat, double bearing, long observedAt) {}
     record Stop(String name, double lon, double lat) {}
-    record Line(String name, String geoJson, List<Stop> stops) {}
+    record Direction(int id, String terminal, String geoJson, List<Stop> stops) {}
+    record Line(String name, String geoJson, List<Stop> stops, List<Direction> directions) {
+        Line(String name,String geoJson,List<Stop> stops) {
+            this(name,geoJson,stops,Collections.emptyList());
+        }
+    }
 
     private static final String ORIGIN = "https://transport.orgp.spb.ru";
     private static final int MAX_BYTES = 2 * 1024 * 1024;
@@ -362,6 +367,7 @@ final class LabTransit {
             throw new IOException("Источник транспорта вернул другой маршрут");
         Map<String, Stop> stops = new LinkedHashMap<>();
         JSONArray features = new JSONArray();
+        List<Direction> paths = new ArrayList<>();
         String name = title(type, number);
         try {
             for (int d = 0; d < directions.length(); d++) {
@@ -377,12 +383,14 @@ final class LabTransit {
                     if (item != null && Double.isFinite(numeric(item.opt("Order")))) items.add(item);
                 }
                 items.sort(Comparator.comparingDouble(item -> numeric(item.opt("Order"))));
+                List<Stop> directionStops = new ArrayList<>();
+                JSONArray directionFeatures = new JSONArray();
                 List<Point> part = null;
                 Set<Point> handoffs = new HashSet<>();
                 JSONObject previous = null;
                 for (JSONObject item : items) {
-                    addStop(stops, item, "StartStop");
-                    addStop(stops, item, "FinishStop");
+                    appendStop(directionStops,addStop(stops, item, "StartStop"));
+                    appendStop(directionStops,addStop(stops, item, "FinishStop"));
                     List<Point> shape = shape(item.opt("Shape"));
                     boolean joined = part != null && shape != null
                         && (part.get(part.size() - 1).equals(shape.get(0))
@@ -393,17 +401,24 @@ final class LabTransit {
                         int first = end.equals(shape.get(1)) ? 2 : 1;
                         part.addAll(shape.subList(first, shape.size()));
                     } else {
-                        addPart(features, part, handoffs, name, color, (int) directionId);
+                        addPart(directionFeatures, part, handoffs, name, color, (int) directionId);
                         handoffs.clear();
                         part = shape;
                     }
                     previous = item;
                 }
-                addPart(features, part, handoffs, name, color, (int) directionId);
+                addPart(directionFeatures, part, handoffs, name, color, (int) directionId);
+                if(directionFeatures.length()>0) {
+                    for(int f=0;f<directionFeatures.length();f++) features.put(directionFeatures.getJSONObject(f));
+                    String terminal=directionStops.isEmpty()?"":directionStops.get(directionStops.size()-1).name();
+                    paths.add(new Direction((int)directionId,terminal,collection(directionFeatures),
+                        Collections.unmodifiableList(directionStops)));
+                }
             }
             if (features.length() == 0) throw new IOException("Геометрия маршрута недоступна");
-            String json = new JSONObject().put("type", "FeatureCollection").put("features", features).toString();
-            return new Line(name, json, Collections.unmodifiableList(new ArrayList<>(stops.values())));
+            paths.sort(Comparator.comparingInt(Direction::id));
+            return new Line(name, collection(features), Collections.unmodifiableList(new ArrayList<>(stops.values())),
+                Collections.unmodifiableList(paths));
         } catch (JSONException invalid) {
             throw new IOException("Геометрия маршрута повреждена", invalid);
         }
@@ -418,14 +433,25 @@ final class LabTransit {
         return point(item.opt(prefix + "Longitude"), item.opt(prefix + "Latitude"));
     }
 
-    private static void addStop(Map<String, Stop> stops, JSONObject item, String prefix) {
+    private static String collection(JSONArray features)throws JSONException {
+        return new JSONObject().put("type","FeatureCollection").put("features",features).toString();
+    }
+
+    /** Keep repeated visits to a stop on a loop, discarding only adjoining duplicates. */
+    private static void appendStop(List<Stop> stops,Stop stop) {
+        if(stop!=null && (stops.isEmpty() || !stop.equals(stops.get(stops.size()-1))))stops.add(stop);
+    }
+
+    private static Stop addStop(Map<String, Stop> stops, JSONObject item, String prefix) {
         Point position = stopPoint(item, prefix);
-        if (position == null) return;
+        if (position == null) return null;
         String id = text(item.opt(prefix + "Id"), 128);
         String name = text(item.opt(prefix + "Name"), 240);
         if (name.isEmpty()) name = "Остановка";
-        stops.putIfAbsent(id.isEmpty() ? position.lon + "," + position.lat : id,
-            new Stop(name, position.lon, position.lat));
+        Stop stop=new Stop(name,position.lon,position.lat);
+        String key=id.isEmpty()?position.lon+","+position.lat:id;
+        Stop previous=stops.putIfAbsent(key,stop);
+        return previous==null?stop:previous;
     }
 
     private static List<Point> shape(Object raw) {

@@ -1,7 +1,6 @@
 package app.sloi.map;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.AssetFileDescriptor;
@@ -11,11 +10,7 @@ import android.net.Uri;
 import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
-import android.widget.EditText;
 import android.widget.Toast;
-import android.widget.TextView;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -81,9 +76,18 @@ final class NativeOffline {
     private volatile CancellationSignal document, transitDocument;
     private volatile long generation, transitGeneration;
     private String status = "Чтение сохранённых данных…", transitStatus = "Чтение каталога…";
-    private AlertDialog menu;
-    private TextView menuSummary;
-    private long lastProgress, lastTransitProgress;
+    private NativeOfflineScreen menu;
+    private volatile JSONObject cityCatalog, indexSnapshot;
+    private boolean mapWorking = true, transitWorking = true, mapDeleting, transitDeleting;
+    private long mapDone, mapTotal, transitDone, transitTotal;
+    private Section section = Section.INDEX;
+    enum Section { AREA, CITY, INDEX }
+    record ScreenState(boolean mapReady, boolean transitReady, boolean online,
+            boolean mapWorking, boolean transitWorking, boolean mapDeleting, boolean transitDeleting, Section section, String status,
+            String transitStatus, long mapDone, long mapTotal, long transitDone, long transitTotal,
+            List<Area> areas, JSONObject city, JSONObject indexes, JSONObject transit,
+            boolean manualSource, String coverage) {}
+    private volatile long lastProgress, lastTransitProgress;
 
     record Area(String id, String name, OfflineBasemapStore.Bounds bounds, String url, long size,
             OfflineBasemapStore.Bounds[] tiles, File directory) {}
@@ -96,8 +100,7 @@ final class NativeOffline {
             streets.close();
         }
     }
-    private record Row(String title, Runnable action) {}
-    @FunctionalInterface private interface Job { void run(Progress progress) throws IOException; }
+    @FunctionalInterface private interface Job { void run(long token, Progress progress) throws IOException; }
     @FunctionalInterface private interface Progress { void update(String phase, long done, long total); }
 
     NativeOffline(Activity activity, MapLibreMap map) {
@@ -129,13 +132,13 @@ final class NativeOffline {
         task = worker.submit(() -> {
             try {
                 prepareIndexes(0);
-                publish(false, 0, "Готово");
-            } catch (RuntimeException problem) { publish(false, 0, "Не удалось прочитать данные"); }
+                finish(false, 0, "Готово");
+            } catch (RuntimeException problem) { finish(false, 0, "Не удалось прочитать данные"); }
         });
         transitTask = transitWorker.submit(() -> {
             transit.restore();
             transitReady = true;
-            publish(true, 0, "Готово");
+            finish(true, 0, "Готово");
         });
     }
 
@@ -212,6 +215,7 @@ final class NativeOffline {
             if (closed) return;
             if (online) { cityFallback = false; failedSources.clear(); }
             cameraIdle();
+            refreshMenu();
         });
     }
 
@@ -326,18 +330,20 @@ final class NativeOffline {
         }
         areas = Collections.unmodifiableList(items);
         mapReady = true;
-        main.post(() -> { if (!closed) cameraIdle(); });
+        main.post(() -> { if (!closed) { cameraIdle(); refreshMenu(); } });
     }
 
     private void prepareIndexes(long token) {
         Core prepared = core;
         if (prepared == null) throw new IllegalStateException("Не удалось открыть пакет города");
+        refreshCatalog();
         prepared.indexes.prepare(prepared.cities.installedSearchSources(), () -> !closed && token == generation && !Thread.currentThread().isInterrupted(), immediate -> {
             if (immediate) {
+                indexSnapshot = prepared.indexes.describe();
                 cacheCityRecord(prepared.streets.record());
-                main.post(() -> { if (!closed) cameraIdle(); });
+                main.post(() -> { if (!closed) { cameraIdle(); refreshMenu(); } });
             }
-            progress(false, token, "Подготовка адресов, карты и маршрутов", 0, 0);
+            progress(false, token, "indexing", 0, 0);
         });
         cacheCityRecord(prepared.streets.record());
         main.post(() -> { if (!closed) cameraIdle(); });
@@ -434,48 +440,76 @@ final class NativeOffline {
         return NativeOfflineRoads.plan(routes, mode, lonA, latA, lonB, latB);
     }
 
-    void menu() {
-        if (closed) return;
-        if (!mapReady) { notice("Подготовка сохранённых данных…"); return; }
-        List<Row> rows = new ArrayList<>();
-        rows.add(new Row("Скачать видимую область карты", this::downloadArea));
-        for (Area area : areas) rows.add(new Row(area.name + " · " + size(area.size), () -> areaMenu(area)));
-        if (forceUrl != null || cityFallback) rows.add(new Row("Автоматический выбор карты", () -> {
-            forceUrl = null; cityFallback = false; failedSources.clear(); cameraIdle(); menu();
-        }));
-        CityArea city = cityArea;
-        if (city != null) rows.add(new Row("Улицы из пакета города", () -> {
-            forceUrl = city.url;
-            failedSources.remove(forceUrl);
-            applySource(forceUrl);
-            focus(city.record.optJSONArray("bounds"));
-        }));
-        rows.add(new Row("Пакет Санкт-Петербурга", this::cityMenu));
-        rows.add(new Row("Пакет общественного транспорта (GTFS)", this::transitMenu));
-        if (busy(task)) rows.add(new Row("Отменить текущую операцию", () -> cancel(false)));
-        if (transitReady && busy(transitTask)) rows.add(new Row("Отменить загрузку транспорта", () -> cancel(true)));
-        show("Офлайн-карты", status + "\nТранспорт · " + transitStatus, rows);
+    void menu() { menu(() -> {}); }
+
+    void menu(Runnable back) {
+        if (closed || activity.isFinishing()) return;
+        if (menu != null) menu.dismiss();
+        OfflineBasemapStore.Bounds visible = bounds(map.getProjection().getVisibleRegion().latLngBounds);
+        menu = new NativeOfflineScreen(activity, this, visible, back);
+        menu.show();
+        refreshMenu();
     }
 
-    private void areaMenu(Area area) {
-        show(area.name, "Сохранено · " + size(area.size), java.util.Arrays.asList(
-            new Row("Открыть область", () -> {
-                forceUrl = area.url;
-                failedSources.remove(forceUrl);
-                applySource(area.url);
-                try { focus(area.bounds.json()); } catch (JSONException ignored) {}
-            }),
-            new Row("Обновить", () -> start(false, progress -> {
-                basemap.download(new OfflineBasemapStore.Request(UUID.randomUUID().toString(), area.name, area.bounds, true, area.id),
-                    progress::update);
-                readMaps();
-                main.post(() -> { forceUrl = null; cameraIdle(); });
-            })),
-            new Row("Удалить", () -> confirm("Удалить область «" + area.name + "»?", () -> start(false, progress -> {
-                basemap.deleteArea(area.id);
-                readMaps();
-                main.post(() -> { forceUrl = null; cameraIdle(); });
-            })))));
+    void dismissMenu(NativeOfflineScreen screen) {
+        if (menu == screen) menu = null;
+    }
+
+    private void refreshMenu() {
+        if (closed || menu == null) return;
+        menu.render(new ScreenState(mapReady, transitReady, online, mapWorking, transitWorking,
+            mapDeleting, transitDeleting, section, status, transitStatus, mapDone, mapTotal, transitDone, transitTotal,
+            areas, cityCatalog, indexSnapshot, transit.record(), forceUrl != null || cityFallback,
+            coverage(menu.visible())));
+    }
+
+    private String coverage(OfflineBasemapStore.Bounds visible) {
+        if (cityArea != null && cityArea.url.equals(sourceUrl)) return "Улицы из пакета города";
+        if (areas.isEmpty()) return "";
+        int zoom = Math.max(0, Math.min(OfflineBasemapStore.MAX_ZOOM, (int) Math.floor(map.getCameraPosition().zoom)));
+        for (Area area : areas) if (area.tiles[zoom].covers(visible))
+            return areas.size() > 1 ? "На экране · " + area.name : "В сохранённой области";
+        for (Area area : areas) if (cityContains(area.tiles[zoom], visible)) return "На границе сохранённой области";
+        return "Вне сохранённой области";
+    }
+
+    void automaticSource() {
+        forceUrl = null; cityFallback = false; failedSources.clear(); cameraIdle(); refreshMenu();
+    }
+
+    void openArea(Area area) {
+        if (menu != null) menu.dismiss();
+        forceUrl = area.url;
+        failedSources.remove(forceUrl);
+        applySource(area.url);
+        try { focus(area.bounds.json()); } catch (JSONException ignored) {}
+    }
+
+    void openCity() {
+        CityArea city = cityArea;
+        if (city == null) return;
+        if (menu != null) menu.dismiss();
+        forceUrl = city.url;
+        failedSources.remove(forceUrl);
+        applySource(forceUrl);
+        focus(city.record.optJSONArray("bounds"));
+    }
+
+    void updateArea(Area area) {
+        start(false, Section.AREA, (token, progress) -> {
+            basemap.download(new OfflineBasemapStore.Request(UUID.randomUUID().toString(), area.name, area.bounds, true, area.id),
+                progress::update);
+            readMaps();
+            main.post(() -> { forceUrl = null; cameraIdle(); });
+        });
+    }
+
+    void removeArea(Area area) {
+        start(false, Section.AREA, true, (token, progress) -> {
+            basemap.deleteArea(area.id);
+            readMaps();
+            main.post(() -> { forceUrl = null; cameraIdle(); });
+        });
     }
 
     private void focus(JSONArray bounds) {
@@ -486,101 +520,47 @@ final class NativeOffline {
         } catch (Exception ignored) {}
     }
 
-    private void downloadArea() {
-        OfflineBasemapStore.Bounds visible = bounds(map.getProjection().getVisibleRegion().latLngBounds);
-        EditText text = new EditText(activity);
-        text.setSingleLine(true);
-        text.setText("Область карты");
-        text.setSelectAllOnFocus(true);
-        new AlertDialog.Builder(activity).setTitle("Имя области").setView(text)
-            .setMessage("До 3000 тайлов и 50 МБ на область")
-            .setNegativeButton("Отмена", null).setPositiveButton("Скачать", (d, w) -> {
-                String entered = text.getText().toString().trim();
-                String name = entered.isEmpty() ? "Область карты" : entered.substring(0, Math.min(entered.length(), 120));
-                start(false, progress -> {
-                    basemap.download(new OfflineBasemapStore.Request(UUID.randomUUID().toString(), name, visible, true, null),
-                        progress::update);
-                    readMaps();
-                });
-            }).show();
-    }
-
-    private void cityMenu() {
-        if (!mapReady || core == null) { notice("Пакет города пока недоступен"); return; }
-        if (busy(task)) {
-            show("Санкт-Петербург", status, Collections.singletonList(new Row("Отменить операцию", () -> cancel(false))));
-            return;
+    void downloadArea(String entered, OfflineBasemapStore.Bounds visible) {
+        String name = entered.trim();
+        if (name.isEmpty()) {
+            int index = 1;
+            Set<String> names = new HashSet<>();
+            for (Area area : areas) names.add(area.name);
+            while (names.contains("Область " + index)) index++;
+            name = "Область " + index;
         }
-        worker.submit(() -> {
-            String details = "Пакет города";
-            try {
-                JSONObject record = new JSONObject(core.cities.listPacksJson(false)).getJSONArray("packs").getJSONObject(0);
-                details = "installed".equals(record.optString("status"))
-                    ? "Установлено · " + size(record.optLong("installedBytes"))
-                    : "Загрузка · " + size(record.optLong("downloadBytes"));
-                if (routes.record() != null) details += "\nПешие и веломаршруты готовы";
-            } catch (JSONException ignored) {}
-            String title = details;
-            main.post(() -> {
-                if (closed) return;
-                show("Санкт-Петербург", title, java.util.Arrays.asList(
-                    new Row("Скачать / обновить", () -> start(false, p -> {
-                        core.cities.download(CityPackStore.ID, p::update); prepareIndexes(generation);
-                    })),
-                    new Row("Импорт ZIP / GeoPackage", () -> openDocument(false)),
-                    new Row("Восстановить индексы", () -> start(false, p -> prepareIndexes(generation))),
-                    new Row("Удалить пакет", () -> confirm("Удалить пакет города и индексы?", () -> start(false, p -> {
-                        core.cities.delete(CityPackStore.ID);
-                        prepareIndexes(generation);
-                        main.post(() -> { forceUrl = null; cameraIdle(); });
-                    })))));
-            });
+        String areaName = name.substring(0, Math.min(name.length(), 52));
+        start(false, Section.AREA, (token, progress) -> {
+            basemap.download(new OfflineBasemapStore.Request(UUID.randomUUID().toString(), areaName, visible, true, null),
+                progress::update);
+            readMaps();
         });
     }
 
-    private void transitMenu() {
-        JSONObject record = transit.record();
-        String details = record == null ? "Пакет не установлен" :
-            record.optInt("routes") + " маршрутов · " + record.optInt("stops") + " остановок · " + size(record.optLong("bytes"));
-        show("Пакет транспорта", details + "\n" + transitStatus, java.util.Arrays.asList(
-            new Row("Скачать / обновить GTFS", () -> start(true, p -> transit.download(p::update))),
-            new Row("Импорт ZIP", () -> openDocument(true)),
-            new Row("Удалить", () -> confirm("Удалить сохранённый каталог транспорта?", () -> start(true, p -> transit.delete())))));
+    void downloadCity() {
+        start(false, Section.CITY, (token, p) -> {
+            if (core == null) throw new IOException("Пакет города пока недоступен");
+            core.cities.download(CityPackStore.ID, p::update);
+            prepareIndexes(token);
+        });
     }
 
-    private void show(String title, String message, List<Row> rows) {
-        if (closed || activity.isFinishing()) return;
-        if (menu != null && menu.isShowing()) menu.dismiss();
-        LinearLayout content = new LinearLayout(activity);
-        content.setOrientation(LinearLayout.VERTICAL);
-        int padding = Math.round(20 * activity.getResources().getDisplayMetrics().density);
-        content.setPadding(padding, padding / 2, padding, 0);
-        menuSummary = new TextView(activity);
-        menuSummary.setText(message);
-        if (!message.isEmpty()) content.addView(menuSummary);
-        ScrollView scroll = new ScrollView(activity);
-        LinearLayout options = new LinearLayout(activity);
-        options.setOrientation(LinearLayout.VERTICAL);
-        for (Row row : rows) {
-            android.widget.Button item = new android.widget.Button(activity);
-            item.setText(row.title);
-            item.setAllCaps(false);
-            item.setOnClickListener(v -> { if (menu != null) menu.dismiss(); row.action.run(); });
-            options.addView(item, new LinearLayout.LayoutParams(-1, -2));
-        }
-        scroll.addView(options);
-        content.addView(scroll, new LinearLayout.LayoutParams(-1, -2));
-        menu = new AlertDialog.Builder(activity).setTitle(title).setNegativeButton("Закрыть", null)
-            .setView(content).create();
-        NativeSheet.present(activity, menu, activity.getSharedPreferences("vulkan-map", 0).getBoolean("dark", false));
+    void prepareCity() { start(false, Section.INDEX, (token, p) -> prepareIndexes(token)); }
+
+    void removeCity(boolean installed) {
+        start(false, Section.CITY, true, (token, p) -> {
+            if (core == null) throw new IOException("Пакет города пока недоступен");
+            if (!installed) { core.cities.cancelDownload(CityPackStore.ID); return; }
+            core.cities.delete(CityPackStore.ID);
+            prepareIndexes(token);
+            main.post(() -> { forceUrl = null; cameraIdle(); });
+        });
     }
 
-    private void confirm(String question, Runnable yes) {
-        new AlertDialog.Builder(activity).setMessage(question).setNegativeButton("Отмена", null)
-            .setPositiveButton("Удалить", (d, w) -> yes.run()).show();
-    }
+    void downloadTransit() { start(true, Section.CITY, (token, p) -> transit.download(p::update)); }
+    void removeTransit() { start(true, Section.CITY, true, (token, p) -> transit.delete()); }
 
-    private void openDocument(boolean transport) {
+    void openDocument(boolean transport) {
         if (closed || busy(transport ? transitTask : task)) { notice("Дождитесь завершения текущей операции"); return; }
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
         intent.putExtra(Intent.EXTRA_MIME_TYPES, transport
@@ -595,7 +575,7 @@ final class NativeOffline {
         Uri uri = data.getData();
         if (uri == null || !"content".equals(uri.getScheme())) return;
         boolean transport = request == IMPORT_TRANSIT;
-        start(transport, progress -> {
+        start(transport, Section.CITY, (token, progress) -> {
             CancellationSignal signal = new CancellationSignal();
             if (transport) transitDocument = signal; else document = signal;
             try (AssetFileDescriptor file = activity.getContentResolver().openAssetFileDescriptor(uri, "r", signal)) {
@@ -605,7 +585,7 @@ final class NativeOffline {
                     else {
                         if (core == null) throw new IOException("Пакет города пока недоступен");
                         core.cities.importPackage(CityPackStore.ID, stream, "city.gpkg", file.getLength(), progress::update);
-                        prepareIndexes(generation);
+                        prepareIndexes(token);
                     }
                 }
             } finally { if (transport) transitDocument = null; else document = null; }
@@ -614,52 +594,86 @@ final class NativeOffline {
 
     private static boolean busy(Future<?> future) { return future != null && !future.isDone(); }
 
-    private void start(boolean transport, Job operation) {
+    private void start(boolean transport, Section group, Job operation) {
+        start(transport, group, false, operation);
+    }
+
+    private void start(boolean transport, Section group, boolean deleting, Job operation) {
         if (closed || busy(transport ? transitTask : task) || (transport && !transitReady)) {
             notice("Дождитесь завершения текущей операции");
             return;
         }
         long token = transport ? ++transitGeneration : ++generation;
-        publish(transport, token, "Подготовка…");
+        if (transport) {
+            transitWorking = true; transitDeleting = deleting; transitDone = transitTotal = 0;
+            transitStatus = deleting ? "Удаляю пакет…" : "Подготовка…";
+            lastTransitProgress = 0;
+        } else {
+            section = group;
+            mapWorking = true; mapDeleting = deleting; mapDone = mapTotal = 0;
+            status = deleting ? group == Section.AREA ? "Удаляю карту…" : "Удаляю пакет…" : "Подготовка…";
+            lastProgress = 0;
+        }
+        refreshMenu();
         Future<?> future = (transport ? transitWorker : worker).submit(() -> {
             try {
-                operation.run((phase, done, total) -> progress(transport, token, phase, done, total));
-                publish(transport, token, "Готово");
-            } catch (Exception failed) { publish(transport, token, message(failed)); }
+                if (closed || token != (transport ? transitGeneration : generation)) return;
+                operation.run(token, (phase, done, total) -> progress(transport, token, phase, done, total));
+                finish(transport, token, "Готово");
+            } catch (Exception failed) { finish(transport, token, message(failed)); }
         });
         if (transport) transitTask = future; else task = future;
-        show("Офлайн-карты", "Подготовка…", java.util.Arrays.asList(
-            new Row("Отменить", () -> cancel(transport)), new Row("Список областей и пакетов", this::menu)));
+    }
+
+    private void refreshCatalog() {
+        Core prepared = core;
+        if (prepared == null || closed) return;
+        try {
+            cityCatalog = new JSONObject(prepared.cities.listPacksJson(false)).getJSONArray("packs").getJSONObject(0);
+            indexSnapshot = prepared.indexes.describe();
+        } catch (JSONException | RuntimeException ignored) { /* Keep the last complete inventory. */ }
+    }
+
+    private void finish(boolean transport, long token, String text) {
+        if (!transport) refreshCatalog();
+        main.post(() -> {
+            if (closed || token != (transport ? transitGeneration : generation)) return;
+            if (transport) { transitWorking = false; transitDeleting = false; transitStatus = text; }
+            else { mapWorking = false; mapDeleting = false; status = text; }
+            refreshMenu();
+            if (token != 0 && !"Готово".equals(text)) notice(text);
+        });
     }
 
     private void progress(boolean transport, long token, String phase, long done, long total) {
+        if (token != (transport ? transitGeneration : generation)) return;
         long now = android.os.SystemClock.elapsedRealtime();
         if (now - (transport ? lastTransitProgress : lastProgress) < 300) return;
         if (transport) lastTransitProgress = now; else lastProgress = now;
         String name = switch (phase) {
-            case "download" -> "Загрузка";
-            case "indexing", "index" -> "Подготовка индексов";
-            case "extract" -> "Распаковка";
-            case "metadata" -> "Проверка источника";
-            default -> "Подготовка";
+            case "download" -> "Загружено " + size(done) + (total > 0 ? " из " + size(total) : "");
+            case "indexing", "index", "build" -> "Подготовка индексов";
+            case "extract" -> "Распаковываю пакет…";
+            case "metadata" -> "Подключаюсь к источнику…";
+            case "import", "import-copy" -> "Читаю файл · " + size(done);
+            case "install", "ready" -> "Сохраняю данные…";
+            default -> "Подготовка…";
         };
-        publish(transport, token, name + (total > 0 ? " · " + (int) (100d * done / total) + "%" : ""));
-    }
-
-    private void publish(boolean transport, long token, String text) {
+        if (!transport && "indexing".equals(phase) && core != null) indexSnapshot = core.indexes.describe();
         main.post(() -> {
             if (closed || token != (transport ? transitGeneration : generation)) return;
-            String previous = transport ? transitStatus : status;
-            if (previous.equals(text)) return;
-            if (transport) transitStatus = text; else status = text;
-            if (menu != null && menu.isShowing() && menuSummary != null)
-                menuSummary.setText(status + "\nТранспорт · " + transitStatus);
-            if (token != 0 && ("Готово".equals(text) || text.startsWith("Не"))) notice(text);
+            if (transport) { transitStatus = name; transitDone = done; transitTotal = total; }
+            else { status = name; mapDone = done; mapTotal = total; }
+            refreshMenu();
         });
     }
 
-    private static String size(long bytes) {
-        return String.format(Locale.forLanguageTag("ru"), "%.1f МБ", bytes / 1_000_000d);
+    static String size(long bytes) {
+        bytes = Math.max(0, bytes);
+        if (bytes >= 1_073_741_824L) return String.format(Locale.forLanguageTag("ru"), "%.1f ГБ", bytes / 1_073_741_824d);
+        if (bytes >= 1_048_576L) return String.format(Locale.forLanguageTag("ru"), bytes < 10_485_760L ? "%.1f МБ" : "%.0f МБ", bytes / 1_048_576d);
+        if (bytes >= 1024L) return Math.round(bytes / 1024d) + " КБ";
+        return bytes + " Б";
     }
 
     private static String message(Exception error) {
@@ -671,12 +685,14 @@ final class NativeOffline {
         if (!closed && !activity.isFinishing()) Toast.makeText(activity, text, Toast.LENGTH_LONG).show();
     }
 
-    private void cancel(boolean transport) {
+    void cancel(boolean transport) {
+        if (transport ? transitDeleting : mapDeleting) return;
         if (transport) {
             ++transitGeneration;
             transit.cancel();
             if (transitTask != null) transitTask.cancel(true);
             cancelDocument(transitDocument);
+            transitWorking = false; transitDeleting = false;
             transitStatus = "Отменено";
         } else {
             ++generation;
@@ -688,8 +704,11 @@ final class NativeOffline {
             }
             if (task != null) task.cancel(true);
             cancelDocument(document);
+            mapWorking = false; mapDeleting = false;
             status = "Отменено";
+            worker.submit(() -> { refreshCatalog(); main.post(this::refreshMenu); });
         }
+        refreshMenu();
         notice("Операция отменена");
     }
 

@@ -1,0 +1,541 @@
+package app.sloi.map;
+
+import android.app.Activity;
+import android.app.Dialog;
+import android.content.DialogInterface;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Bundle;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
+import android.widget.BaseAdapter;
+import android.widget.Button;
+import android.widget.EditText;
+import android.text.Editable;
+import android.text.TextWatcher;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+/**
+ * Bottom sheet host shared by forms, pickers and confirmation dialogs.
+ * Android handles the window, focus, keyboard, scrolling and accessibility.
+ * Every text and interactive control is rendered by SlintRender.
+ */
+final class SlintAlert extends Dialog {
+    private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
+    private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+
+    private record Action(CharSequence title, DialogInterface.OnClickListener listener) {}
+
+    private final Activity activity;
+    private final boolean dark;
+    private final boolean fullScreen;
+    private final boolean scrollContent;
+    private final CharSequence title;
+    private final CharSequence message;
+    private final CharSequence[] items;
+    private final boolean singleChoice;
+    private int checkedItem;
+    private final DialogInterface.OnClickListener itemListener;
+    private final View content;
+    private final CharSequence filterHint;
+    private final CharSequence[] groups;
+    private final int[] itemGroups;
+    private int selectedGroup;
+    private final Action positive;
+    private final Action negative;
+    private final Action neutral;
+    private final int surface;
+    private final int text;
+    private final int accent;
+    private final int muted;
+    private final int selected;
+    private final int container;
+    private boolean cancellable;
+    private Button positiveButton;
+    private Button negativeButton;
+    private Button neutralButton;
+
+    private SlintAlert(Builder b) {
+        super(b.activity, b.dark ? android.R.style.Theme_Material_Dialog_Alert
+            : android.R.style.Theme_Material_Light_Dialog_Alert);
+        activity = b.activity;
+        dark = b.dark;
+        fullScreen = b.fullScreen;
+        scrollContent = b.scrollContent;
+        title = b.title;
+        message = b.message;
+        items = b.items;
+        singleChoice = b.singleChoice;
+        checkedItem = b.checkedItem;
+        itemListener = b.itemListener;
+        content = b.content;
+        filterHint = b.filterHint;
+        groups = b.groups;
+        itemGroups = b.itemGroups;
+        selectedGroup = b.selectedGroup;
+        positive = b.positive;
+        negative = b.negative;
+        neutral = b.neutral;
+        surface = dark ? 0xff20252e : Color.WHITE;
+        text = dark ? 0xffe5e9f0 : 0xff202934;
+        accent = dark ? 0xffc1d4ff : 0xff2457bb;
+        muted = dark ? 0xffb2bfd2 : 0xff536276;
+        selected = dark ? 0xff304568 : 0xffdae7ff;
+        container = dark ? 0xff303944 : 0xffedf1f8;
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        setCancelable(b.cancellable);
+        setCanceledOnTouchOutside(b.cancellable);
+        setOnCancelListener(b.cancelListener);
+        setOnDismissListener(b.dismissListener);
+    }
+
+    @Override public void setCancelable(boolean flag) {
+        super.setCancelable(flag);
+        cancellable = flag;
+    }
+
+    @Override protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        LinearLayout root = new LinearLayout(activity) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int limit = Math.round(activity.getResources().getDisplayMetrics().heightPixels * .90f);
+                if (!fullScreen && MeasureSpec.getMode(heightSpec) != MeasureSpec.EXACTLY) {
+                    if (MeasureSpec.getMode(heightSpec) != MeasureSpec.UNSPECIFIED) {
+                        limit = Math.min(limit, MeasureSpec.getSize(heightSpec));
+                    }
+                    heightSpec = MeasureSpec.makeMeasureSpec(limit, MeasureSpec.AT_MOST);
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackground(fullScreen ? new ColorDrawable(surface) : sheetBackground());
+        root.setPadding(dp(14), dp(8), dp(14), dp(12));
+
+        // Both the handle and header can drag down the sheet without
+        // interfering with scrolling the form or selecting its controls.
+        View.OnTouchListener drag = new View.OnTouchListener() {
+            private float start;
+            private boolean dragging;
+
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN -> {
+                        start = event.getRawY();
+                        dragging = true;
+                        return true;
+                    }
+                    case MotionEvent.ACTION_MOVE -> {
+                        if (dragging && cancellable) root.setTranslationY(Math.max(0, event.getRawY() - start));
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (dragging && cancellable && event.getActionMasked() == MotionEvent.ACTION_UP
+                                && event.getRawY() - start > dp(72)) {
+                            root.setTranslationY(0);
+                            cancel();
+                        } else {
+                            root.setTranslationY(0);
+                        }
+                        dragging = false;
+                        return true;
+                    }
+                    default -> { return dragging; }
+                }
+            }
+        };
+        android.widget.FrameLayout handleArea = new android.widget.FrameLayout(activity);
+        View grip = new View(activity);
+        grip.setBackground(round(muted, 3));
+        handleArea.addView(grip, new android.widget.FrameLayout.LayoutParams(dp(34), dp(4), Gravity.CENTER));
+        handleArea.setOnTouchListener(drag);
+        if (!fullScreen) root.addView(handleArea, MATCH, dp(15));
+
+        LinearLayout heading = new LinearLayout(activity);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        if (title != null && title.length() > 0) {
+            TextView label = label(title, 20, true);
+            label.setPadding(dp(8), dp(6), dp(4), dp(6));
+            if (android.os.Build.VERSION.SDK_INT >= 28) label.setAccessibilityHeading(true);
+            heading.addView(label, new LinearLayout.LayoutParams(0, WRAP, 1));
+        } else {
+            heading.addView(new View(activity), new LinearLayout.LayoutParams(0, 1, 1));
+        }
+        if (cancellable) {
+            Button close = SlintRender.button(activity);
+            SlintRender.icon(close,"CLOSE",muted,dp(21));
+            close.setTextSize(25);
+            close.setTextColor(muted);
+            close.setContentDescription("Закрыть");
+            close.setPadding(0, 0, 0, 0);
+            close.setMinWidth(0);
+            close.setMinimumWidth(0);
+            close.setBackground(new ColorDrawable(Color.TRANSPARENT));
+            close.setElevation(0);
+            close.setStateListAnimator(null);
+            close.setOnClickListener(v -> cancel());
+            heading.addView(close, new LinearLayout.LayoutParams(dp(46), dp(48)));
+        }
+        heading.setOnTouchListener(drag);
+        if (!fullScreen) root.addView(heading, MATCH, WRAP);
+
+        View body = null;
+        if (items != null) {
+            body = itemList();
+        } else if ((content instanceof ScrollView || !scrollContent) && content != null && message == null) {
+            body = content;
+        } else {
+            LinearLayout fields = new LinearLayout(activity);
+            fields.setOrientation(LinearLayout.VERTICAL);
+            if (message != null && message.length() > 0) {
+                TextView summary = label(message, 16, false);
+                summary.setPadding(dp(10), dp(9), dp(10), dp(13));
+                fields.addView(summary, MATCH, WRAP);
+            }
+            if (content != null) fields.addView(content, MATCH, WRAP);
+            ScrollView scroller = new ScrollView(activity);
+            scroller.setFillViewport(false);
+            scroller.addView(fields, MATCH, WRAP);
+            body = scroller;
+        }
+        // Dialog bodies may contain a large list of stops or a form which
+        // needs the soft keyboard. The title and footer stay outside scrolling.
+        root.addView(body, new LinearLayout.LayoutParams(MATCH, 0, 1));
+
+        if (neutral != null || negative != null || positive != null) {
+            LinearLayout footer = new LinearLayout(activity);
+            footer.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            footer.setPadding(dp(2), dp(9), dp(2), 0);
+            int count = (neutral == null ? 0 : 1) + (negative == null ? 0 : 1) + (positive == null ? 0 : 1);
+            neutralButton = appendButton(footer, neutral, BUTTON_NEUTRAL, count);
+            negativeButton = appendButton(footer, negative, BUTTON_NEGATIVE, count);
+            positiveButton = appendButton(footer, positive, BUTTON_POSITIVE, count);
+            root.addView(footer, MATCH, WRAP);
+        }
+        root.setFocusableInTouchMode(true);
+        if (!fullScreen) NativeSheet.attachScrim(activity, root, dark);
+        setContentView(root);
+        root.requestFocus();
+    }
+
+    private TextView label(CharSequence value, int size, boolean bold) {
+        TextView view = SlintRender.text(activity);
+        view.setText(value);
+        view.setTextSize(size);
+        view.setTextColor(text);
+        if (bold) view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        return view;
+    }
+
+    private View itemList() {
+        ListView list = new ListView(activity);
+        list.setDivider(null);
+        list.setPadding(0, dp(5), 0, dp(5));
+        list.setSelector(new ColorDrawable(Color.TRANSPARENT));
+        List<Integer> matching = new ArrayList<>(items.length);
+        for (int i = 0; i < items.length; i++) matching.add(i);
+        BaseAdapter adapter = new BaseAdapter() {
+            @Override public int getCount() { return matching.size(); }
+            @Override public CharSequence getItem(int position) { return items[matching.get(position)]; }
+            @Override public long getItemId(int position) { return matching.get(position); }
+            @Override public boolean hasStableIds() { return true; }
+
+            @Override public View getView(int position, View recycled, ViewGroup parent) {
+                TextView row = recycled instanceof TextView ? (TextView) recycled : SlintRender.text(activity);
+                row.setText(getItem(position));
+                row.setTextSize(16);
+                boolean chosen = matching.get(position) == checkedItem;
+                row.setTextColor(chosen ? accent : text);
+                row.setSelected(chosen);
+                row.setActivated(chosen);
+                row.setBackground(round(chosen ? selected : surface, 12));
+                row.setMinimumHeight(dp(50));
+                row.setPadding(dp(14), dp(14), dp(14), dp(14));
+                row.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
+                row.setClickable(false);
+                row.setFocusable(false);
+                return row;
+            }
+        };
+        list.setAdapter(adapter);
+        list.setOnItemClickListener((parent, row, position, id) -> {
+            int which = matching.get(position);
+            if (singleChoice) {
+                checkedItem = which;
+                adapter.notifyDataSetChanged();
+            }
+            if (itemListener != null) itemListener.onClick(this, which);
+            if (!singleChoice) dismiss();
+        });
+        if (checkedItem >= 0 && checkedItem < items.length) list.setSelection(checkedItem);
+        if (filterHint == null) return list;
+
+        LinearLayout body = new LinearLayout(activity);
+        body.setOrientation(LinearLayout.VERTICAL);
+        Button[] directionButtons = groups == null ? new Button[0] : new Button[groups.length];
+        if (directionButtons.length > 0) {
+            TextView direction = label("Направление",13,true);
+            direction.setPadding(dp(4),dp(6),dp(4),dp(4));
+            body.addView(direction,MATCH,WRAP);
+            LinearLayout choices = new LinearLayout(activity);
+            for (int i = 0; i < groups.length; i++) {
+                Button button = SlintRender.button(activity);
+                SlintRender.icon(button,"ROUTE",accent,dp(15));
+                button.setText(groups[i]);
+                button.setAllCaps(false);
+                button.setTextSize(13);
+                button.setMinWidth(0);
+                button.setMinimumWidth(0);
+                button.setPadding(dp(6),dp(6),dp(6),dp(6));
+                button.setSingleLine(false);
+                button.setMaxLines(3);
+                LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0,WRAP,1);
+                if (i > 0) params.setMarginStart(dp(6));
+                choices.addView(button,params);
+                directionButtons[i] = button;
+            }
+            body.addView(choices,MATCH,WRAP);
+        }
+        TextView stops = label("Остановки маршрута",13,true);
+        stops.setPadding(dp(4),dp(9),dp(4),dp(7));
+        body.addView(stops,MATCH,WRAP);
+        LinearLayout header = new LinearLayout(activity);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setBackground(round(container, 20));
+        EditText query = SlintRender.edit(activity);
+        query.setSingleLine(true);
+        query.setHint(filterHint);
+        query.setContentDescription(filterHint);
+        query.setPadding(dp(14), 0, dp(8), 0);
+        query.setBackground(new ColorDrawable(Color.TRANSPARENT));
+        header.addView(query, new LinearLayout.LayoutParams(0, dp(48), 1));
+        Button clear = SlintRender.button(activity);
+        SlintRender.icon(clear,"CLOSE",muted,dp(18));
+        clear.setContentDescription("Очистить поиск");
+        clear.setTextSize(20);
+        clear.setBackground(new ColorDrawable(Color.TRANSPARENT));
+        clear.setPadding(0, 0, 0, 0);
+        clear.setMinWidth(0);
+        clear.setMinimumWidth(0);
+        clear.setElevation(0);
+        clear.setVisibility(View.GONE);
+        clear.setOnClickListener(v -> query.setText(""));
+        header.addView(clear, dp(44), dp(44));
+        body.addView(header, MATCH, WRAP);
+
+        TextView empty = label("Остановки не найдены", 14, false);
+        empty.setTextColor(muted);
+        empty.setPadding(dp(14), dp(12), dp(14), dp(12));
+        body.addView(empty, MATCH, WRAP);
+        body.addView(list, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        Runnable refresh = () -> {
+            String value = searchable(query.getText());
+            clear.setVisibility(query.length() == 0 ? View.GONE : View.VISIBLE);
+            matching.clear();
+            for (int i = 0; i < items.length; i++) {
+                if ((itemGroups == null || itemGroups[i] == selectedGroup)
+                    && searchable(items[i]).contains(value)) matching.add(i);
+            }
+            for (int i = 0; i < directionButtons.length; i++) {
+                boolean active = i == selectedGroup;
+                Button button = directionButtons[i];
+                button.setBackground(round(active ? selected : container,14));
+                button.setTextColor(active ? accent : text);
+                button.setSelected(active);
+            }
+            adapter.notifyDataSetChanged();
+            list.setVisibility(matching.isEmpty() ? View.GONE : View.VISIBLE);
+            empty.setVisibility(matching.isEmpty() ? View.VISIBLE : View.GONE);
+            list.setSelection(0);
+        };
+        for (int i = 0; i < directionButtons.length; i++) {
+            final int index = i;
+            directionButtons[i].setOnClickListener(v -> {
+                selectedGroup = index;
+                refresh.run();
+            });
+        }
+        query.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            public void onTextChanged(CharSequence s, int start, int before, int count) { refresh.run(); }
+            public void afterTextChanged(Editable s) {}
+        });
+        refresh.run();
+        return body;
+    }
+
+    private static String searchable(CharSequence source) {
+        return source.toString().trim().toLowerCase(Locale.ROOT).replace('ё', 'е');
+    }
+
+    private Button appendButton(LinearLayout footer, Action action, int which, int count) {
+        if (action == null) return null;
+        Button button = SlintRender.button(activity);
+        boolean primary = which == BUTTON_POSITIVE;
+        button.setText(action.title);
+        button.setAllCaps(false);
+        button.setTextSize(14);
+        button.setTextColor(primary ? (dark ? 0xff152e5b : Color.WHITE) : accent);
+        button.setBackground(round(primary ? (dark ? 0xffa8c5ff : 0xff2856bb) : container, 23));
+        button.setMinHeight(dp(44));
+        button.setMinimumHeight(dp(44));
+        button.setMinWidth(dp(46));
+        button.setMinimumWidth(dp(46));
+        button.setMaxLines(3);
+        button.setSingleLine(false);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(dp(10), dp(10), dp(10), dp(10));
+        button.setElevation(0);
+        button.setStateListAnimator(null);
+        button.setOnClickListener(v -> {
+            if (action.listener != null) action.listener.onClick(this, which);
+            dismiss();
+        });
+        LinearLayout.LayoutParams layout = count == 1
+            ? new LinearLayout.LayoutParams(WRAP, WRAP)
+            : new LinearLayout.LayoutParams(0, WRAP, 1);
+        if (footer.getChildCount() > 0) layout.setMarginStart(dp(6));
+        footer.addView(button, layout);
+        return button;
+    }
+
+    Button getButton(int which) {
+        return switch (which) {
+            case BUTTON_POSITIVE -> positiveButton;
+            case BUTTON_NEGATIVE -> negativeButton;
+            case BUTTON_NEUTRAL -> neutralButton;
+            default -> null;
+        };
+    }
+
+    @Override public void show() {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        Window window = getWindow();
+        if (window == null) return;
+        window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        window.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        window.setWindowAnimations(android.R.style.Animation_Dialog);
+        super.show();
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
+        window.setLayout(fullScreen ? MATCH : Math.min(activity.getResources().getDisplayMetrics().widthPixels, dp(560)),
+            fullScreen ? MATCH : WRAP);
+        if (fullScreen) window.setStatusBarColor(surface);
+        window.setNavigationBarColor(surface);
+        View decor = window.getDecorView();
+        int flags = decor.getSystemUiVisibility();
+        int lightBars = View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR | View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+        decor.setSystemUiVisibility(dark ? flags & ~lightBars : flags | lightBars);
+    }
+
+    private int dp(float value) {
+        return Math.round(value * activity.getResources().getDisplayMetrics().density);
+    }
+
+    private GradientDrawable round(int fill, int radius) {
+        GradientDrawable drawable = new GradientDrawable();
+        drawable.setColor(fill);
+        drawable.setCornerRadius(dp(radius));
+        return drawable;
+    }
+
+    private GradientDrawable sheetBackground() {
+        GradientDrawable drawable = new GradientDrawable();
+        float radius = dp(27);
+        drawable.setColor(surface);
+        drawable.setCornerRadii(new float[]{radius, radius, radius, radius, 0, 0, 0, 0});
+        return drawable;
+    }
+
+    /** Familiar builder API. Saving forms may replace their button click listener after show(). */
+    static final class Builder {
+        private final Activity activity;
+        private final boolean dark;
+        private CharSequence title;
+        private CharSequence message;
+        private CharSequence[] items;
+        private int checkedItem = -1;
+        private boolean singleChoice;
+        private DialogInterface.OnClickListener itemListener;
+        private View content;
+        private CharSequence filterHint;
+        private CharSequence[] groups;
+        private int[] itemGroups;
+        private int selectedGroup;
+        private Action positive;
+        private Action negative;
+        private Action neutral;
+        private boolean cancellable = true;
+        private boolean fullScreen;
+        private boolean scrollContent = true;
+        private DialogInterface.OnCancelListener cancelListener;
+        private DialogInterface.OnDismissListener dismissListener;
+
+        Builder(Activity activity) {
+            this(activity, activity instanceof NativeMapActivity map ? map.night()
+                : activity.getSharedPreferences("vulkan-map", 0).getBoolean("dark", false));
+        }
+
+        Builder(Activity activity, boolean dark) {
+            this.activity = activity;
+            this.dark = dark;
+        }
+
+        Builder setFilterable(CharSequence hint) { filterHint = hint; return this; }
+        Builder setItemGroups(CharSequence[] names,int[] rowGroups,int selected) {
+            groups = names.clone();
+            itemGroups = rowGroups.clone();
+            selectedGroup = Math.max(0,Math.min(selected,names.length-1));
+            return this;
+        }
+        Builder setTitle(CharSequence value) { title = value; return this; }
+        Builder setMessage(CharSequence value) { message = value; return this; }
+        Builder setView(View value) { content = value; return this; }
+        Builder setFullScreen(boolean value) { fullScreen = value; return this; }
+        Builder setScrollContent(boolean value) { scrollContent = value; return this; }
+        Builder setItems(CharSequence[] rows, DialogInterface.OnClickListener handler) {
+            items = rows.clone();
+            singleChoice = false;
+            checkedItem = -1;
+            itemListener = handler;
+            return this;
+        }
+        Builder setSingleChoiceItems(CharSequence[] rows, int checked, DialogInterface.OnClickListener handler) {
+            items = rows.clone();
+            singleChoice = true;
+            checkedItem = checked;
+            itemListener = handler;
+            return this;
+        }
+        Builder setPositiveButton(CharSequence label, DialogInterface.OnClickListener listener) {
+            positive = new Action(label, listener);
+            return this;
+        }
+        Builder setNegativeButton(CharSequence label, DialogInterface.OnClickListener listener) {
+            negative = new Action(label, listener);
+            return this;
+        }
+        Builder setNeutralButton(CharSequence label, DialogInterface.OnClickListener listener) {
+            neutral = new Action(label, listener);
+            return this;
+        }
+        Builder setCancelable(boolean value) { cancellable = value; return this; }
+        Builder setOnCancelListener(DialogInterface.OnCancelListener listener) { cancelListener = listener; return this; }
+        Builder setOnDismissListener(DialogInterface.OnDismissListener listener) { dismissListener = listener; return this; }
+        SlintAlert create() { return new SlintAlert(this); }
+        SlintAlert show() { SlintAlert dialog = create(); dialog.show(); return dialog; }
+    }
+}

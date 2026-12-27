@@ -1,0 +1,455 @@
+package app.sloi.map;
+
+import android.app.Activity;
+import android.app.Instrumentation;
+import android.content.ComponentName;
+import android.content.Intent;
+import android.graphics.PointF;
+import android.os.Bundle;
+import android.os.SystemClock;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
+import android.view.ViewGroup;
+
+import org.maplibre.android.camera.CameraPosition;
+import org.maplibre.android.camera.CameraUpdateFactory;
+import org.maplibre.android.geometry.LatLng;
+import org.maplibre.android.maps.MapLibreMap;
+import org.maplibre.android.maps.MapView;
+
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+
+/**
+ * Debug-only, dependency-free instrumented gesture check.
+ *
+ * Run with the separately installed Android test APK:
+ * am instrument -w -r app.sloi.map.test/app.sloi.map.NativeMapGestureInstrumentation
+ *
+ * Touch sequences use MotionEvent.dispatchTouchEvent directly on the real
+ * MapView, including its installed listener and MapLibre's recognizers.
+ */
+public final class NativeMapGestureInstrumentation extends Instrumentation {
+    private record Contact(int id, float x, float y) {}
+    private MapView view;
+    private MapLibreMap map;
+    private Activity activity;
+    private CameraPosition original;
+    private float density;
+    private float cx;
+    private float cy;
+    private long downTime;
+    private final StringBuilder report = new StringBuilder();
+
+    @Override public void onCreate(Bundle arguments) {
+        super.onCreate(arguments);
+        start();
+    }
+
+    @Override public void onStart() {
+        Bundle result = new Bundle();
+        int code = Activity.RESULT_CANCELED;
+        try {
+            runGestureChecks();
+            report.append("Native MapView gesture checks passed.\n");
+            code = Activity.RESULT_OK;
+        } catch (Throwable problem) {
+            StringWriter trace = new StringWriter();
+            problem.printStackTrace(new PrintWriter(trace));
+            report.append(trace);
+        } finally {
+            try {
+                if (map != null && original != null) runOnMainSync(() -> {
+                    map.cancelAllVelocityAnimations();
+                    map.cancelTransitions();
+                    map.moveCamera(CameraUpdateFactory.newCameraPosition(original));
+                });
+                if (activity != null) runOnMainSync(activity::finish);
+            } catch (Throwable cleanup) {
+                report.append("Cleanup: ").append(cleanup).append('\n');
+            }
+        }
+        result.putString("stream", "\n" + report);
+        finish(code, result);
+    }
+
+    private void runGestureChecks() throws Exception {
+        Intent intent = new Intent().setComponent(new ComponentName(getTargetContext(), "app.sloi.map.NativeMapActivity"))
+                .setAction("app.sloi.map.OPEN_VULKAN")
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+        activity = startActivitySync(intent);
+        view = ui(() -> findMap(activity.getWindow().getDecorView()));
+        require(view != null, "MapView not found");
+        CountDownLatch ready = new CountDownLatch(1);
+        ui(() -> {
+            view.getMapAsync(renderer -> {
+                map = renderer;
+                ready.countDown();
+            });
+            return null;
+        });
+        require(ready.await(30, TimeUnit.SECONDS), "MapLibre renderer did not initialize");
+        long deadline = SystemClock.uptimeMillis() + 5000;
+        while (ui(() -> view.getWidth() == 0 || view.getHeight() == 0) && SystemClock.uptimeMillis() < deadline)
+            SystemClock.sleep(30);
+        density = ui(() -> view.getResources().getDisplayMetrics().density);
+        cx = ui(() -> view.getWidth() / 2f);
+        cy = ui(() -> view.getHeight() / 2f);
+        require(cx >= 125 * density && cy >= 145 * density, "Map viewport too small for paired test contacts");
+        original = camera();
+        // Ensure earlier app demonstrations do not interfere with clicks on
+        // this isolated map location outside of the transport service area.
+        float panThreshold = ui(() -> map.getGesturesManager().getMoveGestureDetector().getMoveThreshold());
+        close(panThreshold / density, 3, .05, "pan threshold (dp)");
+        report.append("Pan threshold ").append(panThreshold / density).append(" dp\n");
+        pinchAndRotate();
+        pitchAndTransform();
+        releasedSurvivorAndCancellation();
+        panAndInertia();
+        tapAndQuickZoom();
+        pointSelection();
+    }
+
+    private void pinchAndRotate() throws Exception {
+        CameraPosition before = pose(29, 37);
+        Contact[] start = pair(65, 0, 0);
+        begin(start);
+        move(pair(90, 25, 0));
+        move(pair(105, 40, 0));
+        // Android resampling can leave a stale predicted position as the first
+        // finger lifts. Both raw pointer-up samples must correct it.
+        Contact[] actual = pair(95, 32, 0);
+        endPair(actual);
+        CameraPosition after = camera();
+        sameCenter(before, after);
+        close(after.zoom, before.zoom + log2(95. / 65), .025, "pinch scale including release correction");
+        angle(after.bearing, before.bearing - 32 * .85, .2, "combined rotation");
+        close(after.tilt, before.tilt, .1, "combined pinch pitch");
+        report.append("Fixed-center pinch and rotation OK\n");
+    }
+
+    private void pitchAndTransform() throws Exception {
+        CameraPosition before = pose(0, 13);
+        begin(pair(70, 24, 0));
+        move(pair(70, 24, -35));
+        move(pair(70, 24, -70));
+        CameraPosition tilted = camera();
+        sameCenter(before, tilted);
+        close(tilted.tilt, 31.5, .3, "two-finger pitch");
+        close(tilted.zoom, before.zoom, .02, "pitch zoom");
+        angle(tilted.bearing, before.bearing, .1, "pitch bearing");
+        Contact[] next = pair(95, 54, -70);
+        move(next);
+        endPair(next);
+        CameraPosition transformed = camera();
+        sameCenter(before, transformed);
+        close(transformed.zoom, before.zoom + log2(95. / 70), .025, "pitch to pinch");
+        angle(transformed.bearing, before.bearing - 30 * .85, .2, "pitch to rotation");
+        close(transformed.tilt, tilted.tilt, .2, "pitch retained after transform");
+        report.append("Two-finger pitch and continuous mode change OK\n");
+    }
+
+    private void releasedSurvivorAndCancellation() throws Exception {
+        CameraPosition before = pose(20, 0);
+        Contact[] initial = pair(60, 0, 0);
+        begin(initial);
+        move(translated(initial, 40, 0));
+        endPair(translated(initial, 40, 0));
+        samePose(before, camera());
+
+        begin(initial);
+        Contact[] transformed = pair(86, 20, 0);
+        move(transformed);
+        send(MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), transformed);
+        CameraPosition released = camera();
+        Contact survivor = new Contact(transformed[0].id(), transformed[0].x() + 75 * density,
+                transformed[0].y() - 40 * density);
+        move(new Contact[]{survivor});
+        send(MotionEvent.ACTION_UP, new Contact[]{survivor});
+        samePose(released, camera());
+
+        begin(initial);
+        move(transformed);
+        CameraPosition captured = camera();
+        Contact third = new Contact(19, cx, cy + 85 * density);
+        send(MotionEvent.ACTION_POINTER_DOWN | (2 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                new Contact[]{transformed[0], transformed[1], third});
+        send(MotionEvent.ACTION_POINTER_UP | (2 << MotionEvent.ACTION_POINTER_INDEX_SHIFT),
+                new Contact[]{transformed[0], transformed[1], third});
+        move(initial);
+        endPair(initial);
+        samePose(captured, camera());
+
+        begin(initial);
+        move(transformed);
+        send(MotionEvent.ACTION_CANCEL, transformed);
+        CameraPosition cancelled = camera();
+        singlePan(false);
+        require(centerDistance(cancelled, camera()) > 1e-6, "pan did not resume after pair cancellation");
+        report.append("Translation, blocked survivor, third contact, cancel and subsequent pan OK\n");
+    }
+
+    private void panAndInertia() throws Exception {
+        pose(0, 0);
+        CameraPosition before = camera();
+        singlePan(false);
+        CameraPosition dragged = camera();
+        require(centerDistance(before, dragged) > 1e-6, "single-finger pan did not move camera");
+        close(before.zoom, dragged.zoom, .01, "pan zoom");
+        close(before.tilt, dragged.tilt, .01, "pan pitch");
+        angle(before.bearing, dragged.bearing, .01, "pan bearing");
+        SystemClock.sleep(280);
+        samePose(dragged, camera());
+
+        pose(0, 0);
+        long base = SystemClock.uptimeMillis() - 140;
+        Contact start = contact(-60, 0);
+        // Deliver a predetermined fast motion trace in one UI task. Event
+        // timestamps reproduce a rapid swipe independently of host CPU load.
+        LatLng releaseCenter = ui(() -> {
+            dispatch(MotionEvent.ACTION_DOWN, new Contact[]{start}, base, base);
+            for (int i = 1; i <= 5; i++) {
+                dispatch(MotionEvent.ACTION_MOVE, new Contact[]{contact(-60 + i * 22, 0)},
+                        base, base + i * 20);
+            }
+            LatLng center = map.getProjection().fromScreenLocation(new PointF(cx, cy));
+            dispatch(MotionEvent.ACTION_UP, new Contact[]{contact(50, 0)}, base, base + 112);
+            return center;
+        });
+        SystemClock.sleep(1400);
+        LatLng finalCenter = ui(() -> map.getProjection().fromScreenLocation(new PointF(cx, cy)));
+        require(Math.abs(finalCenter.getLongitude() - releaseCenter.getLongitude()) > 1e-6,
+                "classic kinetic continuation did not move map after release");
+        report.append("Slow pan settles and fast pan continues after release OK\n");
+    }
+
+    private void tapAndQuickZoom() throws Exception {
+        pose(0, 0);
+        double zoomBefore = camera().zoom;
+        doubleTap(false);
+        SystemClock.sleep(650);
+        close(camera().zoom, zoomBefore + 1, .12, "double-tap zoom");
+        pose(0, 0);
+        doubleTap(true);
+        SystemClock.sleep(650);
+        require(Math.abs(camera().zoom - zoomBefore) > .1, "quick zoom did not move scale");
+        report.append("Double tap and quick zoom OK\n");
+    }
+
+    private void pointSelection() throws Exception {
+        pose(0, 0);
+        AtomicInteger clicks = new AtomicInteger();
+        MapLibreMap.OnMapClickListener listener = point -> {
+            clicks.incrementAndGet();
+            return true;
+        };
+        ui(() -> {
+            map.addOnMapClickListener(listener);
+            return null;
+        });
+        try {
+            tap(contact(0, 0));
+            SystemClock.sleep(ViewConfiguration.getDoubleTapTimeout() + 150);
+            require(clicks.get() == 1, "confirmed short tap not received exactly once: " + clicks.get());
+        } finally {
+            ui(() -> {
+                map.removeOnMapClickListener(listener);
+                return null;
+            });
+        }
+        Contact hold = contact(0, 0);
+        begin(new Contact[]{hold});
+        SystemClock.sleep(ViewConfiguration.getLongPressTimeout() + 300);
+        // The application's existing long-click handler opens a real place
+        // dialog. It takes window focus before the finger is released.
+        require(!ui(view::hasWindowFocus), "long press did not open the place selection");
+        // Window focus has moved to the dialog, so Android cancels the old
+        // map stream. Direct dispatch supplies that cancellation explicitly.
+        send(MotionEvent.ACTION_CANCEL, new Contact[]{hold});
+        sendKeyDownUpSync(KeyEvent.KEYCODE_BACK);
+        report.append("Confirmed short tap and long-press place dialog OK\n");
+    }
+
+    private void singlePan(boolean fast) throws Exception {
+        begin(new Contact[]{contact(-50, 0)});
+        for (int i = 1; i <= 5; i++) {
+            SystemClock.sleep(fast ? 20 : 55);
+            move(new Contact[]{contact(-50 + i * 20, 0)});
+        }
+        if (!fast) SystemClock.sleep(220);
+        send(MotionEvent.ACTION_UP, new Contact[]{contact(50, 0)});
+    }
+
+    private void doubleTap(boolean quick) throws Exception {
+        Contact center = contact(0, 0);
+        tap(center);
+        SystemClock.sleep(70);
+        begin(new Contact[]{center});
+        if (quick) {
+            for (int i = 1; i <= 6; i++) {
+                SystemClock.sleep(22);
+                move(new Contact[]{contact(0, 16 * i)});
+            }
+        } else {
+            SystemClock.sleep(30);
+        }
+        send(MotionEvent.ACTION_UP, new Contact[]{quick ? contact(0, 96) : center});
+    }
+
+    private void tap(Contact one) throws Exception {
+        begin(new Contact[]{one});
+        SystemClock.sleep(25);
+        send(MotionEvent.ACTION_UP, new Contact[]{one});
+    }
+
+    private CameraPosition pose(double tilt, double bearing) throws Exception {
+        ui(() -> {
+            map.cancelAllVelocityAnimations();
+            map.cancelTransitions();
+            map.setPadding(0, 0, 0, 0);
+            map.moveCamera(CameraUpdateFactory.newCameraPosition(new CameraPosition.Builder()
+                    .target(new LatLng(57, 25)).zoom(15).tilt(tilt).bearing(bearing).build()));
+            return null;
+        });
+        // Separate single-contact tests from the previous recognizer's tap
+        // window, and allow pending frames to publish the initial camera.
+        SystemClock.sleep(ViewConfiguration.getDoubleTapTimeout() + 80);
+        return camera();
+    }
+
+    private Contact[] pair(double radius, double degrees, double y) {
+        double radians = Math.toRadians(degrees);
+        float dx = (float) (radius * Math.cos(radians) * density);
+        float dy = (float) (radius * Math.sin(radians) * density);
+        float midY = cy + (float) y * density;
+        return new Contact[]{new Contact(2, cx - dx, midY - dy), new Contact(7, cx + dx, midY + dy)};
+    }
+
+    private Contact[] translated(Contact[] points, float x, float y) {
+        return new Contact[]{new Contact(points[0].id(), points[0].x() + x * density, points[0].y() + y * density),
+                new Contact(points[1].id(), points[1].x() + x * density, points[1].y() + y * density)};
+    }
+
+    private Contact contact(float x, float y) {
+        return new Contact(2, cx + x * density, cy + y * density);
+    }
+
+    private void begin(Contact[] points) throws Exception {
+        downTime = SystemClock.uptimeMillis();
+        send(MotionEvent.ACTION_DOWN, new Contact[]{points[0]});
+        if (points.length == 2) {
+            SystemClock.sleep(12);
+            send(MotionEvent.ACTION_POINTER_DOWN | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), points);
+        }
+    }
+
+    private void move(Contact[] points) throws Exception {
+        send(MotionEvent.ACTION_MOVE, points);
+        SystemClock.sleep(45);
+    }
+
+    private void endPair(Contact[] points) throws Exception {
+        send(MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), points);
+        send(MotionEvent.ACTION_UP, new Contact[]{points[0]});
+    }
+
+    private void send(int action, Contact[] points) throws Exception {
+        ui(() -> {
+            dispatch(action, points, downTime, SystemClock.uptimeMillis());
+            return null;
+        });
+    }
+
+    private void dispatch(int action, Contact[] points, long down, long event) {
+        MotionEvent.PointerProperties[] properties = new MotionEvent.PointerProperties[points.length];
+        MotionEvent.PointerCoords[] coords = new MotionEvent.PointerCoords[points.length];
+        for (int i = 0; i < points.length; i++) {
+            properties[i] = new MotionEvent.PointerProperties();
+            properties[i].id = points[i].id();
+            properties[i].toolType = MotionEvent.TOOL_TYPE_FINGER;
+            coords[i] = new MotionEvent.PointerCoords();
+            coords[i].x = points[i].x();
+            coords[i].y = points[i].y();
+            coords[i].pressure = 1;
+            coords[i].size = .1f;
+        }
+        MotionEvent motion = MotionEvent.obtain(down, event, action, points.length,
+                properties, coords, 0, 0, 1, 1, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0);
+        try {
+            boolean consumed = view.dispatchTouchEvent(motion);
+            // A native detector can legitimately discard an inactive motion
+            // sample or a cancellation after a popup has taken focus. Pose and
+            // click assertions verify the actual effects of those sequences.
+            if ((action & MotionEvent.ACTION_MASK) == MotionEvent.ACTION_DOWN)
+                require(consumed, "MapView did not accept touch DOWN");
+        } finally {
+            motion.recycle();
+        }
+    }
+
+    private CameraPosition camera() throws Exception { return ui(map::getCameraPosition); }
+
+    private <T> T ui(Callable<T> callable) throws Exception {
+        AtomicReference<T> value = new AtomicReference<>();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        runOnMainSync(() -> {
+            try {
+                value.set(callable.call());
+            } catch (Throwable problem) {
+                failure.set(problem);
+            }
+        });
+        if (failure.get() != null) throw new AssertionError("UI operation failed", failure.get());
+        return value.get();
+    }
+
+    private static MapView findMap(View root) {
+        if (root instanceof MapView map) return map;
+        if (root instanceof ViewGroup group) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                MapView map = findMap(group.getChildAt(i));
+                if (map != null) return map;
+            }
+        }
+        return null;
+    }
+
+    private static double log2(double value) { return Math.log(value) / Math.log(2); }
+
+    private static double centerDistance(CameraPosition a, CameraPosition b) {
+        return Math.hypot(a.target.getLatitude() - b.target.getLatitude(),
+                a.target.getLongitude() - b.target.getLongitude());
+    }
+
+    private static void sameCenter(CameraPosition expected, CameraPosition actual) {
+        require(centerDistance(expected, actual) < 1e-6, "Map center changed: " + expected + " -> " + actual);
+    }
+
+    private static void samePose(CameraPosition expected, CameraPosition actual) {
+        sameCenter(expected, actual);
+        close(actual.zoom, expected.zoom, .02, "zoom preserved");
+        close(actual.tilt, expected.tilt, .1, "pitch preserved");
+        angle(actual.bearing, expected.bearing, .15, "bearing preserved");
+    }
+
+    private static void angle(double actual, double expected, double tolerance, String message) {
+        close(((actual - expected + 180) % 360 + 360) % 360 - 180, 0, tolerance, message);
+    }
+
+    private static void close(double actual, double expected, double tolerance, String message) {
+        require(Double.isFinite(actual) && Math.abs(actual - expected) <= tolerance,
+                message + ": expected " + expected + ", got " + actual);
+    }
+
+    private static void require(boolean condition, String message) {
+        if (!condition) throw new AssertionError(message);
+    }
+}

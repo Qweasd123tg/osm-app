@@ -114,6 +114,14 @@ public class LabTransitTest {
         assertEquals(30.32, points.getJSONArray(2).getDouble(0), 0);
         assertEquals(2, features.getJSONObject(1).getJSONObject("geometry").getJSONArray("coordinates").length());
         assertEquals(2, features.getJSONObject(2).getJSONObject("properties").getInt("direction"));
+        assertEquals(2,line.directions().size());
+        assertEquals(1,line.directions().get(0).id());
+        assertEquals(5,line.directions().get(0).stops().size());
+        assertEquals(2,line.directions().get(1).stops().size());
+        JSONArray reverseFeatures=new JSONObject(line.directions().get(1).geoJson()).getJSONArray("features");
+        assertEquals(1,reverseFeatures.length());
+        assertEquals(2,reverseFeatures.getJSONObject(0).getJSONObject("properties").getInt("direction"));
+        assertEquals(line.directions().get(1).stops().get(1).name(),line.directions().get(1).terminal());
         assertThrows(IOException.class, () -> LabTransit.parseLine(route(direction(1, first)), "1000"));
     }
 
@@ -128,5 +136,14 @@ public class LabTransitTest {
         assertEquals(3, points.length());
         assertEquals(59.95, points.getJSONArray(1).getDouble(1), 0);
         assertEquals(59.9501, line.stops().get(1).lat(), 0);
+    }
+
+    @Test public void directionKeepsRepeatVisitOnLoop() throws Exception {
+        JSONObject there=item(1,"30.30 59.95, 30.31 59.95",1,2,30.30,59.95,30.31,59.95);
+        JSONObject back=item(2,"30.31 59.95, 30.30 59.95",2,1,30.31,59.95,30.30,59.95);
+        LabTransit.Line line=LabTransit.parseLine(route(direction(1,there,back)),"1105");
+        assertEquals(2,line.stops().size());
+        assertEquals(3,line.directions().get(0).stops().size());
+        assertEquals(line.directions().get(0).stops().get(0),line.directions().get(0).stops().get(2));
     }
 }

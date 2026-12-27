@@ -42,6 +42,8 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     private final NativeImports imports;
     private final NativeMetroLayer metro;
     private final NativePresets presets;
+    private final NativeMapGestures gestures;
+    private final NativeTransportPanel transportPanel;
     private final SharedPreferences prefs;
     private final ExtensionStateStore state;
     private final NativeModuleState modules;
@@ -51,8 +53,10 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     private String lastMode;
     private final Map<String,Boolean> visible = new HashMap<>();
     private Style style;
+    private org.maplibre.android.style.layers.PropertyValue<String> defaultRoof;
     private boolean resumed, testing, closed, overview;
     private int buildingLimit;
+    private float buildingOpacity;
     private JSONObject ranges;
     private static final String DISTANCES = ExtensionStateStore.LAYER_DISTANCES_KEY;
     private static final String[][] OVERLAYS = {
@@ -80,6 +84,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         places = new NativePlaces(screen,map,this);
         offline.setPlacesReady(places::setOffline);
         guidance = new NativeGuidance(screen,map,root);
+        guidance.setOnNavigationEnded(mobility::navigationEnded);
         options = new NativeTripOptions(screen,offline,mobility::routeOptionsChanged);
         outdoor = new NativeOutdoor(screen,map);
         shadows = new NativeShadows(screen,map,offline);
@@ -90,6 +95,12 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         mobility.initMode(state.read(ExtensionStateStore.ROUTE_MODE_KEY));
         presets = new NativePresets(screen,mobility);
         restoreTransport();
+        transportPanel=new NativeTransportPanel(screen,map,places,metro,presets,mobility);
+        transportPanel.setWatches(this::watches);
+        gestures=new NativeMapGestures(screen,map);
+        gestures.setOnTouchDown(mobility::remember);
+        gestures.setOnManualInput(()->{overview(false);guidance.manualMove();});
+        gestures.setOnActiveChange(active->{if(!active)idle();});
         readDistances();
         frameLimit();
         map.addOnCameraMoveStartedListener(reason -> {
@@ -155,6 +166,8 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
 
     public void attach(Style style,boolean dark) {
         this.style = style;
+        defaultRoof=null;
+        applyBuildings();
         imports.attach(style,dark);
         metro.attach(style,dark);
         shadows.attach(style,dark);
@@ -165,6 +178,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     }
     public void detach() {
         style = null;
+        defaultRoof=null;
         visible.clear();
         guidance.detach();
         places.detach();
@@ -177,6 +191,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         if (closed || resumed) return;
         resumed = true;
         if (testing) return;
+        gestures.resume();
         guidance.resume();
         shadows.resume();
         outdoor.resume();
@@ -184,12 +199,15 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     }
     public void pause() {
         resumed = false;
+        gestures.pause();
         guidance.pause();
         shadows.pause();
         outdoor.pause();
     }
     public void benchmark(boolean running) {
         testing = running;
+        if (running) gestures.pause();
+        else if (resumed) gestures.resume();
         frameLimit();
         if (running) {
             guidance.pause();
@@ -204,7 +222,10 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     }
     public void close() {
         closed = true;
+        gestures.close();
+        transportPanel.close();
         style = null;
+        defaultRoof=null;
         guidance.close();
         outdoor.close();
         shadows.close();
@@ -212,9 +233,10 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         metro.close();
         imports.close();
         offline.close();
+        SlintRender.trim();
     }
     public void idle() {
-        if (!resumed || closed || testing || style == null) return;
+        if (!resumed || closed || testing || style == null || gestures.active()) return;
         offline.cameraIdle();
         if (style == null) return;
         shadows.idle();
@@ -254,13 +276,23 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         } catch (NumberFormatException ignored) {}
         return null;
     }
-    public boolean back() { return guidance.back() || outdoor.back(); }
-    public boolean pick(LatLng point) { return guidance.tap(point) || outdoor.tap(point); }
+    public boolean back() { return transportPanel.back() || places.back() || guidance.back() || outdoor.back(); }
+    public boolean pick(LatLng point) { return places.pick(point) || guidance.tap(point) || outdoor.tap(point); }
     public boolean tap(LatLng point) {
         return places.tap(point) || metro.tap(point) || imports.tap(point) || shadows.tap(point);
     }
     public void place(LatLng point) { places.place(point); }
     public void search() { places.search(); }
+    public void pickPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected) {
+        places.pickPoint(origin,selected);
+    }
+    public void searchPoint(boolean origin,java.util.function.BiConsumer<LatLng,String> selected) {
+        places.searchPoint(origin,selected);
+    }
+    public boolean transport() {
+        if (transportPanel.visible()) transportPanel.back(); else transportPanel.open();
+        return true;
+    }
     public void locate() { guidance.locate(); }
     public void origin(Consumer<LatLng> action) { guidance.origin(action); }
     public void origin(LatLng point) { mobility.origin(point); }
@@ -274,9 +306,11 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     public void saveJourney(LatLng a,LatLng b,String mode) { places.saveJourney(a,b,mode); }
     public void navigate(LabRouter.Route route,LatLng destination) { guidance.navigate(route,destination); }
     public void stopNavigation() { guidance.stopNavigation(); }
-    public void watch(LabTransit.Vehicle vehicle,List<LabTransit.Stop> stops) { guidance.watch(vehicle,stops); }
+    public void watch(LabTransit.Vehicle vehicle,LabTransit.Line line,int direction) { guidance.watch(vehicle,line,direction); }
     public void watches() { guidance.watches(); }
     public void options() { options.menu(); }
+    public void sortOptions() { options.sortMenu(); }
+    public float buildingOpacity() {return buildingOpacity;}
     public void alternatives(List<LabRouter.Route> routes,int selected,java.util.function.IntConsumer select) {
         NativeSheet choices=new NativeSheet(screen,"Все варианты");
         choices.headerAction("Фильтры",this::options);
@@ -314,11 +348,17 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     }
 
     public void layers() {
-        NativeSheet sheet = new NativeSheet(screen,"Слои карты");
+        NativeSheet sheet=new NativeSheet(screen,"Слои карты");
         sheet.headerAction("Настройки",this::settings);
         sheet.section("Расширения");
-        sheet.item("Маршруты Петербурга","",this::search);
-        sheet.item("Транспорт сейчас","",mobility.liveEnabled(),mobility::toggleFilters,on->{
+        sheet.item("Маршруты Петербурга","",mobility.lineSelected(),places::transportSearch,on->{
+            if (on) {
+                sheet.dismiss();
+                places.transportSearch();
+            } else mobility.hideLine();
+            updateLayers();
+        });
+        sheet.item("Транспорт сейчас","",mobility.liveEnabled(),mobility::openFilterOptions,on->{
             mobility.toggleLive(on);
             updateLayers();
         });
@@ -330,46 +370,107 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         sheet.item("Закладки","",prefs.getBoolean("show-places",true),places::bookmarks,on->{
             prefs.edit().putBoolean("show-places",on).apply(); updateLayers();
         });
-        sheet.item("3D-здания","Видны при наклоне карты",buildingLimit>0,null,on->{
+        sheet.item("Здания","",buildingLimit>0,this::buildingOptions,on->{
             prefs.edit().putBoolean("buildings",on).apply();
-            readDistances(); screen.updateBuildings(); updateLayers();
+            readDistances(); applyBuildings(); updateLayers();
         });
-        sheet.item("Слежение за транспортом","",this::watches);
         sheet.section("Свои данные");
         sheet.item("Слои GeoJSON","Добавить или настроить",imports::menu);
-        sheet.item("Карты без интернета","",offline::menu);
-        sheet.note("© OpenStreetMap  ·  OpenFreeMap");
         sheet.show();
     }
-    private void settings() {
-        NativeSheet sheet = new NativeSheet(screen,"Настройки");
-        sheet.section("Оформление");
-        sheet.segment(new String[]{"Светлое","Тёмное"},screen.night()?1:0,i->{
-            if ((i==1)!=screen.night()) screen.toggleTheme();
-        });
+
+    private void settings(){
+        NativeSheet sheet=new NativeSheet(screen,"Настройки",this::layers);
+        sheet.group(new String[]{"Офлайн-карты","Расширения","Дальность показа"},
+            new String[]{"DOWNLOAD","LAYERS","RULER"},this::offlinePage,this::extensions,this::distances);
         sheet.section("Вид карты");
-        sheet.segment(new String[]{"2D","3D"},map.getCameraPosition().tilt>.1?1:0,i->{
-            if ((i==1)!=(map.getCameraPosition().tilt>.1)) screen.toggleTilt();
+        sheet.segment(new String[]{"2D","3D"},map.getCameraPosition().tilt>.1?1:0,
+            i->screen.setTilt(i==1));
+        sheet.section("Оформление");
+        int choice=prefs.getInt("appearance",prefs.contains("dark")?(prefs.getBoolean("dark",false)?2:1):0);
+        sheet.segment(new String[]{"Системная","Светлая","Тёмная"},choice,i->{
+            screen.appearance(i);
+            settings();
         });
-        sheet.item("Дальность показа","",this::distances);
-        sheet.item("Экономия энергии","До 30 кадров в секунду",prefs.getBoolean("economy",false),null,on->{
+        sheet.setting("Режим экономии",prefs.getBoolean("economy",false),on->{
             prefs.edit().putBoolean("economy",on).apply(); frameLimit();
         });
-        sheet.section("Поездки и данные");
-        sheet.item("Параметры пути","",options::menu);
-        sheet.item("Наборы транспорта","",presets::menu);
-        sheet.item("Карты без интернета","",offline::menu);
-        sheet.section("Приложение");
-        if (BuildConfig.SLOI_SLINT) sheet.item("Панель Slint","Поиск, маршрут и транспорт",screen.controls().useDock(),null,on->{
+        sheet.version(this::interfacePage);
+        sheet.show();
+    }
+    private void offlinePage(){offline.menu(this::settings);}
+    private void interfacePage(){
+        NativeSheet sheet=new NativeSheet(screen,"Интерфейс и карта",this::settings);
+        if (BuildConfig.SLOI_SLINT) sheet.setting("Интерфейс Slint",screen.controls().useDock(),on->{
             prefs.edit().putBoolean("slint",on).apply();
             screen.controls().configureDock();
-            if (on && !screen.controls().useDock())
-                Toast.makeText(screen,"Для текущих настроек доступности включена панель Android",Toast.LENGTH_SHORT).show();
+            screen.controls().invalidate();
+            if(on&&!screen.controls().useDock())
+                Toast.makeText(screen,"Для текущих настроек доступности включён интерфейс Android",Toast.LENGTH_SHORT).show();
+            sheet.dismiss();
+            interfacePage();
         });
-        sheet.item("Классическая карта","Открыть предыдущий интерфейс",screen::classic);
-        sheet.item("Проверить плавность карты","Замер FPS",screen::toggleBenchmark);
-        sheet.note("Слои  "+BuildConfig.VERSION_NAME+"   ·   MapLibre Native Vulkan");
+        sheet.group(new String[]{"Классическая карта","Проверить плавность карты"},
+            new String[]{"MAP","CLOCK"},screen::classic,screen::toggleBenchmark);
+        sheet.note("Слои "+BuildConfig.VERSION_NAME+" · MapLibre Native Vulkan");
         sheet.show();
+    }
+    private void extensions(){
+        NativeSheet sheet=new NativeSheet(screen,"Расширения",this::settings);
+        sheet.section("Установлены");
+        List<String> titles=new java.util.ArrayList<>(),marks=new java.util.ArrayList<>();
+        List<Runnable> actions=new java.util.ArrayList<>();
+        java.util.Collections.addAll(titles,"Маршруты Петербурга","Транспорт сейчас","Метро Петербурга","Тени");
+        java.util.Collections.addAll(marks,"ROUTE","CITYBUS","METRO","SHADOW");
+        actions.add(places::transportSearch);actions.add(mobility::openFilterOptions);
+        actions.add(metro::menu);actions.add(shadows::menu);
+        if (outdoor.windAvailable()) { titles.add("Ветер");marks.add("WIND");actions.add(outdoor::wind); }
+        if (outdoor.skateAvailable()) { titles.add("Покрытие для скейта");marks.add("SKATE");actions.add(outdoor::skate); }
+        if (imports.waterInstalled()) { titles.add("Питьевая вода · Петербург");marks.add("MAP");actions.add(imports::menu); }
+        sheet.group(titles.toArray(new String[0]),marks.toArray(new String[0]),actions.toArray(new Runnable[0]));
+        if (!imports.waterInstalled()) {
+            sheet.section("Доступно");
+            sheet.install("Питьевая вода · Петербург","179 точек из OpenStreetMap",imports::importCatalog);
+        }
+        sheet.show();
+    }
+
+    private void buildingOptions(){
+        NativeSheet sheet=new NativeSheet(screen,"Здания");
+        sheet.range("Прозрачность зданий",10,100,Math.round(buildingOpacity*100),percent->{
+            buildingOpacity=percent/100f;
+            prefs.edit().putInt("building-opacity",percent).apply();
+            applyBuildings();
+        });
+        sheet.setting("Цвет по достоверности высоты",prefs.getBoolean("height-source",false),on->{
+            prefs.edit().putBoolean("height-source",on).apply();
+            applyBuildings();
+        });
+        sheet.note("Зелёный — высота указана в OSM. Жёлтый — рассчитана по этажам. Красный — оценка по типу здания.");
+        sheet.show();
+    }
+    private void applyBuildings(){
+        screen.updateBuildings();
+        if(style==null)return;
+        String id=screen.night()?"base-dark:building":"base-light:building";
+        show(id,buildingLimit>0);
+        Layer footprint=style.getLayer(id);
+        if (footprint!=null) footprint.setProperties(org.maplibre.android.style.layers.PropertyFactory.fillOpacity(
+            org.maplibre.android.style.expressions.Expression.interpolate(
+                org.maplibre.android.style.expressions.Expression.linear(),org.maplibre.android.style.expressions.Expression.zoom(),
+                org.maplibre.android.style.expressions.Expression.stop(13,buildingOpacity*.24f),
+                org.maplibre.android.style.expressions.Expression.stop(15,buildingOpacity))));
+        org.maplibre.android.style.layers.FillExtrusionLayer volumes=style.getLayerAs("basemap-volumes");
+        if (volumes==null) return;
+        if (defaultRoof==null) defaultRoof=volumes.getFillExtrusionColor();
+        if(prefs.getBoolean("height-source",false)) {
+            volumes.setProperties(org.maplibre.android.style.layers.PropertyFactory.fillExtrusionColor(
+                org.maplibre.android.style.expressions.Expression.match(
+                    org.maplibre.android.style.expressions.Expression.get("height_source"),
+                    org.maplibre.android.style.expressions.Expression.literal("#c76357"),
+                    org.maplibre.android.style.expressions.Expression.stop("height","#3f8b67"),
+                    org.maplibre.android.style.expressions.Expression.stop("levels","#e0a22f"))));
+        } else if (defaultRoof!=null) volumes.setProperties(defaultRoof);
     }
     private void frameLimit() {
         screen.mapView().setMaximumFps(!testing && prefs.getBoolean("economy",false) ? 30 : Integer.MAX_VALUE);
@@ -381,6 +482,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         try { if (saved!=null) ranges=new JSONObject(saved).optJSONObject("ranges"); }
         catch (JSONException ignored) {}
         if (ranges==null) ranges=new JSONObject();
+        buildingOpacity=prefs.getInt("building-opacity",65)/100f;
         buildingLimit = prefs.getBoolean("buildings",true) ? ranges.optInt("buildings",250) : 0;
         metro.distance(ranges.optInt("spb-metro"));
         shadows.distance(ranges.optInt("shadows"));
@@ -393,7 +495,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         return (meters%1000==0 ? String.valueOf(meters/1000) : String.valueOf(meters/1000.0).replace('.',','))+" км";
     }
     private void distances() {
-        NativeSheet sheet=new NativeSheet(screen,"Дальность показа");
+        NativeSheet sheet=new NativeSheet(screen,"Дальность показа",this::settings);
         sheet.note("Слой виден, пока расстояние на шкале карты не превышает выбранное.");
         for (String[] row:OVERLAYS) {
             sheet.item(row[1],label(ranges.optInt(row[0])),()->distance(row[0],row[1]));
@@ -437,9 +539,9 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     }
     private void updateLayers() {
         boolean saved=prefs.getBoolean("show-places",true);
-        screen.controls().updateCount((mobility.liveEnabled()?1:0)+(saved?1:0)+(shadows.enabled()?1:0)
+        screen.controls().updateCount((mobility.liveEnabled()?1:0)+(mobility.lineSelected()?1:0)+(shadows.enabled()?1:0)
             +(metro.enabled()?1:0)+(outdoor.windEnabled()?1:0)+(outdoor.skateEnabled()?1:0)
-            +(buildingLimit>0?1:0)+imports.count());
+            +imports.count());
         if (style==null || testing) return;
         CameraPosition camera=map.getCameraPosition();
         if (camera.target==null) return;

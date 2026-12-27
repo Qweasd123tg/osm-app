@@ -8,9 +8,19 @@ plugins {
 
 val sloiVulkan = providers.gradleProperty("sloiVulkan").orNull == "true"
 val sloiSlint = providers.gradleProperty("sloiSlint").orNull == "true"
+val sloiSplitApks = providers.gradleProperty("sloiSplitApks").orNull == "true"
 require(!sloiSlint || sloiVulkan) { "Slint requires -PsloiVulkan=true" }
+require(!sloiSplitApks || sloiVulkan) { "ABI APKs require -PsloiVulkan=true" }
+val androidAbis = setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 val sloiRustAbis = providers.gradleProperty("sloiRustAbis").orNull?.trim()
-    ?: if (sloiVulkan) "arm64-v8a,armeabi-v7a,x86_64,x86" else null
+    ?: if (sloiVulkan) androidAbis.joinToString(",") else null
+val sloiSelectedAbis = sloiRustAbis?.split(",")?.map { it.trim() }.orEmpty()
+if (sloiVulkan) {
+    require(sloiSelectedAbis.isNotEmpty() && sloiSelectedAbis.all { it in androidAbis } &&
+            sloiSelectedAbis.distinct().size == sloiSelectedAbis.size) {
+        "Specify distinct supported ABIs in -PsloiRustAbis"
+    }
+}
 val nativeMap = rootProject.file("native-map/src")
 val stylesDir = layout.buildDirectory.dir("generated/vulkanStyles")
 
@@ -22,14 +32,36 @@ android {
         applicationId = "app.sloi.map"
         minSdk = 26
         targetSdk = 36
-        versionCode = 52
-        versionName = "0.7.28"
+        versionCode = 53
+        versionName = "0.7.29"
         buildConfigField("boolean", "NATIVE_LAYER_BENCHMARK", (!sloiVulkan && !sloiRustAbis.isNullOrEmpty()).toString())
         buildConfigField("boolean", "SLOI_VULKAN", sloiVulkan.toString())
         buildConfigField("boolean", "SLOI_SLINT", sloiSlint.toString())
         if (sloiVulkan) {
-            require(!sloiRustAbis.isNullOrBlank())
-            ndk { abiFilters += sloiRustAbis.split(",").map { it.trim() } }
+            testInstrumentationRunner = "app.sloi.map.NativeMapGestureInstrumentation"
+        }
+        if (sloiVulkan && !sloiSplitApks) {
+            ndk { abiFilters += sloiSelectedAbis }
+        }
+    }
+
+    if (sloiSplitApks) {
+        // Each output is a standalone APK with the same package and version.
+        // AGP does not allow combining the ABI split mechanism with ndk.abiFilters.
+        splits.abi {
+            isEnable = true
+            reset()
+            include(*sloiSelectedAbis.toTypedArray())
+            isUniversalApk = true
+        }
+        packaging.jniLibs {
+            // Compress .so entries and let Android extract the selected ABI.
+            // The ELF files themselves retain their 16 KiB page alignment.
+            useLegacyPackaging = true
+            // Exclude unselected MapLibre prebuilts from the universal output too.
+            for (abi in androidAbis - sloiSelectedAbis.toSet()) {
+                excludes.add("lib/$abi/**")
+            }
         }
     }
 
@@ -60,6 +92,9 @@ android {
         sourceSets.named("test") {
             java.srcDir(nativeMap.resolve("test/java"))
             java.srcDir("src/vulkanTest/java")
+        }
+        sourceSets.named("androidTest") {
+            java.srcDir("src/vulkanAndroidTest/java")
         }
         for (type in listOf("debug", "release")) {
             sourceSets.named(type) { manifest.srcFile("src/vulkan/AndroidManifest.xml") }

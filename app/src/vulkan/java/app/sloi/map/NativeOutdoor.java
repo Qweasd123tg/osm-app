@@ -2,7 +2,7 @@ package app.sloi.map;
 
 import android.animation.ValueAnimator;
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.widget.CheckBox;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
@@ -101,7 +101,7 @@ final class NativeOutdoor {
     private boolean skateInstalled, windInstalled;
     private int windDistance, skateDistance;
     private Boolean skateVisible;
-    private AlertDialog dialog;
+    private SlintAlert dialog;
     private double speed = 5, from = 270;
     private JSONObject forecast, selectedHour;
     private NativeOutdoorWeather.Area requested;
@@ -392,7 +392,7 @@ final class NativeOutdoor {
                     + ("road".equals(item.optString("kind")) ? "Дорога" : "Тротуар")
                     + (item.optString("note").isEmpty() ? "" : "\n" + item.optString("note")));
             }
-            show(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Покрытие для скейта")
+            show(new SlintAlert.Builder(activity, dark).setTitle("Покрытие для скейта")
                 .setItems(choices.toArray(new String[0]), (d, which) -> {
                     if (which == 0) startDraft(null);
                     else if (which == 1) skateEnabled(!skateEnabled);
@@ -403,7 +403,7 @@ final class NativeOutdoor {
 
     private void saved(JSONObject item) {
         if (item == null) return;
-        show(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle(QUALITY_LABELS[quality(item.optString("quality"))])
+        show(new SlintAlert.Builder(activity, dark).setTitle(QUALITY_LABELS[quality(item.optString("quality"))])
             .setItems(new String[]{"На карте", "Изменить оценку", "Изменить границы", "Удалить"}, (d, which) -> {
                 switch (which) {
                     case 0 -> {
@@ -411,7 +411,7 @@ final class NativeOutdoor {
                     }
                     case 1 -> editReview(item, item.optJSONArray("points"), item.optString("kind"));
                     case 2 -> { fit(item.optJSONArray("points")); startDraft(item); }
-                    case 3 -> show(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Удалить отметку?")
+                    case 3 -> show(new SlintAlert.Builder(activity, dark).setTitle("Удалить отметку?")
                         .setPositiveButton("Удалить", (confirm, action) -> persist(item, null))
                         .setNegativeButton("Отмена", null));
                 }
@@ -573,7 +573,7 @@ final class NativeOutdoor {
                 for (NativeOutdoorRoads.Part part : retained) if (result.first().part().tags().compatible(part.tags())) matching.add(part);
                 remember(matching);
                 renderDraft();
-                show(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Участок · " + Math.round(NativeOutdoorRoads.length(result.points())) + " м")
+                show(new SlintAlert.Builder(activity, dark).setTitle("Участок · " + Math.round(NativeOutdoorRoads.length(result.points())) + " м")
                     .setMessage("Можно продолжить выделение вдоль этой линии.")
                     .setPositiveButton("Далее", (d, which) -> reviewDraft())
                     .setNegativeButton("Уточнить границы", null)
@@ -609,22 +609,25 @@ final class NativeOutdoor {
         LinearLayout form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(20), dp(8), dp(20), dp(8));
-        android.widget.RadioGroup group = new android.widget.RadioGroup(activity);
-        for (int i = 0; i < QUALITY.length; i++) {
-            android.widget.RadioButton button = new android.widget.RadioButton(activity);
-            button.setText(QUALITY_LABELS[i]);
-            button.setId(1100 + i);
-            group.addView(button);
+        CheckBox[] ratings = new CheckBox[QUALITY.length];
+        for (int i = 0; i < ratings.length; i++) {
+            final int index = i;
+            CheckBox item = SlintRender.toggle(activity);
+            item.setText(QUALITY_LABELS[index]);
+            item.setChecked(index == selected[0]);
+            item.setOnClickListener(view -> {
+                selected[0] = index;
+                for (int j = 0; j < ratings.length; j++) ratings[j].setChecked(index == j);
+            });
+            ratings[index] = item;
+            form.addView(item);
         }
-        group.check(1100 + selected[0]);
-        group.setOnCheckedChangeListener((g, id) -> selected[0] = id - 1100);
-        form.addView(group);
-        EditText note = new EditText(activity);
+        EditText note = SlintRender.edit(activity);
         note.setHint("Заметка");
         note.setFilters(new InputFilter[]{new InputFilter.LengthFilter(180)});
         if (old != null) note.setText(old.optString("note"));
         form.addView(note);
-        show(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Оценка покрытия").setView(form)
+        show(new SlintAlert.Builder(activity, dark).setTitle("Оценка покрытия").setView(form)
             .setPositiveButton("Сохранить", (d, which) -> {
                 try {
                     JSONObject segment = new JSONObject().put("id", old == null ? UUID.randomUUID().toString() : old.getString("id"))
@@ -668,7 +671,7 @@ final class NativeOutdoor {
         choices.add("Прогноз по часам");
         choices.add("Вручную");
         if (windEnabled) choices.add("Сравнить места на карте");
-        show(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Ветер")
+        show(new SlintAlert.Builder(activity, dark).setTitle("Ветер")
             .setItems(choices.toArray(new String[0]), (d, which) -> {
                 switch (which) {
                     case 0 -> {
@@ -689,7 +692,7 @@ final class NativeOutdoor {
         form.setOrientation(LinearLayout.VERTICAL);
         EditText direction = number(form, "Откуда, °", from);
         EditText velocity = number(form, "Скорость, м/с", speed);
-        show(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Ручной ветер").setView(form)
+        show(new SlintAlert.Builder(activity, dark).setTitle("Ручной ветер").setView(form)
             .setPositiveButton("Показать", (d, which) -> {
                 try {
                     double directionValue = Double.parseDouble(direction.getText().toString().replace(',', '.'));
@@ -703,10 +706,10 @@ final class NativeOutdoor {
     }
 
     private EditText number(LinearLayout parent, String hint, double value) {
-        TextView label = new TextView(activity);
+        TextView label = SlintRender.text(activity);
         label.setText(hint);
         parent.addView(label);
-        EditText input = new EditText(activity);
+        EditText input = SlintRender.edit(activity);
         input.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         input.setText(String.valueOf(value));
         parent.addView(input);
@@ -729,7 +732,7 @@ final class NativeOutdoor {
                 names.add(clock(forecast, row.optLong("time")) + " · " + windLabel(row));
             }
         }
-        show(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Прогноз Open-Meteo")
+        show(new SlintAlert.Builder(activity, dark).setTitle("Прогноз Open-Meteo")
             .setItems(names.toArray(new String[0]), (d, which) -> {
                 selectedHour = which == 0 ? null : rows.get(which);
                 windInspect = true;
@@ -925,7 +928,7 @@ final class NativeOutdoor {
         }
         message += "\n" + (manual ? "Ручные данные" : "Open-Meteo · CC BY 4.0")
             + "\nМодель учитывает застройку в восьми слоях. Оценка приближённая, направление показано по потоку.";
-        show(new AlertDialog.Builder(activity, NativeSheet.theme(dark)).setTitle("Ветер").setMessage(message)
+        show(new SlintAlert.Builder(activity, dark).setTitle("Ветер").setMessage(message)
             .setPositiveButton("Закрыть", null)
             .setNeutralButton("Прогноз по часам", (d, which) -> hours())
             .setNegativeButton("Настройки", (d, which) -> wind()));
@@ -957,6 +960,6 @@ final class NativeOutdoor {
     }
 
     private int dp(float n) { return Math.round(n * activity.getResources().getDisplayMetrics().density); }
-    private void show(AlertDialog.Builder builder) { if (dialog != null) dialog.dismiss(); dialog = builder.create(); NativeSheet.present(activity, dialog, dark); }
+    private void show(SlintAlert.Builder builder) { if (dialog != null) dialog.dismiss(); dialog = builder.create(); dialog.show(); }
     private void toast(String text) { Toast.makeText(activity, text, Toast.LENGTH_LONG).show(); }
 }

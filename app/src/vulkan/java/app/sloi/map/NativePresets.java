@@ -1,6 +1,5 @@
 package app.sloi.map;
 
-import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -123,7 +122,7 @@ final class NativePresets {
     private final NativeMapActivity activity;
     private final LabMobility mobility;
     private final Store store;
-    private AlertDialog dialog;
+    private SlintAlert dialog;
     private final NativeModuleState modules;
     NativePresets(NativeMapActivity activity,LabMobility mobility){
         this.activity=activity;this.mobility=mobility;
@@ -146,17 +145,28 @@ final class NativePresets {
     private int dp(float value){return Math.round(value*activity.getResources().getDisplayMetrics().density);}
     private boolean dark(){return activity.night();}
     private LinearLayout column(){LinearLayout root=new LinearLayout(activity);root.setOrientation(LinearLayout.VERTICAL);root.setPadding(dp(12),dp(8),dp(12),dp(12));return root;}
-    private void caption(LinearLayout content,String title){TextView label=new TextView(activity);label.setText(title);label.setTextSize(13);label.setPadding(dp(8),dp(6),dp(8),dp(6));label.setTextColor(dark()?0xffc3ccdf:0xff4d5a6d);content.addView(label);}
-    private Button button(LinearLayout root,String title,Runnable action){Button b=new Button(activity);b.setText(title);b.setAllCaps(false);b.setOnClickListener(v->action.run());root.addView(b);return b;}
-    private AlertDialog make(String title,LinearLayout body){
+    private void caption(LinearLayout content,String title){TextView label=SlintRender.text(activity);label.setText(title);label.setTextSize(13);label.setPadding(dp(8),dp(6),dp(8),dp(6));label.setTextColor(dark()?0xffc3ccdf:0xff4d5a6d);content.addView(label);}
+    private Button button(LinearLayout root,String title,Runnable action){Button b=SlintRender.button(activity);b.setText(title);b.setAllCaps(false);b.setOnClickListener(v->action.run());root.addView(b);return b;}
+    private SlintAlert make(String title,LinearLayout body){
         ScrollView scroll=new ScrollView(activity);scroll.addView(body);
-        return new AlertDialog.Builder(activity,NativeSheet.theme(dark())).setTitle(title).setView(scroll).setNegativeButton("Закрыть",null).create();
+        return new SlintAlert.Builder(activity, dark()).setTitle(title).setView(scroll).setNegativeButton("Закрыть",null).create();
     }
-    private void show(AlertDialog next){
-        if(dialog!=null)dialog.dismiss();dialog=next;next.setOnDismissListener(v->{if(dialog==next)dialog=null;});NativeSheet.present(activity,next,dark());
+    private void show(SlintAlert next){
+        if(dialog!=null)dialog.dismiss();dialog=next;next.setOnDismissListener(v->{if(dialog==next)dialog=null;});next.show();
     }
     private void error(RuntimeException e){Toast.makeText(activity,e.getMessage()==null?"Не удалось выполнить действие":e.getMessage(),Toast.LENGTH_LONG).show();}
     private void run(Runnable action){try{action.run();}catch(RuntimeException e){error(e);}}
+    State panelState() {
+        try { return store.read(); }
+        catch (RuntimeException error) { return new State(Collections.emptyList(),null); }
+    }
+    boolean panelSelected(Preset preset) { return selected(panelState(),preset); }
+    void panelChoose(String id) { run(()->{
+        State chosen=store.select(id);
+        applyAndShare(id==null?null:chosen.find(id));
+    }); }
+    void newPreset() { edit(null); }
+
     void menu(){run(()->{
         State state=store.read();LinearLayout content=column();
         button(content,"Новый набор",()->edit(null));
@@ -165,10 +175,10 @@ final class NativePresets {
         for(Preset preset:state.presets()){
             caption(content,(selected(state,preset)?"Выбран · ":"")+preset.preview());
             LinearLayout row=new LinearLayout(activity);row.setOrientation(LinearLayout.HORIZONTAL);content.addView(row);
-            Button select=new Button(activity);select.setText(preset.name());select.setAllCaps(false);select.setGravity(android.view.Gravity.START|android.view.Gravity.CENTER_VERTICAL);
+            Button select=SlintRender.button(activity);select.setText(preset.name());select.setAllCaps(false);select.setGravity(android.view.Gravity.START|android.view.Gravity.CENTER_VERTICAL);
             row.addView(select,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f));
             select.setOnClickListener(v->run(()->{State chosen=store.select(preset.id());applyAndShare(chosen.find(preset.id()));if(dialog!=null)dialog.dismiss();}));
-            Button change=new Button(activity);change.setText("Изменить");change.setAllCaps(false);row.addView(change);change.setOnClickListener(v->edit(preset));
+            Button change=SlintRender.button(activity);change.setText("Изменить");change.setAllCaps(false);row.addView(change);change.setOnClickListener(v->edit(preset));
         }
         show(make("Наборы транспорта",content));
     });}
@@ -212,20 +222,20 @@ final class NativePresets {
         return routes.size()>MAX?new ArrayList<>(routes.subList(0,MAX)):routes;
     }
     private void edit(Preset existing){run(()->{
-        LinearLayout content=column();EditText name=new EditText(activity);name.setSingleLine(true);name.setHint("Название набора");
+        LinearLayout content=column();EditText name=SlintRender.edit(activity);name.setSingleLine(true);name.setHint("Название набора");
         name.setText(existing==null?"":existing.name());name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(48)});content.addView(name);
         LinearLayout list=column();list.setPadding(0,0,0,0);content.addView(list);
         List<RouteRow> rows=new ArrayList<>();List<Route> base=existing==null?current():existing.routes();
         if(base.isEmpty())addRow(list,rows,new Route("bus","",COLORS[0]));else for(Route route:base)addRow(list,rows,route);
         button(content,"Добавить маршрут",()->{if(rows.size()<MAX)addRow(list,rows,new Route("bus","",COLORS[0]));else error(new IllegalArgumentException("Можно добавить не больше 20 маршрутов"));});
-        if(existing!=null)button(content,"Удалить набор",()->new AlertDialog.Builder(activity,NativeSheet.theme(dark())).setTitle("Удалить набор?")
+        if(existing!=null)button(content,"Удалить набор",()->new SlintAlert.Builder(activity, dark()).setTitle("Удалить набор?")
             .setMessage(existing.name()).setNegativeButton("Отмена",null).setPositiveButton("Удалить",(d,w)->run(()->{State current=store.read();boolean wasSelected=selected(current,existing);store.remove(existing.id());if(wasSelected)applyAndShare(null);menu();})).show());
         ScrollView scroll=new ScrollView(activity);scroll.addView(content);
-        AlertDialog editor=new AlertDialog.Builder(activity,NativeSheet.theme(dark())).setTitle(existing==null?"Новый набор":"Изменить набор")
+        SlintAlert editor=new SlintAlert.Builder(activity, dark()).setTitle(existing==null?"Новый набор":"Изменить набор")
             .setView(scroll).setNegativeButton("Отмена",(d,w)->menu()).setPositiveButton("Сохранить",null).create();
         show(editor);
-        if(editor.getButton(AlertDialog.BUTTON_POSITIVE)==null)return;
-        editor.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->run(()->{
+        if(editor.getButton(SlintAlert.BUTTON_POSITIVE)==null)return;
+        editor.getButton(SlintAlert.BUTTON_POSITIVE).setOnClickListener(v->run(()->{
             List<Route> routes=new ArrayList<>();for(RouteRow row:rows)routes.add(row.route());
             Preset preset=normalize(existing==null?UUID.randomUUID().toString():existing.id(),name.getText().toString(),routes);
             boolean wasSelected=existing!=null&&selected(store.read(),existing);
@@ -235,19 +245,19 @@ final class NativePresets {
     });}
     private void addRow(LinearLayout list,List<RouteRow> rows,Route route){
         LinearLayout wrapper=new LinearLayout(activity);wrapper.setOrientation(LinearLayout.VERTICAL);wrapper.setPadding(dp(4),dp(6),dp(4),dp(6));list.addView(wrapper);
-        Spinner types=new Spinner(activity);ArrayAdapter<String> adapter=new ArrayAdapter<>(activity,android.R.layout.simple_spinner_item,LABELS);
+        Spinner types=SlintRender.spinner(activity);ArrayAdapter<String> adapter=new ArrayAdapter<>(activity,android.R.layout.simple_spinner_item,LABELS);
         adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);types.setAdapter(adapter);types.setSelection(typeIndex(route.type()));wrapper.addView(types);
-        LinearLayout row=new LinearLayout(activity);wrapper.addView(row);EditText number=new EditText(activity);number.setSingleLine(true);number.setHint("Номер маршрута");number.setText(route.number());
+        LinearLayout row=new LinearLayout(activity);wrapper.addView(row);EditText number=SlintRender.edit(activity);number.setSingleLine(true);number.setHint("Номер маршрута");number.setText(route.number());
         number.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(12)});row.addView(number,new LinearLayout.LayoutParams(0,ViewGroup.LayoutParams.WRAP_CONTENT,1f));
-        Button color=new Button(activity);color.setText("Цвет");color.setAllCaps(false);row.addView(color);Button remove=new Button(activity);remove.setText("−");row.addView(remove,new LinearLayout.LayoutParams(dp(48),ViewGroup.LayoutParams.WRAP_CONTENT));
+        Button color=SlintRender.button(activity);color.setText("Цвет");color.setAllCaps(false);row.addView(color);Button remove=SlintRender.button(activity);remove.setText("−");row.addView(remove,new LinearLayout.LayoutParams(dp(48),ViewGroup.LayoutParams.WRAP_CONTENT));
         RouteRow controls=new RouteRow(types,number,color,route.color());rows.add(controls);controls.tint();
         color.setOnClickListener(v->palette(controls));remove.setOnClickListener(v->{list.removeView(wrapper);rows.remove(controls);});
     }
     private void palette(RouteRow item){
-        LinearLayout list=column();for(String color:COLORS){Button b=new Button(activity);b.setText(color);b.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor(color)));b.setTextColor(Color.WHITE);b.setAllCaps(false);list.addView(b);b.setTag(color);}
-        AlertDialog choose=new AlertDialog.Builder(activity,NativeSheet.theme(dark())).setTitle("Цвет маршрута").setView(list).setNegativeButton("Отмена",null).create();
+        LinearLayout list=column();for(String color:COLORS){Button b=SlintRender.button(activity);b.setText(color);b.setBackgroundTintList(ColorStateList.valueOf(Color.parseColor(color)));b.setTextColor(Color.WHITE);b.setAllCaps(false);list.addView(b);b.setTag(color);}
+        SlintAlert choose=new SlintAlert.Builder(activity, dark()).setTitle("Цвет маршрута").setView(list).setNegativeButton("Отмена",null).create();
         for(int i=0;i<list.getChildCount();i++){View b=list.getChildAt(i);b.setOnClickListener(v->{item.color=(String)v.getTag();item.tint();choose.dismiss();});}
-        NativeSheet.present(activity,choose,dark());
+        choose.show();
     }
     private static final class RouteRow {
         final Spinner type;final EditText number;final Button swatch;String color;

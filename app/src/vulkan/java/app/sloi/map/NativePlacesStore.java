@@ -147,6 +147,33 @@ final class NativePlacesStore {
             } catch (JSONException | RuntimeException invalid) { return; }
         }
     }
+    boolean clearHistory() {
+        return editHistory(null);
+    }
+
+    boolean removeHistory(JSONObject removed) {
+        return editHistory(removed);
+    }
+
+    private boolean editHistory(JSONObject removed) {
+        for (int retry = 0; retry < 3; retry++) {
+            String previous = backend.read(HISTORY);
+            if (previous == null) return true;
+            try {
+                ExtensionStateStore.validate(HISTORY, previous);
+                List<JSONObject> entries = rows(new JSONArray(previous));
+                if (removed == null) entries.clear();
+                else entries.removeIf(item -> removed.optString("query").equalsIgnoreCase(item.optString("query"))
+                    && removed.optString("title").equals(item.optString("title")));
+                int result = store.compareAndSet(HISTORY, previous, new JSONArray(entries).toString());
+                if (result != 0) return result == 1;
+            } catch (JSONException | RuntimeException invalid) {
+                return false;
+            }
+        }
+        return false;
+    }
+
     static JSONObject group(JSONObject doc, String id) {
         JSONObject group = find(rows(doc.optJSONArray("categories")), id);
         return group != null ? group : doc.optJSONObject("uncategorized");
