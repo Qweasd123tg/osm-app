@@ -3,6 +3,8 @@ package app.sloi.map;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.function.Predicate;
 import static app.sloi.map.NativeOutdoorWindSolver.Field;
 import static app.sloi.map.NativeOutdoorWindSolver.Velocity;
 import static app.sloi.map.NativeWindViewport.Plan;
@@ -25,6 +27,10 @@ final class NativeOutdoorWindMotion {
         int last() { return path.length - STRIDE; }
         float start() { return path[2]; }
         float finish() { return path[last() + 2]; }
+        int anchor() {
+            int i = segment(0);
+            return path[i+2] == 0 ? i : i+STRIDE;
+        }
 
         /** Index of the last vertex before time, with at least one following vertex. */
         int segment(float time) {
@@ -51,32 +57,50 @@ final class NativeOutdoorWindMotion {
 
     private NativeOutdoorWindMotion() {}
 
+    private record Seed(long id, float phase, float density, double x, double y) {
+        static Seed at(long id, double x, double y) {
+            long random = mix(~id);
+            return new Seed(id, unit(random), unit(random >>> 24), x, y);
+        }
+
+        static Seed from(Trail trail) {
+            int anchor = trail.anchor();
+            float[] path = trail.path();
+            if (path[anchor + 2] != 0) return null;
+            return new Seed(trail.id(), trail.phase(), trail.density(), path[anchor], path[anchor + 1]);
+        }
+    }
+
+    private static final Comparator<Seed> PRIORITY =
+        Comparator.comparingDouble(Seed::density).thenComparingLong(Seed::id);
+
     static int cells(Plan plan) {
         var grid = plan.grid();
         int nominal = 1 << Math.min(29, plan.level() + (plan.economy() ? 4 : 5));
-        double dx = grid.width() * grid.dx() / 360;
-        double dy = grid.height() * grid.dy() / (360 * Math.cos(Math.toRadians(grid.lat())));
+        double dx = plan.seedWidth() * grid.dx() / 360;
+        double dy = plan.seedHeight() * grid.dy() / (360 * Math.cos(Math.toRadians(grid.lat())));
         if ((nominal * dx + 2) * (nominal * dy + 2) <= MAX_TRAILS) return nominal;
         double cap = Math.sqrt((MAX_TRAILS - 280) / (dx * dy));
         // Round to quarter octaves. Avoid a seed-density cliff as a tilted view grows.
         return Math.max(1, (int) Math.round(Math.pow(2, .25 * Math.floor(4 * Math.log(cap) / Math.log(2)))));
     }
 
-    /** Deterministic, staggered seeds shared by neighbouring camera positions in Mercator space. */
-    static Trail[] trace(Plan plan, Field model, NativeWindWalls walls) throws InterruptedException {
+    /** Enumerate deterministic, staggered world anchors in Mercator space. */
+    private static boolean visitSeeds(Plan plan, Predicate<Seed> consumer) throws InterruptedException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         var grid = plan.grid();
-        double units = plan.units();
         int cells = cells(plan);
         double centerX = (grid.lon() + 180) / 360 * cells;
         double spacing = 360.0 / (grid.dx() * cells);
         double offset = grid.width() / 2.0;
-        int left = (int) Math.floor(centerX - offset / spacing) - 1;
-        int right = (int) Math.ceil(centerX + offset / spacing) + 1;
-        int top = (int) Math.floor(NativeWindViewport.mercator(grid.lat() + grid.height() * .5 * grid.dy()) * cells) - 1;
-        int bottom = (int) Math.ceil(NativeWindViewport.mercator(grid.lat() - grid.height() * .5 * grid.dy()) * cells) + 1;
-        if (right - left > 1024 || bottom - top > 1024 || cells <= 0) return new Trail[0];
-        ArrayList<Trail> trails = new ArrayList<>();
-        var builder = new Builder(model, walls, units, false);
+        double half = plan.seedWidth() * .5;
+        double minX = Math.max(1, offset - half);
+        double minY = Math.max(1, (grid.height() - plan.seedHeight()) * .5);
+        int left = (int) Math.floor(centerX - half / spacing) - 1;
+        int right = (int) Math.ceil(centerX + half / spacing) + 1;
+        int top = (int) Math.floor(NativeWindViewport.mercator(grid.lat() + plan.seedHeight() * .5 * grid.dy()) * cells) - 1;
+        int bottom = (int) Math.ceil(NativeWindViewport.mercator(grid.lat() - plan.seedHeight() * .5 * grid.dy()) * cells) + 1;
+        if (right - left > 1024 || bottom - top > 1024 || cells <= 0) return true;
         for (int j = top; j <= bottom; j++) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             for (int i = left; i <= right; i++) {
@@ -84,12 +108,24 @@ final class NativeOutdoorWindMotion {
                 long seed = mix(id);
                 double x = offset + (i - centerX + .25 + (j & 1) * .5 + (unit(seed) - .5) * .76) * spacing;
                 double y = grid.y(NativeWindViewport.latitude((j + .5 + (unit(seed >>> 24) - .5) * .76) / cells));
-                if (x < 1 || x >= grid.width() - 1 || y < 1 || y >= grid.height() - 1) continue;
-                Trail trail = builder.trace(x, y, id);
-                if (trail != null) trails.add(trail);
-                if (trails.size() >= MAX_TRAILS) return trails.toArray(new Trail[0]);
+                if (x < minX || x >= grid.width() - minX || y < minY || y >= grid.height() - minY) continue;
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                if (!consumer.test(Seed.at(id, x, y))) return false;
             }
         }
+        return true;
+    }
+
+    /** Short direction glyphs and animated streamlets. */
+    static Trail[] trace(Plan plan, Field model, NativeWindWalls walls) throws InterruptedException {
+        var builder = new Builder(model, walls, plan.units(), false);
+        ArrayList<Trail> trails = new ArrayList<>();
+        visitSeeds(plan, seed -> {
+            Trail trail = builder.trace(seed.x(), seed.y(), seed.id());
+            if (trail != null) trails.add(trail);
+            return trails.size() < MAX_TRAILS;
+        });
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         return trails.toArray(new Trail[0]);
     }
 
@@ -114,27 +150,110 @@ final class NativeOutdoorWindMotion {
      */
     static Trail[] streamlines(Plan plan, Field model, NativeWindWalls walls, Trail[] seeds)
             throws InterruptedException {
+        return streamlines(plan, model, walls, seeds, null);
+    }
+
+    static Trail[] streamlines(Plan plan, Field model, NativeWindWalls walls, Trail[] seeds,
+                              NativeOutdoorWindField.Result previous) throws InterruptedException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         if (seeds.length == 0 || model.blocks() == 0) return new Trail[0];
-        var candidates = seeds.clone();
+        ArrayList<Seed> points = new ArrayList<>(seeds.length);
+        for (Trail trail : seeds) {
+            Seed seed = Seed.from(trail);
+            if (seed != null) points.add(seed);
+        }
+        return streamlines(plan, model, walls, points, previous, null);
+    }
+
+    /**
+     * Draw long streamlines directly from world anchors. Short glyph paths
+     * are unnecessary in this mode. The legacy short-path eligibility rule
+     * and its scan-order budget still select exactly the same candidates.
+     */
+    static Trail[] lineField(Plan plan, Field model, NativeWindWalls walls,
+                             NativeOutdoorWindField.Result previous) throws InterruptedException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        if (model.blocks() == 0) return new Trail[0];
+        ArrayList<Seed> points = new ArrayList<>();
+        boolean withinBudget = visitSeeds(plan, seed -> {
+            points.add(seed);
+            return points.size() <= MAX_TRAILS;
+        });
+        if (points.isEmpty()) return new Trail[0];
+        var validator = new Builder(model, walls, plan.units(), false);
+        if (!withinBudget) {
+            // The original path cap counts valid short trails in scan order.
+            // Check only enough RK2 steps to establish that minimum length.
+            points.clear();
+            visitSeeds(plan, seed -> {
+                if (validator.shortEligible(seed.x(), seed.y())) points.add(seed);
+                return points.size() < MAX_TRAILS;
+            });
+            if (points.isEmpty()) return new Trail[0];
+            return streamlines(plan, model, walls, points, previous, null);
+        }
+        // A previous set of long paths is only eligible for retention when
+        // the current viewport has at least one valid short seed.
+        if (previous != null) {
+            boolean any = false;
+            for (Seed seed : points) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                if (validator.shortEligible(seed.x(), seed.y())) { any = true; break; }
+            }
+            if (!any) return new Trail[0];
+        }
+        // Most candidates are already covered by an accepted long path.
+        // Validate a short path only when a new long path would be retained.
+        return streamlines(plan, model, walls, points, previous, validator);
+    }
+
+    private static Trail[] streamlines(Plan plan, Field model, NativeWindWalls walls, ArrayList<Seed> candidates,
+                                      NativeOutdoorWindField.Result previous, Builder validator)
+            throws InterruptedException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         // The world-seed priority is independent of scan order and camera pan.
-        Arrays.sort(candidates, Comparator.comparingDouble(Trail::density).thenComparingLong(Trail::id));
+        candidates.sort(PRIORITY);
         var occupancy = new Coverage(model, walls, STREAM_SPACING_DP * plan.units());
         var integrator = new Builder(model, walls, plan.units(), true, occupancy);
         var accepted = new ArrayList<Trail>();
-        for (Trail candidate : candidates) {
+        // Keep world anchors across grid translations. Never transport old
+        // vertices: integrate again through the new velocities and walls.
+        var retained = new HashSet<Long>();
+        if (previous != null && Math.abs(previous.plan().level()-plan.level()) <= 1) {
+            var old = previous.model().grid();
+            var next = model.grid();
+            double minX = Math.max(1, (next.width()-plan.seedWidth())*.5);
+            double minY = Math.max(1, (next.height()-plan.seedHeight())*.5);
+            for (Trail line : previous.lines()) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                int anchor = line.anchor();
+                double lon = old.lon()+(line.path()[anchor]-old.width()*.5)*old.dx();
+                double lat = old.lat()-(line.path()[anchor+1]-old.height()*.5)*old.dy();
+                double x = next.x(lon), y = next.y(lat);
+                if (x < minX || x >= next.width()-minX || y < minY || y >= next.height()-minY) continue;
+                Trail replacement = integrator.trace(x, y, line.id());
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                if (replacement == null) continue;
+                if (!occupancy.add(replacement.path())) break;
+                accepted.add(new Trail(line.id(), line.phase(), line.density(), replacement.path()));
+                retained.add(line.id());
+                if (accepted.size() >= MAX_STREAMLINES) return accepted.toArray(new Trail[0]);
+            }
+        }
+        for (Seed candidate : candidates) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            float[] path = candidate.path();
-            int anchor = candidate.segment(0);
-            if (path[anchor + 2] != 0) anchor += STRIDE;
-            if (path[anchor + 2] != 0) continue;
-            Trail line = integrator.trace(path[anchor], path[anchor + 1], candidate.id());
+            if (!retained.isEmpty() && retained.contains(candidate.id())) continue;
+            // The previous implementation obtained the starting coordinates
+            // from a short trail's float vertices. Keep that exact rounding.
+            Trail line = integrator.trace((float) candidate.x(), (float) candidate.y(), candidate.id());
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             if (line == null) continue;
+            if (validator != null && !validator.shortEligible(candidate.x(), candidate.y())) continue;
             if (!occupancy.add(line.path())) break;
             accepted.add(new Trail(candidate.id(), candidate.phase(), candidate.density(), line.path()));
             if (accepted.size() >= MAX_STREAMLINES) break;
         }
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         return accepted.toArray(new Trail[0]);
     }
 
@@ -148,6 +267,7 @@ final class NativeOutdoorWindMotion {
     private static float unit(long x) { return (x & 0xffffff) * (1f / 16777216f); }
 
     private static final class Builder {
+        private static final int LOOP_BLOCK = 16;
         private final Field field;
         private final NativeWindWalls walls;
         private final double step, units;
@@ -156,6 +276,10 @@ final class NativeOutdoorWindMotion {
         private final boolean focused;
         private final Coverage occupancy;
         private final float[] vertices;
+        // Conservative bounding boxes of consecutive vertices keep the loop
+        // test local even on paths spanning hundreds of integration steps.
+        // Store min X, min Y, -max X, -max Y so each box starts at +infinity.
+        private final float[] loopBounds;
         private final Velocity sample = new Velocity();
 
         Builder(Field field, NativeWindWalls walls, double units, boolean focused) {
@@ -172,6 +296,7 @@ final class NativeOutdoorWindMotion {
             distanceLimit = (occupancy != null ? STREAM_DISTANCE_DP : focused ? FOCUSED_DISTANCE_DP : 58) * units;
             halfCount = focused ? Math.min(FOCUSED_HALF_LIMIT, (int) Math.ceil(distanceLimit / step)) : HALF;
             vertices = new float[(2 * halfCount + 1) * STRIDE];
+            loopBounds = focused ? new float[(2 * halfCount / LOOP_BLOCK + 1) * 4] : null;
         }
 
         Trail trace(double x, double y, long id) {
@@ -179,13 +304,32 @@ final class NativeOutdoorWindMotion {
             if (focused && (!roundedInside(x, y) || walls.contains((float) x, (float) y))) return null;
             if (occupancy != null && occupancy.near(x, y)) return null;
             double east = sample.east, south = sample.south, ratio = sample.ratio;
+            if (focused) Arrays.fill(loopBounds, Float.POSITIVE_INFINITY);
             put(halfCount, x, y, 0, ratio);
-            int begin = extend(x, y, east, south, ratio, -1, halfCount);
-            int end = extend(x, y, east, south, ratio, 1, begin);
+            int begin = extend(x, y, east, south, ratio, -1, halfCount, halfCount);
+            int end = extend(x, y, east, south, ratio, 1, begin, halfCount);
             if ((end - begin) * step < units * (occupancy == null ? 4 : STREAM_MIN_DP) || begin == end) return null;
             long random = mix(~id);
             return new Trail(id, unit(random), unit(random >>> 24),
                 Arrays.copyOfRange(vertices, begin * STRIDE, (end + 1) * STRIDE));
+        }
+
+        /** The short path must span at least 4 dp, but copies no vertices.
+         * Integrate the exact same backward and forward steps only until
+         * their combined length is sufficient. */
+        boolean shortEligible(double x, double y) {
+            if (!flow(x, y) || walls.contains(x, y)) return false;
+            int minimum = Math.max(1, (int) Math.ceil(4 * units / step));
+            // Apply the same floating-point threshold as trace().
+            while (minimum > 1 && (minimum - 1) * step >= units * 4) minimum--;
+            while (minimum <= 2 * halfCount && minimum * step < units * 4) minimum++;
+            if (minimum > 2 * halfCount) return false;
+            double east = sample.east, south = sample.south, ratio = sample.ratio;
+            int begin = extend(x, y, east, south, ratio, -1, halfCount, Math.min(minimum, halfCount));
+            int length = halfCount - begin;
+            if (length >= minimum) return true;
+            int end = extend(x, y, east, south, ratio, 1, begin, Math.min(minimum-length, halfCount));
+            return end - begin >= minimum;
         }
 
         private void put(int index, double x, double y, double t, double ratio) {
@@ -194,6 +338,14 @@ final class NativeOutdoorWindMotion {
             vertices[i + 1] = (float) y;
             vertices[i + 2] = (float) t;
             vertices[i + 3] = (float) ratio;
+            if (focused) {
+                int b = index / LOOP_BLOCK * 4;
+                float fx = vertices[i], fy = vertices[i + 1];
+                loopBounds[b] = Math.min(loopBounds[b], fx);
+                loopBounds[b + 1] = Math.min(loopBounds[b + 1], fy);
+                loopBounds[b + 2] = Math.min(loopBounds[b + 2], -fx);
+                loopBounds[b + 3] = Math.min(loopBounds[b + 3], -fy);
+            }
         }
 
         private boolean flow(double x, double y) {
@@ -202,11 +354,12 @@ final class NativeOutdoorWindMotion {
 
         /** Midpoint integration of the unit tangent. Use the unnormalized midpoint speed
          * for travel time. Never walk through a solid or reverse across a stagnation point. */
-        private int extend(double x, double y, double east, double south, double ratio, int sign, int begin) {
+        private int extend(double x, double y, double east, double south, double ratio,
+                           int sign, int begin, int steps) {
             int index = halfCount;
             double t = 0;
             double ds = step * sign;
-            for (int i = 0; i < halfCount && i * step < distanceLimit; i++) {
+            for (int i = 0; i < steps && i * step < distanceLimit; i++) {
                 if (occupancy != null && (i & 31) == 0 && Thread.currentThread().isInterrupted()) break;
                 double half = ds * .5 / ratio;
                 if (!flow(x + east * half, y + south * half)) break;
@@ -249,9 +402,20 @@ final class NativeOutdoorWindMotion {
         /** Stop before circling an already traced loop, including the other half. */
         private boolean revisits(double x, double y, int first, int last) {
             double near = step * step * .81;
-            for (int i = first * STRIDE; i <= last * STRIDE; i += STRIDE) {
-                double dx = x - vertices[i], dy = y - vertices[i + 1];
-                if (dx * dx + dy * dy < near) return true;
+            for (int start = first; start <= last;) {
+                int block = start / LOOP_BLOCK;
+                int end = Math.min(last, (block + 1) * LOOP_BLOCK - 1);
+                int b = block * 4;
+                double dx = Math.max(0, Math.max(loopBounds[b] - x, x + loopBounds[b + 2]));
+                double dy = Math.max(0, Math.max(loopBounds[b + 1] - y, y + loopBounds[b + 3]));
+                if (dx * dx + dy * dy < near) {
+                    for (int i = start * STRIDE; i <= end * STRIDE; i += STRIDE) {
+                        dx = x - vertices[i];
+                        dy = y - vertices[i + 1];
+                        if (dx * dx + dy * dy < near) return true;
+                    }
+                }
+                start = end + 1;
             }
             return false;
         }

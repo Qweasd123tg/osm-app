@@ -93,6 +93,138 @@ public final class NativeWindSolverPressureTest {
         }
     }
 
+    @Test public void openVerticalProfileKeepsTheMeteorologicalDirectionAndHeightReference() throws Exception {
+        var g = grid(35);
+        var field = solve(g, 225);
+        double[] heights = {1.75, 5.25, 10, 17, 27, 42, 66, 103};
+        assertEquals(heights.length, NativeOutdoorWindSolver.LEVEL_COUNT);
+        assertEquals(0, field.quality().iterations());
+        for (int level = 0; level < heights.length; level++) {
+            assertEquals(heights[level], NativeOutdoorWindSolver.height(level), 0);
+            double ratio = Math.log1p(heights[level] / .5) / Math.log1p(1.75 / .5);
+            assertEquals(ratio, NativeOutdoorWindSolver.ambientRatio(level), 0);
+            assertEquals((g.width() + 1) * g.height(), field.eastFaces(level).length);
+            assertEquals(g.width() * (g.height() + 1), field.southFaces(level).length);
+            for (double x : new double[]{.001, 20.2, g.width() - .001}) {
+                for (double y : new double[]{.001, 15.6, g.height() - .001}) {
+                    var sample = field.sampleGrid(x, y, level);
+                    assertFalse(sample.blocked());
+                    assertEquals(ratio, sample.ratio(), 1e-6);
+                    assertEquals(ratio / Math.sqrt(2), sample.east(), 1e-6);
+                    assertEquals(-ratio / Math.sqrt(2), sample.south(), 1e-6);
+                }
+            }
+        }
+        var location = point(g, 15.25, 25.6);
+        assertEquals(field.sample(location.longitude(), location.latitude()),
+            field.sample(location.longitude(), location.latitude(), 0));
+        assertSame(field.eastFaces(), field.eastFaces(0));
+        assertSame(field.southFaces(), field.southFaces(0));
+        assertNull(field.sampleGrid(3.5, 3.5, -1));
+        assertNull(field.sampleGrid(3.5, 3.5, heights.length));
+        assertNull(field.sampleGrid(-.01, 3.5, 4));
+        assertNull(field.sampleGrid(g.width(), 3.5, 4));
+        assertNull(field.sampleGrid(Double.NaN, 3.5, 4));
+    }
+
+    @Test public void raisedBuildingBlocksOnlyItsOwnSlicesAndPressureCorrectsAirAboveIt() throws Exception {
+        var g = grid(72);
+        var outline = box(g, 31, 28, 10, 16, 38);
+        var building = new NativeOutdoorWindSolver.Footprint(outline.rings(), 38, 8);
+        var field = solve(g, 245, building);
+        assertTrue(field.quality().iterations() > 0);
+        // The underpass, rooftop and all solid floor levels share one pressure
+        // field. Signed bits include the highest layer in the tall tower test.
+        for (int level = 0; level < NativeOutdoorWindSolver.LEVEL_COUNT; level++) {
+            double z = NativeOutdoorWindSolver.height(level);
+            boolean blocked = z >= 8 && z < 38;
+            assertEquals("at " + z + "m", blocked, field.sampleGrid(35.5, 35.5, level).blocked());
+            if (blocked) {
+                for (double y = 28.02; y < 44; y += .47) {
+                    assertEquals(0, field.sampleGrid(31 - 1e-5, y, level).east(), 1e-4);
+                    assertEquals(0, field.sampleGrid(41 + 1e-5, y, level).east(), 1e-4);
+                }
+                for (double x = 31.02; x < 41; x += .39) {
+                    assertEquals(0, field.sampleGrid(x, 28 - 1e-5, level).south(), 1e-4);
+                    assertEquals(0, field.sampleGrid(x, 44 + 1e-5, level).south(), 1e-4);
+                }
+            }
+        }
+        assertTrue(field.sampleGrid(35.5, 35.5, 0).ratio() > .03);
+        assertTrue(field.sampleGrid(35.5, 35.5, 5).ratio() > .20);
+        var upperField = field.sampleGrid(35.5, 35.5, 5);
+        double referenceEast = -Math.sin(Math.toRadians(245)) * NativeOutdoorWindSolver.ambientRatio(5);
+        assertTrue("The rooftop slice must include the shared pressure correction",
+            Math.abs(upperField.east() - referenceEast) > .005);
+        var tower = solve(g, 270, box(g, 31, 28, 10, 16, 125));
+        assertTrue(tower.sampleGrid(35.5, 35.5, 7).blocked());
+        assertEquals(0, tower.sampleGrid(31 - 1e-5, 35.5, 7).east(), 1e-4);
+        assertFalse(tower.sampleGrid(18.5, 16.5, 7).blocked());
+    }
+
+    @Test public void renderingSlicesReuseTheVolumeWithTheirOwnOpenWindReference() throws Exception {
+        var g = grid(42);
+        var outline = box(g, 16, 12, 5, 14, 42);
+        var overhang = new NativeOutdoorWindSolver.Footprint(outline.rings(), 42, 10);
+        var field = solve(g, 225, overhang, box(g, 29, 10, 3, 7, 125));
+        byte[] originalSolid = field.solid().clone();
+        var quality = field.quality();
+        assertSame(field, field.slice(0));
+        for (int level = 0; level < NativeOutdoorWindSolver.LEVEL_COUNT; level++) {
+            var slice = field.slice(level);
+            double ambient = NativeOutdoorWindSolver.ambientRatio(level);
+            double height = NativeOutdoorWindSolver.height(level);
+            assertSame(quality, slice.quality());
+            assertEquals(field.blocks(), slice.blocks());
+            assertEquals(height >= 10 && height < 42, slice.sampleGrid(18.5, 17.5).blocked());
+            assertTrue(slice.sampleGrid(30.5, 13.5).blocked());
+            assertEquals(height < 10 || height >= 42, slice.passableGridSegment(12, 17.5, 24, 17.5));
+            assertNull(slice.sampleGrid(g.width(), 17.5));
+            assertNull(slice.sampleGrid(-1e-5, 17.5));
+            float[] u = field.eastFaces(level), v = field.southFaces(level);
+            for (int i = 0; i < u.length; i++) assertEquals(u[i] / ambient, slice.eastFaces()[i], 1e-6);
+            for (int i = 0; i < v.length; i++) assertEquals(v[i] / ambient, slice.southFaces()[i], 1e-6);
+            var velocity = new NativeOutdoorWindSolver.Velocity();
+            for (int y = 0; y < g.height(); y++) {
+                for (int x = 0; x < g.width(); x++) {
+                    int p = y * g.width() + x;
+                    var centre = slice.sampleGrid(x + .5, y + .5);
+                    assertEquals((originalSolid[p] & (1 << level)) != 0, (slice.solid()[p] & 1) != 0);
+                    assertEquals(centre.blocked() ? Double.NaN : centre.east(), slice.east()[p], 1e-6);
+                    assertEquals(centre.blocked() ? Double.NaN : centre.south(), slice.south()[p], 1e-6);
+                    for (double offset : new double[]{.01, .37, .99}) {
+                        double px = x + offset, py = y + 1 - offset;
+                        var original = field.sampleGrid(px, py, level);
+                        var rendered = slice.sampleGrid(px, py);
+                        assertEquals(original.blocked(), rendered.blocked());
+                        assertEquals(original.east() / ambient, rendered.east(), 1e-6);
+                        assertEquals(original.south() / ambient, rendered.south(), 1e-6);
+                        assertEquals(original.ratio() / ambient, rendered.ratio(), 1e-6);
+                        assertEquals(!rendered.blocked(), slice.velocityAt(px, py, velocity));
+                        if (!rendered.blocked()) {
+                            assertEquals(rendered.east(), velocity.east, 1e-12);
+                            assertEquals(rendered.south(), velocity.south, 1e-12);
+                            assertEquals(rendered.ratio(), velocity.ratio, 1e-12);
+                        }
+                    }
+                }
+            }
+        }
+        assertArrayEquals(originalSolid, field.solid());
+    }
+
+    @Test public void elevatedOpenSlicesRemainAmbientAtEveryLevel() throws Exception {
+        var field = solve(grid(30), 315);
+        for (int level = 0; level < NativeOutdoorWindSolver.LEVEL_COUNT; level++) {
+            var slice = field.slice(level);
+            var sample = slice.sampleGrid(10.7, 11.3);
+            assertEquals(1, sample.ratio(), 1e-6);
+            assertEquals(1 / Math.sqrt(2), sample.east(), 1e-6);
+            assertEquals(1 / Math.sqrt(2), sample.south(), 1e-6);
+            assertEquals(0, slice.blocks());
+        }
+    }
+
     @Test public void collisionCheckDetectsCrossingThinWallAndTouchedCorners() throws Exception {
         var g = grid(30);
         var field = solve(g, 270, box(g, 14, 5, 1, 16, 20));

@@ -71,6 +71,11 @@ final class NativeWindMesh {
 
     NativeWindMesh() { theme(false); }
 
+    void inherit(NativeWindMesh outgoing, Result before, Result after, double metres) {
+        ribbons.inherit(outgoing.ribbons, before, after, metres);
+        highlight.inherit(outgoing.highlight, before, after, metres);
+    }
+
     private void theme(boolean dark) {
         night = dark;
         for (int i = 0; i < palette.length; i++) palette[i] = color(i / 96., dark);
@@ -123,7 +128,7 @@ final class NativeWindMesh {
     void draw(Result data, NativeWindViewport view, Reading reading, Mode mode, boolean volumes,
               float density, boolean dark, boolean moving, double metres, float opacity, Sink sink,
               Trail selected) {
-        if (reading.calm() || opacity <= 0 || data.trails().length == 0 && selected == null) return;
+        if (reading.calm() || opacity <= 0 || !data.hasPaths() && selected == null) return;
         this.density = density;
         this.sink = sink;
         this.mode = mode;
@@ -136,8 +141,8 @@ final class NativeWindMesh {
         double brightness = (mode == Mode.SPEED ? .84 : .94) * (selected == null ? 1 : .70);
         double seedFraction = Math.min(1, spacing * spacing / (desired * desired));
         try {
-            if (mode == Mode.FLOW && moving && data.lines().length > 0) {
-                ribbons.draw(this, data.lines(), projection, view, data.plan(), density, now,
+            if ((mode == Mode.FLOW && moving || data.trails().length == 0) && data.lines().length > 0) {
+                ribbons.draw(this, data.lines(), projection, view, data.plan(), density, moving ? now : 0,
                     (float)brightness * opacity);
             } else {
                 ribbons.clear();
@@ -168,7 +173,7 @@ final class NativeWindMesh {
         // Time is interpolated from the solved local velocity. Keep the arrow glyph
         // readable even when little air reaches a sheltered yard. Its length is a
         // visual cue only and does not determine how far its head moves per second.
-        int anchor = trail.segment(0);
+        int anchor = trail.anchor();
         float strength = Math.max(.09f, Math.min(2f, path[anchor + 3]));
         float zoom = scale;
         if (pitched) {

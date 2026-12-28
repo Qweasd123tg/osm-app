@@ -32,8 +32,8 @@ android {
         applicationId = "app.sloi.map"
         minSdk = 26
         targetSdk = 36
-        versionCode = 59
-        versionName = "0.7.35"
+        versionCode = 60
+        versionName = "0.7.36"
         buildConfigField("boolean", "NATIVE_LAYER_BENCHMARK", (!sloiVulkan && !sloiRustAbis.isNullOrEmpty()).toString())
         buildConfigField("boolean", "SLOI_VULKAN", sloiVulkan.toString())
         buildConfigField("boolean", "SLOI_SLINT", sloiSlint.toString())

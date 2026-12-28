@@ -34,7 +34,9 @@ final class NativeWindProjection {
         int count = w * h * (levels.length - 1);
         if (count > MAX_CELLS || speed.length != count || mobility.length != count) return null;
 
-        float[] u = new float[(w + 1) * h], v = new float[w * (h + 1)];
+        int layers = levels.length - 1;
+        int eastSize = (w + 1) * h, southSize = w * (h + 1);
+        float[] u = new float[eastSize * layers], v = new float[southSize * layers];
         double[] quality = new double[4];
         try {
             boolean result = projectNative(w, h, grid.cell(), levels, speed, mobility, east, south,
@@ -42,11 +44,22 @@ final class NativeWindProjection {
             if (owner.isInterrupted()) throw new InterruptedException();
             if (!result) return null;
             var q = new NativeOutdoorWindPressure.Quality((int) quality[0], quality[1], quality[2], quality[3]);
-            return new NativeOutdoorWindPressure.Ground(u, v, q);
+            return new NativeOutdoorWindPressure.Ground(
+                splitLevels(u, layers, eastSize), splitLevels(v, layers, southSize), q);
         } catch (LinkageError unavailable) {
             available = false;
             return null;
         }
+    }
+
+    // JNI transfers two contiguous buffers, then each slice is owned by the
+    // field. This keeps legacy ground arrays small and the sampler independent
+    // of native memory lifetime.
+    private static float[][] splitLevels(float[] data, int layers, int size) {
+        if (layers == 1) return new float[][]{data};
+        float[][] result = new float[layers][size];
+        for (int z = 0; z < layers; z++) System.arraycopy(data, z * size, result[z], 0, size);
+        return result;
     }
 
     static NativeOutdoorWindPressure.Ground solve(NativeOutdoorWindSolver.Grid grid,

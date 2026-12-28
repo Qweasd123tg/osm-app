@@ -38,6 +38,13 @@ public class NativeWindBuildingsTest {
             point(grid,x,y+height),point(grid,x,y));
     }
 
+    private static NativeOutdoorWindSolver.Grid movedGrid(NativeOutdoorWindSolver.Grid grid, double cells) {
+        double lon = grid.lon() + grid.dx() * cells;
+        lon -= 360 * Math.floor((lon + 180) / 360);
+        return new NativeOutdoorWindSolver.Grid(lon, grid.lat(), grid.cell(), grid.dx(), grid.dy(),
+            grid.width(), grid.height());
+    }
+
     private static Feature polygon(List<Point> exterior) {
         return Feature.fromGeometry(Polygon.fromLngLats(List.of(exterior)));
     }
@@ -88,6 +95,75 @@ public class NativeWindBuildingsTest {
         upper.addNumberProperty("render_height", 22);
         upper.addNumberProperty("render_min_height", 10);
         assertEquals(2, NativeWindBuildings.collect(GRID, List.of(first, upper), null).size());
+    }
+
+    @Test public void canonicalSelectionsDistinguishLossFromAdditionalTilesAndDuplicates() throws Exception {
+        Feature a = polygon(rectangle(GRID, 34, 20, 9, 12));
+        Feature b = polygon(rectangle(GRID, 62, 45, 8, 10));
+        Feature c = polygon(rectangle(GRID, 15, 60, 9, 10));
+        Feature d = polygon(rectangle(GRID, 45, 70, 9, 9));
+        var empty = NativeWindBuildings.collectSelection(GRID, List.of(), null, false);
+        var partial = NativeWindBuildings.collectSelection(GRID, List.of(a), null, false);
+        var full = NativeWindBuildings.collectSelection(GRID, List.of(a, b), null, false);
+        var restored = NativeWindBuildings.collectSelection(GRID, List.of(b, a, b), null, false);
+        var replaced = NativeWindBuildings.collectSelection(GRID, List.of(a, c), null, false);
+        var expanded = NativeWindBuildings.collectSelection(GRID, List.of(a, c, d), null, false);
+        Feature taller = polygon(rectangle(GRID, 34, 20, 9, 12));
+        taller.addNumberProperty("render_height", 24);
+        var heightChanged = NativeWindBuildings.collectSelection(GRID, List.of(taller, b), null, false);
+        assertEquals(NativeWindBuildings.Origin.NONE, empty.origin());
+        assertEquals(NativeWindBuildings.Origin.VECTOR, full.origin());
+        assertFalse(partial.losesBuildingsFrom(empty));
+        assertFalse(full.losesBuildingsFrom(partial));
+        assertEquals(full, restored);
+        assertTrue(restored.sameGeometry(full));
+        assertFalse(restored.losesBuildingsFrom(full));
+        assertTrue(empty.losesBuildingsFrom(full));
+        assertTrue(partial.losesBuildingsFrom(full));
+        assertTrue(replaced.losesBuildingsFrom(full));
+        assertTrue(expanded.losesBuildingsFrom(full));
+        assertTrue(heightChanged.losesBuildingsFrom(full));
+    }
+
+    @Test public void shiftedGridChecksOccupancyInsideTheSharedWindow() throws Exception {
+        var moved = movedGrid(GRID, 35);
+        Feature leaving = polygon(rectangle(GRID, 5, 10, 10, 10));
+        Feature keep = polygon(rectangle(GRID, 50, 20, 20, 15));
+        // The left and right polygons are cut differently by the old and new
+        // padded boundaries. Only their occupied parts inside the common
+        // rectangle may cause a confirmation delay.
+        Feature left = polygon(rectangle(GRID, 25, 50, 20, 15));
+        Point corner = point(GRID, 92, 52);
+        Feature right = polygon(List.of(corner, point(GRID, 117, 60), point(GRID, 97, 72), corner));
+        var old = NativeWindBuildings.collectSelection(GRID, List.of(leaving, keep, left, right), null, false);
+        var complete = NativeWindBuildings.collectSelection(moved, List.of(keep, left, right), null, false);
+        assertTrue(complete.losesBuildingsFrom(old)); // Raw sets differ because the windows differ.
+        assertFalse(NativeWindBuildings.losesBuildingsInOverlap(complete, moved, old, GRID));
+        var keepAndRight = NativeWindBuildings.collectSelection(moved, List.of(keep, right), null, false);
+        assertTrue(NativeWindBuildings.losesBuildingsInOverlap(keepAndRight, moved, old, GRID));
+        var keepAndLeft = NativeWindBuildings.collectSelection(moved, List.of(keep, left), null, false);
+        assertTrue(NativeWindBuildings.losesBuildingsInOverlap(keepAndLeft, moved, old, GRID));
+        var far = movedGrid(GRID, 150);
+        var other = NativeWindBuildings.collectSelection(far, List.of(polygon(rectangle(far, 40, 35, 8, 8))),
+            null, false);
+        assertFalse(NativeWindBuildings.losesBuildingsInOverlap(other, far, old, GRID));
+    }
+
+    @Test public void shiftedGridRecognizesSplitTileFragmentsAcrossTheDateLine() throws Exception {
+        var grid = NativeOutdoorWindSolver.grid(179.9998, 0, 300, 300, 100);
+        var moved = movedGrid(grid, 20);
+        assertTrue(moved.lon() < -179);
+        Feature entire = polygon(rectangle(grid, 45, 50, 72, 10));
+        var old = NativeWindBuildings.collectSelection(grid, List.of(entire), null, false);
+        Feature first = polygon(rectangle(grid, 45, 50, 20, 10));
+        Feature second = polygon(rectangle(grid, 65, 50, 52, 10));
+        var both = NativeWindBuildings.collectSelection(moved, List.of(first, second), null, false);
+        assertFalse(NativeWindBuildings.losesBuildingsInOverlap(both, moved, old, grid));
+        var incomplete = NativeWindBuildings.collectSelection(moved, List.of(first), null, false);
+        assertTrue(NativeWindBuildings.losesBuildingsInOverlap(incomplete, moved, old, grid));
+        second.addNumberProperty("render_min_height", 5);
+        var raised = NativeWindBuildings.collectSelection(moved, List.of(first, second), null, false);
+        assertTrue(NativeWindBuildings.losesBuildingsInOverlap(raised, moved, old, grid));
     }
 
     @Test public void outOfViewFeaturesDoNotConsumeTheLocalBudget() throws Exception {
@@ -174,16 +250,23 @@ public class NativeWindBuildingsTest {
         try {
             Feature visible = polygon(rectangle(grid,40,40,10,10));
             visible.addNumberProperty("render_height", 11);
-            var local = NativeWindBuildings.fromBasemap(grid, List.of(visible), store);
+            var selected = NativeWindBuildings.basemapSelection(grid, List.of(visible), store);
+            assertEquals(NativeWindBuildings.Origin.LOCAL, selected.origin());
+            assertTrue(selected.completeLocal());
+            var local = selected.buildings();
             assertEquals(2, local.size());
             assertTrue(local.stream().allMatch(building -> building.top() == 26));
             // Tile update callbacks may repeatedly request the same model. While
             // its geometry is active, the already-decoded immutable list is reused.
             assertSame(local, NativeWindBuildings.fromBasemap(grid, List.of(), store));
             store.deleteArea(PACKAGE_ID);
-            var afterDelete = NativeWindBuildings.fromBasemap(grid, List.of(visible), store);
+            var replacement = NativeWindBuildings.basemapSelection(grid, List.of(visible), store);
+            assertEquals(NativeWindBuildings.Origin.VECTOR, replacement.origin());
+            assertFalse(replacement.completeLocal());
+            var afterDelete = replacement.buildings();
             assertEquals(1, afterDelete.size());
             assertEquals(11, afterDelete.get(0).top(), 0);
+            assertTrue(replacement.losesBuildingsFrom(selected));
         } finally {
             store.close();
         }
@@ -223,10 +306,15 @@ public class NativeWindBuildingsTest {
             assertTrue(store.buildingTiles(display, query).limitedCoverage);
             Feature visible = polygon(rectangle(grid,40,40,10,10));
             visible.addNumberProperty("render_height", 11);
-            var result = NativeWindBuildings.fromBasemap(grid, List.of(visible), store);
+            var selection = NativeWindBuildings.basemapSelection(grid, List.of(visible), store);
+            assertEquals(NativeWindBuildings.Origin.VECTOR, selection.origin());
+            var result = selection.buildings();
             assertEquals(1, result.size());
             assertEquals(11, result.get(0).top(), 0);
-            var fallback = NativeWindBuildings.fromBasemap(grid, List.of(), store);
+            var offline = NativeWindBuildings.basemapSelection(grid, List.of(), store);
+            assertEquals(NativeWindBuildings.Origin.PARTIAL_LOCAL, offline.origin());
+            assertFalse(offline.completeLocal());
+            var fallback = offline.buildings();
             assertEquals(1, fallback.size());
             assertEquals(26, fallback.get(0).top(), 0);
         } finally {

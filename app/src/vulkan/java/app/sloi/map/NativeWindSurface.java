@@ -9,17 +9,18 @@ import org.maplibre.android.style.sources.ImageSource;
 
 import static org.maplibre.android.style.layers.PropertyFactory.*;
 
-/** Georeferenced continuous speed tint below map buildings and symbols. No frame-by-frame uploads. */
+/** Georeferenced speed tint. Street wind goes below buildings and elevated
+ * slices are masked by the solids at their own height, including over roofs. */
 final class NativeWindSurface {
     private static final String ID = "native-wind-speed";
     private ImageSource source;
-    private RasterLayer layer;
-    private NativeOutdoorWindField.Result shown;
+    private RasterLayer layer, street, upper;
+    private byte[] shown;
     private boolean visible, night;
 
     void detach() {
         source = null;
-        layer = null;
+        layer = street = upper = null;
         shown = null;
         visible = false;
     }
@@ -32,7 +33,7 @@ final class NativeWindSurface {
 
     void show(Style style, NativeOutdoorWindField.Result field, boolean dark) {
         if (field == null || field.ratios() == null || style == null) { hide(); return; }
-        if (visible && shown == field && night == dark) return;
+        if (visible && shown == field.ratios() && night == dark) return;
         night = dark;
         var g = field.model().grid();
         int w = g.width(), h = g.height();
@@ -54,17 +55,26 @@ final class NativeWindSurface {
         Bitmap bitmap = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
         if (source == null) {
             source = new ImageSource(ID, bounds, bitmap);
-            layer = new RasterLayer(ID, ID).withProperties(rasterFadeDuration(0f));
             style.addSource(source);
-            // Above roads, below extrusions and text. A street is part of the speed field.
-            if (style.getLayer("basemap-volumes") != null) style.addLayerBelow(layer, "basemap-volumes");
-            else style.addLayer(layer);
         } else {
             source.setCoordinates(bounds);
             source.setImage(bitmap);
-            if (!visible) layer.setProperties(visibility("visible"));
         }
+        boolean above = field.level() > 0;
+        RasterLayer target = above ? upper : street;
+        if (visible && layer != target) layer.setProperties(visibility("none"));
+        if (target == null) {
+            // Two draw orders, one shared bitmap. A layer is only added if
+            // its height range is actually requested.
+            target = new RasterLayer(above ? ID+"-upper" : ID, ID).withProperties(rasterFadeDuration(0f));
+            if (style.getLayer("basemap-volumes") == null) style.addLayer(target);
+            else if (above) style.addLayerAbove(target, "basemap-volumes");
+            else style.addLayerBelow(target, "basemap-volumes");
+            if (above) upper = target;
+            else street = target;
+        } else if (!visible || target != layer) target.setProperties(visibility("visible"));
+        layer = target;
         visible = true;
-        shown = field;
+        shown = field.ratios();
     }
 }

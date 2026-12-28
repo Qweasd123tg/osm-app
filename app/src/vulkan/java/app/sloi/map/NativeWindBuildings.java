@@ -6,6 +6,7 @@ import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableSet;
@@ -36,6 +37,99 @@ final class NativeWindBuildings {
 
     private NativeWindBuildings() {}
 
+    enum Origin { NONE, CITY, LOCAL, VECTOR, PARTIAL_LOCAL }
+
+    /** A complete result from one source, including normalized and clipped footprints. */
+    record Selection(Origin origin, List<NativeOutdoorWindSolver.Footprint> buildings) {
+        static final Selection EMPTY = new Selection(Origin.NONE, Collections.emptyList());
+
+        boolean sameGeometry(Selection other) {
+            return other != null && buildings.equals(other.buildings);
+        }
+
+        boolean completeLocal() { return origin == Origin.CITY || origin == Origin.LOCAL; }
+
+        /** A new tile may add geometry, but replacing a previously visible
+         * building also removes its old footprint, even with equal counts. */
+        boolean losesBuildingsFrom(Selection previous) {
+            if (previous == null || previous.buildings.isEmpty() || sameGeometry(previous)) return false;
+            if (buildings.size() < previous.buildings.size()) return true;
+            return !new HashSet<>(buildings).containsAll(previous.buildings);
+        }
+    }
+
+    private static Selection selection(Origin origin, List<NativeOutdoorWindSolver.Footprint> buildings) {
+        return buildings.isEmpty() ? Selection.EMPTY : new Selection(origin, buildings);
+    }
+
+    private record Volume(Geometry polygon, double top, double base) {}
+
+    /**
+     * Compare only the shared interior of two grids. The canonical lists are
+     * clipped to different padded extents, so a missing polygon can merely
+     * have moved out of the solve window or have been split by the new boundary.
+     */
+    static boolean losesBuildingsInOverlap(Selection current, NativeOutdoorWindSolver.Grid next,
+            Selection previous, NativeOutdoorWindSolver.Grid old) throws InterruptedException {
+        checkInterrupted();
+        if (previous == null || previous.buildings.isEmpty()) return false;
+        if (next.equals(old)) return current.losesBuildingsFrom(previous);
+        // Put both extents in the same unwrapped longitude world, including
+        // moves across the date line. Ignore padding used by the footprint clipper.
+        Envelope shared = core(next, next.lon()).intersection(core(old, next.lon()));
+        if (shared.isNull() || !(shared.getArea() > 0)) return false;
+        Geometry clip = GF.toGeometry(shared);
+        Domain domain = new Domain(next);
+        var exact = new HashSet<>(current.buildings);
+        STRtree index = null;
+        // Allow only numerical slivers from re-clipping oblique boundaries.
+        // The absolute tolerance is a millionth of a cell's area.
+        double areaTolerance = Math.min(next.dx() * next.dy(), old.dx() * old.dy()) * 1e-6;
+        for (NativeOutdoorWindSolver.Footprint footprint : previous.buildings) {
+            checkInterrupted();
+            if (exact.contains(footprint)) continue;
+            Geometry polygon = domain.polygon(footprint.rings());
+            if (polygon == null || !shared.intersects(polygon.getEnvelopeInternal())) continue;
+            try {
+                Geometry remaining = shared.contains(polygon.getEnvelopeInternal()) ? polygon
+                    : OnDeviceSceneEngine.safeIntersection(polygon, clip);
+                double tolerance = Math.max(areaTolerance, remaining.getArea() * 1e-9);
+                if (remaining.getArea() <= tolerance) continue;
+                // Build the index only if a previously occupied footprint in
+                // the shared window actually disappeared from the exact set.
+                if (index == null) {
+                    index = new STRtree();
+                    for (NativeOutdoorWindSolver.Footprint item : current.buildings) {
+                        checkInterrupted();
+                        Geometry part = domain.polygon(item.rings());
+                        if (part != null && shared.intersects(part.getEnvelopeInternal()))
+                            index.insert(part.getEnvelopeInternal(), new Volume(part, item.top(), item.base()));
+                    }
+                    index.build();
+                }
+                for (Object item : index.query(remaining.getEnvelopeInternal())) {
+                    checkInterrupted();
+                    var volume = (Volume) item;
+                    if (volume.top != footprint.top() || volume.base != footprint.base()) continue;
+                    remaining = OnDeviceSceneEngine.safeDifference(remaining, volume.polygon);
+                    if (remaining.getArea() <= tolerance) break;
+                }
+                if (remaining.getArea() > tolerance) return true;
+            } catch (RuntimeException invalidGeometry) {
+                // This comparison could not establish coverage. Ask the
+                // source again before using a potentially incomplete replacement.
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Envelope core(NativeOutdoorWindSolver.Grid grid, double nearLongitude) {
+        double lon = nearLongitude + wrap(grid.lon() - nearLongitude);
+        double x = grid.width() * .5 * grid.dx(), y = grid.height() * .5 * grid.dy();
+        return new Envelope(lon - x, lon + x, grid.lat() - y, grid.lat() + y);
+    }
+
     private record Building(Polygon polygon, double top, double base, boolean part, double distance) {}
     private record LocalGeometry(String id, NativeOutdoorWindSolver.Grid grid, boolean limited,
             WeakReference<List<NativeOutdoorWindSolver.Footprint>> buildings) {}
@@ -51,8 +145,20 @@ final class NativeWindBuildings {
 
     static List<NativeOutdoorWindSolver.Footprint> collect(NativeOutdoorWindSolver.Grid grid,
             List<Feature> vector, NativeOffline offline) throws InterruptedException {
+        return collectSelection(grid, vector, offline, false).buildings();
+    }
+
+    static Selection collectSelection(NativeOutdoorWindSolver.Grid grid, List<Feature> vector,
+            NativeOffline offline, boolean refreshLocal) throws InterruptedException {
         checkInterrupted();
         Domain domain = new Domain(grid);
+        OfflineBasemapStore basemap = offline == null ? null : offline.basemap();
+        if (refreshLocal && basemap != null) {
+            // The explicit refresh is processed on the same serial worker as
+            // all prior requests. An old interrupted job cannot repopulate this
+            // entry after the invalidation.
+            synchronized (LOCAL_CACHE) { LOCAL_CACHE.remove(basemap); }
+        }
         // CityPackStore returns a selection only when the entire domain is covered.
         // OSM building parts are more detailed than the same outlines in vector tiles.
         if (offline != null && domain.validForOffline()) {
@@ -64,7 +170,7 @@ final class NativeWindBuildings {
                 checkInterrupted();
                 if (pack != null) {
                     List<NativeOutdoorWindSolver.Footprint> buildings = fromCity(domain, pack.features);
-                    if (!buildings.isEmpty()) return buildings;
+                    if (!buildings.isEmpty()) return selection(Origin.CITY, buildings);
                 }
             } catch (IOException | RuntimeException invalid) {
                 checkInterrupted();
@@ -72,18 +178,23 @@ final class NativeWindBuildings {
             }
         }
 
-        return fromBasemap(domain, vector, offline == null ? null : offline.basemap());
+        return basemapSelection(domain, vector, basemap);
     }
 
     static List<NativeOutdoorWindSolver.Footprint> fromBasemap(NativeOutdoorWindSolver.Grid grid,
             List<Feature> vector, OfflineBasemapStore basemap) throws InterruptedException {
-        return fromBasemap(new Domain(grid), vector, basemap);
+        return basemapSelection(grid, vector, basemap).buildings();
     }
 
-    private static List<NativeOutdoorWindSolver.Footprint> fromBasemap(Domain domain,
+    static Selection basemapSelection(NativeOutdoorWindSolver.Grid grid, List<Feature> vector,
+            OfflineBasemapStore basemap) throws InterruptedException {
+        return basemapSelection(new Domain(grid), vector, basemap);
+    }
+
+    private static Selection basemapSelection(Domain domain,
             List<Feature> vector, OfflineBasemapStore basemap) throws InterruptedException {
         checkInterrupted();
-        if (basemap == null || !domain.validForOffline()) return fromVector(domain, vector);
+        if (basemap == null || !domain.validForOffline()) return selection(Origin.VECTOR, fromVector(domain, vector));
 
         OfflineBasemapStore.BuildingTiles tiles = null;
         try {
@@ -96,15 +207,16 @@ final class NativeWindBuildings {
         }
         if (tiles != null && !tiles.limitedCoverage) {
             List<NativeOutdoorWindSolver.Footprint> local = readBasemap(domain, basemap, tiles);
-            if (!local.isEmpty()) return local;
+            if (!local.isEmpty()) return selection(Origin.LOCAL, local);
         }
 
         List<NativeOutdoorWindSolver.Footprint> visible = fromVector(domain, vector);
-        if (!visible.isEmpty()) return visible;
+        if (!visible.isEmpty()) return selection(Origin.VECTOR, visible);
         // A partially covered installed map is useful if the renderer has no
         // buildings yet. Avoid decoding partial coverage when visible data exists.
-        if (tiles != null && tiles.limitedCoverage) return readBasemap(domain, basemap, tiles);
-        return Collections.emptyList();
+        if (tiles != null && tiles.limitedCoverage)
+            return selection(Origin.PARTIAL_LOCAL, readBasemap(domain, basemap, tiles));
+        return Selection.EMPTY;
     }
 
     private static List<NativeOutdoorWindSolver.Footprint> readBasemap(Domain domain,

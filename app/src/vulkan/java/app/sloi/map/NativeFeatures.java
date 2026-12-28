@@ -306,7 +306,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         transportPanel.inspectingWind(show);
     }
     public boolean back() {
-        return outdoor.collapseWind() || places.back() || transportPanel.back() || guidance.back() || outdoor.back();
+        return outdoor.windBack() || places.back() || transportPanel.back() || guidance.back() || outdoor.back();
     }
     public boolean inspectVehicle(LabTransit.Vehicle vehicle,LabTransit.Line line,boolean navigating) {
         cancelMapLocate();

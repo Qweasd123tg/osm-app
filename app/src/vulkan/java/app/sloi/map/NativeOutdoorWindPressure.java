@@ -15,7 +15,14 @@ final class NativeOutdoorWindPressure {
     private static final double MIN_RESIDUAL = .0015;
 
     record Quality(int iterations, double initialRms, double residualRms, double maxGroundDivergence) {}
-    record Ground(float[] eastFaces, float[] southFaces, Quality quality) {}
+    // Faces are stored per layer, bottom first. Existing ground consumers
+    // retain exactly the same arrays and staggered layout.
+    record Ground(float[][] eastLevels, float[][] southLevels, Quality quality) {
+        float[] eastFaces() { return eastLevels[0]; }
+        float[] southFaces() { return southLevels[0]; }
+        float[] eastFaces(int level) { return eastLevels[level]; }
+        float[] southFaces(int level) { return southLevels[level]; }
+    }
 
     private final int w, h, size, layers, length;
     private final float[] speed, mobility, diagonal, inversePivot, up, thickness;
@@ -270,25 +277,37 @@ final class NativeOutdoorWindPressure {
         return ground(step, initial, error);
     }
 
-    private Ground ground(int step, double initial, double error) {
-        float[] u = new float[(w + 1) * h], v = new float[w * (h + 1)];
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                int p = y * w + x;
-                if (speed[p] == 0) continue;
-                int e = y * (w + 1) + x;
-                if (x == 0) u[e] = (float) (speed[p] * east - 2 * mobility[p] * pressure[p]);
-                if (x == w - 1) u[e + 1] = (float) (speed[p] * east + 2 * mobility[p] * pressure[p]);
-                else if (speed[p + 1] != 0) {
-                    u[e + 1] = (float) (.5 * (speed[p] + speed[p + 1]) * east + eastWeight[p] / thickness[0] * (pressure[p] - pressure[p + 1]));
-                }
-                if (y == 0) v[p] = (float) (speed[p] * south - 2 * mobility[p] * pressure[p]);
-                if (y == h - 1) v[p + w] = (float) (speed[p] * south + 2 * mobility[p] * pressure[p]);
-                else if (speed[p + w] != 0) {
-                    v[p + w] = (float) (.5 * (speed[p] + speed[p + w]) * south + southWeight[p] / thickness[0] * (pressure[p] - pressure[p + w]));
+    private Ground ground(int step, double initial, double error) throws InterruptedException {
+        float[][] eastLevels = new float[layers][(w + 1) * h];
+        float[][] southLevels = new float[layers][w * (h + 1)];
+        // Reconstruct every horizontal layer from the same final pressure.
+        for (int z = 0; z < layers; z++) {
+            cancelled();
+            int offset = z * size;
+            float dz = thickness[z];
+            float[] u = eastLevels[z], v = southLevels[z];
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < w; x++) {
+                    int p = y * w + x;
+                    int i = offset + p;
+                    if (speed[i] == 0) continue;
+                    int e = y * (w + 1) + x;
+                    if (x == 0) u[e] = (float) (speed[i] * east - 2 * mobility[i] * pressure[i]);
+                    if (x == w - 1) u[e + 1] = (float) (speed[i] * east + 2 * mobility[i] * pressure[i]);
+                    else if (speed[i + 1] != 0) {
+                        u[e + 1] = (float) (.5 * (speed[i] + speed[i + 1]) * east
+                            + eastWeight[i] / dz * (pressure[i] - pressure[i + 1]));
+                    }
+                    if (y == 0) v[p] = (float) (speed[i] * south - 2 * mobility[i] * pressure[i]);
+                    if (y == h - 1) v[p + w] = (float) (speed[i] * south + 2 * mobility[i] * pressure[i]);
+                    else if (speed[i + w] != 0) {
+                        v[p + w] = (float) (.5 * (speed[i] + speed[i + w]) * south
+                            + southWeight[i] / dz * (pressure[i] - pressure[i + w]));
+                    }
                 }
             }
         }
+        float[] u = eastLevels[0], v = southLevels[0];
         double maxGround = 0;
         // Measure divergence using the final stored face velocities and the
         // vertical flux through each cell's top, independent of PCG updates.
@@ -304,7 +323,7 @@ final class NativeOutdoorWindPressure {
                 maxGround = Math.max(maxGround, Math.abs(divergence));
             }
         }
-        return new Ground(u, v, new Quality(step, initial, error, maxGround));
+        return new Ground(eastLevels, southLevels, new Quality(step, initial, error, maxGround));
     }
 
     private static void cancelled() throws InterruptedException {

@@ -419,6 +419,199 @@ mod tests {
     }
 
     #[test]
+    fn wind_profile_slices_share_a_scale_and_actions_survive_short_windows() {
+        let mut scene = Scene::new(14).unwrap();
+        let mut model = serde_json::json!({
+            "title": "Полевая улица",
+            "detail": "1,5 м/с",
+            "reference": "На 10 м · 5 м/с · З → В",
+            "source": "Задано вручную",
+            "bearing": 90,
+            "header": 80,
+            "referenceHeight": 50,
+            "hours": [{"label":"Сейчас","speed":"5 м/с","selected":true}],
+            "profileAvailable": true,
+            "profileShowing": false,
+            "activeLevel": 0,
+            "profileRowHeight": 28,
+            "profileNote": "Риска — ветер на открытом месте · север ↑",
+            "profileNoteHeight": 24,
+            "levels": [
+                {"height":"103 м","speed":"8 м/с","bearing":90,"band":2,"fraction":1.0,"referenceFraction":0.9},
+                {"height":"66 м","speed":"6 м/с","bearing":45,"band":1,"fraction":0.75,"referenceFraction":0.9},
+                {"height":"42 м","speed":"4 м/с","bearing":0,"band":0,"fraction":0.50,"referenceFraction":0.6},
+                {"height":"27 м","speed":"2 м/с","bearing":20,"band":0,"fraction":0.25,"referenceFraction":0.3},
+                {"height":"17 м","speed":"Здание","bearing":null,"band":1,"fraction":-1.0,"referenceFraction":0.9},
+                {"height":"10 м","speed":"Нет данных","bearing":null,"band":1,"fraction":-1.0,"referenceFraction":0.9},
+                {"height":"5,25 м","speed":"0 м/с","bearing":null,"band":0,"fraction":0.0,"referenceFraction":0.25},
+                {"height":"1,75 м","speed":"1 м/с","bearing":70,"band":0,"fraction":0.125,"referenceFraction":0.18}
+            ]
+        });
+        layout_at(&mut scene, &model.to_string(), 292);
+        assert_eq!(tap(&mut scene, 85., 250., true), 0);
+        assert_eq!(tap(&mut scene, 85., 250., false), 5);
+        assert_eq!(tap(&mut scene, 265., 250., false), 3);
+        model["profileShowing"] = true.into();
+        for flags in [0, 1] {
+            let width = 380;
+            let height = 450;
+            scene.dispatch(
+                Frame {
+                    width,
+                    height,
+                    flags,
+                    ..frame(-1, 0., 0.)
+                },
+                Some(&model.to_string()),
+            );
+            slint::platform::update_timers_and_animations();
+            let mut pixels = vec![Pixel::default(); width * height];
+            scene.window.request_redraw();
+            assert!(scene.window.draw_if_needed(|r| {
+                r.render(&mut pixels, width);
+            }));
+            let strong = if flags == 0 {
+                (166, 90, 16)
+            } else {
+                (255, 183, 107)
+            };
+            let normal = if flags == 0 {
+                (48, 95, 188)
+            } else {
+                (168, 200, 255)
+            };
+            let weak = if flags == 0 {
+                (8, 127, 131)
+            } else {
+                (98, 216, 215)
+            };
+            let colored = |y: usize, expected: (u8, u8, u8)| -> usize {
+                pixels[y * width + 80..y * width + 240]
+                    .iter()
+                    .filter(|p| {
+                        p.red.abs_diff(expected.0) < 12
+                            && p.green.abs_diff(expected.1) < 12
+                            && p.blue.abs_diff(expected.2) < 12
+                    })
+                    .count()
+            };
+            let longest = colored(176, strong);
+            let next = colored(204, normal);
+            let half = colored(232, weak);
+            assert!(longest >= 140 && next > 100 && half > 65);
+            assert!(longest > next && next > half);
+            assert_eq!(colored(176 + 4 * 28, normal), 0);
+            assert_eq!(colored(176 + 6 * 28, weak), 0);
+            let marker = |y: usize| -> bool {
+                let samples = &pixels[y * width + 225..y * width + 232];
+                let core = samples.iter().any(|p| {
+                    p.red < 140
+                        && p.green < 140
+                        && p.blue < 145
+                        && p.red.abs_diff(p.blue) < 55
+                        && p.green.abs_diff(p.blue) < 55
+                });
+                let surround = samples
+                    .iter()
+                    .any(|p| p.red > 185 && p.green > 185 && p.blue > 185);
+                core && surround
+            };
+            assert!(
+                marker(176),
+                "Reference mark is missing on the coloured track"
+            );
+            assert!(marker(204), "Reference mark is missing on the empty track");
+            assert!(!marker(288), "A blocked level drew a reference mark");
+            let selected = if flags == 0 {
+                (215, 228, 255)
+            } else {
+                (53, 72, 102)
+            };
+            let ground = pixels[360 * width + 200];
+            assert!(
+                ground.red.abs_diff(selected.0) < 12
+                    && ground.green.abs_diff(selected.1) < 12
+                    && ground.blue.abs_diff(selected.2) < 12,
+                "Selected ground row needs a tone"
+            );
+        }
+        assert_eq!(tap(&mut scene, 50., 176., true), 0);
+        assert_eq!(tap(&mut scene, 50., 176., false), 207);
+        assert_eq!(tap(&mut scene, 180., 288., false), 203);
+        assert_eq!(tap(&mut scene, 180., 372., false), 200);
+        for (event, x) in [(0, 80.), (2, 110.), (2, 150.), (1, 150.)] {
+            scene.dispatch(
+                Frame {
+                    height: 450,
+                    ..frame(event, x, 176.)
+                },
+                None,
+            );
+        }
+        assert_eq!(
+            scene.result(true) >> 32,
+            0,
+            "Sliding across a row must not select a height"
+        );
+        assert_eq!(tap(&mut scene, 85., 414., false), 5);
+        assert_eq!(tap(&mut scene, 265., 414., false), 4);
+        assert_eq!(tap(&mut scene, 292., 38., false), 7);
+        assert_eq!(tap(&mut scene, 334., 36., false), 2);
+
+        // Folding keeps the active map slice, gives the chart's space back
+        // to the map and turns the same footer into neighboring heights.
+        model["folded"] = true.into();
+        model["profileTitle"] = "Ветер на 1,75 м".into();
+        model["foldedDetail"] = "1 м/с".into();
+        model["lowerLabel"] = "Ниже".into();
+        model["lowerCommand"] = 0.into();
+        model["higherLabel"] = "Выше · 5,25 м".into();
+        model["higherCommand"] = 201.into();
+        layout_at(&mut scene, &model.to_string(), 134);
+        assert_eq!(tap(&mut scene, 90., 100., false), 0);
+        assert_eq!(tap(&mut scene, 270., 100., false), 201);
+        assert_eq!(tap(&mut scene, 292., 38., true), 0);
+        assert_eq!(tap(&mut scene, 292., 38., false), 7);
+        assert_eq!(tap(&mut scene, 334., 36., false), 2);
+        model["activeLevel"] = 7.into();
+        model["profileTitle"] = "Ветер на 103 м".into();
+        model["foldedDetail"] = "8 м/с".into();
+        model["lowerLabel"] = "Ниже · 66 м".into();
+        model["lowerCommand"] = 206.into();
+        model["higherLabel"] = "Выше".into();
+        model["higherCommand"] = 0.into();
+        layout_at(&mut scene, &model.to_string(), 134);
+        assert_eq!(tap(&mut scene, 270., 100., false), 0);
+        assert_eq!(tap(&mut scene, 90., 100., false), 206);
+        assert_eq!(tap(&mut scene, 292., 38., false), 7);
+        model["folded"] = false.into();
+        model["activeLevel"] = 0.into();
+
+        layout_at(&mut scene, &model.to_string(), 320);
+        for (event, y) in [(0, 246.), (2, 208.), (2, 178.), (1, 178.)] {
+            scene.dispatch(
+                Frame {
+                    height: 320,
+                    ..frame(event, 160., y)
+                },
+                None,
+            );
+        }
+        assert_eq!(scene.result(true) >> 32, 0);
+        model["activeLevel"] = 7.into();
+        layout_at(&mut scene, &model.to_string(), 320);
+        assert_eq!(tap(&mut scene, 50., 176., false), 207);
+        assert_eq!(tap(&mut scene, 85., 286., false), 5);
+        assert_eq!(tap(&mut scene, 265., 286., false), 4);
+
+        model["profileShowing"] = false.into();
+        model["returnToPoint"] = true.into();
+        layout_at(&mut scene, &model.to_string(), 292);
+        assert_eq!(tap(&mut scene, 85., 250., false), 6);
+        assert_eq!(tap(&mut scene, 265., 250., false), 3);
+    }
+
+    #[test]
     fn line_panel_restores_exact_platform_and_scroll_per_direction() {
         let mut line=Scene::new(13).unwrap();
         let mut model=serde_json::json!({

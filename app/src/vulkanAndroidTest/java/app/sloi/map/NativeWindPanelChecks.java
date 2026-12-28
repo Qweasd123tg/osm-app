@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicReference;
 /** Drives the actual Android/Slint wind inspector with a local forecast.
  * The backing view checks hit routing in the same hierarchy as the map host. */
 final class NativeWindPanelChecks {
-    private static final int EXPAND = 1, COLLAPSE = 2, SETTINGS = 3, ABOUT = 4;
+    private static final int EXPAND = 1, COLLAPSE = 2, SETTINGS = 3, ABOUT = 4, PROFILE = 5, RETURN = 6, FOLD = 7;
     private final Instrumentation test;
     private final NativeMapActivity activity;
     private final float density;
@@ -34,7 +34,10 @@ final class NativeWindPanelChecks {
 
     private FrameLayout fixture, host;
     private NativeWindPanel panel;
-    private boolean dark, expanded;
+    private boolean dark, expanded, hasProfile, profileShowing, returnToPoint;
+    private boolean folded;
+    private int activeLevel;
+    private boolean pendingLevel;
     private int selected;
     private double bearing = 90, openSpeed = Double.NaN;
     private int band = 1;
@@ -56,9 +59,20 @@ final class NativeWindPanelChecks {
             String label = i == 0 ? "Сейчас" : (12 + i) + ":00";
             hours.add(new NativeWindPanel.Hour(label, i + ",5", i == selected));
         }
-        return new NativeWindPanel.Model("5,5 м/с", "Ветер в точке",
+        var result = new NativeWindPanel.Model("5,5 м/с", "Ветер в точке",
             "2,3 м/с · 52% от открытого места", "На 10 м · от СЗ · 5,5 м/с",
             "Open-Meteo · прогноз", bearing, band, hours).withScale(openSpeed);
+        if (hasProfile) result = result.withProfile(Arrays.asList(
+            new NativeWindPanel.Level("103 м", "8 м/с", 90, 2, 1, .9, "7,2 м/с"),
+            new NativeWindPanel.Level("66 м", "6 м/с", 45, 1, .75, .9, "7,2 м/с"),
+            new NativeWindPanel.Level("42 м", "4 м/с", 0, 0, .50, .6, "4,8 м/с"),
+            new NativeWindPanel.Level("27 м", "2 м/с", 20, 0, .25, .3, "2,4 м/с"),
+            new NativeWindPanel.Level("17 м", "Здание", Double.NaN, 1, -1, .9, "7,2 м/с"),
+            new NativeWindPanel.Level("10 м", "Нет данных", Double.NaN, 1, -1),
+            new NativeWindPanel.Level("5,25 м", "0 м/с", Double.NaN, 0, 0),
+            new NativeWindPanel.Level("1,75 м", "1 м/с", 70, 0, .125, .25, "2 м/с")
+        ), profileShowing, activeLevel, pendingLevel).withFolded(folded);
+        return returnToPoint ? result.withReturn() : result;
     }
 
     private void publish() {
@@ -73,6 +87,22 @@ final class NativeWindPanelChecks {
             publish();
         } else if (value == COLLAPSE) {
             expanded = false;
+            profileShowing = false;
+            folded = false;
+            publish();
+        } else if (value == PROFILE) {
+            profileShowing = !profileShowing;
+            if (!profileShowing) folded = false;
+            publish();
+        } else if (value == RETURN) {
+            returnToPoint = false;
+            publish();
+        } else if (value == FOLD && profileShowing) {
+            folded = !folded;
+            publish();
+        } else if (value >= 200 && value <= 207 && profileShowing) {
+            activeLevel = value - 200;
+            pendingLevel = true;
             publish();
         } else if (value >= 100 && value < 112) {
             selected = value - 100;
@@ -256,6 +286,145 @@ final class NativeWindPanelChecks {
             actionAt(visible.centerX(), visible.centerY(), SETTINGS);
             mapTap(dp(10), dp(70));
 
+            // The profile is part of the inspector and leaves enough of the
+            // map uncovered to move the probe. Its footer stays fixed in Slint.
+            resize(root, 380, 620);
+            ui(() -> {
+                hasProfile = true;
+                activeLevel = 7;
+                publish();
+                return null;
+            });
+            await("Profile action was not rendered", () -> ui(() -> childRendered(1)));
+            Rect ordinary = bounds(ui(() -> host.getChildAt(1)));
+            actionAt(ordinary.centerX() - dp(68), ordinary.bottom - dp(34), PROFILE);
+            settled();
+            View chart = ui(() -> host.getChildAt(1));
+            Rect profile = bounds(chart);
+            require(ui(() -> profileShowing && chart instanceof SlintScene && profile.top >= host.getHeight() / 5),
+                "Wind profile covered the map or did not use Slint");
+            require(ui(() -> containsProfileBars(chart, true) && containsProfileReferences(chart, true)),
+                "Dark profile did not draw proportional colored bars and reference markers");
+            mapTap(dp(12), dp(80));
+            ui(() -> {
+                dark = false;
+                publish();
+                return null;
+            });
+            settled();
+            require(ui(() -> host.getChildAt(1) == chart && containsProfileBars(chart, false) && containsProfileReferences(chart, false)),
+                "Theme change replaced or lost the profile chart");
+            int rowY = ui(() -> profileReferenceY(chart, false));
+            require(rowY >= 0, "Could not locate first reference row");
+            int rowHeight = dp(Math.max(36, 30 * activity.getResources().getConfiguration().fontScale));
+            int beforeSwipe = actions.get();
+            touch(MotionEvent.ACTION_DOWN, profile.left + dp(65), profile.top + rowY);
+            touch(MotionEvent.ACTION_MOVE, profile.left + dp(105), profile.top + rowY);
+            touch(MotionEvent.ACTION_UP, profile.left + dp(105), profile.top + rowY);
+            settled();
+            require(actions.get() == beforeSwipe, "Dragging a profile row selected a height");
+            actionAt(profile.left + dp(60), profile.top + rowY + rowHeight, 206);
+            require(ui(() -> activeLevel == 6 && pendingLevel), "66 m did not become the pending map slice");
+            ui(() -> {
+                pendingLevel = false;
+                publish();
+                return null;
+            });
+            settled();
+            Rect afterSelection = bounds(chart);
+            actionAt(afterSelection.right - dp(86), afterSelection.top + dp(38), FOLD);
+            settled();
+            Rect compact = bounds(chart);
+            require(ui(() -> folded && profileShowing && activeLevel == 6 && host.getChildAt(1) == chart)
+                    && compact.height() <= dp(155) && compact.height() < afterSelection.height() / 2,
+                "Compact profile lost selection or did not release map space");
+            mapTap(dp(12), dp(80));
+            actionAt(compact.centerX() - dp(68), compact.bottom - dp(34), 205);
+            settled();
+            require(ui(() -> folded && activeLevel == 5 && pendingLevel), "Lower height changed the compact mode");
+            Rect lower = bounds(chart);
+            actionAt(lower.centerX() + dp(68), lower.bottom - dp(34), 206);
+            ui(() -> {
+                pendingLevel = false;
+                publish();
+                return null;
+            });
+            settled();
+            Rect compactAgain = bounds(chart);
+            actionAt(compactAgain.right - dp(86), compactAgain.top + dp(38), FOLD);
+            settled();
+            require(ui(() -> !folded && profileShowing && activeLevel == 6 && host.getChildAt(1) == chart),
+                "Unfolding did not restore chart and selected height");
+            afterSelection = bounds(chart);
+            actionAt(afterSelection.centerX() + dp(68), afterSelection.bottom - dp(34), ABOUT);
+            actionAt(afterSelection.centerX() - dp(68), afterSelection.bottom - dp(34), PROFILE);
+            settled();
+            ui(() -> {
+                returnToPoint = true;
+                publish();
+                return null;
+            });
+            settled();
+            ordinary = bounds(ui(() -> host.getChildAt(1)));
+            actionAt(ordinary.centerX() - dp(68), ordinary.bottom - dp(34), RETURN);
+            settled();
+            ordinary = bounds(ui(() -> host.getChildAt(1)));
+            actionAt(ordinary.centerX() - dp(68), ordinary.bottom - dp(34), PROFILE);
+            resize(root, 320, 300);
+            await("Short profile has no scrollable native inspector", () -> ui(() ->
+                host.getChildCount() == 2 && host.getChildAt(1) instanceof ScrollView));
+            ScrollView shortProfile = ui(() -> (ScrollView)host.getChildAt(1));
+            require(ui(() -> hasText(shortProfile, "103 м") && hasText(shortProfile, "1,75 м")
+                && hasText(shortProfile, "Здание") && hasText(shortProfile, "Нет данных")
+                && hasDescription(shortProfile, "На высоте 66 м. 6 м/с. По ветру на 45° от севера. На открытом месте 7,2 м/с")
+                && hasDescription(shortProfile, "На высоте 17 м. Здание. На открытом месте 7,2 м/с")
+                && hasText(shortProfile, "Риска — ветер на открытом месте · север ↑")
+                && hasText(shortProfile, "Нажмите на высоту, чтобы увидеть поток")
+                && hasText(shortProfile, "Ветер на 66 м")
+                && !hasText(shortProfile, "Настройки")),
+                "Native profile lost its slice values or accessible directions");
+            View blocked = ui(() -> itemWithDescription(shortProfile, "На высоте 17 м. Здание"));
+            require(blocked != null && ui(blocked::performClick), "Accessible blocked row was not actionable");
+            await("Blocked row did not select the 17 m map slice", () -> ui(() ->
+                activeLevel == 3 && pendingLevel && blocked.isSelected()
+                    && hasText(shortProfile, "Считаем ветер на 17 м…")
+                    && hasDescription(blocked, "На высоте 17 м. Здание. На открытом месте 7,2 м/с. Выбранная высота. Загрузка карты")));
+            // Even the extremely narrow Android surface can keep the same
+            // accessible height controls and local building status.
+            resize(root, 240, 300);
+            View foldDown = ui(() -> itemWithDescription(shortProfile, "Свернуть профиль ветра"));
+            require(foldDown != null && ui(foldDown::performClick), "Native profile has no fold action");
+            await("Native folded inspector lost local building status", () -> ui(() ->
+                folded && activeLevel == 3 && host.getChildAt(1) == shortProfile
+                    && hasText(shortProfile, "Считаем ветер на 17 м…")
+                    && hasText(shortProfile, "Здание")
+                    && button(shortProfile, "Ниже · 10 м") != null
+                    && button(shortProfile, "Выше · 27 м") != null));
+            Button higher = ui(() -> button(shortProfile, "Выше · 27 м"));
+            require(ui(higher::performClick), "Native folded neighbor action was disabled");
+            await("Native neighbor action did not select 27 meters", () -> ui(() -> folded && activeLevel == 4
+                && hasText(shortProfile, "2 м/с") && hasText(shortProfile, "Считаем ветер на 27 м…")));
+            View foldUp = ui(() -> itemWithDescription(shortProfile, "Развернуть профиль ветра"));
+            require(foldUp != null && ui(foldUp::performClick), "Native profile has no unfold action");
+            await("Native compact mode did not reopen the selected chart", () -> ui(() ->
+                !folded && profileShowing && activeLevel == 4));
+            resize(root, 320, 300);
+            Button back = ui(() -> button(shortProfile, "Назад"));
+            require(back != null && ui(() -> button(shortProfile, "О модели") != null),
+                "Native profile lost its back or information action");
+            await("Short chart has no laid-out rows", () -> ui(() ->
+                shortProfile.getHeight() > 0 && shortProfile.getChildAt(0).getHeight() > shortProfile.getHeight()));
+            ui(() -> {
+                shortProfile.fullScroll(View.FOCUS_DOWN);
+                return null;
+            });
+            settled();
+            Rect backRect = bounds(back);
+            require(backRect.intersect(bounds(shortProfile)) && backRect.height() > dp(24),
+                "Native profile footer did not scroll into view");
+            actionAt(backRect.centerX(), backRect.centerY(), PROFILE);
+            require(ui(() -> !profileShowing), "Back did not restore the ordinary inspector");
+
             ui(() -> {
                 panel.hide();
                 return null;
@@ -319,6 +488,82 @@ final class NativeWindPanelChecks {
         }
     }
 
+    private boolean containsProfileBars(View view, boolean dark) {
+        Bitmap bitmap = Bitmap.createBitmap(view.getWidth(), view.getHeight(), Bitmap.Config.ARGB_8888);
+        try {
+            view.draw(new Canvas(bitmap));
+            int width = bitmap.getWidth();
+            int[] colors = dark ? new int[]{0xffffb76b, 0xffa8c8ff, 0xff62d8d7}
+                : new int[]{0xffa65a10, 0xff305fbc, 0xff087f83};
+            int[] longest = new int[3];
+            // The numeric columns and arrowheads are excluded. The largest
+            // solid contiguous run in a chart row is the fill of its track.
+            for (int y = dp(145); y < bitmap.getHeight() - dp(64); y++) {
+                int[] runs = new int[3];
+                for (int x = dp(65); x < width - dp(105); x++) {
+                    int pixel = bitmap.getPixel(x, y);
+                    for (int i = 0; i < colors.length; i++) {
+                        int color = colors[i];
+                        if (Math.abs(Color.red(pixel)-Color.red(color)) < 18
+                                && Math.abs(Color.green(pixel)-Color.green(color)) < 18
+                                && Math.abs(Color.blue(pixel)-Color.blue(color)) < 18) {
+                            longest[i] = Math.max(longest[i], ++runs[i]);
+                        } else runs[i] = 0;
+                    }
+                }
+            }
+            return longest[0] > dp(50) && longest[1] > dp(35) && longest[2] > dp(23)
+                && longest[0] > longest[1] && longest[1] > longest[2];
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    private boolean containsProfileReferences(View view, boolean dark) {
+        return profileReferenceY(view, dark) >= 0;
+    }
+
+    private int profileReferenceY(View view, boolean dark) {
+        Bitmap bitmap = Bitmap.createBitmap(view.getWidth(), view.getHeight(), Bitmap.Config.ARGB_8888);
+        try {
+            view.draw(new Canvas(bitmap));
+            int step = dp(Math.max(36, 30 * activity.getResources().getConfiguration().fontScale));
+            int width = bitmap.getWidth();
+            int strong = dark ? 0xffffb76b : 0xffa65a10;
+            int empty = dark ? 0xff2a2f38 : 0xfff0f3f8;
+            // The first two fixture slices share the same reference value.
+            // One mark crosses its filled bar, the other the empty track.
+            for (int y = dp(145); y < bitmap.getHeight() - dp(64) - step; y++) {
+                for (int x = width / 2; x < width - dp(105); x++) {
+                    if (!similar(bitmap.getPixel(x-dp(5), y), strong)
+                            || !similar(bitmap.getPixel(x-dp(5), y+step), empty)) continue;
+                    if (marker(bitmap, x, y) && marker(bitmap, x, y+step)) return y;
+                }
+            }
+            return -1;
+        } finally {
+            bitmap.recycle();
+        }
+    }
+
+    private boolean marker(Bitmap bitmap, int x, int y) {
+        int radius = dp(2);
+        boolean core = false, edge = false;
+        for (int dx = -radius; dx <= radius; dx++) {
+            int pixel = bitmap.getPixel(x+dx, y);
+            int r = Color.red(pixel), g = Color.green(pixel), b = Color.blue(pixel);
+            core |= r < 140 && g < 140 && b < 145 && Math.abs(r-b) < 55 && Math.abs(g-b) < 55;
+            edge |= r > 185 && g > 185 && b > 185;
+        }
+        return core && edge;
+    }
+
+    private static boolean similar(int first, int second) {
+        return Math.abs(Color.red(first)-Color.red(second)) < 22
+            && Math.abs(Color.green(first)-Color.green(second)) < 22
+            && Math.abs(Color.blue(first)-Color.blue(second)) < 22;
+    }
+
     private static boolean hasText(View view, String label) {
         if (view instanceof android.widget.TextView item && label.contentEquals(item.getText())) return true;
         if (view instanceof ViewGroup group) for (int i = 0; i < group.getChildCount(); i++)
@@ -332,6 +577,16 @@ final class NativeWindPanelChecks {
         if (view instanceof ViewGroup group) for (int i = 0; i < group.getChildCount(); i++)
             if (hasDescription(group.getChildAt(i), start)) return true;
         return false;
+    }
+
+    private static View itemWithDescription(View view, String start) {
+        CharSequence description = view.getContentDescription();
+        if (description != null && description.toString().startsWith(start)) return view;
+        if (view instanceof ViewGroup group) for (int i = 0; i < group.getChildCount(); i++) {
+            View item = itemWithDescription(group.getChildAt(i), start);
+            if (item != null) return item;
+        }
+        return null;
     }
 
     private static Button button(View view, String label) {

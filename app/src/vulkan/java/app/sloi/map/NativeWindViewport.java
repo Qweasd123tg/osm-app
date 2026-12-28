@@ -11,7 +11,12 @@ final class NativeWindViewport {
     static final double MAX_DETAIL_SCALE = 150.0;
     private static final double EARTH = 40075016.68557849;
 
-    record Plan(Grid grid, boolean detail, boolean economy, int level) {
+    record Plan(Grid grid, boolean detail, boolean economy, int level, int seedSide) {
+        Plan(Grid grid, boolean detail, boolean economy, int level) {
+            this(grid, detail, economy, level, Math.max(grid.width(), grid.height()));
+        }
+        int seedWidth() { return Math.min(grid.width(), seedSide); }
+        int seedHeight() { return Math.min(grid.height(), seedSide); }
         /** MAP units (cells) per dp at the reference zoom of this streamlet lattice. */
         double units() { return 360.0 / (grid.dx() * (512L << level)); }
     }
@@ -19,7 +24,7 @@ final class NativeWindViewport {
     final double lon, lat, zoom, tilt, bearing, metresPerDp;
     final double west, north, east, south;
     private final double[] inverse;
-    private final double centerY, world;
+    private final double centerY, world, flatWidth, flatHeight;
     final int width, height;
 
     /** Each pair is longitude, latitude. Corners run clockwise from top left. */
@@ -53,6 +58,14 @@ final class NativeWindViewport {
         north = top;
         south = bottom;
         inverse = inverseQuad(corners);
+        // The two edges of a pitched viewport have reciprocal depth factors
+        // 1-k and 1+k. Their harmonic mean recovers the unpitched map span
+        // in logical pixels, independently of both rotation and density.
+        double far = Math.hypot(corners[2]-corners[0], corners[3]-corners[1]);
+        double near = Math.hypot(corners[4]-corners[6], corners[5]-corners[7]);
+        flatWidth = Math.rint(4 * far * near / (far + near)) * .5;
+        flatHeight = flatWidth * height / width;
+        if (!(flatWidth > 0 && Double.isFinite(flatHeight))) throw new IllegalArgumentException("empty view");
     }
 
     static double wrap(double degrees) { return degrees - 360 * Math.floor((degrees + 180) / 360); }
@@ -63,28 +76,69 @@ final class NativeWindViewport {
         return Math.toDegrees(Math.atan(Math.sinh((.5 - y) * 2 * Math.PI)));
     }
 
-    /**
-     * The solve stays fixed to world cells. Snap to a coarse subgrid, leaving room around
-     * the viewport for upstream obstacles, wakes and the next pan. In a tilted view the
-     * far edge is much wider; prioritize the neighbourhood around the camera target.
-     */
     boolean detail() { return metresPerDp * 100 <= MAX_DETAIL_SCALE; }
 
-    Plan plan(boolean economy) {
+    /**
+     * A marker halfway above a tall sheet can be more than a screen away
+     * on the ground at 60° pitch. Move it towards the optical centre, leaving
+     * room for the whole pin. The focal length is 1.5 viewport heights.
+     */
+    static double focusFraction(int width, int height, int right, int bottom, double tilt, double inset) {
+        double angle = Math.toRadians(tilt);
+        double radius = .40 * Math.max(width, height);
+        double ground = Math.hypot(right*.5, bottom*.5 / Math.cos(angle));
+        double factor = Math.min(1, radius / (ground + radius*bottom*Math.tan(angle)/(3*height)));
+        if (right > 0) factor = Math.max(factor, (2*right-width+2*inset) / right);
+        if (bottom > 0) factor = Math.max(factor, (2*bottom-height+2*inset) / bottom);
+        return Math.min(1, factor);
+    }
+
+    Plan plan(boolean economy) { return plan(economy, null); }
+
+    /** Keep the same physical volume while the camera can use its interior.
+     * Only the projection, not street resolution, follows bearing and pitch.
+     * The old field still refreshes whenever its geometry or forecast changes. */
+    Plan plan(boolean economy, Plan previous) {
         boolean local = detail();
         int budget = economy ? 132 : 192;
         double cos = Math.cos(Math.toRadians(Math.rint(lat * 16) / 16));
+        int level = (int) Math.floor(zoom + .5);
+        if (local) {
+            double longest = Math.max(flatWidth, flatHeight) * metresPerDp;
+            double diagonal = Math.hypot(flatWidth, flatHeight) * metresPerDp;
+            double margin = Math.max(68, 105*metresPerDp);
+            double side = Math.min(2050, Math.max(longest + 2*margin, 1.13*diagonal));
+            double cell = resolution(side, budget);
+            if (previous != null && previous.detail() && previous.economy() == economy
+                    && Math.abs(zoom - previous.level()) <= .85 && previous.grid().cell() <= cell*1.25) {
+                var g = previous.grid();
+                double x = Math.abs(g.x(lon) - g.width()*.5);
+                double y = Math.abs(g.y(lat) - g.height()*.5);
+                double radius = diagonal * .5 / g.cell() + 8;
+                if (x+radius <= previous.seedWidth()*.5 && y+radius <= previous.seedHeight()*.5)
+                    return previous;
+                // Keep the world seeds across a necessary grid translation.
+                level = previous.level();
+            }
+            int n = cell <= 1.25 ? Math.min(budget, roundCells(side / cell)) : budget;
+            // At close zoom the model still needs the upstream buildings,
+            // but not thousands of invisible particles in that margin.
+            int seeds = Math.min(n, roundCells(longest * 1.78 / cell + 16));
+            double dx = cell / (METRES*cos), dy = cell / METRES;
+            double x = wrap(Math.rint(lon/(dx*8)) * dx*8);
+            double y = Math.rint(lat/(dy*8)) * dy*8;
+            return new Plan(new Grid(x,y,cell,dx,dy,n,n), true, economy, level, seeds);
+        }
+        // The ambient overview has no street model. Cover the full projected area.
         double widthM = (east - west) * METRES * cos;
         double heightM = (north - south) * METRES;
-        double margin = local ? Math.max(68, 105 * metresPerDp) : 120 * metresPerDp;
-        double limit = local ? Math.min(2050, Math.max(470, 1810 * metresPerDp)) : 200000;
+        double margin = 120 * metresPerDp;
+        double limit = 200000;
         double metresX = Math.min(limit, widthM + 2 * margin);
         double metresY = Math.min(limit, heightM + 2 * margin);
-        double minimum = Math.max(1.25, Math.max(metresX, metresY) / budget);
-        // Quarter octaves prevent a tiny change of zoom from moving every wall.
-        double cell = 1.25 * Math.pow(2, Math.ceil(4 * Math.log(minimum / 1.25) / Math.log(2)) / 4);
-        int columns = Math.min(budget, Math.max(32, 8 * (int) Math.ceil(metresX / (8 * cell))));
-        int rows = Math.min(budget, Math.max(32, 8 * (int) Math.ceil(metresY / (8 * cell))));
+        double cell = resolution(Math.max(metresX, metresY), budget);
+        int columns = Math.min(budget, roundCells(metresX / cell));
+        int rows = Math.min(budget, roundCells(metresY / cell));
         double dx = cell / (METRES * cos);
         double dy = cell / METRES;
         double x = lon + clamp((west + east) / 2 - lon, columns * dx * .23);
@@ -92,7 +146,14 @@ final class NativeWindViewport {
         x = wrap(Math.rint(x / (dx * 8)) * (dx * 8));
         y = Math.rint(y / (dy * 8)) * (dy * 8);
         Grid grid = new Grid(x, y, cell, dx, dy, columns, rows);
-        return new Plan(grid, local, economy, (int) Math.floor(zoom + .5));
+        return new Plan(grid, false, economy, level);
+    }
+
+    private static int roundCells(double value) { return Math.max(32, 8 * (int)Math.ceil(value / 8)); }
+
+    private static double resolution(double span, int budget) {
+        double minimum = Math.max(1.25, span / budget);
+        return 1.25 * Math.pow(2, Math.ceil(4 * Math.log(minimum / 1.25) / Math.log(2)) / 4);
     }
 
     private static double clamp(double x, double cap) { return Math.max(-cap, Math.min(cap, x)); }

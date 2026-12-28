@@ -134,6 +134,7 @@ final class NativeOutdoor {
     void windEnabled(boolean on) { windLayer.enabled(on); }
     void wind(Runnable back) { windLayer.settings(back); }
     boolean collapseWind() { return windLayer.collapse(); }
+    boolean windBack() { return windLayer.back(); }
     void reserveChipSpace(boolean reserved) { windLayer.reserveChipSpace(reserved); }
 
     void skateEnabled(boolean on) {

@@ -106,8 +106,10 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
         // a newly loaded wall or a different district must invalidate old trails.
         boolean first = this.data == null && data != null;
         if (this.data != data) {
+            NativeWindMesh outgoing = mesh;
             boolean blend = motion && this.data != null && data != null && mesh != null
                 && ValueAnimator.areAnimatorsEnabled() && this.data.from() == data.from()
+                && this.data.level() == data.level()
                 && this.data.local() == data.local() && !this.data.plan().equals(data.plan());
             if (blend) {
                 previous = this.data;
@@ -116,6 +118,10 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
                 mesh = reuse;
                 changed = SystemClock.uptimeMillis();
             } else finishTransition();
+            if (this.data != null && data != null && outgoing != null) {
+                if (mesh == null) mesh = new NativeWindMesh();
+                mesh.inherit(outgoing, this.data, data, distance);
+            }
         }
         if (!motion) finishTransition();
         this.data = data;
@@ -170,15 +176,16 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
 
     @Override protected void onDraw(Canvas canvas) {
         if (!active || view == null) return;
-        if (reading != null && data != null && !reading.calm() && (data.trails().length > 0 || selected != null)) {
+        if (reading != null && data != null && !reading.calm() && (data.hasPaths() || selected != null)) {
             boolean motion = animate && ValueAnimator.areAnimatorsEnabled();
             long frame = SystemClock.uptimeMillis();
             double dt = last == 0 ? 0 : Math.min(.08, Math.max(0, (frame - last) * .001));
             last = motion ? frame : 0;
             if (motion) {
-                double rate = realtime
-                    ? (data.local() ? reading.atPedestrianHeight(1) : reading.speed())
-                    : Math.min(65, 13.3 * Math.sqrt(reading.speed())) * view.metresPerDp;
+                boolean slice = data.local() || data.level() > 0;
+                double open = slice ? reading.atLevel(data.level(), 1) : reading.speed();
+                double displaySpeed = slice ? open / NativeOutdoorWindField.PEDESTRIAN : reading.speed();
+                double rate = realtime ? open : Math.min(65, 13.3 * Math.sqrt(displaySpeed)) * view.metresPerDp;
                 distance += dt * rate;
             }
             float mix = motion ? Math.min(1, (float) (frame - changed) / ENTER_MS) : 1;

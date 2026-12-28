@@ -7,6 +7,15 @@ export struct WindHour {
     selected: bool,
 }
 
+export struct WindLevel {
+    height-label: string,
+    speed: string,
+    arrow: string,
+    band: int,
+    fraction: float,
+    reference-fraction: float,
+}
+
 // The path is supplied in screen coordinates and points downwind. Geometry
 // stays inside a fixed 100-unit viewbox when the map tilts or rotates.
 component FlowBearing inherits Rectangle {
@@ -45,18 +54,165 @@ component WindAction inherits ActionSurface {
     in property <color> surface;
     in property <color> ink;
     in property <float> font-scale;
+    in property <bool> available: true;
+    in property <bool> wrap-label;
     callback activate();
     fill-color: root.surface;
     content-color: root.ink;
-    down: hit.pressed;
+    down: hit.pressed && root.available;
     Text {
         width: parent.width - 8px; height: parent.height;
         text: root.title; color: root.ink;
         font-size: 14px * root.font-scale; font-weight: 550;
         vertical-alignment: center; horizontal-alignment: center;
+        wrap: root.wrap-label ? word-wrap : no-wrap;
         overflow: elide;
     }
-    hit := TouchArea { clicked => { root.activate(); } }
+    hit := TouchArea { enabled: root.available; clicked => { root.activate(); } }
+}
+
+// All bars share one speed scale, with the strongest slice taking the full
+// track. A solid or unresolved cell has just a status in the speed column.
+component WindLevelRow inherits ActionSurface {
+    in property <WindLevel> level;
+    in property <MaterialColors> colors;
+    in property <color> tone;
+    in property <float> font-scale;
+    in property <bool> selected;
+    callback activate();
+    private property <length> inset: 6px;
+    private property <length> usable: max(0px, self.width - 2 * inset);
+    private property <length> altitude-width: min(usable * 0.30, 58px * root.font-scale);
+    private property <length> speed-width: min(usable * 0.40, 82px * root.font-scale);
+    private property <length> speed-x: root.width - inset - speed-width - 24px;
+    rest-radius: 12px;
+    fill-color: selected ? colors.selected : colors.surface;
+    content-color: selected ? colors.on-selected : colors.ink;
+    down: hit.pressed && !hit.dragged;
+
+    Text {
+        x: root.inset; width: root.altitude-width; height: parent.height;
+        text: root.level.height-label;
+        color: root.selected ? root.content-color : root.colors.muted;
+        font-size: 13px * root.font-scale; vertical-alignment: center; overflow: elide;
+    }
+    if root.level.fraction >= 0.0: track := Rectangle {
+        x: root.inset + root.altitude-width + 6px; y: (parent.height - self.height) / 2;
+        width: max(0px, root.speed-x - self.x - 8px);
+        height: 12px; background: root.colors.container; border-radius: 6px;
+        Rectangle {
+            x: 0px; width: parent.width * root.level.fraction; height: parent.height;
+            border-radius: min(6px, self.width / 2);
+            background: root.tone;
+        }
+        if root.level.reference-fraction >= 0.0 && track.width >= 4px: Rectangle {
+            x: clamp(parent.width * root.level.reference-fraction, 1.5px, parent.width - 1.5px) - self.width / 2;
+            y: -2px; width: 3px; height: 16px;
+            background: white; border-radius: 1.5px;
+            Rectangle {
+                x: (parent.width - self.width) / 2; y: 1px;
+                width: 1.3px; height: 14px;
+                background: #1e2430; border-radius: 0.65px;
+            }
+        }
+    }
+    Text {
+        x: root.speed-x; width: root.speed-width; height: parent.height;
+        text: root.level.speed;
+        color: !root.selected && root.level.fraction < 0.0 ? root.colors.muted : root.content-color;
+        font-size: 13px * root.font-scale; font-weight: 550;
+        horizontal-alignment: right; vertical-alignment: center; overflow: elide;
+    }
+    if root.level.arrow != "" && root.level.fraction >= 0.0: FlowBearing {
+        x: parent.width - root.inset - 18px; y: (parent.height - self.height) / 2;
+        width: 18px; height: self.width;
+        ink: root.tone; arrow: root.level.arrow;
+    }
+    hit := TouchArea {
+        property <bool> dragged;
+        pointer-event(e) => {
+            if e.kind == PointerEventKind.down { self.dragged = false; }
+        }
+        moved => {
+            if self.pressed && (abs(self.mouse-x - self.pressed-x) > 4px
+                || abs(self.mouse-y - self.pressed-y) > 4px) {
+                self.dragged = true;
+            }
+        }
+        clicked => {
+            if !self.dragged && abs(self.mouse-x - self.pressed-x) <= 4px
+                && abs(self.mouse-y - self.pressed-y) <= 4px { root.activate(); }
+        }
+    }
+}
+
+component WindProfileGraph inherits Rectangle {
+    in property <MaterialColors> colors;
+    in property <color> weak;
+    in property <color> normal;
+    in property <color> strong;
+    in property <float> font-scale;
+    in property <string> prompt;
+    in property <length> prompt-height;
+    in property <string> note;
+    in property <length> note-height;
+    in property <length> row-height;
+    in property <[WindLevel]> levels;
+    in property <int> active-level;
+    callback choose(int);
+    private property <int> active-row: levels.length - 1 - active-level;
+    private property <length> active-top: active-row * row-height;
+    private property <length> active-bottom: active-top + row-height;
+    private property <length> scroll-limit: max(0px, profile-list.content-height - profile-list.height);
+
+    function reveal-active() {
+        if root.active-row >= 0 && root.active-row < root.levels.length && profile-list.height > 0px {
+            if root.active-top < -profile-list.content-y {
+                profile-list.content-y = -clamp(root.active-top, 0px, root.scroll-limit);
+            } else if root.active-bottom > -profile-list.content-y + profile-list.height {
+                profile-list.content-y = -clamp(root.active-bottom - profile-list.height, 0px, root.scroll-limit);
+            }
+        }
+    }
+    init => { root.reveal-active(); }
+    changed active-row => { root.reveal-active(); }
+    changed scroll-limit => { root.reveal-active(); }
+    Text {
+        x: 0px; y: 0px; width: parent.width; height: root.prompt-height;
+        text: root.prompt; color: root.colors.ink;
+        font-size: 13px * root.font-scale; font-weight: 550;
+        vertical-alignment: center; wrap: word-wrap; overflow: elide;
+    }
+    Text {
+        x: 0px; y: root.prompt-height; width: parent.width; height: root.note-height;
+        text: root.note; color: root.colors.muted;
+        font-size: 12px * root.font-scale;
+        vertical-alignment: center; wrap: word-wrap; overflow: elide;
+    }
+    profile-list := Flickable {
+        x: 0px; y: root.prompt-height + root.note-height; width: parent.width;
+        height: max(0px, parent.height - self.y);
+        content-width: self.width;
+        content-height: max(self.height, root.levels.length * root.row-height);
+        mouse-drag-pan-enabled: true;
+        for slice[i] in root.levels: WindLevelRow {
+            x: 0px; y: i * root.row-height;
+            width: max(0px, profile-list.width - (root.scroll-limit > 1px ? 7px : 0px));
+            height: root.row-height;
+            level: slice; colors: root.colors; font-scale: root.font-scale;
+            tone: slice.band == 0 ? root.weak : slice.band == 2 ? root.strong : root.normal;
+            selected: i == root.active-row;
+            activate => { root.choose(200 + root.levels.length - 1 - i); }
+        }
+    }
+    if root.scroll-limit > 1px: Rectangle {
+        x: parent.width - 3px; width: 3px;
+        height: max(12px, profile-list.height * profile-list.height / profile-list.content-height);
+        y: profile-list.y + (profile-list.height - self.height)
+            * clamp(-profile-list.content-y / max(1px, root.scroll-limit), 0, 1);
+        background: root.colors.muted.transparentize(0.45);
+        border-radius: 1.5px;
+    }
 }
 
 export component WindPanel inherits Window {
@@ -78,6 +234,24 @@ export component WindPanel inherits Window {
     in property <float> header-size: 80;
     in property <float> reference-size: 50;
     in property <[WindHour]> hours;
+    in property <bool> profile-available;
+    in property <bool> profile-showing;
+    in property <bool> folded;
+    in property <string> folded-detail;
+    in property <string> lower-label: "Ниже";
+    in property <string> higher-label: "Выше";
+    in property <int> lower-command;
+    in property <int> higher-command;
+    in property <float> footer-height: 48;
+    in property <bool> return-to-point;
+    in property <int> active-level;
+    in property <string> profile-title: "Профиль ветра";
+    in property <string> profile-prompt;
+    in property <float> profile-prompt-height;
+    in property <string> profile-note: "Стрелки по ветру · север вверху";
+    in property <float> profile-note-height: 24;
+    in property <float> profile-row-height: 28;
+    in property <[WindLevel]> levels;
     callback chosen(int);
 
     background: transparent;
@@ -118,7 +292,7 @@ export component WindPanel inherits Window {
     if !root.chip-mode: Rectangle {
         background: colors.surface;
         border-radius: 28px;
-        Rectangle {
+        if !root.profile-showing: Rectangle {
             x: root.pad; y: 14px; width: 48px; height: 48px;
             border-radius: 24px;
             background: colors.container.mix(root.wind-ink, 0.92);
@@ -128,20 +302,29 @@ export component WindPanel inherits Window {
             }
         }
         VerticalLayout {
-            x: root.pad + 60px; y: 8px;
-            width: max(0px, root.width - self.x - root.pad - 48px);
+            x: root.pad + (root.profile-showing ? 0px : 60px); y: 8px;
+            width: max(0px, root.width - self.x - root.pad - (root.profile-showing ? 104px : 48px));
             height: root.head - 12px;
             alignment: center; spacing: 4px;
             Text {
-                text: root.heading; color: colors.ink;
+                text: root.profile-showing ? root.profile-title : root.heading; color: colors.ink;
                 font-size: 17px * root.font-scale; font-weight: 650;
                 wrap: word-wrap; overflow: elide;
             }
             Text {
-                text: root.detail; color: root.wind-ink;
-                font-size: 14px * root.font-scale; font-weight: 550;
+                text: root.folded ? root.folded-detail : root.profile-showing ? root.heading : root.detail;
+                color: root.folded ? colors.ink : root.profile-showing ? colors.muted : root.wind-ink;
+                font-size: 14px * root.font-scale; font-weight: root.profile-showing && !root.folded ? 400 : 550;
                 wrap: word-wrap; overflow: elide;
             }
+        }
+        if root.profile-showing: ActionSurface {
+            x: root.width - root.pad - 96px; y: 14px;
+            width: 48px; height: 48px; rest-radius: 24px;
+            fill-color: colors.surface; content-color: colors.muted;
+            down: fold.pressed;
+            Glyph { name: root.folded ? "EXPAND" : "DOWN"; ink: colors.muted; width: 24px; height: 24px; }
+            fold := TouchArea { clicked => { root.chosen(7); } }
         }
         ActionSurface {
             x: root.width - root.pad - 48px; y: 14px;
@@ -151,7 +334,7 @@ export component WindPanel inherits Window {
             Glyph { name: "CLOSE"; ink: colors.muted; width: 22px; height: 22px; }
             close := TouchArea { clicked => { root.chosen(2); } }
         }
-        if root.reference-height > 0px: Rectangle {
+        if !root.folded && root.reference-height > 0px: Rectangle {
             x: root.pad; y: root.head; width: root.full;
             height: root.reference-height; border-radius: 16px;
             background: colors.low;
@@ -172,6 +355,7 @@ export component WindPanel inherits Window {
             }
         }
         if !root.speed-scale: HorizontalLayout {
+            visible: !root.profile-showing;
             x: root.pad; width: root.full; height: 24px; y: root.legend-y;
             spacing: 8px;
             WindLegendEntry { label: "Тише"; tone: root.weak; ink: colors.muted; font-scale: root.font-scale; }
@@ -179,6 +363,7 @@ export component WindPanel inherits Window {
             WindLegendEntry { label: "Сильнее"; tone: root.strong; ink: colors.muted; font-scale: root.font-scale; }
         }
         if root.speed-scale: Rectangle {
+            visible: !root.profile-showing;
             x: root.pad; width: root.full; y: root.legend-y; height: root.legend-height;
             Rectangle {
                 x: 0px; y: 0px; width: parent.width; height: 6px; border-radius: 3px;
@@ -195,6 +380,7 @@ export component WindPanel inherits Window {
             }
         }
         if root.hours.length > 0: Flickable {
+            visible: !root.profile-showing;
             x: root.pad; y: root.hours-y; width: root.full; height: 62px;
             mouse-drag-pan-enabled: true;
             content-width: max(self.width, root.hours.length * (root.hour-width + 6px) - 6px);
@@ -223,23 +409,45 @@ export component WindPanel inherits Window {
                 hour := TouchArea { clicked => { root.chosen(100 + i); } }
             }
         }
+        if root.profile-showing && !root.folded: WindProfileGraph {
+            x: root.pad; y: root.legend-y; width: root.full;
+            height: max(0px, root.height - self.y - 64px);
+            colors: root.colors; font-scale: root.font-scale;
+            weak: root.weak; normal: root.normal; strong: root.strong;
+            prompt: root.profile-prompt; prompt-height: root.profile-prompt-height * 1px;
+            note: root.profile-note; note-height: root.profile-note-height * 1px;
+            row-height: root.profile-row-height * 1px;
+            levels: root.levels; active-level: root.active-level;
+            choose(command) => { root.chosen(command); }
+        }
         Rectangle {
-            x: root.pad; width: root.full; height: 48px;
-            y: root.height - 58px;
+            x: root.pad; width: root.full; height: max(48px, root.footer-height * 1px);
+            y: root.height - self.height - 10px;
             WindAction {
                 width: (parent.width - 6px) / 2; height: parent.height;
-                x: 0px; title: "О модели";
-                surface: colors.container; ink: colors.accent;
+                x: 0px;
+                title: root.folded ? root.lower-label : root.profile-showing ? "Назад"
+                    : root.return-to-point ? "К точке" : root.profile-available ? "По высоте" : "О модели";
+                surface: colors.container;
+                available: !root.folded || root.lower-command != 0;
+                ink: self.available ? colors.accent : colors.muted.transparentize(0.5);
+                wrap-label: root.folded;
                 font-scale: root.font-scale;
-                activate => { root.chosen(4); }
+                activate => {
+                    root.chosen(root.folded ? root.lower-command
+                        : root.return-to-point ? 6 : root.profile-showing || root.profile-available ? 5 : 4);
+                }
             }
             WindAction {
                 x: (parent.width + 6px) / 2; width: (parent.width - 6px) / 2;
                 height: parent.height;
-                title: "Настройки";
-                surface: colors.primary; ink: colors.on-primary;
+                title: root.folded ? root.higher-label : root.profile-showing ? "О модели" : "Настройки";
+                surface: root.folded ? colors.container : colors.primary;
+                available: !root.folded || root.higher-command != 0;
+                ink: !self.available ? colors.muted.transparentize(0.5) : root.folded ? colors.accent : colors.on-primary;
+                wrap-label: root.folded;
                 font-scale: root.font-scale;
-                activate => { root.chosen(3); }
+                activate => { root.chosen(root.folded ? root.higher-command : root.profile-showing ? 4 : 3); }
             }
         }
     }

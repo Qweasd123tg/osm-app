@@ -9,36 +9,44 @@ import java.util.List;
 /**
  * Local, exact footprint intersections in the solver's cell coordinate system.
  * A spatial index contains only polygons that cover or touch a cell. A full
- * ground cell is detected during indexing, so samples in streets and interiors
+ * cell at each height is detected during indexing, so samples in streets and interiors
  * do not need to walk polygon edges. Boundary queries preserve narrow or
  * oblique walls and holes that a centre-sampled numerical grid cannot resolve.
  */
 final class NativeWindWalls {
-    private static final double SLICE = 1.75;
     private static final double MAX_HEIGHT = 120;
     private static final double EPS = 1e-8;
-    private static final byte GROUND = 1, FULL_GROUND = 2;
 
     private final int width, height;
     private final Polygon[] polygons;
     private final int[][] cells;
-    private final byte[] flags;
+    private final byte[] touched, full;
     private final float[] roofs;
     private final double top;
+    private final int sliceBit;
+    private final double sliceHeight;
 
     NativeWindWalls(NativeOutdoorWindSolver.Grid grid,
                     List<NativeOutdoorWindSolver.Footprint> footprints) throws InterruptedException {
+        this(grid, footprints, 0);
+    }
+
+    NativeWindWalls(NativeOutdoorWindSolver.Grid grid,
+                    List<NativeOutdoorWindSolver.Footprint> footprints, int level) throws InterruptedException {
+        sliceBit = levelBit(level);
+        sliceHeight = NativeOutdoorWindSolver.height(level);
         width = grid.width();
         height = grid.height();
         int size = width * height;
-        flags = new byte[size];
+        touched = new byte[size];
+        full = new byte[size];
         roofs = new float[size];
         cells = new int[size][];
         var buckets = new IntBucket[size];
         var indexed = new ArrayList<Polygon>();
         int[] seen = new int[size];
         Arrays.fill(seen, -1);
-        double highest = SLICE;
+        double highest = NativeOutdoorWindSolver.height(0);
 
         for (var footprint : footprints) {
             cancelled();
@@ -99,6 +107,31 @@ final class NativeWindWalls {
         top = highest;
     }
 
+    private NativeWindWalls(NativeWindWalls source, int level, int bit) {
+        width = source.width;
+        height = source.height;
+        polygons = source.polygons;
+        cells = source.cells;
+        touched = source.touched;
+        full = source.full;
+        roofs = source.roofs;
+        top = source.top;
+        sliceBit = bit;
+        sliceHeight = NativeOutdoorWindSolver.height(level);
+    }
+
+    /** Reuse the exact geometry index and all-level occupation masks. */
+    NativeWindWalls slice(int level) {
+        int bit = levelBit(level);
+        return sliceBit == bit ? this : new NativeWindWalls(this, level, bit);
+    }
+
+    private static int levelBit(int level) {
+        if (level < 0 || level >= NativeOutdoorWindSolver.LEVEL_COUNT)
+            throw new IllegalArgumentException("Unavailable wind slice " + level);
+        return 1 << level;
+    }
+
     private static void cancelled() throws InterruptedException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
     }
@@ -109,10 +142,8 @@ final class NativeWindWalls {
         seen[cell] = id;
         if (buckets[cell] == null) buckets[cell] = new IntBucket();
         buckets[cell].add(id);
-        if (polygon.ground) {
-            flags[cell] |= GROUND;
-            if (interior) flags[cell] |= FULL_GROUND;
-        }
+        touched[cell] |= (byte) polygon.levels;
+        if (interior) full[cell] |= (byte) polygon.levels;
         // Round upward to keep this an enclosing bound for ray rejection.
         roofs[cell] = Math.max(roofs[cell], Math.nextUp((float) polygon.top));
     }
@@ -140,42 +171,59 @@ final class NativeWindWalls {
         }
     }
 
-    /** True on or inside a footprint that intersects the pedestrian slice. */
+    /** True on or inside a footprint that intersects the selected slice. */
     boolean contains(double x, double y) {
         if (!(x >= 0 && x < width && y >= 0 && y < height)) return false;
         int cell = (int) y * width + (int) x;
-        if ((flags[cell] & FULL_GROUND) != 0) return true;
-        if ((flags[cell] & GROUND) == 0) return false;
+        if ((full[cell] & sliceBit) != 0) return true;
+        if ((touched[cell] & sliceBit) == 0) return false;
         for (int id : cells[cell]) {
             Polygon p = polygons[id];
-            if (p.ground && p.contains(x, y)) return true;
+            if ((p.levels & sliceBit) != 0 && p.contains(x, y)) return true;
         }
         return false;
     }
 
-    /** Entire horizontal pedestrian-level segment avoids the modeled solids. */
+    /** One exact horizontal point-in-polygon query per candidate building
+     * serves every slice, including underpasses and overhanging structures. */
+    int occupiedLevels(double x, double y) {
+        if (!(x >= 0 && x < width && y >= 0 && y < height)) return 0;
+        int cell = (int)y * width + (int)x;
+        int result = Byte.toUnsignedInt(full[cell]);
+        int possible = Byte.toUnsignedInt(touched[cell]);
+        if (result == possible) return result;
+        for (int id : cells[cell]) {
+            Polygon shape = polygons[id];
+            if ((shape.levels & ~result) == 0 || !shape.contains(x, y)) continue;
+            result |= shape.levels;
+            if (result == possible) break;
+        }
+        return result;
+    }
+
+    /** Entire horizontal segment at the selected height avoids the modeled solids. */
     boolean clear(double x0, double y0, double x1, double y1) {
         if (!finite(x0, y0, x1, y1)) return false;
         if (polygons.length == 0) return true;
-        // Exact indexing marks every cell touched by a ground wall, even when
+        // Exact indexing marks every cell touched by a wall at this height, even when
         // the solver's cell centre is open. Reject the common empty box cheaply.
         if (x0 >= 0 && y0 >= 0 && x1 >= 0 && y1 >= 0 && x0 < width && x1 < width
                 && y0 < height && y1 < height && Math.abs(x0-x1) < 1 && Math.abs(y0-y1) < 1) {
             int a = (int)y0 * width, b = (int)y1 * width, c = (int)x0, d = (int)x1;
-            if (((flags[a+c] | flags[a+d] | flags[b+c] | flags[b+d]) & GROUND) == 0) return true;
+            if (((touched[a+c] | touched[a+d] | touched[b+c] | touched[b+d]) & sliceBit) == 0) return true;
         }
         return !intersects(x0, y0, x1, y1, false, 0);
     }
 
     /**
-     * A ray from the pedestrian slice toward the pitched camera intersects a
+     * A ray from the selected slice toward the pitched camera intersects a
      * building. Horizontal components are in cells/metre of height gained.
      * A vertical ray can also be obstructed by a roof or an overhang.
      * Buildings above the local model's 120m range are truncated to that range.
      */
     boolean occluded(double x, double y, double towardX, double towardY) {
-        if (!finite(x, y, towardX, towardY) || top <= SLICE) return false;
-        double rise = top - SLICE;
+        if (!finite(x, y, towardX, towardY) || top <= sliceHeight) return false;
+        double rise = top - sliceHeight;
         double endX = x + towardX * rise, endY = y + towardY * rise;
         return finite(x, y, endX, endY) && intersects(x, y, endX, endY, true, rise);
     }
@@ -242,21 +290,21 @@ final class NativeWindWalls {
         int[] candidates = cells[cell];
         if (candidates == null) return false;
         if (ray) {
-            if (roofs[cell] < SLICE + rise * enter) return false;
+            if (roofs[cell] < sliceHeight + rise * enter) return false;
         } else {
-            if ((flags[cell] & FULL_GROUND) != 0) return true;
-            if ((flags[cell] & GROUND) == 0) return false;
+            if ((full[cell] & sliceBit) != 0) return true;
+            if ((touched[cell] & sliceBit) == 0) return false;
         }
 
         for (int id : candidates) {
             Polygon p = polygons[id];
             double a = enter, b = leave;
             if (ray) {
-                if (p.top < SLICE || p.base > SLICE + rise * leave) continue;
-                a = Math.max(a, (p.base - SLICE) / rise);
-                b = Math.min(b, (p.top - SLICE) / rise);
+                if (p.top <= sliceHeight || p.base > sliceHeight + rise * leave) continue;
+                a = Math.max(a, (p.base - sliceHeight) / rise);
+                b = Math.min(b, Math.nextDown((p.top - sliceHeight) / rise));
                 if (a > b) continue;
-            } else if (!p.ground) continue;
+            } else if ((p.levels & sliceBit) == 0) continue;
             if (p.intersects(x + a * dx, y + a * dy, x + b * dx, y + b * dy)) return true;
         }
         return false;
@@ -280,7 +328,7 @@ final class NativeWindWalls {
         final Ring[] rings;
         final int vertices;
         final double minX, minY, maxX, maxY, base, top;
-        final boolean ground;
+        final int levels;
 
         Polygon(List<Ring> rings, int vertices, double minX, double minY, double maxX, double maxY,
                 double base, double top) {
@@ -292,13 +340,19 @@ final class NativeWindWalls {
             this.maxY = maxY;
             this.base = base;
             this.top = top;
-            ground = base <= SLICE && top > SLICE;
+            int mask = 0;
+            for (int z = 0; z < NativeOutdoorWindSolver.LEVEL_COUNT; z++) {
+                double h = NativeOutdoorWindSolver.height(z);
+                if (base <= h && h < top) mask |= 1 << z;
+            }
+            levels = mask;
         }
 
         static Polygon from(NativeOutdoorWindSolver.Grid grid, NativeOutdoorWindSolver.Footprint footprint)
                 throws InterruptedException {
             double base = Math.max(0, footprint.base()), top = Math.min(footprint.top(), MAX_HEIGHT);
-            if (!Double.isFinite(base) || !Double.isFinite(top) || top <= base || top <= SLICE) return null;
+            if (!Double.isFinite(base) || !Double.isFinite(top) || top <= base
+                    || top <= NativeOutdoorWindSolver.height(0)) return null;
             List<Ring> rings = new ArrayList<>(footprint.rings().size());
             int vertices = 0;
             double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY;

@@ -1,7 +1,11 @@
 package app.sloi.map;
 
+import java.util.HashMap;
+
+import static app.sloi.map.NativeOutdoorWindField.Result;
 import static app.sloi.map.NativeOutdoorWindMotion.STRIDE;
 import static app.sloi.map.NativeOutdoorWindMotion.Trail;
+import static app.sloi.map.NativeWindViewport.Plan;
 
 /** Long streamlines in flow mode. Keep a faint, continuous line on the ground
  * and advect its highlights in travel time. No per-frame geographic queries. */
@@ -12,10 +16,53 @@ final class NativeWindRibbons {
     private float[] x, y, ux, uy, opacity, phase, ratio;
     private double[] rates;
     private int[] ends;
+    private Trail[] timed;
+    private double[] origins;
 
     void clear() {
         active = null;
         camera = null;
+        timed = null;
+        origins = null;
+    }
+
+    static double rate(Trail line, Plan plan) {
+        double speed = line.path()[line.anchor()+3];
+        return Math.max(.15, Math.min(1.8, speed)) / (84 * plan.units());
+    }
+
+    private static double fraction(double value) {
+        return value - Math.floor(value);
+    }
+
+    double offset(Trail[] lines, int i) {
+        return lines == timed ? origins[i] : lines[i].phase();
+    }
+
+    /**
+     * Preserve the crest at each retained geographical anchor. Applying the
+     * new rate retrospectively to all elapsed time would make every line
+     * flicker on a grid change, even for an imperceptible change of speed.
+     * Called only on a field swap. The incoming and outgoing mesh may coincide.
+     */
+    void inherit(NativeWindRibbons source, Result old, Result next, double metres) {
+        Trail[] before = old.lines(), after = next.lines();
+        if (source == this && before == after) return;
+        if (before.length == 0 || after.length == 0 || old.from() != next.from()) {
+            clear();
+            return;
+        }
+        double elapsed = metres / old.plan().grid().cell();
+        var heads = new HashMap<Long, Double>(before.length*2);
+        for (int i = 0; i < before.length; i++)
+            heads.put(before[i].id(), source.offset(before, i) + elapsed*rate(before[i], old.plan()));
+        elapsed = metres / next.plan().grid().cell();
+        timed = after;
+        origins = new double[after.length];
+        for (int i = 0; i < after.length; i++) {
+            Double head = heads.get(after[i].id());
+            origins[i] = head == null ? after[i].phase() : fraction(head - elapsed*rate(after[i], next.plan()));
+        }
     }
 
     void draw(NativeWindMesh mesh, Trail[] lines, NativeWindViewport.Projection projection,
@@ -25,8 +72,7 @@ final class NativeWindRibbons {
             project(mesh, lines, projection, view, plan, density);
         int start = 0;
         for (int j = 0; j < lines.length; j++) {
-            double offset = time * rates[j] + lines[j].phase();
-            float head = (float) (offset - Math.floor(offset));
+            float head = (float) fraction(time * rates[j] + offset(lines, j));
             boolean join = false;
             int end = ends[j];
             for (int i = start; i < end; i++) {
@@ -71,8 +117,7 @@ final class NativeWindRibbons {
             float ramp = Math.max(1, Math.min(vertices * .22f, (float)(21 * units / step)));
             // Period is constant along the line. At slow locations the moving
             // crests compress, just as two parcels released at a fixed interval.
-            double speed = path[lines[j].segment(0)+3];
-            double rate = Math.max(.15, Math.min(1.8, speed)) / (84 * units);
+            double rate = rate(lines[j], plan);
             rates[j] = rate;
             boolean gap = true;
             for (int i = 0; i < vertices; i++) {

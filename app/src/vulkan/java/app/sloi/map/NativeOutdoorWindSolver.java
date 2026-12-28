@@ -11,9 +11,18 @@ import java.util.List;
 final class NativeOutdoorWindSolver {
     private static final double METRE = 111320;
     private static final double[] LEVELS = {0, 3.5, 7, 13, 21, 33, 51, 81, 125};
-    private static final int N = LEVELS.length - 1;
+    static final int LEVEL_COUNT = LEVELS.length - 1;
+    private static final int N = LEVEL_COUNT;
     private static final double[] CENTRES = new double[N];
     static { for (int z = 0; z < N; z++) CENTRES[z] = (LEVELS[z] + LEVELS[z + 1]) / 2; }
+
+    /** Height of the modelled slice centre in metres above ground. */
+    static double height(int level) { return CENTRES[level]; }
+
+    /** Reference ambient velocity ratio to open wind at the pedestrian height. */
+    static double ambientRatio(int level) {
+        return Math.log1p(height(level) / .5) / Math.log1p(height(0) / .5);
+    }
 
     record Grid(double lon, double lat, double cell, double dx, double dy, int width, int height) {
         double x(double lng) { return width / 2.0 + wrap(lng - lon) / dx; }
@@ -27,19 +36,58 @@ final class NativeOutdoorWindSolver {
         double east, south, ratio;
     }
     record Field(Grid grid, float[] east, float[] south, int blocks, byte[] solid,
-                 float[] eastFaces, float[] southFaces, NativeOutdoorWindPressure.Quality quality,
+                 float[][] eastLevels, float[][] southLevels, NativeOutdoorWindPressure.Quality quality,
                  boolean[] open) {
         Sample sample(double longitude, double latitude) {
             return sampleGrid(grid.x(longitude), grid.y(latitude));
         }
 
-        Sample sampleGrid(double x, double y) {
-            if (!inside(x, y)) return null;
+        // Preserve the original ground slice and its array layout for the
+        // renderer and the hot path used by streamline integration.
+        float[] eastFaces() { return eastLevels[0]; }
+        float[] southFaces() { return southLevels[0]; }
+        float[] eastFaces(int level) { return eastLevels[level]; }
+        float[] southFaces(int level) { return southLevels[level]; }
+
+        /** A horizontal rendering field from an existing pressure solution.
+         * Elevated views have one level with ratios to open wind at that
+         * height. The receiver retains the original full volume. */
+        Field slice(int level) {
+            if (level == 0) return this;
+            if (level < 0 || level >= eastLevels.length)
+                throw new IllegalArgumentException("Unavailable wind slice " + level);
+            double ambient = ambientRatio(level);
+            float[] u = normalizedFaces(eastFaces(level), ambient);
+            float[] v = normalizedFaces(southFaces(level), ambient);
+            byte[] occupied = new byte[solid.length];
+            int bit = 1 << level;
+            for (int p = 0; p < solid.length; p++) {
+                occupied[p] = (byte) ((solid[p] & bit) == 0 ? 0 : 1);
+            }
+            return horizontalField(grid, blocks, occupied, new float[][]{u}, new float[][]{v}, quality);
+        }
+
+        private static float[] normalizedFaces(float[] faces, double ambient) {
+            float[] copy = new float[faces.length];
+            for (int i = 0; i < faces.length; i++) copy[i] = (float) (faces[i] / ambient);
+            return copy;
+        }
+
+        Sample sample(double longitude, double latitude, int level) {
+            return sampleGrid(grid.x(longitude), grid.y(latitude), level);
+        }
+
+        Sample sampleGrid(double x, double y) { return sampleGrid(x, y, 0); }
+
+        /** Returns the horizontal velocity at one available height; outside is
+         * null, a solid cell has blocked=true. The volume uses the ground reference. */
+        Sample sampleGrid(double x, double y, int level) {
+            if (level < 0 || level >= eastLevels.length || !inside(x, y)) return null;
             int i = (int) x, j = (int) y;
-            if (blocked(i, j)) return new Sample(0, 0, 0, true);
+            if (blocked(i, j, 1 << level)) return new Sample(0, 0, 0, true);
             double fx = x - i, fy = y - j;
-            double u = interpolateEast(i, j, fx, fy);
-            double v = interpolateSouth(i, j, fx, fy);
+            double u = interpolateEast(i, j, fx, fy, level);
+            double v = interpolateSouth(i, j, fx, fy, level);
             return new Sample(u, v, magnitude(u, v), false);
         }
 
@@ -56,13 +104,14 @@ final class NativeOutdoorWindSolver {
                 int a = p+j, b = a + (fy < .5 ? -w-1 : w+1);
                 int q = p + (fx < .5 ? -1 : 1);
                 double ty = Math.abs(fy-.5), tx = Math.abs(fx-.5);
+                float[] eastFaces = eastFaces(), southFaces = southFaces();
                 out.east = lerp(lerp(eastFaces[a], eastFaces[b], ty),
                     lerp(eastFaces[a+1], eastFaces[b+1], ty), fx);
                 out.south = lerp(lerp(southFaces[p], southFaces[q], tx),
                     lerp(southFaces[p+w], southFaces[q+w], tx), fy);
             } else {
-                out.east = interpolateEast(i, j, fx, fy);
-                out.south = interpolateSouth(i, j, fx, fy);
+                out.east = interpolateEast(i, j, fx, fy, 0);
+                out.south = interpolateSouth(i, j, fx, fy, 0);
             }
             out.ratio = magnitude(out.east, out.south);
             return true;
@@ -78,45 +127,51 @@ final class NativeOutdoorWindSolver {
             return Math.sqrt(u * u + v * v);
         }
 
-        private double interpolateEast(int i, int j, double fx, double fy) {
+        private double interpolateEast(int i, int j, double fx, double fy, int level) {
             // Interpolate each component on its own staggered faces. The
             // normal component goes to exactly zero on a building wall.
             // Smooth the tangential direction between adjacent open faces,
             // without blending a velocity across an intervening solid.
-            return lerp(eastAt(i, j, fy), eastAt(i + 1, j, fy), fx);
+            float[] faces = eastLevels[level];
+            int bit = 1 << level;
+            return lerp(eastAt(i, j, fy, faces, bit), eastAt(i + 1, j, fy, faces, bit), fx);
         }
 
-        private double interpolateSouth(int i, int j, double fx, double fy) {
-            return lerp(southAt(i, j, fx), southAt(i, j + 1, fx), fy);
+        private double interpolateSouth(int i, int j, double fx, double fy, int level) {
+            float[] faces = southLevels[level];
+            int bit = 1 << level;
+            return lerp(southAt(i, j, fx, faces, bit), southAt(i, j + 1, fx, faces, bit), fy);
         }
 
-        private boolean blocked(int x, int y) {
+        private boolean blocked(int x, int y) { return blocked(x, y, 1); }
+
+        private boolean blocked(int x, int y, int bit) {
             return x >= 0 && x < grid.width && y >= 0 && y < grid.height
-                && (solid[y * grid.width + x] & 1) != 0;
+                && (solid[y * grid.width + x] & bit) != 0;
         }
 
-        private boolean eastOpen(int x, int y) {
-            return y >= 0 && y < grid.height && !blocked(x - 1, y) && !blocked(x, y);
+        private boolean eastOpen(int x, int y, int bit) {
+            return y >= 0 && y < grid.height && !blocked(x - 1, y, bit) && !blocked(x, y, bit);
         }
 
-        private boolean southOpen(int x, int y) {
-            return x >= 0 && x < grid.width && !blocked(x, y - 1) && !blocked(x, y);
+        private boolean southOpen(int x, int y, int bit) {
+            return x >= 0 && x < grid.width && !blocked(x, y - 1, bit) && !blocked(x, y, bit);
         }
 
-        private double eastAt(int x, int y, double offset) {
-            if (!eastOpen(x, y)) return 0;
+        private double eastAt(int x, int y, double offset, float[] faces, int bit) {
+            if (!eastOpen(x, y, bit)) return 0;
             int stride = grid.width + 1;
-            double current = eastFaces[y * stride + x];
+            double current = faces[y * stride + x];
             int other = offset < .5 ? y - 1 : y + 1;
-            return eastOpen(x, other) ? lerp(current, eastFaces[other * stride + x], Math.abs(offset - .5)) : current;
+            return eastOpen(x, other, bit) ? lerp(current, faces[other * stride + x], Math.abs(offset - .5)) : current;
         }
 
-        private double southAt(int x, int y, double offset) {
-            if (!southOpen(x, y)) return 0;
+        private double southAt(int x, int y, double offset, float[] faces, int bit) {
+            if (!southOpen(x, y, bit)) return 0;
             int stride = grid.width;
-            double current = southFaces[y * stride + x];
+            double current = faces[y * stride + x];
             int other = offset < .5 ? x - 1 : x + 1;
-            return southOpen(other, y) ? lerp(current, southFaces[y * stride + other], Math.abs(offset - .5)) : current;
+            return southOpen(other, y, bit) ? lerp(current, faces[y * stride + other], Math.abs(offset - .5)) : current;
         }
 
         private static double lerp(double a, double b, double t) {
@@ -303,13 +358,17 @@ final class NativeOutdoorWindSolver {
         int w = g.width, h = g.height, size = w * h;
         double bearing = Math.toRadians(from);
         double u = -Math.sin(bearing), v = Math.cos(bearing);
-        float[] east = new float[size], south = new float[size];
         NativeOutdoorWindPressure.Ground ground;
         if (scene.blocks == 0) {
-            float[] eastFaces = new float[(w + 1) * h], southFaces = new float[w * (h + 1)];
-            Arrays.fill(eastFaces, (float) u);
-            Arrays.fill(southFaces, (float) v);
-            ground = new NativeOutdoorWindPressure.Ground(eastFaces, southFaces,
+            float[][] eastLevels = new float[N][(w + 1) * h];
+            float[][] southLevels = new float[N][w * (h + 1)];
+            for (int z = 0; z < N; z++) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+                double ambient = ambientRatio(z);
+                Arrays.fill(eastLevels[z], (float) (u * ambient));
+                Arrays.fill(southLevels[z], (float) (v * ambient));
+            }
+            ground = new NativeOutdoorWindPressure.Ground(eastLevels, southLevels,
                 new NativeOutdoorWindPressure.Quality(0, 0, 0, 0));
         } else {
             float[] wake = shelter(g, scene.roofs, u, v);
@@ -317,7 +376,7 @@ final class NativeOutdoorWindSolver {
             for (int z = 0; z < N; z++) {
                 if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
                 double height = CENTRES[z];
-                double ambient = Math.log1p(height / .5) / Math.log1p(CENTRES[0] / .5);
+                double ambient = ambientRatio(z);
                 int bit = 1 << z;
                 for (int p = 0; p < size; p++) {
                     if ((scene.solid[p] & bit) != 0) continue;
@@ -329,26 +388,32 @@ final class NativeOutdoorWindSolver {
             }
             ground = NativeWindProjection.solve(g, LEVELS, speed, mobility, u, v, iterations);
         }
+        return horizontalField(g, scene.blocks, scene.solid, ground.eastLevels(), ground.southLevels(), ground.quality());
+    }
+
+    private static Field horizontalField(Grid g, int blocks, byte[] solid, float[][] eastLevels,
+                                         float[][] southLevels, NativeOutdoorWindPressure.Quality quality) {
+        int w = g.width, h = g.height;
+        float[] east = new float[w * h], south = new float[w * h];
+        float[] eastFaces = eastLevels[0], southFaces = southLevels[0];
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < w; x++) {
                 int p = y * w + x;
-                if ((scene.solid[p] & 1) != 0) {
+                if ((solid[p] & 1) != 0) {
                     east[p] = south[p] = Float.NaN;
                     continue;
                 }
                 int face = y * (w + 1) + x;
-                east[p] = .5f * (ground.eastFaces()[face] + ground.eastFaces()[face + 1]);
-                south[p] = .5f * (ground.southFaces()[p] + ground.southFaces()[p + w]);
+                east[p] = .5f * (eastFaces[face] + eastFaces[face + 1]);
+                south[p] = .5f * (southFaces[p] + southFaces[p + w]);
             }
         }
-        return new Field(g, east, south, scene.blocks, scene.solid,
-            ground.eastFaces(), ground.southFaces(), ground.quality(), openStencil(scene));
+        return new Field(g, east, south, blocks, solid, eastLevels, southLevels, quality, openStencil(g, solid));
     }
 
-    private static boolean[] openStencil(Scene scene) {
-        int w = scene.grid.width, h = scene.grid.height;
+    private static boolean[] openStencil(Grid grid, byte[] s) {
+        int w = grid.width, h = grid.height;
         boolean[] open = new boolean[w*h];
-        byte[] s = scene.solid;
         for (int y = 1; y < h-1; y++) {
             int previous = 1, middle = 1;
             for (int x = 0, i = y*w; x < w; x++, i++) {

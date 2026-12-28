@@ -1,6 +1,7 @@
 package app.sloi.map;
 
 import java.util.List;
+import java.util.function.IntSupplier;
 
 import static app.sloi.map.NativeOutdoorWindSolver.Field;
 import static app.sloi.map.NativeOutdoorWindSolver.Footprint;
@@ -9,6 +10,8 @@ import static app.sloi.map.NativeWindViewport.Plan;
 
 /** Immutable geometry shared by map animation and point readings. Built on the wind worker. */
 final class NativeOutdoorWindField {
+    enum Paths { STREAMLINES, PARTICLES, BOTH }
+    private static final NativeOutdoorWindMotion.Trail[] EMPTY = new NativeOutdoorWindMotion.Trail[0];
     static final double PEDESTRIAN = Math.log1p(1.75 / .5) / Math.log1p(10 / .5);
     static final double STILL = .035;
     record Reading(double speed, double from, double gust) {
@@ -20,13 +23,49 @@ final class NativeOutdoorWindField {
         double towards() { return normalize(from + 180); }
         boolean calm() { return speed < .05; }
         double atPedestrianHeight(double factor) { return speed * PEDESTRIAN * factor; }
+        double atLevel(int level, double factor) {
+            return atPedestrianHeight(NativeOutdoorWindSolver.ambientRatio(level) * factor);
+        }
         boolean hasDirection(double ratio) { return ratio > STILL && atPedestrianHeight(ratio) >= .10; }
+        boolean hasDirection(int level, double ratio) { return ratio > STILL && atLevel(level, ratio) >= .10; }
     }
 
+    /** model is the active horizontal slice relative to open wind at its
+     * height; volume holds all solved faces in the pedestrian reference. */
     record Result(Plan plan, double from, Field model, NativeWindWalls walls,
                   NativeOutdoorWindMotion.Trail[] trails, byte[] ratios,
-                  NativeOutdoorWindMotion.Trail[] lines) {
+                  NativeOutdoorWindMotion.Trail[] lines, int level, Field volume) {
+        Result(Plan plan, double from, Field model, NativeWindWalls walls,
+               NativeOutdoorWindMotion.Trail[] trails, byte[] ratios,
+               NativeOutdoorWindMotion.Trail[] lines) {
+            this(plan, from, model, walls, trails, ratios, lines, 0, model);
+        }
         boolean local() { return model.blocks() > 0; }
+        boolean hasPaths() { return trails.length != 0 || lines.length != 0; }
+        boolean covers(double lon, double lat) {
+            var g = model.grid();
+            double x = g.x(lon), y = g.y(lat);
+            return x >= 0 && x < g.width() && y >= 0 && y < g.height();
+        }
+        Sample[] column(double lon, double lat) {
+            if (!covers(lon, lat)) return null;
+            double x = model.grid().x(lon), y = model.grid().y(lat);
+            int mask = walls.occupiedLevels(x,y);
+            if (!local() && mask == 0) return null;
+            Sample[] column = new Sample[NativeOutdoorWindSolver.LEVEL_COUNT];
+            for (int i = 0; i < column.length; i++) {
+                if ((mask & (1 << i)) != 0) {
+                    column[i] = new Sample(0, 0, 0, true);
+                } else if (local()) {
+                    // A sub-cell building can be the only exact footprint
+                    // in the district. Don't fill its open floors with a
+                    // fictitious local estimate when no block was resolved.
+                    Sample value = volume.sampleGrid(x, y, i);
+                    column[i] = value != null && value.blocked() ? null : value;
+                }
+            }
+            return column;
+        }
         Sample sample(double lon, double lat) {
             double x = model.grid().x(lon), y = model.grid().y(lat);
             if (walls.contains(x, y)) return new Sample(0, 0, 0, true);
@@ -47,24 +86,63 @@ final class NativeOutdoorWindField {
     // Relative to the incident speed at the same height. Keep the old inspector's bands.
     static int band(double ratio) { return ratio < .66 ? 0 : ratio < 1.14 ? 1 : 2; }
 
-    private Result previous;
+    private Result previous, street;
     private List<Footprint> obstacles;
 
     Result build(Plan plan, double from, List<Footprint> buildings) throws InterruptedException {
+        return build(plan, from, buildings, Paths.BOTH);
+    }
+
+    Result build(Plan plan, double from, List<Footprint> buildings, Paths paths) throws InterruptedException {
+        return build(plan, from, buildings, paths, 0);
+    }
+
+    Result build(Plan plan, double from, List<Footprint> buildings, Paths paths, int level)
+            throws InterruptedException {
+        return build(plan, from, buildings, paths, () -> level);
+    }
+
+    Result build(Plan plan, double from, List<Footprint> buildings, Paths paths, IntSupplier chooseLevel)
+            throws InterruptedException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
         boolean same = previous != null && previous.plan.grid().equals(plan.grid()) && buildings.equals(obstacles);
         boolean reuse = same && previous.from == from && previous.plan.economy() == plan.economy();
-        if (reuse && previous.plan.equals(plan)) return previous;
         var grid = plan.grid();
-        NativeWindWalls walls = same ? previous.walls : new NativeWindWalls(grid, buildings);
-        var model = reuse ? previous.model : NativeOutdoorWindSolver.solve(
+        var volume = reuse ? previous.volume : NativeOutdoorWindSolver.solve(
             NativeOutdoorWindSolver.raster(grid, buildings), from, plan.economy() ? 18 : 34);
-        var trails = NativeOutdoorWindMotion.trace(plan, model, walls);
-        var lines = model.blocks() > 0 && !plan.economy()
-            ? NativeOutdoorWindMotion.streamlines(plan, model, walls, trails)
-            : new NativeOutdoorWindMotion.Trail[0];
-        byte[] ratios = reuse ? previous.ratios : speeds(model, walls);
-        var result = new Result(plan, from, model, walls, trails, ratios, lines);
+        var index = same ? previous.walls : new NativeWindWalls(grid, buildings);
+        // A tap during projection only changes which of the eight slices
+        // needs trajectories. Read the choice once, just before tracing.
+        int level = chooseLevel.getAsInt();
+        if (level < 0 || level >= NativeOutdoorWindSolver.LEVEL_COUNT) throw new IllegalArgumentException("level");
+        Result cached = !reuse ? null : previous.level == level ? previous : level == 0 ? street : null;
+        boolean samePlan = cached != null && cached.plan.equals(plan);
+        NativeWindWalls walls = cached != null ? cached.walls : index.slice(level);
+        var model = cached != null ? cached.model : volume.slice(level);
+        // Build only the path family visible in this mode. The first switch
+        // to the other family reuses the solved velocities, walls and tint.
+        var trails = samePlan ? cached.trails : EMPTY;
+        var lines = samePlan ? cached.lines : EMPTY;
+        boolean canStream = model.blocks() > 0 && !plan.economy();
+        if (trails.length == 0 && (paths != Paths.STREAMLINES || !canStream))
+            trails = NativeOutdoorWindMotion.trace(plan, model, walls);
+        if (lines.length == 0 && paths != Paths.PARTICLES && canStream) {
+            Result prior = previous != null && previous.from == from && previous.level == level ? previous : null;
+            lines = trails.length == 0
+                ? NativeOutdoorWindMotion.lineField(plan, model, walls, prior)
+                : NativeOutdoorWindMotion.streamlines(plan, model, walls, trails, prior);
+            if (lines.length == 0 && trails.length == 0)
+                trails = NativeOutdoorWindMotion.trace(plan, model, walls);
+        }
+        if (samePlan && trails == cached.trails && lines == cached.lines) {
+            previous = cached;
+            return cached;
+        }
+        byte[] ratios = cached != null ? cached.ratios : speeds(model, walls);
+        var result = new Result(plan, from, model, walls, trails, ratios, lines, level, volume);
+        // Retain the street view for Back, not eight separate sets of paths.
+        if (!reuse) street = null;
+        if (level == 0) street = result;
         previous = result;
         obstacles = buildings;
         return result;

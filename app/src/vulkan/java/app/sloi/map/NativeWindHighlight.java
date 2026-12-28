@@ -1,5 +1,6 @@
 package app.sloi.map;
 
+import static app.sloi.map.NativeOutdoorWindField.Result;
 import static app.sloi.map.NativeOutdoorWindMotion.STRIDE;
 import static app.sloi.map.NativeOutdoorWindMotion.Trail;
 
@@ -10,14 +11,40 @@ final class NativeWindHighlight {
     private NativeWindViewport.Projection camera;
     private boolean pitched;
     private float[] x, y, ux, uy, fade;
+    private long clockId;
+    private double origin, changeAt, changePhase;
+    private boolean transferring;
 
     void clear() {
         active = null;
         camera = null;
+        origin = 0;
+        transferring = false;
+    }
+
+    private static double interval(Trail trail, double units) {
+        return 84*units / Math.max(.24, Math.min(1.7, trail.path()[trail.anchor()+3]));
+    }
+
+    void inherit(NativeWindHighlight source, Result old, Result next, double metres) {
+        Trail prior = source.active;
+        if (prior == null || old.from() != next.from()) {
+            clear();
+            return;
+        }
+        clockId = prior.id();
+        changePhase = (metres / old.plan().grid().cell() + source.origin) / interval(prior, old.plan().units());
+        changeAt = metres / next.plan().grid().cell();
+        transferring = true;
     }
 
     void draw(NativeWindMesh mesh, Trail trail, NativeWindViewport.Projection projection,
               double units, float density, boolean night, boolean moving, double time, float opacity) {
+        double interval = interval(trail, units);
+        if (transferring) {
+            origin = clockId == trail.id() ? Math.IEEEremainder(changePhase*interval - changeAt, interval) : 0;
+            transferring = false;
+        } else if (trail != active) origin = 0;
         if (trail != active || camera != projection || pitched != mesh.pitched()) {
             project(mesh, trail, projection, units);
         }
@@ -34,9 +61,7 @@ final class NativeWindHighlight {
                 connect = true;
             }
         }
-        int anchor = trail.segment(0);
-        double interval = 84*units / Math.max(.24, Math.min(1.7, path[anchor+3]));
-        double cursor = moving ? time : .5*interval;
+        double cursor = moving ? time + origin : .5*interval;
         // Start just before the path instead of iterating from t=0. This also
         // bounds the cost after many hours of running the animation.
         cursor += Math.ceil((trail.start() - cursor) / interval)*interval;

@@ -1,4 +1,4 @@
-use super::ui::{WindHour, WindPanel};
+use super::ui::{WindHour, WindLevel, WindPanel};
 use super::*;
 use serde_json::Value;
 use slint::{ModelRc, VecModel};
@@ -33,6 +33,7 @@ struct Wind {
     view: WindPanel,
     chosen: Rc<Cell<i32>>,
     hours: RefCell<Value>,
+    levels: RefCell<Value>,
 }
 
 pub(super) fn create() -> Option<Box<dyn scene::Panel>> {
@@ -45,6 +46,7 @@ pub(super) fn create() -> Option<Box<dyn scene::Panel>> {
         view,
         chosen,
         hours: RefCell::new(Value::Null),
+        levels: RefCell::new(Value::Null),
     }))
 }
 
@@ -72,8 +74,102 @@ impl scene::Panel for Wind {
         panel.set_scale_high(value("scaleHigh"));
         panel.set_header_size(data["header"].as_f64().unwrap_or(80.).max(72.) as f32);
         panel.set_reference_size(data["referenceHeight"].as_f64().unwrap_or(50.).max(36.) as f32);
-        // Model replacement while dragging the hourly forecast would cancel
-        // the active touch. Only replace rows when the forecast itself changes.
+        panel.set_profile_available(data["profileAvailable"] == true);
+        panel.set_return_to_point(data["returnToPoint"] == true);
+        let profile_showing = data["profileShowing"] == true
+            && data["profileAvailable"] == true
+            && data["returnToPoint"] != true;
+        panel.set_profile_showing(profile_showing);
+        panel.set_folded(profile_showing && data["folded"] == true);
+        panel.set_folded_detail(value("foldedDetail"));
+        let neighbor_command = |key: &str| {
+            data[key]
+                .as_i64()
+                .filter(|command| (200..=207).contains(command))
+                .unwrap_or(0) as i32
+        };
+        panel.set_lower_command(neighbor_command("lowerCommand"));
+        panel.set_higher_command(neighbor_command("higherCommand"));
+        panel.set_lower_label(data["lowerLabel"].as_str().unwrap_or("Ниже").into());
+        panel.set_higher_label(data["higherLabel"].as_str().unwrap_or("Выше").into());
+        panel.set_footer_height(
+            data["footerHeight"]
+                .as_f64()
+                .unwrap_or(48.)
+                .clamp(48., 112.) as f32,
+        );
+        panel.set_profile_title(
+            data["profileTitle"]
+                .as_str()
+                .unwrap_or("Профиль ветра")
+                .into(),
+        );
+        panel.set_active_level(data["activeLevel"].as_i64().unwrap_or(0).clamp(0, 7) as i32);
+        panel.set_profile_prompt(value("profilePrompt"));
+        panel.set_profile_prompt_height(
+            data["profilePromptHeight"]
+                .as_f64()
+                .unwrap_or(0.)
+                .clamp(0., 72.) as f32,
+        );
+        panel.set_profile_note(
+            data["profileNote"]
+                .as_str()
+                .unwrap_or("Стрелки по ветру · север вверху")
+                .into(),
+        );
+        panel.set_profile_note_height(
+            data["profileNoteHeight"]
+                .as_f64()
+                .unwrap_or(24.)
+                .clamp(18., 72.) as f32,
+        );
+        panel.set_profile_row_height(
+            data["profileRowHeight"]
+                .as_f64()
+                .unwrap_or(28.)
+                .clamp(24., 64.) as f32,
+        );
+
+        // Model replacement while scrolling could cancel a live touch.
+        // Keep the two row models independent of one another and of updates
+        // to the heading or theme.
+        let mut previous_levels = self.levels.borrow_mut();
+        if *previous_levels != data["levels"] {
+            let levels = data["levels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(8)
+                .map(|level| {
+                    let fraction = level["fraction"]
+                        .as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.)
+                        .map_or(-1., |f| f.min(1.));
+                    WindLevel {
+                        height_label: level["height"].as_str().unwrap_or_default().into(),
+                        speed: level["speed"].as_str().unwrap_or_default().into(),
+                        arrow: if fraction < 0. {
+                            String::new()
+                        } else {
+                            bearing_arrow(level["bearing"].as_f64())
+                        }
+                        .into(),
+                        band: level["band"].as_i64().unwrap_or(1).clamp(0, 2) as i32,
+                        fraction: fraction as f32,
+                        reference_fraction: level["referenceFraction"]
+                            .as_f64()
+                            .filter(|f| f.is_finite() && *f >= 0.)
+                            .map_or(-1., |f| f.min(1.))
+                            as f32,
+                    }
+                })
+                .collect::<Vec<_>>();
+            panel.set_levels(ModelRc::new(VecModel::from(levels)));
+            *previous_levels = data["levels"].clone();
+        }
+
+        // Only replace forecast rows when the forecast itself changes.
         let mut previous = self.hours.borrow_mut();
         if *previous == data["hours"] {
             return;

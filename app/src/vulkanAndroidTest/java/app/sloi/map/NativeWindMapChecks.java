@@ -114,11 +114,17 @@ final class NativeWindMapChecks {
         check(nativeField != null, "Native solver unavailable");
         var fallback = new NativeOutdoorWindPressure(g, levels, speed, mobility, .8, .6).solve(28);
         long f = SystemClock.elapsedRealtimeNanos();
-        double delta = Math.max(difference(nativeField.eastFaces(), fallback.eastFaces()),
-            difference(nativeField.southFaces(), fallback.southFaces()));
+        int layerCount = levels.length - 1;
+        check(nativeField.eastLevels().length == layerCount && nativeField.southLevels().length == layerCount,
+            "Native wind returned an incomplete vertical profile");
+        double delta = 0;
+        for (int level = 0; level < layerCount; level++) {
+            delta = Math.max(delta, difference(nativeField.eastFaces(level), fallback.eastFaces(level)));
+            delta = Math.max(delta, difference(nativeField.southFaces(level), fallback.southFaces(level)));
+        }
         var q = nativeField.quality();
         log.append(String.format(Locale.US,
-            "%dx%dx8 field projection Rust %.2f ms Java %.2f ms max velocity delta %.7f residual %.6f -> %.6f\n",
+            "%dx%dx8 field projection Rust %.2f ms Java %.2f ms max velocity delta across all levels %.7f residual %.6f -> %.6f\n",
             w,h,(n-t)*1e-6,(f-n)*1e-6,delta,q.initialRms(),q.residualRms()));
         check(delta < .002, "Rust/JVM wind velocities diverge");
         check(q.residualRms() < q.initialRms() * .10 && q.maxGroundDivergence() < .20,
@@ -146,13 +152,24 @@ final class NativeWindMapChecks {
             var frame = camera(tilt, 18, 16.5);
             var plan = frame.plan(false);
             var grid = plan.grid();
+            var field = new NativeOutdoorWindField();
+            var buildings = Collections.singletonList(block(grid));
             long start = SystemClock.elapsedRealtimeNanos();
-            var result = new NativeOutdoorWindField().build(plan, 270, Collections.singletonList(block(grid)));
+            var flow = field.build(plan, 270, buildings, NativeOutdoorWindField.Paths.STREAMLINES);
             long built = SystemClock.elapsedRealtimeNanos();
-            log.append(String.format(Locale.US,"Tilt %d, %dx%d, %.1f ms solve and trace, %d trails, %d long lines\n",
-                tilt,grid.width(),grid.height(),(built-start)*1e-6,result.trails().length,result.lines().length));
-            check(result.lines().length > 10, "No resolved streamlines around the test building");
+            check(flow.lines().length > 10 && flow.trails().length == 0, "Expected only long flow lines");
+            var combined = field.build(plan, 270, buildings, NativeOutdoorWindField.Paths.PARTICLES);
+            long switched = SystemClock.elapsedRealtimeNanos();
+            check(combined.model() == flow.model() && combined.lines() == flow.lines()
+                    && combined.trails().length > 10, "Changing modes lost the solved flow");
+            check(combined == field.build(plan, 270, buildings, NativeOutdoorWindField.Paths.STREAMLINES),
+                "Switching back rebuilt the wind");
+            log.append(String.format(Locale.US,"Tilt %d, %dx%d, %.1f ms solve and %d long lines, "
+                    + "%.1f ms to add %d trails on first mode switch\n",
+                tilt,grid.width(),grid.height(),(built-start)*1e-6,flow.lines().length,
+                (switched-built)*1e-6,combined.trails().length));
             for (NativeWindMesh.Mode mode : NativeWindMesh.Mode.values()) {
+                var result = mode == NativeWindMesh.Mode.FLOW ? flow : combined;
                 int count = ui(() -> {
                     NativeWindOverlay overlay = new NativeWindOverlay(view.getContext());
                     overlay.layout(0,0,frame.width,frame.height);

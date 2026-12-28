@@ -37,7 +37,9 @@ final class NativeWindLayer {
     private final FrameLayout host;
     private final NativeWindOverlay overlay;
     private final NativeWindSurface surface = new NativeWindSurface();
+    private final NativeWindProfile profile = new NativeWindProfile();
     private final NativeWindPanel panel;
+    private final NativeWindPanelMotion panelMotion;
     private final NativeWindEngine engine;
     private final NativeWindForecast forecast;
     private final NativeWindOptions options;
@@ -82,6 +84,11 @@ final class NativeWindLayer {
     private boolean wasEnabled, hasInspector;
     private boolean inRange;
     private boolean awaitingCamera, refreshRequested;
+    private boolean profileOpen, profileFolded;
+    private int profileLevel;
+    private int chartWidth, chartHeight;
+    private int obscuredWidth, obscuredHeight;
+    private NativeWindViewport.Plan requestedPlan;
     private int panTicket;
 
     NativeWindLayer(NativeMapActivity activity, FrameLayout root, MapLibreMap map, NativeOffline offline,
@@ -103,6 +110,7 @@ final class NativeWindLayer {
         host.setClickable(false);
         root.addView(host, root.indexOfChild(mapView) + 1, new FrameLayout.LayoutParams(-1, -1));
         panel = new NativeWindPanel(activity, host, this::action);
+        panelMotion = new NativeWindPanelMotion(host, panel, this::action);
         overlay = new NativeWindOverlay(activity);
         host.addView(overlay, new FrameLayout.LayoutParams(-1,-1));
         map.addOnCameraMoveStartedListener(onStart);
@@ -142,6 +150,9 @@ final class NativeWindLayer {
     }
 
     void detach() {
+        panelMotion.stop();
+        requestedPlan = null;
+        profile.clear();
         moving = awaitingCamera = false;
         ++panTicket;
         engine.moving(false);
@@ -168,6 +179,7 @@ final class NativeWindLayer {
 
     void pause() {
         if (!resumed) return;
+        panelMotion.stop();
         options.flush();
         resumed = false;
         moving = false;
@@ -181,6 +193,7 @@ final class NativeWindLayer {
     }
 
     void close() {
+        panelMotion.stop();
         if (closed) return;
         pause();
         closed = true;
@@ -215,6 +228,7 @@ final class NativeWindLayer {
     }
 
     private void hide() {
+        resetSelection();
         main.removeCallbacks(renew);
         main.removeCallbacks(conditions);
         stopFrame();
@@ -268,6 +282,7 @@ final class NativeWindLayer {
 
     private void resized() {
         if (!live()) return;
+        chartWidth = chartHeight = obscuredWidth = obscuredHeight = 0;
         main.removeCallbacks(renew);
         main.post(renew);
     }
@@ -334,10 +349,15 @@ final class NativeWindLayer {
             surface.hide();
             reading = null;
             area = null;
-            probe = null;
-            road = null;
+            profile.clear();
+            requestedPlan = null;
+            if (automatic) { probe = null; road = null; }
         }
         inRange = false;
+        if (inspect && probe != null && !automatic) {
+            returnCard("Мелкий масштаб", "Приблизьте карту или вернитесь к выбранной точке");
+            return;
+        }
         if (!awaitingCamera && inspect) {
             inspect = false;
             controls(false);
@@ -361,8 +381,8 @@ final class NativeWindLayer {
         }
         weatherChanged();
         if (inspect) {
-            if (probe == null || automatic || !onScreen(probe)) selectDefault();
-            else if (!engine.streetsReady()) select(probe, false);
+            if (probe == null || automatic) selectDefault();
+            else if (onScreen(probe) && !engine.streetsReady()) select(probe, false);
             else marker();
         }
     }
@@ -375,11 +395,19 @@ final class NativeWindLayer {
             : row == null ? null : new Reading(row.optDouble("speed"), row.optDouble("from"),
                 row.optDouble("gust", Double.NaN));
         if (value == null || value.calm()) {
+            // The ordinary calm / unavailable card has no height controls.
+            // Never resurrect a hidden upper slice on the next forecast.
+            if (profileOpen && (value != null || !snapshot.pending())) resetSelection();
             engine.clear();
             overlay.clear();
             surface.hide();
         } else {
-            engine.request(viewport.plan(economy()), value.from());
+            boolean lowPower = economy();
+            requestedPlan = viewport.plan(lowPower, requestedPlan);
+            boolean lines = options.mode == Mode.FLOW && !lowPower && viewport.detail()
+                && android.animation.ValueAnimator.areAnimatorsEnabled();
+            engine.request(requestedPlan, value.from(), lines ? NativeOutdoorWindField.Paths.STREAMLINES
+                : NativeOutdoorWindField.Paths.PARTICLES, profileOpen ? profileLevel : 0);
         }
         reading = value;
         draw();
@@ -388,7 +416,7 @@ final class NativeWindLayer {
     private Result matching() {
         Result data = engine.result();
         if (data == null || reading == null || data.from() != reading.from()
-                || data.plan().detail() != viewport.detail()) return null;
+                || !profileOpen && data.level() != 0 || data.plan().detail() != viewport.detail()) return null;
         var g = data.plan().grid();
         double x = g.x(viewport.lon), y = g.y(viewport.lat);
         if (x < 0 || x > g.width() || y < 0 || y > g.height()) return null;
@@ -396,10 +424,23 @@ final class NativeWindLayer {
     }
 
     private void fieldReady() {
+        if (profileOpen && live() && inRange && !moving && engine.failed() && !engine.calculating()) {
+            // A failed level must not label the previous paths with a
+            // different height. Revert the selector so the tap can be retried.
+            Result actual = matching();
+            if (actual == null || actual.level() != profileLevel) {
+                if (actual == null) resetSelection();
+                else profileLevel = actual.level();
+                android.widget.Toast.makeText(activity, "Не удалось показать ветер на этой высоте",
+                    android.widget.Toast.LENGTH_SHORT).show();
+                weatherChanged();
+                return;
+            }
+        }
         if (live() && inRange && inspect && !moving && !engine.calculating()
                 && viewport != null && probe != null && !engine.streetsReady()) {
             if (automatic) selectDefault();
-            else select(probe, false);
+            else if (onScreen(probe)) select(probe, false);
         }
         draw();
     }
@@ -420,7 +461,7 @@ final class NativeWindLayer {
     private double lastBearing;
     private boolean lastProbeVisible, lastDetail;
     private boolean probeVisible() {
-        return probe != null && (!moving || onScreen(probe));
+        return probe != null && (awaitingCamera || automatic && !moving || onScreen(probe));
     }
 
     private void updatePanel() {
@@ -429,32 +470,80 @@ final class NativeWindLayer {
         lastDetail = viewport.detail();
         lastProbeVisible = probeVisible();
         Result data = matching();
+        if (inspect && !automatic && probe != null && !awaitingCamera) {
+            if (!lastProbeVisible) {
+                returnCard("Точка за пределами карты", "Коснитесь карты, чтобы выбрать другое место");
+                return;
+            }
+            if (!moving && (!lastDetail || data != null && data.local() && !engine.calculating()
+                    && !data.covers(probe.getLongitude(), probe.getLatitude()))) {
+                returnCard("Вне области расчёта", "Приблизьте выбранную точку, чтобы увидеть ветер у домов");
+                return;
+            }
+        }
+        obscuredWidth = obscuredHeight = 0;
         var sample = !lastProbeVisible || data == null ? null : data.sample(probe.getLongitude(), probe.getLatitude());
+        int shownLevel = data == null ? 0 : data.level();
         var next = NativeWindProbe.model(reading, sample, lastProbeVisible && lastDetail ? road : null,
             options.manual, snapshot, lastDetail, engine.calculating() || moving,
-            lastBearing, inspect, data != null && data.local() && lastProbeVisible);
+            lastBearing, inspect, data != null && data.local() && lastProbeVisible, shownLevel);
         if (inspect && options.mode == Mode.SPEED && reading != null && data != null && data.local()) {
-            next = next.withScale(reading.atPedestrianHeight(1));
+            next = next.withScale(reading.atLevel(shownLevel, 1));
         }
+        if (inspect && lastProbeVisible && lastDetail && (profileOpen || reading != null && !reading.calm())) {
+            var levels = profile.at(data, reading, probe.getLongitude(), probe.getLatitude());
+            boolean pending = data == null || shownLevel != profileLevel;
+            if (profileOpen && levels.isEmpty()) {
+                // Keep the graph and its height while crossing a tile boundary,
+                // but never borrow the old column at a different coordinate.
+                levels = NativeWindProfile.unavailable();
+            }
+            if (!levels.isEmpty()) next = next.withProfile(levels, profileOpen, profileLevel,
+                profileOpen && pending && (engine.calculating() || moving || awaitingCamera
+                    || reading == null && snapshot != null && snapshot.pending())).withFolded(profileFolded);
+        } else profile.clear();
         present(next);
+    }
+
+    private void returnCard(String title, String text) {
+        // Keep the original card's footprint while this more compact prompt
+        // is open. Otherwise a point hidden by the sheet can oscillate between
+        // covered and visible every time the panel height changes.
+        obscuredWidth = Math.max(obscuredWidth, panel.coveredWidth());
+        obscuredHeight = Math.max(obscuredHeight, panel.coveredHeight());
+        profile.clear();
+        overlay.clearProbe();
+        if (profileOpen && inRange && lastDetail) {
+            Result shown = matching();
+            if (shown != null && shown.level() > 0)
+                text += "\nНа карте · " + NativeWindProfile.height(shown.level());
+        }
+        present(new NativeWindPanel.Model("Ветер", title, text, "", "", Double.NaN, 1,
+            java.util.Collections.emptyList()).withReturn());
     }
 
     private void present(NativeWindPanel.Model next) {
         if (hasInspector != inspect || !next.equals(presentation)) {
             controls(inspect);
+            var previous = presentation;
             presentation = next;
-            panel.update(next, dark, inspect);
+            panelMotion.update(previous, next, dark, inspect);
+            if (next.profileShowing() && !next.folded() && !next.pendingLevel()) {
+                chartHeight = panel.coveredHeight();
+                chartWidth = panel.coveredWidth();
+            }
         }
     }
 
     private boolean onScreen(LatLng point) {
         PointF px = map.getProjection().toScreenLocation(point);
-        return px.x >= 0 && px.x < mapView.getWidth() - panel.coveredWidth()
-            && px.y >= 0 && px.y < mapView.getHeight() - panel.coveredHeight();
+        return px.x >= 0 && px.x < mapView.getWidth() - Math.max(obscuredWidth, panel.coveredWidth())
+            && px.y >= 0 && px.y < mapView.getHeight() - Math.max(obscuredHeight, panel.coveredHeight());
     }
 
     private void marker() {
-        if (!inspect || probe == null || presentation == null || !inRange || !lastProbeVisible) {
+        if (!inspect || probe == null || presentation == null || !inRange || !lastProbeVisible
+                || presentation.returnToPoint()) {
             overlay.clearProbe();
             return;
         }
@@ -491,8 +580,18 @@ final class NativeWindLayer {
     }
 
     boolean tap(LatLng location) {
-        if (!inspect || !live() || !inRange) return false;
+        if (!inspect || !live()) return false;
+        obscuredWidth = obscuredHeight = 0;
+        if (!inRange) {
+            probe = location;
+            automatic = false;
+            focusPoint();
+            return true;
+        }
         select(location, false);
+        // Choosing another point can replace a short return prompt with the
+        // full inspector. Keep the new marker clear of the expanded panel.
+        if (presentation != null && !presentation.returnToPoint() && !onScreen(probe)) focusPoint();
         return true;
     }
 
@@ -518,6 +617,7 @@ final class NativeWindLayer {
 
     boolean collapse() {
         if (!inspect) return false;
+        resetSelection();
         ++panTicket;
         inspect = awaitingCamera = false;
         road = null;
@@ -528,8 +628,106 @@ final class NativeWindLayer {
         panel.hide();
         forecast.select(0);
         overlay.clearProbe();
-        idle();
+        if (moving) draw();
+        else idle();
         return true;
+    }
+
+    private void resetSelection() {
+        panelMotion.stop();
+        profile.clear();
+        profileOpen = profileFolded = false;
+        profileLevel = 0;
+        chartWidth = chartHeight = obscuredWidth = obscuredHeight = 0;
+    }
+
+    boolean back() {
+        if (inspect && presentation != null && presentation.profileShowing()) {
+            toggleProfile();
+            return true;
+        }
+        return collapse();
+    }
+
+    private void toggleProfile() {
+        if (probe == null || presentation == null || !presentation.hasProfile()) return;
+        profileOpen = !presentation.profileShowing();
+        profileFolded = false;
+        // Opening the profile is an explicit choice of this exact coordinate.
+        if (profileOpen) automatic = false;
+        else if (profileLevel != 0) {
+            profileLevel = 0;
+            weatherChanged();
+            return;
+        }
+        updatePanel();
+        marker();
+        if (profileOpen && !onScreen(probe)) focusPoint();
+    }
+
+    private void foldProfile() {
+        if (!inspect || !profileOpen || probe == null || presentation == null || !presentation.profileShowing()) return;
+        profileFolded = !profileFolded;
+        updatePanel();
+        marker();
+        if (!profileFolded && !onScreen(probe)) focusPoint();
+    }
+
+    /** Place the chosen coordinate above the panel. Do not modify persistent
+     * camera padding or move the map when returning from the chart. */
+    private void focusPoint() {
+        if (!inspect || probe == null) return;
+        var camera = map.getCameraPosition();
+        if (camera.target == null || mapView.getWidth() == 0 || mapView.getHeight() == 0) return;
+        int w = mapView.getWidth(), h = mapView.getHeight();
+        int bottom = Math.max(obscuredHeight, panel.coveredHeight());
+        int side = Math.max(obscuredWidth, panel.coveredWidth());
+        double density = host.getResources().getDisplayMetrics().density;
+        if (profileOpen && !profileFolded && presentation != null && presentation.returnToPoint()) {
+            if (side > 0) side = Math.max(side, w/2);
+            else if (obscuredHeight <= panel.coveredHeight()) bottom = Math.max(bottom, h*3/5);
+        } else if (!profileOpen && presentation != null && presentation.returnToPoint()) {
+            // The user has already opened the chart for this point. On
+            // return leave just enough room to reopen it without a second
+            // camera motion, tile query and solve. Use the measured size.
+            int margin = (int)Math.round(32*density);
+            if (bottom > 0 && chartHeight > 0)
+                bottom = Math.max(bottom, Math.min(chartHeight, 2*(chartHeight+margin)-h));
+            if (side > 0 && chartWidth > 0)
+                side = Math.max(side, Math.min(chartWidth, 2*(chartWidth+margin)-w));
+        }
+        double fraction = NativeWindViewport.focusFraction(w, h, side, bottom, camera.tilt, 28*density);
+        PointF pixel = new PointF((float)((w-side*fraction)*.5), (float)((h-bottom*fraction)*.5));
+        LatLng anchor = map.getProjection().fromScreenLocation(pixel);
+        double goal = Math.min(82, (distance == 0 ? 1500 : distance)*.78);
+        double current = NativeMetroLayer.scale(probe.getLatitude(), camera.zoom);
+        double zoom = Math.max(camera.zoom, Math.min(19, camera.zoom + Math.log(current / goal) / Math.log(2)));
+        // With very large fonts there may be only a thin strip of map left.
+        // If even the nearest usable pixel is beyond the typical boundary,
+        // zoom into the model's fixed upstream margin, keeping the user's pitch.
+        double offset = camera.target.distanceTo(anchor);
+        if (viewport != null && offset > .52 * Math.max(w,h) * viewport.metresPerDp / density && offset > 60) {
+            double close = camera.zoom + Math.log(offset / 60) / Math.log(2);
+            zoom = Math.max(zoom, Math.min(19, close));
+        }
+        LatLng target = centeredTarget(camera.target, anchor, probe, camera.zoom - zoom);
+        var update = CameraUpdateFactory.newCameraPosition(new CameraPosition.Builder(camera)
+            .zoom(zoom).target(target).build());
+        int id = ++panTicket;
+        awaitingCamera = true;
+        obscuredWidth = obscuredHeight = 0;
+        if (android.animation.ValueAnimator.areAnimatorsEnabled()) map.easeCamera(update, 380);
+        else map.moveCamera(update);
+        main.postDelayed(() -> { if (id == panTicket && awaitingCamera) settled(); }, 800);
+    }
+
+    static LatLng centeredTarget(LatLng center, LatLng anchor, LatLng selected, double zoomDelta) {
+        double factor = Math.pow(2, zoomDelta);
+        double lon = selected.getLongitude() + factor * NativeWindViewport.wrap(
+            center.getLongitude() - anchor.getLongitude());
+        double y = NativeWindViewport.mercator(selected.getLatitude()) + factor *
+            (NativeWindViewport.mercator(center.getLatitude()) - NativeWindViewport.mercator(anchor.getLatitude()));
+        return new LatLng(NativeWindViewport.latitude(Math.max(0, Math.min(1, y))), NativeWindViewport.wrap(lon));
     }
 
     private void action(int command) {
@@ -538,7 +736,15 @@ final class NativeWindLayer {
         else if (command == 2) collapse();
         else if (command == 3) settings(() -> {});
         else if (command == 4) options.about(matching(), probe, reading);
-        else if (command >= 100 && snapshot != null && !options.manual) {
+        else if (command == 5) toggleProfile();
+        else if (command == 6) focusPoint();
+        else if (command == 7) foldProfile();
+        else if (command >= 200 && command < 200 + NativeOutdoorWindSolver.LEVEL_COUNT) {
+            if (!inspect || !profileOpen || presentation == null || !presentation.profileShowing()
+                    || profileLevel == command - 200) return;
+            profileLevel = command - 200;
+            weatherChanged();
+        } else if (command >= 100 && command < 200 && snapshot != null && !options.manual) {
             int index = command - 100;
             if (index >= snapshot.rows().size()) return;
             forecast.select(index == 0 ? 0 : snapshot.rows().get(index).optLong("time"));

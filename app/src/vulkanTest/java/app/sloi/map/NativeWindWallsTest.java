@@ -76,6 +76,54 @@ public final class NativeWindWallsTest {
         assertTrue(walls.occluded(24, 12, 0, 0)); // overhang roof in vertical camera view
     }
 
+    @Test public void everyHeightReusesGeometryAndRetainsTheWholeProfile() throws Exception {
+        var g = grid(40);
+        var courtyard = new NativeOutdoorWindSolver.Footprint(List.of(
+            rectangle(g, 8, 8, 22, 22), rectangle(g, 11.3, 11.3, 18.6, 18.6)), 27, 0);
+        var arch = building(g, 11.3, 11.3, 18.6, 18.6, 10, 42);
+        var tower = building(g, 30, 8, 35, 16, 81, 125);
+        var geometry = List.of(courtyard, arch, tower);
+        var walls = new NativeWindWalls(g, geometry);
+        assertSame(walls, walls.slice(0));
+        for (int level = 0; level < NativeOutdoorWindSolver.LEVEL_COUNT; level++) {
+            var slice = walls.slice(level);
+            double height = NativeOutdoorWindSolver.height(level);
+            boolean archBlocked = height >= 10 && height < 42;
+            assertEquals(archBlocked, slice.contains(14, 14));
+            assertEquals(!archBlocked, slice.clear(12, 14, 18, 14));
+            assertEquals(height < 42, slice.occluded(14, 14, 0, 0));
+            assertEquals(height < 27, slice.contains(9, 14));
+            assertEquals(height >= 81, slice.contains(32, 14));
+            // The exact profile includes heights outside the selected slice,
+            // including the courtyard's air under and above its raised arch.
+            assertEquals(0b00011100, slice.occupiedLevels(14, 14));
+            assertEquals(0b00001111, slice.occupiedLevels(9, 14));
+            assertEquals(0b10000000, slice.occupiedLevels(32, 14));
+            assertEquals(0, slice.occupiedLevels(-.01, 14));
+            assertEquals(0, slice.occupiedLevels(25, 14));
+            var direct = new NativeWindWalls(g, geometry, level);
+            assertEquals(slice.contains(14, 14), direct.contains(14, 14));
+            assertEquals(slice.clear(4, 14, 30, 14), direct.clear(4, 14, 30, 14));
+            assertEquals(slice.occluded(24, 14, .5, 0), direct.occluded(24, 14, .5, 0));
+            assertEquals(slice.occupiedLevels(32, 14), direct.occupiedLevels(32, 14));
+            assertSame(slice, slice.slice(level));
+            assertTrue(slice.slice(0).contains(9, 14));
+        }
+    }
+
+    @Test public void elevatedThinWallAndPitchedRaysUseTheSelectedHeight() throws Exception {
+        var g = grid(40);
+        var walls = new NativeWindWalls(g, List.of(building(g, 10.1, 10, 10.2, 16, 5.25, 17)));
+        assertTrue(walls.clear(10.05, 12, 10.25, 12));
+        assertFalse(walls.slice(1).clear(10.05, 12, 10.25, 12));
+        assertFalse(walls.slice(2).clear(10.05, 12, 10.25, 12));
+        assertTrue(walls.slice(3).clear(10.05, 12, 10.25, 12));
+        assertEquals(0b110, walls.slice(7).occupiedLevels(10.15, 12));
+        assertTrue(walls.slice(1).occluded(9.1, 12, .2, 0));
+        assertFalse(walls.slice(1).occluded(9.1, 12, .05, 0));
+        assertFalse(walls.slice(3).occluded(10.15, 12, 0, 0));
+    }
+
     @Test public void gridBoundaryAndPolygonCornerTouchesAreConservativelyBlocked() throws Exception {
         var g = grid(40);
         var walls = new NativeWindWalls(g, List.of(building(g, 10, 10, 16, 16, 0, 30)));

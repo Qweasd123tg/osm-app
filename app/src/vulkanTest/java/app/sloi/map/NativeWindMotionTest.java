@@ -360,12 +360,29 @@ public final class NativeWindMotionTest {
             for (int x = 0; x < g.width(); x++)
                 result.model().southFaces()[y * g.width() + x] = (float) ((x + .5 - 66) * .1);
         }
-        var anchor = point(g, 70.5, 66);
-        var line = NativeOutdoorWindMotion.through(result, anchor.longitude(), anchor.latitude());
-        assertProbePath(result, line, anchor);
-        double circumference = 2 * Math.PI * 4.5;
-        assertTrue(length(line) > circumference * .85);
-        assertTrue(length(line) < circumference * 1.07);
+        double step = Math.min(.48, 3.5 * result.plan().units());
+        double clearanceSquared = Math.pow(.9 * step - 1e-4, 2);
+        for (double radius : new double[]{2.4, 4.5, 9.7, 14.4}) {
+            for (double angle : new double[]{0, .7, 2.3}) {
+                var anchor = point(g, 66 + radius * Math.cos(angle), 66 + radius * Math.sin(angle));
+                var line = NativeOutdoorWindMotion.through(result, anchor.longitude(), anchor.latitude());
+                assertProbePath(result, line, anchor);
+                double circumference = 2 * Math.PI * radius;
+                assertTrue(length(line) > circumference * .85);
+                assertTrue(length(line) < circumference * 1.07);
+
+                // Independently compare all rendered vertices. The integrator
+                // excludes the three immediately preceding vertices in either
+                // direction, but must stop at any more distant visit.
+                float[] path = line.path();
+                for (int i = 0; i < path.length; i += STRIDE) {
+                    for (int j = i + 4 * STRIDE; j < path.length; j += STRIDE) {
+                        double dx = path[i] - path[j], dy = path[i + 1] - path[j + 1];
+                        assertTrue(dx * dx + dy * dy >= clearanceSquared);
+                    }
+                }
+            }
+        }
     }
 
     private static NativeOutdoorWindField.Result cityAtLevel(int level) throws Exception {
@@ -521,5 +538,134 @@ public final class NativeWindMotionTest {
         } finally {
             Thread.interrupted();
         }
+    }
+
+    private static NativeOutdoorWindMotion.Trail[] compareLineField(NativeWindViewport.Plan plan,
+            NativeOutdoorWindSolver.Field model, NativeWindWalls walls,
+            NativeOutdoorWindField.Result previous) throws Exception {
+        var trails = NativeOutdoorWindMotion.trace(plan, model, walls);
+        assertTrue(trails.length <= NativeOutdoorWindMotion.MAX_TRAILS);
+        var reference = NativeOutdoorWindMotion.streamlines(plan, model, walls, trails, previous);
+        var direct = NativeOutdoorWindMotion.lineField(plan, model, walls, previous);
+        assertEquals(reference.length, direct.length);
+        var ids = new HashSet<Long>();
+        int vertices = 0;
+        for (int i = 0; i < direct.length; i++) {
+            assertEquals(reference[i].id(), direct[i].id());
+            assertEquals(reference[i].phase(), direct[i].phase(), 0);
+            assertEquals(reference[i].density(), direct[i].density(), 0);
+            assertArrayEquals(reference[i].path(), direct[i].path(), 0);
+            assertTrue(ids.add(direct[i].id()));
+            vertices += direct[i].path().length / STRIDE;
+        }
+        assertTrue(direct.length <= 1024);
+        assertTrue(vertices <= 180_000);
+        return direct;
+    }
+
+    @Test public void directLineFieldMatchesTheFullShortTracePipeline() throws Exception {
+        for (int level : new int[]{16, 17}) {
+            var field = cityAtLevel(level);
+            var direct = compareLineField(field.plan(), field.model(), field.walls(), null);
+            assertTrue(direct.length > 30);
+        }
+        var grid = grid();
+        var buildings = List.of(footprint(grid, 3, 3, 12, 3, 12, 12, 3, 12),
+            footprint(grid, 18, 60.51, 112, 60.51, 112, 60.55, 18, 60.55),
+            footprint(grid, 18, 61.51, 112, 61.51, 112, 61.55, 18, 61.55));
+        var walls = new NativeWindWalls(grid, buildings);
+        var model = NativeOutdoorWindSolver.solve(NativeOutdoorWindSolver.raster(grid, buildings), 270, 34);
+        var restricted = new NativeWindViewport.Plan(grid, true, false, 17, 72);
+        var lines = compareLineField(restricted, model, walls, null);
+        assertTrue(lines.length > 10);
+        // A calm field can have many candidate anchors but no valid short
+        // traces. It must not produce a long path or retain an old one.
+        var previous = new NativeOutdoorWindField.Result(restricted, 270, model, walls,
+            new NativeOutdoorWindMotion.Trail[0], null, lines);
+        Arrays.fill(model.eastFaces(), 0);
+        Arrays.fill(model.southFaces(), 0);
+        assertEquals(0, compareLineField(restricted, model, walls, previous).length);
+    }
+
+    @Test public void directLineFieldReintegratesOldAnchorsAcrossDateLineAndNewWall() throws Exception {
+        var grid = NativeOutdoorWindSolver.grid(179.99995, LAT, 660, 660, 132);
+        var firstPlan = new NativeWindViewport.Plan(grid, true, false, 16, 120);
+        var originalBuildings = List.of(footprint(grid, 3, 3, 12, 3, 12, 12, 3, 12));
+        var firstWalls = new NativeWindWalls(grid, originalBuildings);
+        var firstModel = NativeOutdoorWindSolver.solve(NativeOutdoorWindSolver.raster(grid, originalBuildings),
+            270, 34);
+        var before = compareLineField(firstPlan, firstModel, firstWalls, null);
+        assertTrue(before.length > 15);
+        // Translate the grid across the antimeridian. The replacement field
+        // inserts a building over an accepted anchor in the common interior.
+        var next = new NativeOutdoorWindSolver.Grid(NativeWindViewport.wrap(grid.lon() + 8*grid.dx()),
+            grid.lat(), grid.cell(), grid.dx(), grid.dy(), grid.width(), grid.height());
+        var nextPlan = new NativeWindViewport.Plan(next, true, false, 16, 120);
+        var old = Arrays.stream(before).filter(t -> {
+            int i = t.anchor();
+            return t.path()[i] > 40 && t.path()[i] < 85 && t.path()[i+1] > 30 && t.path()[i+1] < 95;
+        }).findFirst().orElseThrow();
+        int anchor = old.anchor();
+        double x = old.path()[anchor]-8, y = old.path()[anchor+1];
+        var changedBuildings = List.of(originalBuildings.get(0),
+            footprint(next, x-2, y-2, x+2, y-2, x+2, y+2, x-2, y+2));
+        var walls = new NativeWindWalls(next, changedBuildings);
+        var model = NativeOutdoorWindSolver.solve(NativeOutdoorWindSolver.raster(next, changedBuildings),
+            270, 34);
+        var previous = new NativeOutdoorWindField.Result(firstPlan, 270, firstModel, firstWalls,
+            new NativeOutdoorWindMotion.Trail[0], null, before);
+        var retained = compareLineField(nextPlan, model, walls, previous);
+        var originals = new HashMap<Long, NativeOutdoorWindMotion.Trail>();
+        for (var trail : before) originals.put(trail.id(), trail);
+        int shared = 0;
+        for (var trail : retained) {
+            var prior = originals.get(trail.id());
+            if (prior != null) {
+                assertNotEquals("The new building should invalidate the obstructed anchor", old.id(), trail.id());
+                int a = prior.anchor(), b = trail.anchor();
+                assertEquals(prior.path()[a], trail.path()[b] + 8, 5e-5);
+                assertEquals(prior.path()[a+1], trail.path()[b+1], 5e-5);
+                shared++;
+            }
+            float[] path = trail.path();
+            for (int i = 0; i < trail.last(); i += STRIDE) {
+                assertTrue(walls.clear(path[i], path[i+1], path[i+STRIDE], path[i+STRIDE+1]));
+                assertTrue(model.passableGridSegment(path[i], path[i+1], path[i+STRIDE], path[i+STRIDE+1]));
+            }
+        }
+        assertTrue("Retained the unobstructed world anchors", shared > 10);
+    }
+
+    @Test public void directLineFieldHonoursWorkerCancellation() throws Exception {
+        var grid = grid();
+        var buildings = List.of(footprint(grid, 30, 30, 40, 30, 40, 40, 30, 40));
+        var model = NativeOutdoorWindSolver.solve(NativeOutdoorWindSolver.raster(grid, buildings), 270, 34);
+        var walls = new NativeWindWalls(grid, buildings);
+        Thread.currentThread().interrupt();
+        try {
+            NativeOutdoorWindMotion.lineField(new NativeWindViewport.Plan(grid, true, false, 17),
+                model, walls, null);
+            fail("An interrupted field must not return a partial result");
+        } catch (InterruptedException expected) {
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test public void directLineFieldPreservesTheScanOrderCapEvenWithHighLatitudeMercatorStretch()
+            throws Exception {
+        // A deliberately oversized domain makes the actual Mercator lattice
+        // exceed its estimated quota. The direct path must use the same first
+        // 4200 eligible short seeds before sorting long-line priorities.
+        var grid = NativeOutdoorWindSolver.grid(0, 83, 1_000_000, 1_000_000, 132);
+        var plan = new NativeWindViewport.Plan(grid, true, false, 8);
+        var buildings = List.of(footprint(grid, 31, 31, 34, 31, 34, 34, 31, 34));
+        var model = NativeOutdoorWindSolver.solve(NativeOutdoorWindSolver.raster(grid, buildings),
+            270, 34);
+        var walls = new NativeWindWalls(grid, buildings);
+        assertEquals(NativeOutdoorWindMotion.MAX_TRAILS,
+            NativeOutdoorWindMotion.trace(plan, model, walls).length);
+        assertTrue(compareLineField(plan, model, walls, null).length > 10);
     }
 }

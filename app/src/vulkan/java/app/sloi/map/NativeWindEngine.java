@@ -2,6 +2,7 @@ package app.sloi.map;
 
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import org.maplibre.android.maps.Style;
 import org.maplibre.android.style.sources.VectorSource;
@@ -11,13 +12,17 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static app.sloi.map.NativeOutdoorWindField.Result;
+import static app.sloi.map.NativeOutdoorWindField.Paths;
+import static app.sloi.map.NativeWindBuildings.Selection;
 import static app.sloi.map.NativeWindViewport.Plan;
 
 /** A single replaceable solve. A late tile can refresh the same viewport without cancelling a valid solve. */
 final class NativeWindEngine {
     private static final String SOURCE = "openmaptiles";
+    private static final long CONFIRM_MILLIS = 750;
     interface Source { List<Feature> read(Style style, String layer); }
     private final Source source;
     private final NativeOffline offline;
@@ -31,15 +36,39 @@ final class NativeWindEngine {
     private final Runnable rebuild = this::submit;
     private NativeOutdoorWindField cache = new NativeOutdoorWindField();
     private Future<?> job;
-    private int ticket, revision;
+    private AtomicInteger levelChoice;
+    private int ticket, revision, movementEpoch;
     private Request pending, displayed;
     private Style style;
     private List<Feature> streets;
-    private Result result;
+    private Result result, street;
     private boolean closed, queued, moving;
-    private boolean verifiedEmpty;
-    private record Request(Plan plan, double from, int revision) {
-        boolean sameFlow(Request other) { return other != null && plan.equals(other.plan) && from == other.from; }
+    private Selection accepted;
+    private Plan acceptedPlan;
+    private int acceptedRevision;
+    private Candidate candidate;
+    private boolean refreshLocal;
+    private boolean failed;
+
+    private record Candidate(Selection selection, long readAt) {
+        long remaining(long now) { return Math.max(0, CONFIRM_MILLIS - (now - readAt)); }
+    }
+
+    private record Observation(Selection selection, Candidate verification, boolean removal, Result data) {}
+
+    private record Request(Plan plan, double from, int revision, Paths paths, int level) {
+        Request atRevision(int value) {
+            return new Request(plan, from, value, paths, level);
+        }
+        Request atLevel(int value) {
+            return new Request(plan, from, revision, paths, value);
+        }
+        boolean sameProjection(Request other) {
+            return other != null && plan.equals(other.plan) && from == other.from && paths == other.paths;
+        }
+        boolean sameFlow(Request other) {
+            return sameProjection(other) && level == other.level;
+        }
     }
 
     NativeWindEngine(NativeOffline offline, Runnable changed) {
@@ -62,48 +91,106 @@ final class NativeWindEngine {
     void tilesChanged(String source) {
         if (closed || style == null || !SOURCE.equals(source)) return;
         releaseStreets();
-        geometryChanged();
+        revision++;
+        if (pending != null && pending.plan.detail()) {
+            pending = pending.atRevision(revision);
+            if (!moving && job == null) {
+                // New tiles can complete a previously incomplete observation
+                // early. A burst of notifications cannot push verification
+                // past the candidate's existing confirmation deadline.
+                long delay = candidate == null ? 190 : Math.min(190, candidate.remaining(SystemClock.uptimeMillis()));
+                schedule(delay);
+            }
+        }
     }
 
     void geometryChanged() {
         if (closed || style == null) return;
+        releaseStreets();
         revision++;
+        candidate = null;
+        refreshLocal = true;
         if (pending != null && pending.plan.detail()) {
-            pending = new Request(pending.plan, pending.from, revision);
-            if (!moving && job == null) schedule(190);
+            // An explicit offline dataset update may legitimately remove all
+            // buildings. Invalidate in-flight work and load that new source.
+            cancelJob();
+            pending = pending.atRevision(revision);
+            if (!moving) schedule(0);
         }
     }
 
     void moving(boolean value) {
         if (moving == value) return;
         moving = value;
-        if (moving && queued) {
-            main.removeCallbacks(rebuild);
-            queued = false;
+        if (moving) {
+            movementEpoch++;
+            candidate = null;
+            releaseStreets();
+            if (queued) {
+                main.removeCallbacks(rebuild);
+                queued = false;
+            }
+        } else if (pending != null && pending.plan.detail()
+                && (accepted == null || !accepted.completeLocal() || !sameDomain(pending.plan, acceptedPlan))) {
+            // Cached visible tiles can change during a gesture without a new
+            // EndParse callback. Re-read them on the subsequent idle request.
+            // A complete local selection already describes the whole domain.
+            pending = pending.atRevision(++revision);
         }
     }
 
     void request(Plan plan, double from) {
+        request(plan, from, Paths.PARTICLES);
+    }
+
+    void request(Plan plan, double from, Paths paths) {
+        request(plan, from, paths, 0);
+    }
+
+    void request(Plan plan, double from, Paths paths, int level) {
         if (closed || style == null) return;
-        Request next = new Request(plan, from, plan.detail() ? revision : 0);
+        failed = false;
+        Request next = new Request(plan, from, plan.detail() ? revision : 0, paths, plan.detail() ? level : 0);
         boolean newFlow = !next.sameFlow(pending);
+        // Do not throw away a new district's pressure solve on a height
+        // tap. Once tracing starts the worker closes the choice with -1,
+        // and subsequent taps follow the normal supersession path.
+        if (newFlow && job != null && levelChoice != null && next.sameProjection(pending)
+                && (displayed == null || !displayed.plan.equals(plan))
+                && levelChoice.compareAndSet(pending.level, next.level)) {
+            pending = next;
+            return;
+        }
         if (newFlow) {
             cancelJob();
-            verifiedEmpty = false;
+            candidate = null;
         }
         pending = next;
         if (displayed != null && displayed.from != from) {
             displayed = null;
-            result = null;
+            street = result = null;
+        } else if (displayed != null && displayed.level != 0 && next.level == 0 && street != null
+                && displayed.plan.equals(plan) && displayed.paths == paths) {
+            // Back is a UI navigation action. Re-show the street immediately
+            // when it still belongs to the same volume and render mode.
+            result = street;
+            displayed = next.atRevision(displayed.revision);
         }
-        if (job == null && !queued && !moving && !pending.equals(displayed))
-            schedule(newFlow ? 40 : 140);
+        if (job == null && !queued && !moving && !pending.equals(displayed)) {
+            boolean slice = displayed != null && displayed.level != next.level
+                && displayed.plan.equals(plan) && displayed.from == from;
+            schedule(slice ? 0 : newFlow ? 40 : 140);
+        }
     }
 
     private void schedule(long delay) {
         main.removeCallbacks(rebuild);
         main.postDelayed(rebuild, delay);
         queued = true;
+    }
+
+    private static boolean sameDomain(Plan a, Plan b) {
+        return b != null && a.detail() == b.detail() && a.grid().equals(b.grid());
     }
 
     static List<Feature> query(Style style, String layer) {
@@ -129,55 +216,126 @@ final class NativeWindEngine {
         if (closed || style == null || task == null || job != null || moving || task.equals(displayed)) return;
         // The SDK requires querying map sources on the UI thread. All clipping, indexing,
         // solving and streamline integration happen off it.
-        List<Feature> tiles = task.plan.detail() ? source.read(style, "building") : Collections.emptyList();
+        Selection known = accepted;
+        Plan knownPlan = acceptedPlan;
+        Selection previous = sameDomain(task.plan, knownPlan) ? known : null;
+        boolean sameSource = previous != null && acceptedRevision == task.revision && !refreshLocal;
+        List<Feature> tiles = task.plan.detail() && !sameSource
+            ? source.read(style, "building") : Collections.emptyList();
+        long readAt = SystemClock.uptimeMillis();
+        int motion = movementEpoch;
         int stamp = ++ticket;
         var field = cache;
+        Candidate suspect = candidate;
+        boolean explicit = refreshLocal && task.plan.detail();
+        Result reusable = previous != null && task.sameFlow(displayed) ? result : null;
+        var choice = new AtomicInteger(task.level);
+        levelChoice = choice;
         job = worker.submit(() -> {
             try {
-                var parts = task.plan.detail()
-                    ? NativeWindBuildings.collect(task.plan.grid(), tiles, offline)
-                    : Collections.<NativeOutdoorWindSolver.Footprint>emptyList();
-                var data = field.build(task.plan, task.from, parts);
-                main.post(() -> complete(task, stamp, data));
+                Selection parts = sameSource ? previous : task.plan.detail()
+                    ? NativeWindBuildings.collectSelection(task.plan.grid(), tiles, offline, explicit)
+                    : Selection.EMPTY;
+                // Compare canonical source geometry before solving. Empty
+                // cold detail tiles also require a second observation.
+                boolean lost = task.plan.detail() && (previous != null
+                    ? parts.losesBuildingsFrom(previous)
+                    : known != null && knownPlan != null && knownPlan.detail()
+                        && NativeWindBuildings.losesBuildingsInOverlap(parts, task.plan.grid(),
+                            known, knownPlan.grid()));
+                boolean coldEmpty = task.plan.detail() && previous == null && !lost && parts.buildings().isEmpty();
+                boolean removal = lost || coldEmpty;
+                Candidate verification = null;
+                if (removal && (!explicit || coldEmpty)) {
+                    // Initial discovery of the offline catalog can occur
+                    // before MapLibre has loaded its first building tiles.
+                    // With no established geometry, still confirm an empty
+                    // first urban viewport.
+                    verification = suspect != null && suspect.selection.equals(parts)
+                        ? suspect : new Candidate(parts, readAt);
+                    if (verification.remaining(readAt) > 0) {
+                        var observation = new Observation(parts, verification, true, null);
+                        main.post(() -> complete(task, stamp, motion, observation));
+                        return;
+                    }
+                }
+                // Retain the published result if the transient tiles restored
+                // the same buildings, even if the cache contains a superseded
+                // (confirmed but never displayed) solve.
+                Result data = reusable != null && parts.sameGeometry(previous)
+                    ? reusable : field.build(task.plan, task.from, parts.buildings(), task.paths,
+                        () -> choice.getAndSet(-1));
+                var observation = new Observation(parts, verification, removal, data);
+                var rendered = task.atLevel(data.level());
+                main.post(() -> complete(rendered, stamp, motion, observation));
             } catch (InterruptedException canceled) {
                 Thread.currentThread().interrupt();
             } catch (RuntimeException invalidGeometry) {
                 Log.w("SloiWind", "Wind field unavailable", invalidGeometry);
-                main.post(() -> complete(task, stamp, null));
+                main.post(() -> complete(task, stamp, motion, null));
             }
         });
     }
 
-    private void complete(Request task, int stamp, Result data) {
-        if (closed || stamp != ticket || !task.sameFlow(pending)) return;
+    private void complete(Request task, int stamp, int motion, Observation observation) {
+        if (closed || stamp != ticket) return;
         job = null;
-        if (data != null) {
-            // Don't show uniform wind across the roofs during the first tile fetch.
-            // Confirm an empty urban scene once, then allow a real ambient-only result.
-            if (task.plan.detail() && !data.local() && !verifiedEmpty) {
-                if (task.equals(pending)) {
-                    verifiedEmpty = true;
-                    pending = new Request(task.plan, task.from, ++revision);
-                    if (!moving) schedule(750);
+        levelChoice = null;
+        if (!task.sameFlow(pending)) {
+            // Verification or a failed source read may return before the
+            // worker consumed a changed height. Retry the latest request.
+            if (!moving && !queued && pending != null && !pending.equals(displayed)) schedule(0);
+            return;
+        }
+        failed = observation == null && task.equals(pending);
+        if (observation != null) {
+            boolean latest = task.equals(pending);
+            if (observation.removal && motion != movementEpoch) {
+                // A camera gesture occurred after the source read. Its
+                // verification window must begin with settled visible tiles.
+                candidate = null;
+                if (!moving) schedule(70);
+            } else if (observation.data == null) {
+                // This read was too early to confirm a destructive tile change.
+                candidate = moving ? null : observation.verification;
+                if (!moving) {
+                    long delay = latest ? candidate.remaining(SystemClock.uptimeMillis()) : 70;
+                    schedule(delay);
                 }
-            } else if (data.local() || task.equals(pending)) {
-                // A confirmed empty state only applies until buildings appear.
-                // A later tile replacement can briefly present an empty source
-                // again, even without a camera or forecast change.
-                if (data.local()) verifiedEmpty = false;
+            } else if (observation.removal && (!latest || moving)) {
+                // A replacement tile may have arrived while the confirmed
+                // solve was running. Keep the older published geometry until
+                // the latest source observation agrees with the replacement.
+                candidate = moving ? null : observation.verification;
+            } else {
+                candidate = null;
+                accepted = observation.selection;
+                acceptedPlan = task.plan;
+                acceptedRevision = task.revision;
+                if (task.plan.detail()) refreshLocal = false;
                 displayed = task;
-                result = data;
+                result = observation.data;
+                if (result.level() == 0) street = result;
+                else if (street != null && (street.volume() != result.volume()
+                        || !street.plan().equals(result.plan()) || !street.hasPaths()
+                        || task.paths == Paths.PARTICLES && street.trails().length == 0
+                        || task.paths == Paths.STREAMLINES && street.local() && street.lines().length == 0))
+                    street = null;
             }
         }
         if (!task.equals(pending) && !moving && !queued) schedule(70);
+        // A gesture may interrupt verification after reading a candidate. Its
+        // next idle request observes the current tiles and starts the window again.
         changed.run();
     }
 
     Result result() { return result; }
     boolean calculating() { return queued || job != null; }
+    boolean failed() { return failed; }
 
     private void cancelJob() {
         ticket++;
+        levelChoice = null;
         main.removeCallbacks(rebuild);
         queued = false;
         if (job != null) job.cancel(true);
@@ -187,16 +345,21 @@ final class NativeWindEngine {
     void pause() {
         cancelJob();
         releaseStreets();
+        candidate = null;
         moving = false;
     }
 
     void clear() {
         cancelJob();
+        failed = false;
         releaseStreets();
         pending = displayed = null;
-        result = null;
+        street = result = null;
         cache = new NativeOutdoorWindField();
-        verifiedEmpty = false;
+        accepted = null;
+        acceptedPlan = null;
+        candidate = null;
+        refreshLocal = false;
     }
 
     void close() {

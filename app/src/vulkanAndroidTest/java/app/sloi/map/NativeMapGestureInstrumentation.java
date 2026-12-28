@@ -47,12 +47,13 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
     private float cx;
     private float cy;
     private long downTime;
-    private boolean verifyScenes, windOnly;
+    private boolean verifyScenes, windOnly, windPoint;
     private final StringBuilder report = new StringBuilder();
 
     @Override public void onCreate(Bundle arguments) {
         super.onCreate(arguments);
         windOnly=arguments!=null && "true".equals(arguments.getString("wind"));
+        windPoint=arguments!=null && "true".equals(arguments.getString("windPoint"));
         verifyScenes=arguments!=null && "true".equals(arguments.getString("scenes"));
         start();
     }
@@ -62,7 +63,8 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         int code = Activity.RESULT_CANCELED;
         try {
             runGestureChecks();
-            report.append(windOnly ? "Native wind checks passed.\n" : "Native MapView gesture checks passed.\n");
+            report.append(windPoint ? "Native wind point checks passed.\n" : windOnly
+                ? "Native wind checks passed.\n" : "Native MapView gesture checks passed.\n");
             code = Activity.RESULT_OK;
         } catch (Throwable problem) {
             StringWriter trace = new StringWriter();
@@ -108,6 +110,10 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         cy = ui(() -> view.getHeight() / 2f);
         require(cx >= 125 * density && cy >= 145 * density, "Map viewport too small for paired test contacts");
         original = camera();
+        if (windPoint) {
+            new NativeWindPointChecks(this, (NativeMapActivity) activity, map, view, report).run();
+            return;
+        }
         if (windOnly) {
             new NativeWindMapChecks(this, map, view, report).run();
             new NativeWindEngineChecks(this, map, report).run();

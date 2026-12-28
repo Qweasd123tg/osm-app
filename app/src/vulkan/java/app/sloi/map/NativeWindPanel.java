@@ -6,6 +6,7 @@ import android.graphics.Color;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.Rect;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -15,11 +16,14 @@ import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -42,11 +46,48 @@ final class NativeWindPanel {
         }
     }
 
+    /** One model slice, with a common speed scale for every row. */
+    record Level(String height, String speed, double bearing, int band, double fraction,
+                 double referenceFraction, String referenceSpeed) {
+        Level(String height, String speed, double bearing, int band, double fraction) {
+            this(height, speed, bearing, band, fraction, -1, "");
+        }
+
+        Level {
+            height = copy(height);
+            speed = copy(speed);
+            fraction = normalizedFraction(fraction);
+            referenceFraction = normalizedFraction(referenceFraction);
+            referenceSpeed = copy(referenceSpeed);
+            bearing = fraction < 0 ? Double.NaN : normalizedBearing(bearing);
+            band = Math.max(0, Math.min(2, band));
+            if (speed.isEmpty() && fraction < 0) speed = "Нет данных";
+        }
+
+        boolean hasReferenceMarker() { return fraction >= 0 && referenceFraction >= 0; }
+
+        String description() {
+            String message = "На высоте " + height + ". " + speed;
+            if (Double.isFinite(bearing)) message += ". По ветру на "
+                + Math.round(bearing) % 360 + "° от севера";
+            if (!referenceSpeed.isEmpty()) message += ". На открытом месте " + referenceSpeed;
+            return message;
+        }
+    }
+
     record Model(String chip, String title, String detail, String reference,
-                 String source, double bearing, int band, List<Hour> hours, double openSpeed) {
+                 String source, double bearing, int band, List<Hour> hours, double openSpeed,
+                 List<Level> levels, boolean profileShowing, boolean returnToPoint,
+                 int activeLevel, boolean pendingLevel, boolean folded) {
         Model(String chip, String title, String detail, String reference,
               String source, double bearing, int band, List<Hour> hours) {
             this(chip, title, detail, reference, source, bearing, band, hours, Double.NaN);
+        }
+
+        Model(String chip, String title, String detail, String reference,
+              String source, double bearing, int band, List<Hour> hours, double openSpeed) {
+            this(chip, title, detail, reference, source, bearing, band, hours, openSpeed,
+                Collections.emptyList(), false, false, 0, false, false);
         }
 
         Model {
@@ -55,16 +96,89 @@ final class NativeWindPanel {
             detail = copy(detail);
             reference = copy(reference);
             source = copy(source);
-            if (!Double.isFinite(bearing) || bearing < 0) bearing = Double.NaN;
-            else bearing = Math.round((bearing % 360) * 2) / 2.0 % 360;
+            bearing = normalizedBearing(bearing);
             band = Math.max(0, Math.min(2, band));
             hours = hours == null ? Collections.emptyList() : Collections.unmodifiableList(new ArrayList<>(hours.subList(0, Math.min(25, hours.size()))));
             if (!Double.isFinite(openSpeed) || openSpeed < .1 || !Double.isFinite(2 * openSpeed))
                 openSpeed = Double.NaN;
+            ArrayList<Level> slices = new ArrayList<>(8);
+            if (levels != null) for (Level level : levels) {
+                if (level != null) slices.add(level);
+                if (slices.size() == 8) break;
+            }
+            levels = Collections.unmodifiableList(slices);
+            profileShowing &= !levels.isEmpty() && !returnToPoint;
+            folded &= profileShowing;
+            activeLevel = Math.max(0, Math.min(7, activeLevel));
         }
 
+        Model withProfile(List<Level> levels, boolean showing) {
+            return withProfile(levels, showing, 0, false);
+        }
+
+        Model withProfile(List<Level> levels, boolean showing, int activeLevel, boolean pendingLevel) {
+            return new Model(chip, title, detail, reference, source, bearing, band, hours, openSpeed,
+                levels, showing, returnToPoint, activeLevel, pendingLevel, folded);
+        }
+
+        Model withReturn() {
+            return new Model(chip, title, detail, reference, source, bearing, band, hours, openSpeed,
+                levels, false, true, activeLevel, pendingLevel, folded);
+        }
+
+        Model withFolded(boolean value) {
+            return new Model(chip, title, detail, reference, source, bearing, band, hours, openSpeed,
+                levels, profileShowing, returnToPoint, activeLevel, pendingLevel, value);
+        }
+
+        boolean hasProfile() { return !levels.isEmpty() && !returnToPoint; }
+
+        int activeRow() { return levels.size() - 1 - activeLevel; }
+
+        int levelCommand(int row) {
+            return profileShowing && row >= 0 && row < levels.size()
+                ? LEVEL_ACTION + levels.size() - 1 - row : 0;
+        }
+
+        String profileTitle() {
+            int row = activeRow();
+            if (row < 0 || row >= levels.size()) return PROFILE_TITLE;
+            String height = levels.get(row).height();
+            return pendingLevel ? "Считаем ветер на " + height + "…" : "Ветер на " + height;
+        }
+
+        String foldedDetail() {
+            int row = activeRow();
+            if (row < 0 || row >= levels.size()) return "Нет данных";
+            Level slice = levels.get(row);
+            if (!slice.hasReferenceMarker() || !(slice.referenceFraction() > 0)) return slice.speed();
+            long percent = Math.round(100*slice.fraction()/slice.referenceFraction());
+            return slice.speed() + " · " + percent + " % от фона";
+        }
+
+        int neighborCommand(int delta) {
+            return folded ? levelCommand(activeRow() - delta) : 0;
+        }
+
+        String neighborLabel(int delta) {
+            String label = delta < 0 ? "Ниже" : "Выше";
+            return neighborCommand(delta) == 0 ? label
+                : label + " · " + levels.get(activeRow() - delta).height();
+        }
+
+        String profileNote() {
+            for (Level level : levels) if (level.hasReferenceMarker()) return PROFILE_REFERENCE_NOTE;
+            return PROFILE_NOTE;
+        }
+
+        String leftLabel() { return profileShowing ? "Назад" : returnToPoint ? "К точке" : hasProfile() ? "По высоте" : "О модели"; }
+        int leftCommand() { return returnToPoint ? RETURN : hasProfile() ? PROFILE : ABOUT; }
+        String rightLabel() { return profileShowing ? "О модели" : "Настройки"; }
+        int rightCommand() { return profileShowing ? ABOUT : SETTINGS; }
+
         Model withScale(double openSpeed) {
-            return new Model(chip, title, detail, reference, source, bearing, band, hours, openSpeed);
+            return new Model(chip, title, detail, reference, source, bearing, band, hours, openSpeed,
+                levels, profileShowing, returnToPoint, activeLevel, pendingLevel, folded);
         }
 
         boolean hasScale() { return Double.isFinite(openSpeed); }
@@ -93,11 +207,27 @@ final class NativeWindPanel {
         }
     }
 
+    private static double normalizedFraction(double fraction) {
+        return Double.isFinite(fraction) && fraction >= 0 ? Math.min(1., fraction) : -1;
+    }
+
+    private static double normalizedBearing(double bearing) {
+        return !Double.isFinite(bearing) || bearing < 0 ? Double.NaN
+            : Math.round((bearing % 360) * 2) / 2.0 % 360;
+    }
+
+    private static final String PROFILE_TITLE = "Профиль ветра";
+    private static final String PROFILE_PROMPT = "Нажмите на высоту, чтобы увидеть поток";
+    private static final int LEVEL_ACTION = 200;
+    private static final String PROFILE_NOTE = "Стрелки по ветру · север вверху";
+    private static final String PROFILE_REFERENCE_NOTE = "Риска — ветер на открытом месте · север ↑";
+
     private static String copy(String value) {
         return value == null ? "" : value;
     }
 
-    private static final int EXPAND = 1, COLLAPSE = 2, SETTINGS = 3, ABOUT = 4, HOUR = 100;
+    private static final int EXPAND = 1, COLLAPSE = 2, SETTINGS = 3, ABOUT = 4, PROFILE = 5,
+        RETURN = 6, FOLD = 7, HOUR = 100;
     private final NativeMapActivity activity;
     private final FrameLayout host;
     private final IntConsumer action;
@@ -155,6 +285,10 @@ final class NativeWindPanel {
         return inspector == null ? 0 : covered;
     }
 
+    View inspectorView() { return inspector; }
+
+    int headerHeight() { return cachedGeometry == null ? 0 : dp(cachedGeometry.header()); }
+
     int coveredWidth() {
         return inspector == null ? 0 : coveredWidth;
     }
@@ -197,11 +331,14 @@ final class NativeWindPanel {
     }
 
     private record Geometry(int chipWidth, int chipHeight, int width, int height, int border,
-                            int bottom, boolean side, float header, float reference, boolean compact) { }
+                            int bottom, boolean side, float header, float reference, float rowHeight,
+                            float promptHeight, float noteHeight, float footerHeight, boolean compact) { }
 
     private record LayoutKey(int width, int height, int bottom, float density, float scaledDensity,
                              String chip, String title, String detail, String reference,
-                             String source, boolean expanded, boolean forecast, boolean scale) { }
+                             String source, boolean expanded, boolean forecast, boolean scale, boolean profile,
+                             int levels, String profileTitle, String note, boolean folded,
+                             String foldedDetail, String lower, String higher) { }
 
     private Geometry geometry() {
         int width = host.getWidth();
@@ -210,7 +347,9 @@ final class NativeWindPanel {
         var metrics = activity.getResources().getDisplayMetrics();
         LayoutKey key = new LayoutKey(width, height, bottom, metrics.density, metrics.scaledDensity,
             model.chip, model.title, model.detail, model.reference, model.source, expanded,
-            !model.hours.isEmpty(), model.hasScale());
+            !model.hours.isEmpty(), model.hasScale(), model.profileShowing(), model.levels().size(),
+            model.profileTitle(), model.profileNote(), model.folded(), model.foldedDetail(),
+            model.neighborLabel(-1), model.neighborLabel(1));
         if (key.equals(lastLayout) && cachedGeometry != null) return cachedGeometry;
         Geometry value = measureGeometry();
         lastLayout = key;
@@ -241,22 +380,41 @@ final class NativeWindPanel {
         chipHeight = Math.min(dp(72), chipHeight);
 
         int pad = width < dp(336) ? dp(12) : dp(16);
-        int mainWidth = width - pad * 2 - dp(108);
-        int head = Math.max(dp(76), dp(20) + lineHeight(model.title, 17, true, mainWidth)
-            + lineHeight(model.detail, 14, true, mainWidth));
+        boolean profile = model.profileShowing();
+        boolean folded = model.folded();
+        int mainWidth = width - pad * 2 - dp(profile ? 104 : 108);
+        int head = profile
+            ? Math.max(dp(76), dp(20) + lineHeight(model.profileTitle(), 17, true, mainWidth)
+                + lineHeight(folded ? model.foldedDetail() : model.title, 14, folded, mainWidth))
+            : Math.max(dp(76), dp(20) + lineHeight(model.title, 17, true, mainWidth)
+                + lineHeight(model.detail, 14, true, mainWidth));
         int referenceWidth = width - pad * 2 - dp(22);
-        int reference = model.reference.isEmpty() && model.source.isEmpty() ? 0 :
+        int reference = folded || model.reference.isEmpty() && model.source.isEmpty() ? 0 :
             Math.max(dp(36), dp(17) + lineHeight(model.reference, 13, false, referenceWidth)
                 + lineHeight(model.source, 12, false, referenceWidth));
         int legendHeight = model.hasScale() ? 40 : 28;
-        int desired = head + reference + dp(8 + legendHeight + 64 + (model.hours.isEmpty() ? 0 : 62));
-        // Short windows and large accessibility fonts receive a scrollable
-        // Android body, so no action is clipped even in landscape.
+        float font = activity.getResources().getConfiguration().fontScale;
+        float rowHeight = Math.max(36, 30 * font);
+        int promptHeight = Math.max(dp(20), dp(4) + lineHeight(PROFILE_PROMPT, 13, true, width - 2 * pad));
+        int noteHeight = Math.max(dp(24), dp(8) + lineHeight(model.profileNote(), 12, false, width - 2 * pad));
+        int buttonWidth = (width - 2 * pad - dp(6)) / 2 - dp(12);
+        int footerHeight = folded ? Math.max(dp(48), dp(12) + Math.max(
+            lineHeight(model.neighborLabel(-1), 14, true, buttonWidth),
+            lineHeight(model.neighborLabel(1), 14, true, buttonWidth))) : dp(48);
+        // Keep a useful part of the map accessible even in the profile. Scroll
+        // just the chart in Slint when its header and actions fit.
+        int desired = folded ? head + footerHeight + dp(10) : head + reference + (profile
+            ? promptHeight + noteHeight + dp(8 + 64 + rowHeight * model.levels().size())
+            : dp(8 + legendHeight + 64 + (model.hours.isEmpty() ? 0 : 62)));
+        int mapSpace = profile ? Math.max(dp(100), availableHeight / 4) : dp(84);
         int limit = availableHeight <= 0 ? desired
-            : Math.max(dp(88), availableHeight - bottom - (side ? dp(8) : dp(84)));
-        boolean compact = desired > limit;
+            : Math.max(dp(88), availableHeight - bottom - (side ? dp(8) : mapSpace));
+        boolean compact = folded ? desired > limit || width < dp(265)
+            : profile ? limit < head + reference + promptHeight + noteHeight + dp(8 + 64 + 2 * rowHeight)
+            || width < dp(265) : desired > limit;
         return new Geometry(chipWidth, chipHeight, width, Math.min(desired, limit), border,
-            bottom, side, head / density(), reference / density(), compact);
+            bottom, side, head / density(), reference / density(), rowHeight, promptHeight / density(),
+            noteHeight / density(), footerHeight / density(), compact);
     }
 
     private void render() {
@@ -297,7 +455,7 @@ final class NativeWindPanel {
         covered = g.side ? 0 : g.height + g.bottom;
         coveredWidth = g.side ? g.width + g.border : 0;
         if (inspector instanceof SlintScene scene) scene.update(json(false, g), dark);
-        else ((AndroidInspector)inspector).present();
+        else ((AndroidInspector)inspector).present(g);
     }
 
     private void position(View view, FrameLayout.LayoutParams params, int radius, boolean selected) {
@@ -324,12 +482,32 @@ final class NativeWindPanel {
             JSONObject data = new JSONObject().put("chipMode", chipMode).put("expanded", expanded)
                 .put("chip", model.chip).put("band", model.band)
                 .put("bearing", Double.isFinite(model.bearing) ? model.bearing : JSONObject.NULL);
-            if (!chipMode) data.put("title", model.title).put("detail", model.detail)
-                .put("reference", model.reference).put("source", model.source)
-                .put("hours", hours).put("header", g.header).put("referenceHeight", g.reference)
-                .put("speedScale", model.hasScale())
-                .put("scaleLow", SCALE_LOW).put("scaleMiddle", scaleCopy.middle)
-                .put("scaleHigh", scaleCopy.high);
+            if (!chipMode) {
+                JSONArray levels = new JSONArray();
+                if (model.profileShowing()) for (Level level : model.levels()) {
+                    levels.put(new JSONObject().put("height", level.height).put("speed", level.speed)
+                        .put("bearing", Double.isFinite(level.bearing) ? level.bearing : JSONObject.NULL)
+                        .put("band", level.band).put("fraction", level.fraction)
+                        .put("referenceFraction", level.referenceFraction));
+                }
+                data.put("title", model.title).put("detail", model.detail)
+                    .put("reference", model.reference).put("source", model.source)
+                    .put("hours", hours).put("header", g.header).put("referenceHeight", g.reference)
+                    .put("speedScale", model.hasScale())
+                    .put("scaleLow", SCALE_LOW).put("scaleMiddle", scaleCopy.middle)
+                    .put("scaleHigh", scaleCopy.high)
+                    .put("profileAvailable", model.hasProfile()).put("profileShowing", model.profileShowing())
+                    .put("profileTitle", model.profileTitle()).put("profileNote", model.profileNote())
+                    .put("activeLevel", model.activeLevel()).put("pendingLevel", model.pendingLevel())
+                    .put("folded", model.folded()).put("foldedDetail", model.foldedDetail())
+                    .put("lowerLabel", model.neighborLabel(-1)).put("higherLabel", model.neighborLabel(1))
+                    .put("lowerCommand", model.neighborCommand(-1)).put("higherCommand", model.neighborCommand(1))
+                    .put("footerHeight", g.footerHeight)
+                    .put("profilePrompt", PROFILE_PROMPT).put("profilePromptHeight", g.promptHeight)
+                    .put("profileNoteHeight", g.noteHeight)
+                    .put("returnToPoint", model.returnToPoint())
+                    .put("profileRowHeight", g.rowHeight).put("levels", levels);
+            }
             return data.toString();
         } catch (JSONException impossible) {
             throw new AssertionError(impossible);
@@ -492,8 +670,156 @@ final class NativeWindPanel {
         }
     }
 
+    private final class ProfileBar extends View {
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private float fraction, reference = -1;
+        private int ink, track;
+
+        ProfileBar() {
+            super(activity);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        void set(Level level, MaterialPalette palette) {
+            float value = (float)level.fraction;
+            float baseline = (float)level.referenceFraction;
+            int tone = windColor(level.band);
+            if (fraction == value && reference == baseline && ink == tone && track == palette.container)
+                return;
+            fraction = value;
+            reference = baseline;
+            ink = tone;
+            track = palette.container;
+            invalidate();
+        }
+
+        @Override protected void onDraw(Canvas canvas) {
+            if (fraction < 0 || getWidth() <= 0) return;
+            float radius = Math.min(dp(6), getHeight() / 2f);
+            float top = getHeight() / 2f - radius;
+            float bottom = getHeight() / 2f + radius;
+            paint.setColor(track);
+            canvas.drawRoundRect(0, top, getWidth(), bottom, radius, radius, paint);
+            float width = getWidth() * fraction;
+            if (width > 0) {
+                paint.setColor(ink);
+                float fillRadius = Math.min(radius, width / 2);
+                canvas.drawRoundRect(0, top, width, bottom, fillRadius, fillRadius, paint);
+            }
+            if (reference >= 0 && getWidth() >= dp(4)) {
+                // A white surround with a dark core stays legible over the
+                // coloured fill as well as either light or dark empty track.
+                float half = 1.5f * density();
+                float x = Math.max(half, Math.min(getWidth() - half, getWidth() * reference));
+                paint.setColor(Color.WHITE);
+                canvas.drawRoundRect(x-half, top-dp(2), x+half, bottom+dp(2), half, half, paint);
+                float core = .65f * density();
+                paint.setColor(0xff1e2430);
+                canvas.drawRoundRect(x-core, top-dp(1), x+core, bottom+dp(1), core, core, paint);
+            }
+        }
+    }
+
+    private final class ProfileRow extends LinearLayout {
+        final TextView altitude = text(13, false), velocity = text(13, true);
+        final BearingView direction = new BearingView();
+        final ProfileBar bar = new ProfileBar();
+        private final int touchSlop = ViewConfiguration.get(activity).getScaledTouchSlop();
+        private float touchX, touchY;
+        private boolean dragged;
+        private int rowIndex;
+        private Boolean themedDark;
+
+        ProfileRow() {
+            super(activity);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setMinimumHeight(dp(48));
+            altitude.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            velocity.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            velocity.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            addView(altitude, new LinearLayout.LayoutParams(dp(62), ViewGroup.LayoutParams.WRAP_CONTENT));
+            var barParams = new LinearLayout.LayoutParams(0, dp(18), 1);
+            barParams.leftMargin = dp(6);
+            addView(bar, barParams);
+            var speedParams = new LinearLayout.LayoutParams(dp(82), ViewGroup.LayoutParams.WRAP_CONTENT);
+            speedParams.leftMargin = dp(8);
+            addView(velocity, speedParams);
+            var directionParams = new LinearLayout.LayoutParams(dp(18), dp(18));
+            directionParams.leftMargin = dp(6);
+            addView(direction, directionParams);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
+            setClickable(true);
+            setFocusable(true);
+            setOnClickListener(v -> {
+                int command = model.levelCommand(rowIndex);
+                if (command != 0) action.accept(command);
+            });
+        }
+
+        void present(Level level, int row, MaterialPalette palette, int contentWidth) {
+            rowIndex = row;
+            boolean selected = row == model.activeRow();
+            int room = Math.max(1, contentWidth - dp(12));
+            float font = activity.getResources().getConfiguration().fontScale;
+            int heightWidth = Math.min((int)(room * .30f), dp(58 * font));
+            int speedWidth = Math.min((int)(room * .40f), dp(82 * font));
+            setWidth(altitude, heightWidth);
+            setWidth(velocity, speedWidth);
+            if (!level.height.contentEquals(altitude.getText())) altitude.setText(level.height);
+            if (!level.speed.contentEquals(velocity.getText())) velocity.setText(level.speed);
+            if (themedDark == null || themedDark != dark || selected != isSelected()) {
+                setBackground(buttonFill(selected ? palette.selected : palette.surface,
+                    selected ? palette.onSelected : palette.ink, dp(12)));
+                setPadding(dp(6), 0, dp(6), 0);
+                setSelected(selected);
+                themedDark = dark;
+            }
+            altitude.setTextColor(selected ? palette.onSelected : palette.muted);
+            velocity.setTextColor(selected ? palette.onSelected : level.fraction < 0 ? palette.muted : palette.ink);
+            bar.set(level, palette);
+            direction.set(level.bearing, windColor(level.band));
+            direction.setVisibility(Double.isFinite(level.bearing) ? VISIBLE : INVISIBLE);
+            String description = level.description() + (selected
+                ? model.pendingLevel() ? ". Выбранная высота. Загрузка карты" : ". Выбранная высота карты"
+                : ". Показать эту высоту на карте");
+            if (!description.contentEquals(getContentDescription() == null ? "" : getContentDescription()))
+                setContentDescription(description);
+        }
+
+        @Override public boolean onTouchEvent(MotionEvent event) {
+            int kind = event.getActionMasked();
+            if (kind == MotionEvent.ACTION_DOWN) {
+                dragged = false;
+                touchX = event.getX();
+                touchY = event.getY();
+            } else if (kind == MotionEvent.ACTION_MOVE && !dragged
+                && Math.hypot(event.getX() - touchX, event.getY() - touchY) > touchSlop) {
+                dragged = true;
+                MotionEvent cancel = MotionEvent.obtain(event);
+                cancel.setAction(MotionEvent.ACTION_CANCEL);
+                super.onTouchEvent(cancel);
+                cancel.recycle();
+            }
+            return dragged || super.onTouchEvent(event);
+        }
+
+        private void setWidth(View child, int width) {
+            var params = (LinearLayout.LayoutParams)child.getLayoutParams();
+            if (params.width != width) {
+                params.width = width;
+                child.setLayoutParams(params);
+            }
+        }
+    }
+
     private final class AndroidInspector extends ScrollView {
-        private final LinearLayout column, legend, scaleLegend, referenceBox, hoursRow;
+        private final LinearLayout column, legend, scaleLegend, referenceBox, hoursRow, profile;
+        private final LinearLayout heading;
+        private final TextView profilePrompt = text(13, true);
+        private final TextView profileNote = text(12, false);
+        private final List<ProfileRow> profileRows = new ArrayList<>();
+        private boolean showingProfile;
+        private int previousActiveRow = -1;
         private final FrameLayout compass;
         private final BearingView bearing = new BearingView();
         private final TextView title = text(17, true), detail = text(14, true),
@@ -503,10 +829,12 @@ final class NativeWindPanel {
         private final TextView[] scaleLabels = new TextView[3];
         private final SpeedRamp ramp = new SpeedRamp();
         private final Button close, about, settings;
+        private final ImageButton fold;
         private final HorizontalScrollView hours;
         private final List<Button> hourButtons = new ArrayList<>();
         private List<Hour> previousHours = Collections.emptyList();
         private Boolean themedDark;
+        private boolean themedFolded;
 
         AndroidInspector() {
             super(activity);
@@ -524,7 +852,7 @@ final class NativeWindPanel {
             compass = new FrameLayout(activity);
             compass.addView(bearing, new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
             header.addView(compass, new LinearLayout.LayoutParams(dp(48), dp(48)));
-            LinearLayout heading = new LinearLayout(activity);
+            heading = new LinearLayout(activity);
             heading.setOrientation(LinearLayout.VERTICAL);
             heading.setGravity(Gravity.CENTER_VERTICAL);
             heading.addView(title);
@@ -533,6 +861,15 @@ final class NativeWindPanel {
             var headingParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             headingParams.setMargins(dp(12), dp(4), dp(8), dp(4));
             header.addView(heading, headingParams);
+            fold = new ImageButton(activity);
+            fold.setScaleType(android.widget.ImageView.ScaleType.CENTER);
+            fold.setPadding(dp(12), dp(12), dp(12), dp(12));
+            fold.setStateListAnimator(null);
+            fold.setOnClickListener(v -> {
+                if (model.profileShowing()) action.accept(FOLD);
+            });
+            fold.setVisibility(GONE);
+            header.addView(fold, new LinearLayout.LayoutParams(dp(48), dp(48)));
             close = actionButton("×", COLLAPSE);
             close.setTextSize(20);
             close.setContentDescription("Закрыть ветер");
@@ -604,9 +941,27 @@ final class NativeWindPanel {
             column.addView(hours, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
 
+            profile = new LinearLayout(activity);
+            profile.setOrientation(LinearLayout.VERTICAL);
+            profilePrompt.setText(PROFILE_PROMPT);
+            profile.addView(profilePrompt);
+            profileNote.setText(PROFILE_NOTE);
+            profileNote.setPadding(0, dp(6), 0, dp(4));
+            profile.addView(profileNote);
+            column.addView(profile);
+            profile.setVisibility(GONE);
+
             LinearLayout footer = new LinearLayout(activity);
             about = actionButton("О модели", ABOUT);
+            about.setOnClickListener(v -> {
+                int command = model.folded() ? model.neighborCommand(-1) : model.leftCommand();
+                if (command != 0) action.accept(command);
+            });
             settings = actionButton("Настройки", SETTINGS);
+            settings.setOnClickListener(v -> {
+                int command = model.folded() ? model.neighborCommand(1) : model.rightCommand();
+                if (command != 0) action.accept(command);
+            });
             var aboutParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
             aboutParams.rightMargin = dp(6);
             footer.addView(about, aboutParams);
@@ -621,20 +976,70 @@ final class NativeWindPanel {
             if (!value.contentEquals(label.getText())) label.setText(value);
         }
 
-        void present() {
+        void present(Geometry geometry) {
             MaterialPalette palette = MaterialPalette.of(dark);
-            set(title, model.title);
-            set(detail, model.detail);
+            boolean profileSession = model.profileShowing();
+            boolean folded = model.folded();
+            boolean profileMode = profileSession && !folded;
+            boolean reveal = profileMode && (!showingProfile || previousActiveRow != model.activeRow());
+            if (profileMode != showingProfile) {
+                showingProfile = profileMode;
+                scrollTo(0, 0);
+            }
+            set(title, profileSession ? model.profileTitle() : model.title);
+            set(detail, folded ? model.foldedDetail() : profileMode ? model.title : model.detail);
+            compass.setVisibility(profileSession ? GONE : VISIBLE);
+            fold.setVisibility(profileSession ? VISIBLE : GONE);
+            fold.setContentDescription(folded ? "Развернуть профиль ветра" : "Свернуть профиль ветра");
+            var headingParams = (LinearLayout.LayoutParams)heading.getLayoutParams();
+            int headingMargin = profileSession ? 0 : dp(12);
+            if (headingParams.leftMargin != headingMargin) {
+                headingParams.leftMargin = headingMargin;
+                heading.setLayoutParams(headingParams);
+            }
+            set(about, folded ? model.neighborLabel(-1) : model.leftLabel());
+            set(settings, folded ? model.neighborLabel(1) : model.rightLabel());
+            about.setEnabled(!folded || model.neighborCommand(-1) != 0);
+            settings.setEnabled(!folded || model.neighborCommand(1) != 0);
+            about.setAlpha(about.isEnabled() ? 1f : .5f);
+            settings.setAlpha(settings.isEnabled() ? 1f : .5f);
             set(reference, model.reference);
             set(source, model.source);
             reference.setVisibility(model.reference.isEmpty() ? GONE : VISIBLE);
             source.setVisibility(model.source.isEmpty() ? GONE : VISIBLE);
-            referenceBox.setVisibility(model.reference.isEmpty() && model.source.isEmpty() ? GONE : VISIBLE);
-            detail.setTextColor(windColor(model.band));
+            referenceBox.setVisibility(folded || model.reference.isEmpty() && model.source.isEmpty() ? GONE : VISIBLE);
+            detail.setTextColor(folded ? palette.ink : profileMode ? palette.muted : windColor(model.band));
             bearing.set(model.bearing, windColor(model.band));
             boolean scale = model.hasScale();
-            legend.setVisibility(scale ? GONE : VISIBLE);
-            scaleLegend.setVisibility(scale ? VISIBLE : GONE);
+            legend.setVisibility(scale || profileSession ? GONE : VISIBLE);
+            scaleLegend.setVisibility(scale && !profileSession ? VISIBLE : GONE);
+            profile.setVisibility(profileMode ? VISIBLE : GONE);
+            if (profileMode) {
+                profilePrompt.setTextColor(palette.ink);
+                set(profileNote, model.profileNote());
+                profileNote.setTextColor(palette.muted);
+                while (profileRows.size() < model.levels().size()) {
+                    ProfileRow row = new ProfileRow();
+                    profileRows.add(row);
+                    profile.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                }
+                while (profileRows.size() > model.levels().size()) {
+                    profile.removeView(profileRows.remove(profileRows.size() - 1));
+                }
+                for (int i = 0; i < profileRows.size(); i++) {
+                    profileRows.get(i).present(model.levels().get(i), i, palette, geometry.width - dp(28));
+                }
+                previousActiveRow = model.activeRow();
+                if (reveal && previousActiveRow >= 0 && previousActiveRow < profileRows.size()) {
+                    ProfileRow row = profileRows.get(previousActiveRow);
+                    row.post(() -> {
+                        if (showingProfile && previousActiveRow == row.rowIndex && row.isAttachedToWindow())
+                            row.requestRectangleOnScreen(new Rect(0, 0, row.getWidth(), row.getHeight()), true);
+                    });
+                }
+            } else {
+                previousActiveRow = -1;
+            }
             if (scale) {
                 set(scaleLabels[0], SCALE_LOW);
                 set(scaleLabels[1], scaleCopy.middle);
@@ -653,14 +1058,20 @@ final class NativeWindPanel {
                 referenceBox.setBackground(shape(palette.low, dp(16)));
                 close.setTextColor(palette.muted);
                 close.setBackground(buttonFill(palette.container, palette.muted, dp(24)));
-                settings.setTextColor(palette.onPrimary);
-                settings.setBackground(buttonFill(palette.primary, palette.onPrimary, dp(24)));
-                about.setTextColor(palette.accent);
-                about.setBackground(buttonFill(palette.container, palette.accent, dp(24)));
                 for (int i = 0; i < legendLabels.length; i++) {
                     legendColors[i].setBackground(shape(windColor(i), dp(3)));
                     legendLabels[i].setTextColor(palette.muted);
                 }
+            }
+            if (themedDark == null || themedDark != dark || themedFolded != folded) {
+                fold.setImageDrawable(new LabIcon(folded ? "EXPAND" : "DOWN", dp(24), palette.muted));
+                fold.setBackground(buttonFill(palette.surface, palette.muted, dp(24)));
+                settings.setTextColor(folded ? palette.accent : palette.onPrimary);
+                settings.setBackground(buttonFill(folded ? palette.container : palette.primary,
+                    folded ? palette.accent : palette.onPrimary, dp(24)));
+                about.setTextColor(palette.accent);
+                about.setBackground(buttonFill(palette.container, palette.accent, dp(24)));
+                themedFolded = folded;
             }
 
             if (hourButtons.size() != model.hours.size()) {
@@ -680,7 +1091,7 @@ final class NativeWindPanel {
                 }
                 hours.post(() -> hours.scrollTo(previousScroll, 0));
             }
-            hours.setVisibility(hourButtons.isEmpty() ? GONE : VISIBLE);
+            hours.setVisibility(profileSession || hourButtons.isEmpty() ? GONE : VISIBLE);
             if (!previousHours.equals(model.hours) || themedDark == null || themedDark != dark) {
                 for (int i = 0; i < model.hours.size(); i++) {
                     Hour hour = model.hours.get(i);

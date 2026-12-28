@@ -74,6 +74,44 @@ public final class NativeWindMeshTest {
         return frame;
     }
 
+    @Test public void aSingleFamilyDrawsAndTheFirstModeChangeReusesThePressureField() throws Exception {
+        var g = grid();
+        var camera = viewport(g.lon(), g.lat(), 0, ZOOM);
+        var plan = new NativeWindViewport.Plan(g, true, false, (int) ZOOM);
+        var blocks = List.of(footprint(g, 62, 60, 72, 60, 72, 72, 62, 72));
+        var solver = new NativeOutdoorWindField();
+        var flow = NativeOutdoorWindField.Paths.STREAMLINES;
+        var particles = NativeOutdoorWindField.Paths.PARTICLES;
+        var only = solver.build(plan, 270, blocks, flow);
+        var mesh = new NativeWindMesh();
+        assertEquals(0, only.trails().length);
+        assertTrue(only.lines().length > 10);
+        assertSame(only, solver.build(plan, 270, blocks, flow));
+        for (var mode : NativeWindMesh.Mode.values()) {
+            var a = draw(mesh, only, camera, WIND, mode, true, false, true, 14);
+            assertTrue(a.visibleTriangles > 100);
+        }
+        var both = solver.build(plan, 270, blocks, particles);
+        assertSame(only.model(), both.model());
+        assertSame(only.walls(), both.walls());
+        assertSame(only.ratios(), both.ratios());
+        assertSame(only.lines(), both.lines());
+        assertTrue(both.trails().length > 100);
+        assertSame(both, solver.build(plan, 270, blocks, flow));
+        var newWind = solver.build(plan, 150, blocks, particles);
+        assertNotSame(only.model(), newWind.model());
+        assertSame(only.walls(), newWind.walls());
+        assertEquals(0, newWind.lines().length);
+        assertTrue(newWind.trails().length > 100);
+        var reverse = solver.build(plan, 150, blocks, flow);
+        assertSame(newWind.model(), reverse.model());
+        assertSame(newWind.trails(), reverse.trails());
+        assertTrue(reverse.lines().length > 10);
+        var far = solver.build(plan, 270, List.of(), flow);
+        assertTrue(far.trails().length > 0);
+        assertEquals(0, far.lines().length);
+    }
+
     @Test public void animatedFlowChangesAtEachTimeWhileReducedMotionIsStable() throws Exception {
         var g = grid();
         var result = build(g, 270, List.of());
@@ -91,6 +129,50 @@ public final class NativeWindMeshTest {
         mesh.clear();
         var e = draw(mesh, result, camera, WIND, NativeWindMesh.Mode.FLOW, false, false, false, 11);
         assertEquals(c.positions, e.positions);
+    }
+
+    @Test public void crestsKeepTheirPositionWhenSpeedAndZoomChangeAfterALongRun() throws Exception {
+        var g = grid();
+        var blocks = List.of(footprint(g, 62, 60, 72, 60, 72, 72, 62, 72));
+        var solver = new NativeOutdoorWindField();
+        var flow = NativeOutdoorWindField.Paths.STREAMLINES;
+        var initial = solver.build(new NativeWindViewport.Plan(g, true, false, 16), 270, blocks, flow);
+        var shifted = solver.build(new NativeWindViewport.Plan(g, true, false, 17), 270, blocks, flow);
+        var merged = solver.build(shifted.plan(), 270,
+            List.of(blocks.get(0), footprint(g, 50, 31, 57, 31, 57, 48, 50, 48)), flow);
+        var first = new NativeWindRibbons();
+        var next = new NativeWindRibbons();
+        checkCrests(first, next, initial, shifted, 38_051.32);
+        checkCrests(next, next, shifted, merged, 38_072.68);
+        next.clear();
+        for (int i = 0; i < merged.lines().length; i++)
+            assertEquals(merged.lines()[i].phase(), next.offset(merged.lines(), i), 0);
+    }
+
+    private static void checkCrests(NativeWindRibbons source, NativeWindRibbons target,
+                                    NativeOutdoorWindField.Result old, NativeOutdoorWindField.Result update,
+                                    double metres) {
+        var expected = new java.util.HashMap<Long, Double>();
+        for (int i = 0; i < old.lines().length; i++) {
+            var line = old.lines()[i];
+            expected.put(line.id(), source.offset(old.lines(), i)
+                + metres / old.plan().grid().cell() * NativeWindRibbons.rate(line, old.plan()));
+        }
+        target.inherit(source, old, update, metres);
+        int retained = 0;
+        for (int i = 0; i < update.lines().length; i++) {
+            var line = update.lines()[i];
+            var was = expected.get(line.id());
+            if (was == null) {
+                assertEquals(line.phase(), target.offset(update.lines(), i), 0);
+            } else {
+                retained++;
+                double now = target.offset(update.lines(), i)
+                    + metres / update.plan().grid().cell() * NativeWindRibbons.rate(line, update.plan());
+                assertEquals(0, Math.IEEEremainder(now-was, 1), 1e-8);
+            }
+        }
+        assertTrue(retained > 10);
     }
 
     @Test public void staticAndAnimatedMeshesRenderInBothThemesAndAtSteepTilt() throws Exception {

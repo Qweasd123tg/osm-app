@@ -45,6 +45,8 @@ pub struct Quality {
 }
 
 pub struct Ground {
+    // Contiguous staggered face planes, bottom layer first.
+    // East has (width+1)*height values per plane; south has width*(height+1).
     pub east: Vec<f32>,
     pub south: Vec<f32>,
     pub quality: Quality,
@@ -403,52 +405,71 @@ impl Matrix {
         iterations: usize,
         initial_rms: f64,
         residual_rms: f64,
-    ) -> Ground {
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Option<Ground> {
         let w = input.width;
         let h = input.height;
-        let speed = input.speed;
-        let mobility = input.mobility;
-        let dz = self.thickness[0];
-        let mut east = vec![0.0; (w + 1) * h];
-        let mut south = vec![0.0; w * (h + 1)];
-        for y in 0..h {
-            for x in 0..w {
-                let p = y * w + x;
-                if speed[p] == 0.0 {
-                    continue;
-                }
-                let i = self.index(x, y, 0);
-                let e = y * (w + 1) + x;
-                if x == 0 {
-                    east[e] = (speed[p] as f64 * input.east
-                        - (2.0 * mobility[p] * pressure[i]) as f64)
-                        as f32;
-                }
-                if x + 1 == w {
-                    east[e + 1] = (speed[p] as f64 * input.east
-                        + (2.0 * mobility[p] * pressure[i]) as f64)
-                        as f32;
-                } else if speed[p + 1] != 0.0 {
-                    east[e + 1] = (0.5 * (speed[p] + speed[p + 1]) as f64 * input.east
-                        + (self.east_weight[i] / dz * (pressure[i] - pressure[i + 1])) as f64)
-                        as f32;
-                }
-                if y == 0 {
-                    south[p] = (speed[p] as f64 * input.south
-                        - (2.0 * mobility[p] * pressure[i]) as f64)
-                        as f32;
-                }
-                if y + 1 == h {
-                    south[p + w] = (speed[p] as f64 * input.south
-                        + (2.0 * mobility[p] * pressure[i]) as f64)
-                        as f32;
-                } else if speed[p + w] != 0.0 {
-                    south[p + w] = (0.5 * (speed[p] + speed[p + w]) as f64 * input.south
-                        + (self.south_weight[i] / dz * (pressure[i] - pressure[i + self.stride]))
-                            as f64) as f32;
+        let size = w * h;
+        let east_stride = (w + 1) * h;
+        let south_stride = w * (h + 1);
+        let mut east = vec![0.0; east_stride * self.layers];
+        let mut south = vec![0.0; south_stride * self.layers];
+        // All slices are reconstructed from the final shared pressure field.
+        // Each face is written once; a solid boundary keeps its initialized zero.
+        for (z, (east, south)) in east
+            .chunks_exact_mut(east_stride)
+            .zip(south.chunks_exact_mut(south_stride))
+            .enumerate()
+        {
+            if cancelled() {
+                return None;
+            }
+            let offset = z * size;
+            let speed = &input.speed[offset..offset + size];
+            let mobility = &input.mobility[offset..offset + size];
+            let dz = self.thickness[z];
+            for y in 0..h {
+                for x in 0..w {
+                    let p = y * w + x;
+                    if speed[p] == 0.0 {
+                        continue;
+                    }
+                    let i = self.index(x, y, z);
+                    let e = y * (w + 1) + x;
+                    if x == 0 {
+                        east[e] = (speed[p] as f64 * input.east
+                            - (2.0 * mobility[p] * pressure[i]) as f64)
+                            as f32;
+                    }
+                    if x + 1 == w {
+                        east[e + 1] = (speed[p] as f64 * input.east
+                            + (2.0 * mobility[p] * pressure[i]) as f64)
+                            as f32;
+                    } else if speed[p + 1] != 0.0 {
+                        east[e + 1] = (0.5 * (speed[p] + speed[p + 1]) as f64 * input.east
+                            + (self.east_weight[i] / dz * (pressure[i] - pressure[i + 1])) as f64)
+                            as f32;
+                    }
+                    if y == 0 {
+                        south[p] = (speed[p] as f64 * input.south
+                            - (2.0 * mobility[p] * pressure[i]) as f64)
+                            as f32;
+                    }
+                    if y + 1 == h {
+                        south[p + w] = (speed[p] as f64 * input.south
+                            + (2.0 * mobility[p] * pressure[i]) as f64)
+                            as f32;
+                    } else if speed[p + w] != 0.0 {
+                        south[p + w] = (0.5 * (speed[p] + speed[p + w]) as f64 * input.south
+                            + (self.south_weight[i] / dz
+                                * (pressure[i] - pressure[i + self.stride]))
+                                as f64) as f32;
+                    }
                 }
             }
         }
+        let speed = input.speed;
+        let dz = self.thickness[0];
         let mut max_ground_divergence = 0.0f64;
         for y in 0..h {
             for x in 0..w {
@@ -465,7 +486,7 @@ impl Matrix {
                 max_ground_divergence = max_ground_divergence.max(divergence.abs());
             }
         }
-        Ground {
+        Some(Ground {
             east,
             south,
             quality: Quality {
@@ -474,7 +495,7 @@ impl Matrix {
                 residual_rms,
                 max_ground_divergence,
             },
-        }
+        })
     }
 }
 
@@ -574,7 +595,7 @@ pub fn solve(input: &Input<'_>, mut cancelled: impl FnMut() -> bool) -> Option<G
     }
     matrix.reset(&rhs, &pressure, &mut product, &mut residual);
     error = matrix.rms(&residual);
-    let ground = matrix.ground(input, &pressure, step, initial, error);
+    let ground = matrix.ground(input, &pressure, step, initial, error, &mut cancelled)?;
     if !initial.is_finite()
         || !error.is_finite()
         || !ground.quality.max_ground_divergence.is_finite()
@@ -648,15 +669,21 @@ mod tests {
         assert!(q.initial_rms > 0.05 && q.residual_rms < 0.008, "{q:?}");
         assert!(q.residual_rms < q.initial_rms * 0.05, "{q:?}");
         assert!(q.max_ground_divergence < 0.15, "{q:?}");
-        for y in 0..h {
-            for x in 0..w {
-                if speed[y * w + x] != 0.0 {
-                    continue;
+        assert_eq!(field.east.len(), 8 * (w + 1) * h);
+        assert_eq!(field.south.len(), 8 * w * (h + 1));
+        for z in 0..8 {
+            let east_start = z * (w + 1) * h;
+            let south_start = z * w * (h + 1);
+            for y in 0..h {
+                for x in 0..w {
+                    if speed[(z * h + y) * w + x] != 0.0 {
+                        continue;
+                    }
+                    assert_eq!(field.east[east_start + y * (w + 1) + x], 0.0);
+                    assert_eq!(field.east[east_start + y * (w + 1) + x + 1], 0.0);
+                    assert_eq!(field.south[south_start + y * w + x], 0.0);
+                    assert_eq!(field.south[south_start + (y + 1) * w + x], 0.0);
                 }
-                assert_eq!(field.east[y * (w + 1) + x], 0.0);
-                assert_eq!(field.east[y * (w + 1) + x + 1], 0.0);
-                assert_eq!(field.south[y * w + x], 0.0);
-                assert_eq!(field.south[(y + 1) * w + x], 0.0);
             }
         }
     }
@@ -728,6 +755,33 @@ mod tests {
         assert_eq!(field.quality.iterations, 0);
         assert!(field.east.iter().all(|&v| v == 0.8f32));
         assert!(field.south.iter().all(|&v| v == 0.6f32));
+    }
+
+    #[test]
+    fn uniform_horizontal_layers_keep_their_own_normalized_speed() {
+        let (w, h) = (23, 17);
+        let size = w * h;
+        let mut speed = vec![0.0; size * 8];
+        let mobility = vec![1.0; speed.len()];
+        for (level, layer) in speed.chunks_exact_mut(size).enumerate() {
+            let center = (LEVELS[level] + LEVELS[level + 1]) * 0.5;
+            let ambient = (center / 0.5).ln_1p() / (1.75f64 / 0.5).ln_1p();
+            layer.fill(ambient as f32);
+        }
+        let field = solve(&input(w, h, &speed, &mobility), || false).unwrap();
+        assert_eq!(field.quality.iterations, 0);
+        for z in 0..8 {
+            let expected_east = (0.8 * speed[z * size] as f64) as f32;
+            let expected_south = (0.6 * speed[z * size] as f64) as f32;
+            let east_start = z * (w + 1) * h;
+            let south_start = z * w * (h + 1);
+            assert!(field.east[east_start..east_start + (w + 1) * h]
+                .iter()
+                .all(|&v| v == expected_east));
+            assert!(field.south[south_start..south_start + w * (h + 1)]
+                .iter()
+                .all(|&v| v == expected_south));
+        }
     }
 
     #[test]

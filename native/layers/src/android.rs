@@ -75,12 +75,13 @@ pub extern "system" fn Java_app_sloi_map_NativeWindProjection_projectNative(
         let h = usize::try_from(height).ok()?;
         let level_count = env.get_array_length(&levels).ok()? as usize;
         let n = wind::valid_shape(w, h, level_count)?;
+        let layers = level_count - 1;
         let iterations = usize::try_from(iterations).ok()?;
         if iterations > 128
             || env.get_array_length(&speed).ok()? as usize != n
             || env.get_array_length(&mobility).ok()? as usize != n
-            || env.get_array_length(&output_east).ok()? as usize != (w + 1) * h
-            || env.get_array_length(&output_south).ok()? as usize != w * (h + 1)
+            || env.get_array_length(&output_east).ok()? as usize != (w + 1) * h * layers
+            || env.get_array_length(&output_south).ok()? as usize != w * (h + 1) * layers
             || env.get_array_length(&output_quality).ok()? != 4
         {
             return None;

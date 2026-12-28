@@ -78,6 +78,50 @@ public final class NativeWindViewportTest {
         }
     }
 
+    @Test public void zoomRoundingAndShortPansKeepOnePhysicalVolume() {
+        for (double lon : new double[] { LON, 179.99995, -179.99995 }) {
+            for (boolean eco : new boolean[] {false, true}) {
+                var base = view(lon, LAT, 16.48, 0, 0, 1.5).plan(eco);
+                double dx = 11 / (NativeWindViewport.METRES * Math.cos(Math.toRadians(LAT)));
+                double dy = 11 / NativeWindViewport.METRES;
+                var moved = view(NativeWindViewport.wrap(lon + dx), LAT + dy, 16.50, 47, 68, 1.5);
+                assertSame(base, moved.plan(eco, base));
+                assertEquals(base.grid(), view(lon, LAT, 16.48, 60, 179, 1.5).plan(eco).grid());
+                assertNotEquals(base, moved.plan(!eco, base));
+                assertNotEquals(base, view(lon+.025, LAT, 16.5, 0, 0, 1.5).plan(eco, base));
+                assertNotEquals(base, view(lon, LAT, 18.5, 0, 0, 1.5).plan(eco, base));
+                assertFalse(view(lon, LAT, 12, 0, 0, 1.5).plan(eco, base).detail());
+            }
+        }
+    }
+
+    @Test public void atStreetCloseUpWeSeedTheVisibleAreaButKeepTheUpstreamBlocks() {
+        var v = view(LON, LAT, 20, 0, 0, 1.5);
+        var p = v.plan(false);
+        assertTrue(p.seedWidth() < p.grid().width());
+        assertTrue(p.seedHeight() < p.grid().height());
+        assertTrue(p.seedHeight()*p.grid().cell() > H/1.5 * v.metresPerDp);
+        assertTrue(p.grid().height()*p.grid().cell() >= 130 + H/1.5 * v.metresPerDp);
+        var next = view(LON + 40 * p.grid().dx(), LAT, 20, 0, 0, 1.5).plan(false, p);
+        assertNotEquals(p, next);
+        assertEquals(p.level(), next.level());
+    }
+
+    @Test public void pitchedReturnAnchorStaysInTheDistrictAndAboveTheProfile() {
+        for (int pitch : new int[]{0, 30, 45, 60}) for (int bearing : new int[]{0, 45, 150}) {
+            int bottom = (int)(H*.56);
+            double factor = NativeWindViewport.focusFraction(W, H, 0, bottom, pitch, 42);
+            int y = (int)Math.round((H-bottom*factor)*.5);
+            assertTrue(y >= 42 && y <= H-bottom-42);
+            if (pitch == 0) assertEquals(1, factor, 0);
+            double[] p = point(LON, LAT, 16.5, pitch, bearing, W/2, y, 1.5);
+            var plan = view(LON, LAT, 16.5, pitch, bearing, 1.5).plan(false);
+            var g = plan.grid();
+            assertTrue(g.x(p[0]) > 6 && g.x(p[0]) < g.width()-6);
+            assertTrue(g.y(p[1]) > 6 && g.y(p[1]) < g.height()-6);
+        }
+    }
+
     @Test(expected=IllegalArgumentException.class)
     public void singularFrameCannotGenerateOffscreenInfinity() {
         new NativeWindViewport(LON, LAT, 16, 0, 0, 360, 720, LON,LAT,LON,LAT,LON,LAT,LON,LAT);

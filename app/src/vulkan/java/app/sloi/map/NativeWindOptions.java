@@ -222,8 +222,9 @@ final class NativeWindOptions {
             var local = field.sample(point.getLongitude(), point.getLatitude());
             if (local != null && !local.blocked()) {
                 double angle = NativeOutdoorWindField.towards(local);
-                boolean steady = reading.hasDirection(local.ratio());
-                detail = "В этой точке около " + Math.round(100 * local.ratio()) + "% скорости на открытом месте"
+                boolean steady = reading.hasDirection(field.level(), local.ratio());
+                detail = "На высоте " + NativeWindProfile.height(field.level()) + " здесь около "
+                    + Math.round(100 * local.ratio()) + "% скорости на открытом месте"
                     + (steady ? ". Поток направлен на " + (Math.round(angle) % 360) + "° от севера по часовой стрелке" : "")
                     + ".\n";
             }
@@ -234,6 +235,7 @@ final class NativeWindOptions {
         popup = new SlintAlert.Builder(screen).setTitle("Как рассчитан ветер")
             .setMessage(detail + "Коснитесь улицы или двора, чтобы увидеть линию тока. Стрелки показывают, куда дует ветер. Цвет сравнивает скорость с открытым местом на той же высоте.\n\n"
                 + "Прогноз или ручная скорость относятся к высоте 10 м. На улице карта оценивает ветер на высоте 1,75 м. Без контуров зданий виден только фоновый ветер.\n\n"
+                + "Коснитесь высоты в профиле. Карта покажет этот срез в проекции на землю. Длина полосы показывает скорость, риска отмечает открытое место на той же высоте. «Здание» означает, что точка внутри дома. При закрытии профиля вернётся уровень 1,75 м.\n\n"
                 + "Модель учитывает высоты и проёмы домов в восьми слоях воздуха. Она не учитывает рельеф, деревья и отдельные порывы.\n\n"
                 + "Прогноз · Open-Meteo, CC BY 4.0\nЗдания · OpenStreetMap")
             .setPositiveButton("Понятно", null).create();

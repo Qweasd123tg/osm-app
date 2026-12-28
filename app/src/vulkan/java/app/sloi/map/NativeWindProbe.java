@@ -108,6 +108,13 @@ final class NativeWindProbe {
             NativeOutdoorWindSolver.Sample sample, Road road, boolean manual,
             NativeWindForecast.Snapshot forecast, boolean detail, boolean solving,
             double screenBearing, boolean inspect, boolean unresolved) {
+        return model(reading, sample, road, manual, forecast, detail, solving, screenBearing, inspect, unresolved, 0);
+    }
+
+    static NativeWindPanel.Model model(NativeOutdoorWindField.Reading reading,
+            NativeOutdoorWindSolver.Sample sample, Road road, boolean manual,
+            NativeWindForecast.Snapshot forecast, boolean detail, boolean solving,
+            double screenBearing, boolean inspect, boolean unresolved, int level) {
         String source = manual ? "Задано вручную" : CREDIT;
         if (!manual && forecast != null && forecast.cached()) source = "Из кэша · " + source;
 
@@ -148,20 +155,21 @@ final class NativeWindProbe {
                 + "\nНет локальных данных";
         } else {
             double ratio = sample.ratio();
-            double speed = reading.atPedestrianHeight(ratio);
+            double speed = reading.atLevel(level, ratio);
             band = NativeOutdoorWindField.band(ratio);
             String local = speed < .10 ? "Почти штиль" : exposure(ratio);
-            if (road != null && reading.hasDirection(ratio)) local += alignment(road, sample);
-            explanation = (speed < .05 ? "≈ 0" : "≈ " + number(speed)) + " м/с на 1,75 м\n" + local;
+            if (road != null && level == 0 && reading.hasDirection(ratio)) local += alignment(road, sample);
+            String height = level == 0 ? "1,75 м" : NativeWindProfile.height(level);
+            explanation = (speed < .05 ? "≈ 0" : "≈ " + number(speed)) + " м/с на " + height + "\n" + local;
             if (inspect) {
-                bearing = reading.hasDirection(ratio)
+                bearing = reading.hasDirection(level, ratio)
                     ? NativeOutdoorWindField.towards(sample) : Double.NaN;
             }
         }
 
         if (Double.isFinite(bearing) && Double.isFinite(screenBearing))
             bearing = NativeOutdoorWindField.normalize(bearing - screenBearing);
-        String reference = "На 10 м · " + amount(reading.speed());
+        String reference = "Фон на 10 м · " + amount(reading.speed());
         if (reading.speed() >= .25) reference += " · " + cardinal(reading.from()) + " → " + cardinal(reading.towards());
         if (Double.isFinite(reading.gust()) && reading.gust() >= 0)
             reference += "\nПорывы до " + amount(reading.gust());
@@ -193,7 +201,7 @@ final class NativeWindProbe {
         return number(speed) + " м/с";
     }
 
-    private static String number(double value) {
+    static String number(double value) {
         if (!Double.isFinite(value) || value < 0) return "—";
         long tenths = Math.round(value * 10);
         if (tenths % 10 == 0) return Long.toString(tenths / 10);
