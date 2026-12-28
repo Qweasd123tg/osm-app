@@ -34,7 +34,7 @@ final class NativeWindEngine {
         return t;
     });
     private final Runnable rebuild = this::submit;
-    private NativeOutdoorWindField cache = new NativeOutdoorWindField();
+    private NativeOutdoorWindField cache = new NativeOutdoorWindField(NativeOutdoorWindField.Model.CLASSIC);
     private Future<?> job;
     private AtomicInteger levelChoice;
     private int ticket, revision, movementEpoch;
@@ -350,12 +350,22 @@ final class NativeWindEngine {
     }
 
     void clear() {
+        reset(cache.model);
+    }
+
+    void model(NativeOutdoorWindField.Model next) {
+        // In-flight work holds the old cache. Invalidate its completion
+        // ticket as well as the displayed volume and cached ground slice.
+        if (cache.model != next) reset(next);
+    }
+
+    private void reset(NativeOutdoorWindField.Model model) {
         cancelJob();
         failed = false;
         releaseStreets();
         pending = displayed = null;
         street = result = null;
-        cache = new NativeOutdoorWindField();
+        cache = new NativeOutdoorWindField(model);
         accepted = null;
         acceptedPlan = null;
         candidate = null;

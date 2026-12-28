@@ -16,6 +16,8 @@ final class NativeOutdoorWindSolver {
     private static final double[] CENTRES = new double[N];
     static { for (int z = 0; z < N; z++) CENTRES[z] = (LEVELS[z] + LEVELS[z + 1]) / 2; }
 
+    static double thickness(int level) { return LEVELS[level+1] - LEVELS[level]; }
+
     /** Height of the modelled slice centre in metres above ground. */
     static double height(int level) { return CENTRES[level]; }
 
@@ -37,17 +39,23 @@ final class NativeOutdoorWindSolver {
     }
     record Field(Grid grid, float[] east, float[] south, int blocks, byte[] solid,
                  float[][] eastLevels, float[][] southLevels, NativeOutdoorWindPressure.Quality quality,
-                 boolean[] open) {
+                 boolean[] open, boolean classic) {
         Sample sample(double longitude, double latitude) {
             return sampleGrid(grid.x(longitude), grid.y(latitude));
         }
 
         // Preserve the original ground slice and its array layout for the
         // renderer and the hot path used by streamline integration.
-        float[] eastFaces() { return eastLevels[0]; }
-        float[] southFaces() { return southLevels[0]; }
-        float[] eastFaces(int level) { return eastLevels[level]; }
-        float[] southFaces(int level) { return southLevels[level]; }
+        float[] eastFaces() { return eastFaces(0); }
+        float[] southFaces() { return southFaces(0); }
+        float[] eastFaces(int level) {
+            if (classic) throw new IllegalStateException("Classic wind uses cell centres");
+            return eastLevels[level];
+        }
+        float[] southFaces(int level) {
+            if (classic) throw new IllegalStateException("Classic wind uses cell centres");
+            return southLevels[level];
+        }
 
         /** A horizontal rendering field from an existing pressure solution.
          * Elevated views have one level with ratios to open wind at that
@@ -57,19 +65,20 @@ final class NativeOutdoorWindSolver {
             if (level < 0 || level >= eastLevels.length)
                 throw new IllegalArgumentException("Unavailable wind slice " + level);
             double ambient = ambientRatio(level);
-            float[] u = normalizedFaces(eastFaces(level), ambient);
-            float[] v = normalizedFaces(southFaces(level), ambient);
+            float[] u = normalized(eastLevels[level], ambient);
+            float[] v = normalized(southLevels[level], ambient);
             byte[] occupied = new byte[solid.length];
             int bit = 1 << level;
             for (int p = 0; p < solid.length; p++) {
                 occupied[p] = (byte) ((solid[p] & bit) == 0 ? 0 : 1);
             }
+            if (classic) return centredField(grid, blocks, occupied, new float[][]{u}, new float[][]{v});
             return horizontalField(grid, blocks, occupied, new float[][]{u}, new float[][]{v}, quality);
         }
 
-        private static float[] normalizedFaces(float[] faces, double ambient) {
-            float[] copy = new float[faces.length];
-            for (int i = 0; i < faces.length; i++) copy[i] = (float) (faces[i] / ambient);
+        private static float[] normalized(float[] values, double ambient) {
+            float[] copy = new float[values.length];
+            for (int i = 0; i < values.length; i++) copy[i] = (float) (values[i] / ambient);
             return copy;
         }
 
@@ -82,7 +91,12 @@ final class NativeOutdoorWindSolver {
         /** Returns the horizontal velocity at one available height; outside is
          * null, a solid cell has blocked=true. The volume uses the ground reference. */
         Sample sampleGrid(double x, double y, int level) {
-            if (level < 0 || level >= eastLevels.length || !inside(x, y)) return null;
+            if (level < 0 || level >= eastLevels.length || !coversGrid(x, y)) return null;
+            if (classic) {
+                var out = new Velocity();
+                return sampleCentres(x, y, level, out)
+                    ? new Sample(out.east, out.south, out.ratio, false) : new Sample(0, 0, 0, true);
+            }
             int i = (int) x, j = (int) y;
             if (blocked(i, j, 1 << level)) return new Sample(0, 0, 0, true);
             double fx = x - i, fy = y - j;
@@ -93,7 +107,8 @@ final class NativeOutdoorWindSolver {
 
         /** Returns false outside the domain or inside a solid, leaving scratch values unused. */
         boolean velocityAt(double x, double y, Velocity out) {
-            if (!inside(x, y)) return false;
+            if (!coversGrid(x, y)) return false;
+            if (classic) return sampleCentres(x, y, 0, out);
             int i = (int) x, j = (int) y;
             int w = grid.width, p = j*w+i;
             if ((solid[p] & 1) != 0) return false;
@@ -114,6 +129,36 @@ final class NativeOutdoorWindSolver {
                 out.south = interpolateSouth(i, j, fx, fy, 0);
             }
             out.ratio = magnitude(out.east, out.south);
+            return true;
+        }
+
+        boolean coversGrid(double x, double y) {
+            if (!classic) return inside(x, y);
+            // The legacy bilinear interpolant never reads the outer halo.
+            return x >= 1.5 && x < grid.width - 1.5 && y >= 1.5 && y < grid.height - 1.5;
+        }
+
+        // wind-field.js samples four neighbouring cell centres. Skip solid
+        // neighbours, then renormalize the weights for both map and probe.
+        private boolean sampleCentres(double x, double y, int level, Velocity out) {
+            float[] u = eastLevels[level], v = southLevels[level];
+            int w = grid.width;
+            if (!Float.isFinite(u[(int)y*w + (int)x])) return false;
+            int i = (int)(x - .5), j = (int)(y - .5);
+            double tx = x - .5 - i, ty = y - .5 - j;
+            double a = 0, b = 0, weight = 0;
+            for (int k = 0; k < 4; k++) {
+                int p = (j + (k >> 1))*w + i + (k & 1);
+                if (!Float.isFinite(u[p])) continue;
+                double f = ((k & 1) != 0 ? tx : 1 - tx) * ((k & 2) != 0 ? ty : 1 - ty);
+                a += f * u[p];
+                b += f * v[p];
+                weight += f;
+            }
+            if (weight == 0) return false;
+            out.east = a / weight;
+            out.south = b / weight;
+            out.ratio = magnitude(a, b) / weight;
             return true;
         }
 
@@ -408,7 +453,16 @@ final class NativeOutdoorWindSolver {
                 south[p] = .5f * (southFaces[p] + southFaces[p + w]);
             }
         }
-        return new Field(g, east, south, blocks, solid, eastLevels, southLevels, quality, openStencil(g, solid));
+        return new Field(g, east, south, blocks, solid, eastLevels, southLevels, quality, openStencil(g, solid), false);
+    }
+
+    static Field classicField(Scene scene, float[][] east, float[][] south) {
+        return centredField(scene.grid, scene.blocks, scene.solid, east, south);
+    }
+
+    private static Field centredField(Grid grid, int blocks, byte[] solid, float[][] east, float[][] south) {
+        // Pressure residual diagnostics are specific to the staggered projection.
+        return new Field(grid, east[0], south[0], blocks, solid, east, south, null, openStencil(grid, solid), true);
     }
 
     private static boolean[] openStencil(Grid grid, byte[] s) {

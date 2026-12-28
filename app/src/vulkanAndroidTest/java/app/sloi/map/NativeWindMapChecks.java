@@ -152,7 +152,7 @@ final class NativeWindMapChecks {
             var frame = camera(tilt, 18, 16.5);
             var plan = frame.plan(false);
             var grid = plan.grid();
-            var field = new NativeOutdoorWindField();
+            var field = new NativeOutdoorWindField(NativeOutdoorWindField.Model.PROJECTED);
             var buildings = Collections.singletonList(block(grid));
             long start = SystemClock.elapsedRealtimeNanos();
             var flow = field.build(plan, 270, buildings, NativeOutdoorWindField.Paths.STREAMLINES);

@@ -60,7 +60,11 @@ def compile_java(revision, root, cp):
     src = root / "java"
     src.mkdir(parents=True)
     files = []
-    for name in JAVA_FILES:
+    classic = JAVA_ROOT / "NativeWindClassic.java"
+    has_classic = (ROOT / classic).exists() if revision == "worktree" else subprocess.run(
+        ["git", "cat-file", "-e", f"{revision}:{classic.as_posix()}"], cwd=ROOT,
+        stderr=subprocess.DEVNULL).returncode == 0
+    for name in JAVA_FILES + ([classic.name] if has_classic else []):
         target = src / name
         target.write_bytes(source(revision, JAVA_ROOT / name))
         files.append(target)

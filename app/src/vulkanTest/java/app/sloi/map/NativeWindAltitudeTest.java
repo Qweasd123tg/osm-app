@@ -1,6 +1,7 @@
 package app.sloi.map;
 
-import org.junit.BeforeClass;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 import org.junit.Test;
 import org.maplibre.geojson.Point;
 
@@ -11,6 +12,7 @@ import static app.sloi.map.NativeOutdoorWindMotion.STRIDE;
 import static app.sloi.map.NativeOutdoorWindSolver.LEVEL_COUNT;
 import static org.junit.Assert.*;
 
+@RunWith(Parameterized.class)
 public final class NativeWindAltitudeTest {
     private static final double FROM = 270;
     private static final double EPS = 2e-5;
@@ -27,37 +29,45 @@ public final class NativeWindAltitudeTest {
     private static final List<NativeOutdoorWindSolver.Footprint> BUILDINGS =
         BOXES.stream().map(Box::footprint).toList();
 
-    private static final NativeOutdoorWindField.Result[] SLICES = new NativeOutdoorWindField.Result[LEVEL_COUNT];
-    private static NativeOutdoorWindField.Result returned;
+    @Parameterized.Parameter public NativeOutdoorWindField.Model model;
+    @Parameterized.Parameter(1) public NativeOutdoorWindField.Result[] slices;
+    @Parameterized.Parameter(2) public NativeOutdoorWindField.Result returned;
 
-    @BeforeClass public static void solveDistrictAndSwitchHeights() throws Exception {
-        var builder = new NativeOutdoorWindField();
-        for (int i = 0; i < LEVEL_COUNT; i++) SLICES[i] = builder.build(PLAN, FROM, BUILDINGS, BOTH, i);
-        returned = builder.build(PLAN, FROM, BUILDINGS, BOTH, 0);
+    @Parameterized.Parameters(name="{0}")
+    public static List<Object[]> solveDistrictAndSwitchHeights() throws Exception {
+        var runs = new java.util.ArrayList<Object[]>();
+        for (var model : NativeOutdoorWindField.Model.values()) {
+            var builder = new NativeOutdoorWindField(model);
+            var slices = new NativeOutdoorWindField.Result[LEVEL_COUNT];
+            for (int i = 0; i < LEVEL_COUNT; i++) slices[i] = builder.build(PLAN, FROM, BUILDINGS, BOTH, i);
+            runs.add(new Object[]{model, slices, builder.build(PLAN, FROM, BUILDINGS, BOTH, 0)});
+        }
+        return runs;
     }
 
     @Test public void everySelectedHeightAndReturnShareTheSameSolvedVolume() {
-        var volume = SLICES[0].volume();
+        var volume = slices[0].volume();
+        assertEquals(model == NativeOutdoorWindField.Model.CLASSIC, volume.classic());
         assertEquals(LEVEL_COUNT, volume.eastLevels().length);
         assertEquals(LEVEL_COUNT, volume.southLevels().length);
         for (int i = 0; i < LEVEL_COUNT; i++) {
-            assertEquals(i, SLICES[i].level());
-            assertSame("switching height " + i, volume, SLICES[i].volume());
+            assertEquals(i, slices[i].level());
+            assertSame("switching height " + i, volume, slices[i].volume());
         }
         assertEquals(0, returned.level());
         assertSame(volume, returned.volume());
-        assertSample(lookup(SLICES[0], 72.5, 62.5), lookup(returned, 72.5, 62.5));
+        assertSample(lookup(slices[0], 72.5, 62.5), lookup(returned, 72.5, 62.5));
     }
 
     @Test public void pointInspectionUsesTheActiveLayerButProfileStaysPhysical() {
         // Street-level blockage, free flow under a high arch, and obstruction at elevation.
-        assertTrue(lookup(SLICES[0], 34.5, 60.5).blocked());
-        assertFalse(lookup(SLICES[5], 34.5, 60.5).blocked());
-        assertFalse(lookup(SLICES[0], 61.5, 33.5).blocked());
-        assertTrue(lookup(SLICES[2], 61.5, 33.5).blocked());
-        assertFalse(lookup(SLICES[5], 61.5, 33.5).blocked());
-        assertTrue(lookup(SLICES[5], 89.5, 92.5).blocked());
-        assertFalse(lookup(SLICES[7], 89.5, 92.5).blocked());
+        assertTrue(lookup(slices[0], 34.5, 60.5).blocked());
+        assertFalse(lookup(slices[5], 34.5, 60.5).blocked());
+        assertFalse(lookup(slices[0], 61.5, 33.5).blocked());
+        assertTrue(lookup(slices[2], 61.5, 33.5).blocked());
+        assertFalse(lookup(slices[5], 61.5, 33.5).blocked());
+        assertTrue(lookup(slices[5], 89.5, 92.5).blocked());
+        assertFalse(lookup(slices[7], 89.5, 92.5).blocked());
 
         var forecast = new NativeOutdoorWindField.Reading(5, FROM, 7);
         assertEquals(5, forecast.atLevel(2, 1), EPS); // 10 m incident wind.
@@ -66,11 +76,11 @@ public final class NativeWindAltitudeTest {
             {34.5, 60.5}, {61.5, 33.5}, {89.5, 92.5}};
         for (double[] xy : probes) {
             var p = point(xy[0], xy[1]);
-            var profile = SLICES[0].column(p.longitude(), p.latitude());
+            var profile = slices[0].column(p.longitude(), p.latitude());
             assertNotNull(profile);
             assertEquals(LEVEL_COUNT, profile.length);
             for (int i = 0; i < LEVEL_COUNT; i++) {
-                var slice = SLICES[i];
+                var slice = slices[i];
                 var active = slice.sample(p.longitude(), p.latitude());
                 var column = slice.column(p.longitude(), p.latitude());
                 var actual = slice.volume().sample(p.longitude(), p.latitude(), i);
@@ -102,7 +112,7 @@ public final class NativeWindAltitudeTest {
     }
 
     @Test public void scalarColoursEncodeSpeedRelativeToOpenWindAtSelectedHeight() {
-        for (var slice : SLICES) {
+        for (var slice : slices) {
             var colours = slice.ratios();
             assertNotNull(colours);
             assertEquals(GRID.width() * GRID.height(), colours.length);
@@ -112,7 +122,11 @@ public final class NativeWindAltitudeTest {
                     boolean solid = false;
                     for (var box : BOXES) solid |= box.solid(slice.level()) && box.inside(x + .5, y + .5);
                     int actual = Byte.toUnsignedInt(colours[y * GRID.width() + x]);
-                    if (solid || physical.blocked()) {
+                    if (model == NativeOutdoorWindField.Model.CLASSIC
+                            && (x == GRID.width() - 2 || y == GRID.height() - 2)) {
+                        assertNull(physical);
+                        assertEquals("No tint outside classic interpolation bounds", 0, actual);
+                    } else if (solid || physical.blocked()) {
                         if (actual != 0) fail("Solid cell coloured at height " + slice.level() + ", " + x + "," + y);
                     } else {
                         double relative = physical.ratio() / NativeOutdoorWindSolver.ambientRatio(slice.level());
@@ -127,7 +141,7 @@ public final class NativeWindAltitudeTest {
     }
 
     @Test public void trajectoriesRespectTheRoofBridgeAndTowerAtEveryHeight() {
-        for (var slice : SLICES) {
+        for (var slice : slices) {
             assertPaths(slice, slice.trails());
             assertPaths(slice, slice.lines());
             for (var box : BOXES) {
@@ -142,7 +156,7 @@ public final class NativeWindAltitudeTest {
     }
 
     @Test public void pointFocusedPathEntersExactlyTheAccessibleFloors() {
-        for (var slice : SLICES) {
+        for (var slice : slices) {
             for (var box : BOXES) {
                 double x = Math.floor((box.left + box.right) / 2) + .5;
                 double y = Math.floor((box.top + box.bottom) / 2) + .5;

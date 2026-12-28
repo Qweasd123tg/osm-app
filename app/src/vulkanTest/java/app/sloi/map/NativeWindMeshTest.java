@@ -79,7 +79,7 @@ public final class NativeWindMeshTest {
         var camera = viewport(g.lon(), g.lat(), 0, ZOOM);
         var plan = new NativeWindViewport.Plan(g, true, false, (int) ZOOM);
         var blocks = List.of(footprint(g, 62, 60, 72, 60, 72, 72, 62, 72));
-        var solver = new NativeOutdoorWindField();
+        var solver = new NativeOutdoorWindField(NativeOutdoorWindField.Model.PROJECTED);
         var flow = NativeOutdoorWindField.Paths.STREAMLINES;
         var particles = NativeOutdoorWindField.Paths.PARTICLES;
         var only = solver.build(plan, 270, blocks, flow);
@@ -134,7 +134,7 @@ public final class NativeWindMeshTest {
     @Test public void crestsKeepTheirPositionWhenSpeedAndZoomChangeAfterALongRun() throws Exception {
         var g = grid();
         var blocks = List.of(footprint(g, 62, 60, 72, 60, 72, 72, 62, 72));
-        var solver = new NativeOutdoorWindField();
+        var solver = new NativeOutdoorWindField(NativeOutdoorWindField.Model.PROJECTED);
         var flow = NativeOutdoorWindField.Paths.STREAMLINES;
         var initial = solver.build(new NativeWindViewport.Plan(g, true, false, 16), 270, blocks, flow);
         var shifted = solver.build(new NativeWindViewport.Plan(g, true, false, 17), 270, blocks, flow);

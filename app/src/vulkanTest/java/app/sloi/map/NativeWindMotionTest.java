@@ -53,7 +53,7 @@ public final class NativeWindMotionTest {
     static NativeOutdoorWindField.Result build(NativeOutdoorWindSolver.Grid g, double from,
                                                 List<NativeOutdoorWindSolver.Footprint> buildings) throws Exception {
         var plan = new NativeWindViewport.Plan(g, true, false, (int) ZOOM);
-        return new NativeOutdoorWindField().build(plan, from, buildings);
+        return new NativeOutdoorWindField(NativeOutdoorWindField.Model.PROJECTED).build(plan, from, buildings);
     }
 
     private static int seed(NativeOutdoorWindMotion.Trail trail) {
@@ -393,7 +393,7 @@ public final class NativeWindMotionTest {
             for (int x = 5; x < g.width() - 10; x += 17)
                 buildings.add(footprint(g, x, y, x + 10, y, x + 10, y + 12, x, y + 12));
         }
-        return new NativeOutdoorWindField().build(plan, 270, buildings);
+        return new NativeOutdoorWindField(NativeOutdoorWindField.Model.PROJECTED).build(plan, 270, buildings);
     }
 
     private static boolean nearLine(NativeOutdoorWindField.Result field,
@@ -507,8 +507,8 @@ public final class NativeWindMotionTest {
             g.width() - 4, 10, g.width() - 10, 10);
         var shifted = new NativeOutdoorWindSolver.Grid(g.lon() + 8 * g.dx(), g.lat(), g.cell(),
             g.dx(), g.dy(), g.width(), g.height());
-        var first = new NativeOutdoorWindField().build(plan, 270, List.of(building));
-        var second = new NativeOutdoorWindField().build(
+        var first = new NativeOutdoorWindField(NativeOutdoorWindField.Model.PROJECTED).build(plan, 270, List.of(building));
+        var second = new NativeOutdoorWindField(NativeOutdoorWindField.Model.PROJECTED).build(
             new NativeWindViewport.Plan(shifted, true, false, plan.level()), 270, List.of(building));
         var a = NativeOutdoorWindMotion.streamlines(first.plan(), first.model(), first.walls(), first.trails());
         var b = NativeOutdoorWindMotion.streamlines(second.plan(), second.model(), second.walls(), second.trails());

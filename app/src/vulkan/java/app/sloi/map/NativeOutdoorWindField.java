@@ -10,6 +10,19 @@ import static app.sloi.map.NativeWindViewport.Plan;
 
 /** Immutable geometry shared by map animation and point readings. Built on the wind worker. */
 final class NativeOutdoorWindField {
+    enum Model {
+        CLASSIC, PROJECTED;
+
+        static Model fromSetting(String saved) {
+            return "projected".equals(saved) ? PROJECTED : CLASSIC;
+        }
+    }
+
+    final Model model;
+
+    NativeOutdoorWindField() { this(Model.CLASSIC); }
+    NativeOutdoorWindField(Model model) { this.model = model; }
+
     enum Paths { STREAMLINES, PARTICLES, BOTH }
     private static final NativeOutdoorWindMotion.Trail[] EMPTY = new NativeOutdoorWindMotion.Trail[0];
     static final double PEDESTRIAN = Math.log1p(1.75 / .5) / Math.log1p(10 / .5);
@@ -31,7 +44,7 @@ final class NativeOutdoorWindField {
     }
 
     /** model is the active horizontal slice relative to open wind at its
-     * height; volume holds all solved faces in the pedestrian reference. */
+     * height; volume holds all eight levels in the pedestrian reference. */
     record Result(Plan plan, double from, Field model, NativeWindWalls walls,
                   NativeOutdoorWindMotion.Trail[] trails, byte[] ratios,
                   NativeOutdoorWindMotion.Trail[] lines, int level, Field volume) {
@@ -45,7 +58,7 @@ final class NativeOutdoorWindField {
         boolean covers(double lon, double lat) {
             var g = model.grid();
             double x = g.x(lon), y = g.y(lat);
-            return x >= 0 && x < g.width() && y >= 0 && y < g.height();
+            return model.coversGrid(x, y);
         }
         Sample[] column(double lon, double lat) {
             if (!covers(lon, lat)) return null;
@@ -108,8 +121,14 @@ final class NativeOutdoorWindField {
         boolean same = previous != null && previous.plan.grid().equals(plan.grid()) && buildings.equals(obstacles);
         boolean reuse = same && previous.from == from && previous.plan.economy() == plan.economy();
         var grid = plan.grid();
-        var volume = reuse ? previous.volume : NativeOutdoorWindSolver.solve(
-            NativeOutdoorWindSolver.raster(grid, buildings), from, plan.economy() ? 18 : 34);
+        Field volume;
+        if (reuse) volume = previous.volume;
+        else {
+            var scene = NativeOutdoorWindSolver.raster(grid, buildings);
+            volume = model == Model.CLASSIC
+                ? NativeWindClassic.solve(scene, from, plan.economy() ? 18 : 28)
+                : NativeOutdoorWindSolver.solve(scene, from, plan.economy() ? 18 : 34);
+        }
         var index = same ? previous.walls : new NativeWindWalls(grid, buildings);
         // A tap during projection only changes which of the eight slices
         // needs trajectories. Read the choice once, just before tracing.
@@ -157,7 +176,8 @@ final class NativeOutdoorWindField {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             for (int x = 1; x < w - 1; x++) {
                 int i = y * w + x;
-                if (!Float.isFinite(field.east()[i]) || walls.contains(x + .5, y + .5)) continue;
+                if (!field.coversGrid(x + .5, y + .5) || !Float.isFinite(field.east()[i])
+                        || walls.contains(x + .5, y + .5)) continue;
                 double speed = Math.hypot(field.east()[i], field.south()[i]);
                 values[i] = (byte) (1 + Math.min(254, (int) Math.round(127 * speed)));
             }

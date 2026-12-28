@@ -85,13 +85,23 @@ final class WindParity {
                 List.of(rectangle(thin, 17.05, 17.2, 17.2, 26.4, 0, 18))));
     }
 
+    private static NativeOutdoorWindField projected() throws ReflectiveOperationException {
+        try {
+            Class<?> model = Class.forName("app.sloi.map.NativeOutdoorWindField$Model");
+            return NativeOutdoorWindField.class.getDeclaredConstructor(model)
+                .newInstance(model.getField("PROJECTED").get(null));
+        } catch (ClassNotFoundException beforeModelChoice) {
+            return new NativeOutdoorWindField();
+        }
+    }
+
     private static void writeCase(Path output, District d, double from, boolean economy,
                                   boolean nativeBackend) throws Exception {
         String name = d.name() + "-" + (int) from + (economy ? "-eco" : "");
         Path dir = Files.createDirectory(output.resolve(name));
         Grid g = d.grid();
         var plan = new NativeWindViewport.Plan(g, true, economy, d.zoom());
-        var result = new NativeOutdoorWindField().build(plan, from, d.buildings());
+        var result = projected().build(plan, from, d.buildings());
         Field field = result.model();
         var scene = raster(g, d.buildings());
         writeBytes(dir, "solid.b", scene.solid());
@@ -202,7 +212,7 @@ final class WindParity {
         Method build = NativeOutdoorWindField.class.getDeclaredMethod("build",
             NativeWindViewport.Plan.class, double.class, List.class, paths);
         Object streamlines = paths.getField("STREAMLINES").get(null);
-        var field = (NativeOutdoorWindField.Result) build.invoke(new NativeOutdoorWindField(), plan, from,
+        var field = (NativeOutdoorWindField.Result) build.invoke(projected(), plan, from,
             buildings, streamlines);
         return field.lines();
     }

@@ -87,6 +87,10 @@ public class NativeWindProbeTest {
         assertEquals(0, model.bearing(), 1e-6);
         assertEquals(0, model.band());
         assertTrue(model.detail().contains("≈ 1 м/с на 1,75 м"));
+        assertTrue(model.chip().endsWith(" · 10 м"));
+        assertTrue(model.reference().startsWith("Задано на 10 м · 5 м/с"));
+        var forecast = NativeWindProbe.model(reading, sample, road, false, null, true, false, 90, true);
+        assertTrue(forecast.reference().startsWith("Прогноз на 10 м · 5 м/с"));
         assertTrue(model.detail().contains("Тише · вдоль"));
         assertTrue(model.reference().contains("З → В"));
         assertTrue(model.reference().contains("Порывы до 8,5 м/с"));

@@ -125,7 +125,7 @@ final class NativeWindProbe {
                 status, "", source, Double.NaN, 1, Collections.emptyList());
         }
 
-        String chip = amount(reading.speed());
+        String chip = amount(reading.speed()) + " · 10 м";
         if (manual) chip = "Вручную · " + chip;
         else if (forecast != null && forecast.cached()) chip += " · кэш";
 
@@ -169,7 +169,7 @@ final class NativeWindProbe {
 
         if (Double.isFinite(bearing) && Double.isFinite(screenBearing))
             bearing = NativeOutdoorWindField.normalize(bearing - screenBearing);
-        String reference = "Фон на 10 м · " + amount(reading.speed());
+        String reference = (manual ? "Задано на 10 м · " : "Прогноз на 10 м · ") + amount(reading.speed());
         if (reading.speed() >= .25) reference += " · " + cardinal(reading.from()) + " → " + cardinal(reading.towards());
         if (Double.isFinite(reading.gust()) && reading.gust() >= 0)
             reference += "\nПорывы до " + amount(reading.gust());

@@ -14,6 +14,7 @@ import java.util.Locale;
 import java.util.function.Consumer;
 
 import static app.sloi.map.NativePlacesStore.object;
+import static app.sloi.map.NativeOutdoorWindField.Model;
 import static app.sloi.map.NativeWindMesh.Mode;
 
 /** Shared persisted parameters; the forecast and the last manual experiment remain independent. */
@@ -34,6 +35,7 @@ final class NativeWindOptions {
     int distance;
     double speed = 5, from = 270;
     Mode mode = Mode.FLOW;
+    Model model = Model.CLASSIC;
 
     NativeWindOptions(NativeMapActivity screen, Runnable changed, Runnable inspect,
                       Consumer<Runnable> chooseDistance, Runnable retry) {
@@ -53,6 +55,7 @@ final class NativeWindOptions {
         speed = bounded(settings.optDouble("speed", 5), 140, 5);
         from = bounded(settings.optDouble("from", 270), 360, 270);
         realtime = settings.optBoolean("realtime");
+        model = Model.fromSetting(settings.optString("model"));
         mode = switch (settings.optString("view")) {
             case "speed" -> Mode.SPEED;
             case "arrows" -> Mode.ARROWS;
@@ -76,7 +79,8 @@ final class NativeWindOptions {
         main.removeCallbacks(commit);
         dirty = false;
         if (!modules.save("wind", enabled, object("manual", manual, "speed", speed, "from", from,
-                "view", mode.name().toLowerCase(Locale.ROOT), "realtime", realtime))) {
+                "view", mode.name().toLowerCase(Locale.ROOT), "realtime", realtime,
+                "model", model.name().toLowerCase(Locale.ROOT)))) {
             read();
             Toast.makeText(screen, "Не удалось сохранить настройки ветра", Toast.LENGTH_SHORT).show();
         }
@@ -106,6 +110,12 @@ final class NativeWindOptions {
         });
         owner.setting("Движение в реальном времени", realtime, on -> { realtime = on; save(); });
         owner.note("Стрелки закреплены на карте. В режимах «Поток» и «Скорость» движение частиц приостанавливается во время жеста. Если выключить реальное время, на общем плане частицы движутся быстрее.");
+        owner.section("Ветер у домов");
+        owner.segment(new String[]{"Как в 0.7.26", "Как в 0.7.36"}, model.ordinal(), index -> {
+            model = Model.values()[index];
+            save();
+        });
+        owner.note("Меняется расчёт потока вокруг зданий. Прогноз на высоте 10 м одинаков для обеих моделей.");
         owner.section("Источник ветра");
         owner.segment(new String[]{"Прогноз", "Вручную"}, manual ? 1 : 0, index -> {
             manual = index == 1;
@@ -232,6 +242,10 @@ final class NativeWindOptions {
             detail += "Шаг сетки здесь около " + decimal(Math.round(cell * 10) / 10.) + " м. "
                 + "Узкие проходы могут не попасть в расчёт.\n\n";
         }
+        detail += (model == Model.CLASSIC
+            ? "Расчёт 0.7.26 по принципам QES-Winds и URock. Скорость ограничена удвоенной скоростью на открытом месте."
+            : "В расчёте 0.7.36 ветер за зданием смешивается с соседними потоками. Усиление может превышать двукратное.")
+            + "\n\n";
         popup = new SlintAlert.Builder(screen).setTitle("Как рассчитан ветер")
             .setMessage(detail + "Коснитесь улицы или двора, чтобы увидеть линию тока. Стрелки показывают, куда дует ветер. Цвет сравнивает скорость с открытым местом на той же высоте.\n\n"
                 + "Прогноз или ручная скорость относятся к высоте 10 м. На улице карта оценивает ветер на высоте 1,75 м. Без контуров зданий виден только фоновый ветер.\n\n"

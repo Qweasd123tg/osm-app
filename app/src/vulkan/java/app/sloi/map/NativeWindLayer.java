@@ -409,6 +409,7 @@ final class NativeWindLayer {
             surface.hide();
         } else {
             boolean lowPower = economy();
+            engine.model(options.model);
             requestedPlan = viewport.plan(lowPower, requestedPlan);
             boolean lines = options.mode == Mode.FLOW && !lowPower && viewport.detail()
                 && android.animation.ValueAnimator.areAnimatorsEnabled();
