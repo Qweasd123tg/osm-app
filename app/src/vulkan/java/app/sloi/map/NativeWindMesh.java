@@ -12,6 +12,9 @@ import static app.sloi.map.NativeOutdoorWindSolver.Grid;
  */
 final class NativeWindMesh {
     enum Mode { FLOW, SPEED, ARROWS }
+    /** WORLD is rendered once into a georeferenced MapLibre texture.
+     * LIGHT only draws the travelling highlights over its fixed paths. */
+    enum Pass { FULL, WORLD, LIGHT }
     interface Sink {
         void draw(float[] xy, int count, int[] rgba, short[] indices, int length);
     }
@@ -128,7 +131,16 @@ final class NativeWindMesh {
     void draw(Result data, NativeWindViewport view, Reading reading, Mode mode, boolean volumes,
               float density, boolean dark, boolean moving, double metres, float opacity, Sink sink,
               Trail selected) {
+        draw(data, view, reading, mode, volumes, density, dark, moving, metres, opacity, sink, selected, Pass.FULL);
+    }
+
+    void draw(Result data, NativeWindViewport view, Reading reading, Mode mode, boolean volumes,
+              float density, boolean dark, boolean moving, double metres, float opacity, Sink sink,
+              Trail selected, Pass pass) {
         if (reading.calm() || opacity <= 0 || !data.hasPaths() && selected == null) return;
+        // Direction symbols are measurements at fixed sites. Only particles
+        // and light on the curves should travel with simulation time.
+        moving &= mode != Mode.ARROWS;
         this.density = density;
         this.sink = sink;
         this.mode = mode;
@@ -143,20 +155,20 @@ final class NativeWindMesh {
         try {
             if ((mode == Mode.FLOW && moving || data.trails().length == 0) && data.lines().length > 0) {
                 ribbons.draw(this, data.lines(), projection, view, data.plan(), density, moving ? now : 0,
-                    (float)brightness * opacity);
+                    (float)brightness * opacity, pass);
             } else {
                 ribbons.clear();
                 separation.begin(view.width, view.height, density, arrow);
                 for (Trail trail : data.trails()) {
                     if (trail.density() > seedFraction + .075) continue;
                     alpha = (float) brightness * (1 - smooth(seedFraction - .075, seedFraction + .075, trail.density()));
-                    build(trail, opacity);
+                    build(trail, opacity, pass);
                 }
             }
             if (selected != null) {
                 flush();
                 highlight.draw(this, selected, projection, data.plan().units(), density, night,
-                    moving, now, opacity);
+                    moving, now, opacity, pass);
             } else {
                 highlight.clear();
             }
@@ -167,7 +179,7 @@ final class NativeWindMesh {
         }
     }
 
-    private void build(Trail trail, float opacity) {
+    private void build(Trail trail, float opacity, Pass pass) {
         float[] path = trail.path();
         boolean arrow = mode == Mode.ARROWS || !moving;
         // Time is interpolated from the solved local velocity. Keep the arrow glyph
@@ -194,7 +206,13 @@ final class NativeWindMesh {
         float tail = Math.min(size / zoom, high - low);
         if (!(tail > 0)) return;
         float begin, end;
-        if (moving) {
+        if (moving && pass == Pass.WORLD) {
+            // Leave the faint track in map coordinates. A drag can then
+            // suppress the moving particle without resetting its phase.
+            begin = low;
+            end = high;
+            alpha *= .31f;
+        } else if (moving) {
             float head = trail.head(now, cycleTail, low, high);
             begin = Math.max(low, head - tail);
             end = Math.min(high, head);

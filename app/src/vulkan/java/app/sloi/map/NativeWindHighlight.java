@@ -39,7 +39,8 @@ final class NativeWindHighlight {
     }
 
     void draw(NativeWindMesh mesh, Trail trail, NativeWindViewport.Projection projection,
-              double units, float density, boolean night, boolean moving, double time, float opacity) {
+              double units, float density, boolean night, boolean moving, double time, float opacity,
+              NativeWindMesh.Pass rendering) {
         double interval = interval(trail, units);
         if (transferring) {
             origin = clockId == trail.id() ? Math.IEEEremainder(changePhase*interval - changeAt, interval) : 0;
@@ -51,7 +52,7 @@ final class NativeWindHighlight {
         float[] path = trail.path();
         int n = path.length / STRIDE;
         int surface = night ? 0x0c1728 : 0xffffff;
-        for (int pass = 0; pass < 2; pass++) {
+        for (int pass = 0; rendering != NativeWindMesh.Pass.LIGHT && pass < 2; pass++) {
             boolean connect = false;
             for (int j = 0; j < n; j++) {
                 if (fade[j] < 0) { connect = false; continue; }
@@ -61,6 +62,7 @@ final class NativeWindHighlight {
                 connect = true;
             }
         }
+        if (moving && rendering == NativeWindMesh.Pass.WORLD) return;
         double cursor = moving ? time + origin : .5*interval;
         // Start just before the path instead of iterating from t=0. This also
         // bounds the cost after many hours of running the animation.

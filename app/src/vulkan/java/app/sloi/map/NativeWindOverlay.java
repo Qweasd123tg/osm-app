@@ -1,5 +1,6 @@
 package app.sloi.map;
 
+import org.maplibre.android.maps.Style;
 import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
@@ -19,6 +20,11 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path pointer = new Path();
     private final float density;
+    private final NativeWindBackdrop backdrop;
+    private final NativeWindPin pin = new NativeWindPin();
+    private Style style;
+    private boolean nativePin, gesture, queued;
+    private final Runnable prepare = this::prepareGround;
     private NativeWindMesh mesh, previousMesh;
     private Result data, previous;
     private Reading reading;
@@ -38,6 +44,7 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
 
     NativeWindOverlay(Context context) {
         super(context);
+        backdrop = new NativeWindBackdrop(this::groundReady);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         setFocusable(false);
         setClickable(false);
@@ -52,6 +59,44 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
         pointer.lineTo(1 * density, 6 * density);
     }
 
+    void attach(Style next) {
+        if (style == next) return;
+        style = next;
+        pin.detach();
+        nativePin = false;
+        backdrop.attach(next);
+    }
+
+    void close() {
+        clear();
+        backdrop.close();
+        pin.detach();
+    }
+
+    void gesture(boolean moving) {
+        if (gesture == moving) return;
+        gesture = moving;
+        last = 0;
+        if (moving) finishTransition();
+        updateVisibility();
+    }
+
+    private boolean motionEnabled() {
+        return animate && mode != Mode.ARROWS && ValueAnimator.areAnimatorsEnabled();
+    }
+
+    private void prepareGround() {
+        queued = false;
+        if (style != null && view != null && active && !gesture)
+            backdrop.update(data, reading, mode, night, motionEnabled(), selected, view.zoom, density);
+    }
+
+    private void groundReady() {
+        last = 0;
+        finishTransition();
+        invalidate();
+    }
+
     void camera(NativeWindViewport camera, boolean buildings) {
         if (camera == view && buildings == volumes) return;
         view = camera;
@@ -61,8 +106,12 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
 
     boolean showing(Result field) { return data == field; }
 
+    boolean cameraLocked() { return backdrop.anchored() && (!probe || nativePin); }
+
     void clearProbe() {
         if (!probe) return;
+        pin.hide();
+        nativePin = false;
         probe = false;
         traced = null;
         selected = null;
@@ -70,6 +119,10 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
     }
 
     void probe(float x, float y, double lon, double lat, double angle, int band) {
+        probe(x,y,lon,lat,angle,band,angle);
+    }
+
+    void probe(float x, float y, double lon, double lat, double angle, int band, double bearing) {
         if (probeLon != lon || probeLat != lat) traced = null;
         probeX = x;
         probeY = y;
@@ -78,6 +131,7 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
         probeAngle = angle;
         probeBand = band;
         probe = true;
+        nativePin = pin.show(style, lon, lat, bearing, band, night);
         traceProbe();
         updateVisibility();
     }
@@ -95,6 +149,12 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
     void active(boolean value) {
         if (value == active) return;
         active = value;
+        if (!active) {
+            gesture(false);
+            pin.hide();
+            nativePin = false;
+            backdrop.clear();
+        }
         last = 0;
         updateVisibility();
     }
@@ -143,6 +203,11 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
     }
 
     void clear() {
+        removeCallbacks(prepare);
+        queued = false;
+        pin.hide();
+        nativePin = false;
+        backdrop.clear();
         data = null;
         finishTransition();
         previousMesh = null;
@@ -159,6 +224,11 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
     private void updateVisibility() {
         boolean visible = active && (probe || data != null && reading != null && !reading.calm());
         setVisibility(visible ? VISIBLE : GONE);
+        // Coalesce the model and probe changes made by a single UI action.
+        if (active && style != null && !gesture && !queued) {
+            queued = true;
+            post(prepare);
+        }
         if (visible) invalidate();
     }
 
@@ -176,12 +246,14 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
 
     @Override protected void onDraw(Canvas canvas) {
         if (!active || view == null) return;
-        if (reading != null && data != null && !reading.calm() && (data.hasPaths() || selected != null)) {
-            boolean motion = animate && ValueAnimator.areAnimatorsEnabled();
+        boolean anchored = backdrop.anchored();
+        if ((!anchored || !gesture && backdrop.lights()) && reading != null && data != null && !reading.calm()
+                && (data.hasPaths() || selected != null)) {
+            boolean motion = motionEnabled();
             long frame = SystemClock.uptimeMillis();
             double dt = last == 0 ? 0 : Math.min(.08, Math.max(0, (frame - last) * .001));
-            last = motion ? frame : 0;
-            if (motion) {
+            last = motion && !gesture ? frame : 0;
+            if (motion && !gesture) {
                 boolean slice = data.local() || data.level() > 0;
                 double open = slice ? reading.atLevel(data.level(), 1) : reading.speed();
                 double displaySpeed = slice ? open / NativeOutdoorWindField.PEDESTRIAN : reading.speed();
@@ -200,13 +272,15 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
                     previousMesh.draw(previous, view, reading, mode, volumes, density, night, motion,
                         distance, 1 - mix, this);
                 }
-                mesh.draw(data, view, reading, mode, volumes, density, night, motion, distance, alpha, this, selected);
+                mesh.draw(data, view, reading, mode, volumes, density, night, motion, distance, alpha, this, selected,
+                    anchored ? NativeWindMesh.Pass.LIGHT : NativeWindMesh.Pass.FULL);
             } finally {
                 target = null;
             }
-            if (motion && hasWindowFocus() && isShown() && getWindowVisibility() == VISIBLE) postInvalidateOnAnimation();
+            if (motion && !gesture && hasWindowFocus() && isShown() && getWindowVisibility() == VISIBLE)
+                postInvalidateOnAnimation();
         }
-        if (probe) drawProbe(canvas);
+        if (probe && !nativePin) drawProbe(canvas);
     }
 
     @Override public void draw(float[] xy, int count, int[] rgba, short[] indices, int length) {

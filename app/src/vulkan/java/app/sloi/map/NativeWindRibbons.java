@@ -67,7 +67,7 @@ final class NativeWindRibbons {
 
     void draw(NativeWindMesh mesh, Trail[] lines, NativeWindViewport.Projection projection,
               NativeWindViewport view, NativeWindViewport.Plan plan, float density,
-              double time, float alpha) {
+              double time, float alpha, NativeWindMesh.Pass pass) {
         if (active != lines || camera != projection || mesh.pitched() != pitched)
             project(mesh, lines, projection, view, plan, density);
         int start = 0;
@@ -83,6 +83,13 @@ final class NativeWindRibbons {
                 float light = elapsed <= .05f ? 20 * elapsed : Math.max(0, 1 - 2.3f * (elapsed-.05f));
                 float radius = density * (.42f + .68f * light);
                 float strength = alpha * opacity[i] * (.20f + .76f * light * light);
+                if (pass == NativeWindMesh.Pass.WORLD) {
+                    radius = Math.max(.78f, density * .67f);
+                    strength = alpha * opacity[i] * .34f;
+                } else if (pass == NativeWindMesh.Pass.LIGHT) {
+                    strength = alpha * opacity[i] * (.90f * light * light);
+                    if (strength < .004f) { join = false; continue; }
+                }
                 mesh.stroke(x[i], y[i], ux[i], uy[i], radius, mesh.tint(ratio[i]), strength, join);
                 join = true;
             }

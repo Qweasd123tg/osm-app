@@ -49,7 +49,6 @@ final class NativeWindLayer {
     private final SharedPreferences graphics;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable renew = this::idle;
-    private final Runnable cameraFrame = this::cameraChanged;
     private final Runnable conditions = this::settingsChanged;
     private final SharedPreferences.OnSharedPreferenceChangeListener onGraphics = (store, key) -> {
         if ("economy".equals(key) || "buildings".equals(key) || "building-opacity".equals(key)) {
@@ -80,7 +79,7 @@ final class NativeWindLayer {
     private LatLng probe;
     private NativeWindProbe.Road road;
     private int distance;
-    private boolean installed, resumed, closed, dark, moving, inspect, automatic, queued;
+    private boolean installed, resumed, closed, dark, moving, inspect, automatic;
     private boolean wasEnabled, hasInspector;
     private boolean inRange;
     private boolean awaitingCamera, refreshRequested;
@@ -146,6 +145,7 @@ final class NativeWindLayer {
         this.dark = dark;
         presentation = null;
         engine.attach(style);
+        overlay.attach(style);
         idle();
     }
 
@@ -157,13 +157,14 @@ final class NativeWindLayer {
         ++panTicket;
         engine.moving(false);
         style = null;
+        overlay.attach(null);
         surface.detach();
         engine.attach(null);
         overlay.clear();
         panel.hide();
         presentation = null;
         controls(false);
-        stopFrame();
+        overlay.gesture(false);
         main.removeCallbacks(renew);
     }
 
@@ -183,7 +184,6 @@ final class NativeWindLayer {
         options.flush();
         resumed = false;
         moving = false;
-        stopFrame();
         main.removeCallbacks(renew);
         main.removeCallbacks(conditions);
         forecast.update(null);
@@ -200,6 +200,7 @@ final class NativeWindLayer {
         detach();
         main.removeCallbacksAndMessages(null);
         panel.close();
+        overlay.close();
         options.close();
         engine.close();
         forecast.close();
@@ -231,7 +232,7 @@ final class NativeWindLayer {
         resetSelection();
         main.removeCallbacks(renew);
         main.removeCallbacks(conditions);
-        stopFrame();
+        overlay.gesture(false);
         inRange = moving = inspect = awaitingCamera = refreshRequested = false;
         probe = null;
         road = null;
@@ -262,22 +263,22 @@ final class NativeWindLayer {
         if (live() && inRange) engine.tilesChanged(source);
     }
 
-    private void stopFrame() {
-        mapView.removeCallbacks(cameraFrame);
-        queued = false;
-    }
-
     private void startMoving() {
-        if (!live()) return;
+        if (!live() || moving) return;
         moving = true;
+        // The initial pick is a real location. Do not snap it to a
+        // different road just because the user moved the map underneath.
+        if (inspect && probe != null) automatic = false;
+        overlay.gesture(true);
         engine.releaseStreets();
         engine.moving(true);
     }
 
     private void move() {
-        if (!live() || queued) return;
-        queued = true;
-        mapView.postOnAnimation(cameraFrame);
+        if (!live() || moving && overlay.cameraLocked()) return;
+        // The fallback canvas needs the current transform immediately.
+        // OnCameraMove is already dispatched once per map frame.
+        cameraChanged();
     }
 
     private void resized() {
@@ -291,8 +292,8 @@ final class NativeWindLayer {
         if (!moving && !awaitingCamera) return;
         moving = false;
         awaitingCamera = false;
-        stopFrame();
         engine.moving(false);
+        overlay.gesture(false);
         idle();
     }
 
@@ -315,10 +316,13 @@ final class NativeWindLayer {
     }
 
     private void cameraChanged() {
-        queued = false;
         if (!live()) return;
         if (!capture()) { unavailable(); return; }
         if (!inRange) return;
+        if (moving) {
+            if (probe != null) marker();
+            return;
+        }
         if (!options.manual && area != null) {
             var current = NativeOutdoorWeather.region(viewport.lon, viewport.lat);
             if (current == null || !NativeOutdoorWeather.near(area, current)) {
@@ -388,7 +392,9 @@ final class NativeWindLayer {
     }
 
     private void weatherChanged() {
-        if (!live() || !inRange || viewport == null) return;
+        // idle() reads the newest forecast for the final district. A late
+        // forecast for the old centre must not replace a pinned gesture.
+        if (moving || !live() || !inRange || viewport == null) return;
         snapshot = forecast.snapshot();
         JSONObject row = snapshot.row();
         Reading value = options.manual ? new Reading(options.speed, options.from, Double.NaN)
@@ -424,6 +430,9 @@ final class NativeWindLayer {
     }
 
     private void fieldReady() {
+        // Hold the snapshot through both the drag and inertial movement.
+        // idle() publishes the most recent result against the final camera.
+        if (moving) return;
         if (profileOpen && live() && inRange && !moving && engine.failed() && !engine.calculating()) {
             // A failed level must not label the previous paths with a
             // different height. Revert the selector so the tap can be retried.
@@ -552,7 +561,7 @@ final class NativeWindLayer {
             double angle = viewport.screenBearing(probe.getLongitude(), probe.getLatitude(),
                 presentation.bearing() + lastBearing);
             overlay.probe(p.x, p.y, probe.getLongitude(), probe.getLatitude(),
-                angle, presentation.band());
+                angle, presentation.band(), presentation.bearing() + lastBearing);
         } else overlay.clearProbe();
     }
 

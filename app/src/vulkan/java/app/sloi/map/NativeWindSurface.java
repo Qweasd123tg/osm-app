@@ -1,46 +1,45 @@
 package app.sloi.map;
 
 import android.graphics.Bitmap;
-import org.maplibre.android.geometry.LatLng;
-import org.maplibre.android.geometry.LatLngQuad;
+import android.util.Log;
 import org.maplibre.android.maps.Style;
-import org.maplibre.android.style.layers.RasterLayer;
-import org.maplibre.android.style.sources.ImageSource;
-
-import static org.maplibre.android.style.layers.PropertyFactory.*;
 
 /** Georeferenced speed tint. Street wind goes below buildings and elevated
  * slices are masked by the solids at their own height, including over roofs. */
 final class NativeWindSurface {
-    private static final String ID = "native-wind-speed";
-    private ImageSource source;
-    private RasterLayer layer, street, upper;
+    private final NativeWindRaster raster = new NativeWindRaster("native-wind-speed", false);
     private byte[] shown;
-    private boolean visible, night;
+    private boolean night, failed;
 
-    void detach() {
-        source = null;
-        layer = street = upper = null;
-        shown = null;
-        visible = false;
-    }
-
+    void detach() { raster.detach(); shown = null; failed = false; }
     void hide() {
-        if (visible && layer != null) layer.setProperties(visibility("none"));
-        visible = false;
         shown = null;
+        try { raster.clear(); }
+        catch (RuntimeException | LinkageError invalidStyle) {
+            raster.detach();
+            Log.w("SloiWind", "Could not remove speed tint", invalidStyle);
+        }
     }
+    boolean visible() { return raster.visible(); }
+    boolean upper() { return raster.upper(); }
 
     void show(Style style, NativeOutdoorWindField.Result field, boolean dark) {
+        if (failed) return;
+        try {
+            update(style, field, dark);
+        } catch (RuntimeException | LinkageError invalidStyle) {
+            failed = true;
+            hide();
+            Log.w("SloiWind", "Speed tint unavailable for this style", invalidStyle);
+        }
+    }
+
+    private void update(Style style, NativeOutdoorWindField.Result field, boolean dark) {
         if (field == null || field.ratios() == null || style == null) { hide(); return; }
-        if (visible && shown == field.ratios() && night == dark) return;
+        if (visible() && shown == field.ratios() && night == dark) return;
         night = dark;
         var g = field.model().grid();
         int w = g.width(), h = g.height();
-        double north = g.lat() + h * g.dy() / 2, south = g.lat() - h * g.dy() / 2;
-        double west = g.lon() - w * g.dx() / 2, east = g.lon() + w * g.dx() / 2;
-        LatLngQuad bounds = new LatLngQuad(new LatLng(north, west), new LatLng(north, east),
-            new LatLng(south, east), new LatLng(south, west));
         int[] pixels = new int[w * h];
         for (int i = 0; i < pixels.length; i++) {
             int value = field.ratios()[i] & 255;
@@ -53,28 +52,7 @@ final class NativeWindSurface {
             pixels[i] = alpha << 24 | NativeWindMesh.color(speed, dark);
         }
         Bitmap bitmap = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
-        if (source == null) {
-            source = new ImageSource(ID, bounds, bitmap);
-            style.addSource(source);
-        } else {
-            source.setCoordinates(bounds);
-            source.setImage(bitmap);
-        }
-        boolean above = field.level() > 0;
-        RasterLayer target = above ? upper : street;
-        if (visible && layer != target) layer.setProperties(visibility("none"));
-        if (target == null) {
-            // Two draw orders, one shared bitmap. A layer is only added if
-            // its height range is actually requested.
-            target = new RasterLayer(above ? ID+"-upper" : ID, ID).withProperties(rasterFadeDuration(0f));
-            if (style.getLayer("basemap-volumes") == null) style.addLayer(target);
-            else if (above) style.addLayerAbove(target, "basemap-volumes");
-            else style.addLayerBelow(target, "basemap-volumes");
-            if (above) upper = target;
-            else street = target;
-        } else if (!visible || target != layer) target.setProperties(visibility("visible"));
-        layer = target;
-        visible = true;
-        shown = field.ratios();
+        if (raster.put(style, NativeWindPlane.tint(g), bitmap, field.level() > 0))
+            shown = field.ratios();
     }
 }

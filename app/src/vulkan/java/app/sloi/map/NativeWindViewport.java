@@ -104,27 +104,49 @@ final class NativeWindViewport {
         double cos = Math.cos(Math.toRadians(Math.rint(lat * 16) / 16));
         int level = (int) Math.floor(zoom + .5);
         if (local) {
-            double longest = Math.max(flatWidth, flatHeight) * metresPerDp;
-            double diagonal = Math.hypot(flatWidth, flatHeight) * metresPerDp;
-            double margin = Math.max(68, 105*metresPerDp);
+            // Use the same latitude band as the grid spacing. Sampling
+            // minute latitude changes exactly could toggle the resolution
+            // at a quarter-octave boundary during an ordinary pan.
+            double planningScale = EARTH * cos / world;
+            double longest = Math.max(flatWidth, flatHeight) * planningScale;
+            double diagonal = Math.hypot(flatWidth, flatHeight) * planningScale;
+            double margin = Math.max(68, 105*planningScale);
             double side = Math.min(2050, Math.max(longest + 2*margin, 1.13*diagonal));
             double cell = resolution(side, budget);
-            if (previous != null && previous.detail() && previous.economy() == economy
-                    && Math.abs(zoom - previous.level()) <= .85 && previous.grid().cell() <= cell*1.25) {
-                var g = previous.grid();
-                double x = Math.abs(g.x(lon) - g.width()*.5);
-                double y = Math.abs(g.y(lat) - g.height()*.5);
-                double radius = diagonal * .5 / g.cell() + 8;
-                if (x+radius <= previous.seedWidth()*.5 && y+radius <= previous.seedHeight()*.5)
-                    return previous;
-                // Keep the world seeds across a necessary grid translation.
-                level = previous.level();
-            }
-            int n = cell <= 1.25 ? Math.min(budget, roundCells(side / cell)) : budget;
-            // At close zoom the model still needs the upstream buildings,
-            // but not thousands of invisible particles in that margin.
-            int seeds = Math.min(n, roundCells(longest * 1.78 / cell + 16));
             double dx = cell / (METRES*cos), dy = cell / METRES;
+
+            // Reserve seeds for the centre and most of the visible ground
+            // at maximum pitch, in any orientation. The ray through y=15%
+            // of the screen at pitch 60° has depth factor 1/(1-.35*tan(60)/1.5).
+            // Keep the original local resolution. At the minimum cell size
+            // the unused cells of the budget can extend the useful area.
+            double farY = .35 * flatHeight;
+            double pitchRadius = Math.hypot(flatWidth*.5, farY*2) * planningScale
+                / (1 - .35*Math.sqrt(3)/1.5);
+            double seedSpan = Math.max(longest*1.78, 2*pitchRadius) + 16*cell;
+            int n = cell <= 1.25
+                ? Math.min(budget, roundCells(Math.max(side, seedSpan+16*cell) / cell))
+                : budget;
+            int seeds = Math.min(n, roundCells(seedSpan / cell));
+
+            if (previous != null && previous.detail() && previous.economy() == economy
+                    && Math.abs(zoom - previous.level()) <= .85) {
+                var g = previous.grid();
+                // Preserve the world anchors across a nearby grid change.
+                // Reuse the pressure field only at the canonical resolution:
+                // a coarse cell that no longer fits the zoom can close a
+                // narrow street, and a smaller domain may cut it short.
+                level = previous.level();
+                if (g.cell() == cell && g.dx() == dx && g.dy() == dy
+                        && g.width() == n && g.height() == n
+                        && previous.seedWidth() == seeds && previous.seedHeight() == seeds) {
+                    double x = Math.abs(g.x(lon) - g.width()*.5);
+                    double y = Math.abs(g.y(lat) - g.height()*.5);
+                    double radius = diagonal * .5 / cell + 8;
+                    if (x+radius <= previous.seedWidth()*.5 && y+radius <= previous.seedHeight()*.5)
+                        return previous;
+                }
+            }
             double x = wrap(Math.rint(lon/(dx*8)) * dx*8);
             double y = Math.rint(lat/(dy*8)) * dy*8;
             return new Plan(new Grid(x,y,cell,dx,dy,n,n), true, economy, level, seeds);

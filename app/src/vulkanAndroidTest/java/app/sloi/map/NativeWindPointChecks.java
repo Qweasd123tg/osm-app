@@ -325,7 +325,7 @@ final class NativeWindPointChecks {
             ui(() -> { options.mode = NativeWindMesh.Mode.ARROWS; layer.idle(); return null; });
             await("Arrows did not replace the upper tint", 10_000, () -> !engine.calculating()
                 && engine.result().level() == 7 && engine.result().trails().length > 0
-                && !(Boolean)read(read(layer, "surface"), "visible"));
+                && !((NativeWindSurface)read(layer, "surface")).visible());
             ui(() -> { options.mode = NativeWindMesh.Mode.SPEED; layer.idle(); return null; });
             chooseLevel(0);
             require(ui(() -> speedLayer("street")), "Street view did not restore its raster draw order");
@@ -333,7 +333,7 @@ final class NativeWindPointChecks {
             ui(() -> { options.speed = 0; layer.idle(); return null; });
             await("Calm wind retained an upper layer", 10_000, () -> engine.result() == null
                 && !presentation().profileShowing() && !flag("profileOpen")
-                && !(Boolean)read(read(layer, "surface"), "visible"));
+                && !((NativeWindSurface)read(layer, "surface")).visible());
         } finally {
             ui(() -> { options.speed = speed; options.mode = initial; layer.idle(); return null; });
         }
@@ -344,9 +344,8 @@ final class NativeWindPointChecks {
     }
 
     private boolean speedLayer(String name) throws ReflectiveOperationException {
-        Object surface = read(layer, "surface");
-        Object target = read(surface, name);
-        return target != null && (Boolean)read(surface, "visible") && target == read(surface, "layer");
+        var surface = (NativeWindSurface)read(layer, "surface");
+        return surface.visible() && surface.upper() == name.equals("upper");
     }
 
     private boolean findReadyLayer() throws ReflectiveOperationException {

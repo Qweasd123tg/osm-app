@@ -1,6 +1,10 @@
 package app.sloi.map;
 
 import org.junit.Test;
+import org.maplibre.geojson.Point;
+
+import java.util.List;
+
 import static org.junit.Assert.*;
 
 public final class NativeWindViewportTest {
@@ -105,6 +109,95 @@ public final class NativeWindViewportTest {
         var next = view(LON + 40 * p.grid().dx(), LAT, 20, 0, 0, 1.5).plan(false, p);
         assertNotEquals(p, next);
         assertEquals(p.level(), next.level());
+    }
+
+    @Test public void zoomHistoryPreservesCanonicalGridResolutionInEitherDirection() {
+        // Exercise both sides of every cell-size transition. The previous
+        // lattice level is allowed to persist for stable line anchors, but
+        // the numerical field must have the fresh plan's spatial resolution.
+        for (boolean eco : new boolean[]{false, true}) {
+            for (double longitude : new double[]{LON, 179.99995, -179.99995}) {
+                for (boolean inward : new boolean[]{false, true}) {
+                    NativeWindViewport.Plan previous = null;
+                    for (int step = 0; step <= 160; step++) {
+                        double z = 15 + (inward ? step : 160-step) * .04;
+                        var camera = view(longitude, LAT, z, step%2 == 0 ? 0 : 60, 37*step%360, 1.5);
+                        var fresh = camera.plan(eco);
+                        var next = camera.plan(eco, previous);
+                        assertEquals(fresh.grid(), next.grid());
+                        assertEquals(fresh.seedWidth(), next.seedWidth());
+                        assertEquals(fresh.seedHeight(), next.seedHeight());
+                        assertTrue(next.grid().width() <= (eco ? 132 : 192));
+                        assertTrue(next.grid().height() <= (eco ? 132 : 192));
+                        previous = next;
+                    }
+                }
+            }
+        }
+    }
+
+    @Test public void zoomingIntoNarrowAlleyUsesTheNewFinerRaster() throws Exception {
+        var coarse = view(LON, LAT, 16.48, 0, 0, 1.5).plan(false);
+        var camera = view(LON, LAT, 16.75, 0, 0, 1.5);
+        var finer = camera.plan(false, coarse);
+        assertTrue(finer.grid().cell() < coarse.grid().cell());
+        assertEquals(camera.plan(false).grid(), finer.grid());
+
+        // Parallel facades separated by a 3 m pedestrian passage. The
+        // exact walls leave it open, but the numerical cells can include
+        // part of the walls and the wrong zoom used to retain those cells.
+        var buildings = List.of(block(1, 13), block(16, 28));
+        var oldRaster = NativeOutdoorWindSolver.raster(coarse.grid(), buildings);
+        var newRaster = NativeOutdoorWindSolver.raster(finer.grid(), buildings);
+        assertTrue(airCells(newRaster) > airCells(oldRaster) * 1.5);
+    }
+
+    private static NativeOutdoorWindSolver.Footprint block(double left, double right) {
+        return new NativeOutdoorWindSolver.Footprint(
+            List.of(List.of(offset(left, -20), offset(right, -20), offset(right, 22),
+                offset(left, 22), offset(left, -20))), 24, 0);
+    }
+
+    private static Point offset(double x, double y) {
+        return Point.fromLngLat(LON + x / (NativeWindViewport.METRES * Math.cos(Math.toRadians(LAT))),
+            LAT - y / NativeWindViewport.METRES);
+    }
+
+    private static int airCells(NativeOutdoorWindSolver.Scene scene) {
+        int clear = 0;
+        var g = scene.grid();
+        for (int m = 0; m < 30; m++) {
+            Point p = offset(13.05 + .1*m, 0);
+            int x = (int)g.x(p.longitude());
+            int y = (int)g.y(p.latitude());
+            if ((scene.solid()[y*g.width()+x] & 1) == 0) clear++;
+        }
+        return clear;
+    }
+
+    @Test public void closeZoomRetainsMoreSeedsUnderPitchWithoutChangingResolution() {
+        for (boolean eco : new boolean[]{false, true}) for (double z : new double[]{18.5, 19, 20, 22}) {
+            var flat = view(LON, LAT, z, 0, 0, 1.5).plan(eco);
+            for (int bearing : new int[]{0,45,90,135,180,225,270,315}) {
+                var pitched = view(LON, LAT, z, 60, bearing, 1.5);
+                assertEquals(flat, pitched.plan(eco));
+                var g = flat.grid();
+                int seedCount = 0;
+                int points = 0;
+                for (int y = 2; y < H; y += 12) for (int x = 2; x < W; x += 12) {
+                    var p = point(LON, LAT, z, 60, bearing, x, y, 1.5);
+                    double dx = Math.abs(g.x(p[0])-g.width()*.5);
+                    double dy = Math.abs(g.y(p[1])-g.height()*.5);
+                    if (dx < flat.seedWidth()*.5 && dy < flat.seedHeight()*.5) seedCount++;
+                    points++;
+                }
+                // The horizon may exceed the model domain. At these zooms
+                // the central neighbourhood must still have seeds over most
+                // of the screen even with the smaller economy budget.
+                assertTrue("Seed coverage at zoom " + z + " bearing " + bearing,
+                    seedCount >= .82*points);
+            }
+        }
     }
 
     @Test public void pitchedReturnAnchorStaysInTheDistrictAndAboveTheProfile() {
