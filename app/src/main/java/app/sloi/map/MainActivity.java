@@ -1221,6 +1221,13 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String updateImportedPackage(String record, int expectedRevision) {
+            if (destroyed) return "";
+            try { return new NativeImportsStore(MainActivity.this).updatePackage(record, expectedRevision); }
+            catch (java.io.IOException failure) { return ""; }
+        }
+
+        @JavascriptInterface
         public boolean removeImportedLayer(String id) {
             if (destroyed) return false;
             try { new NativeImportsStore(MainActivity.this).delete(id); return true; }

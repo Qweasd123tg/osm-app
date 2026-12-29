@@ -636,6 +636,53 @@ public final class NativeWindMotionTest {
         assertTrue("Retained the unobstructed world anchors", shared > 10);
     }
 
+    @Test public void cancelledFirstTraceKeepsTheNewVolumeButNotOldStreetPaths() throws Exception {
+        var g = grid();
+        var plan = new NativeWindViewport.Plan(g, true, false, 16);
+        var blocks = List.of(footprint(g, 30, 30, 40, 30, 40, 40, 30, 40));
+        var field = new NativeOutdoorWindField();
+        var paths = NativeOutdoorWindField.Paths.PARTICLES;
+        var selection = new java.util.ArrayList<NativeOutdoorWindSolver.Footprint>();
+        var old = field.build(plan, 270, selection, paths);
+        selection.addAll(blocks);
+        try {
+            field.build(plan, 270, selection, paths, () -> {
+                // The engine closes the height choice here. A subsequent tap cancels tracing.
+                Thread.currentThread().interrupt();
+                return 4;
+            });
+            fail("Cancelled trace returned a result");
+        } catch (InterruptedException expected) {
+            assertTrue(Thread.currentThread().isInterrupted());
+        } finally {
+            Thread.interrupted();
+        }
+        var ready = field.solved();
+        assertNotSame(old.volume(), ready.volume());
+        assertNotSame(old.walls(), ready.index());
+        var street = field.build(plan, 270, blocks, paths, 0);
+        assertSame(ready.volume(), street.volume());
+        assertSame(ready.index(), street.walls());
+        assertNotSame(old.trails(), street.trails());
+        assertTrue(street.local());
+        assertSame(ready.volume(), field.build(plan, 270, blocks, paths, 5).volume());
+        assertSame(street, field.build(plan, 270, blocks, paths, 0));
+    }
+
+    @Test public void directionAndEconomyInvalidateOnlyTheSolvedVelocities() throws Exception {
+        var g = grid();
+        var plan = new NativeWindViewport.Plan(g, true, false, 16);
+        var field = new NativeOutdoorWindField();
+        var paths = NativeOutdoorWindField.Paths.PARTICLES;
+        var first = field.build(plan, 270, List.of(), paths);
+        var turned = field.build(plan, 90, List.of(), paths);
+        var reduced = field.build(new NativeWindViewport.Plan(g, true, true, 16), 90, List.of(), paths);
+        assertNotSame(first.volume(), turned.volume());
+        assertNotSame(turned.volume(), reduced.volume());
+        assertSame(first.walls(), turned.walls());
+        assertSame(turned.walls(), reduced.walls());
+    }
+
     @Test public void directLineFieldHonoursWorkerCancellation() throws Exception {
         var grid = grid();
         var buildings = List.of(footprint(grid, 30, 30, 40, 30, 40, 40, 30, 40));

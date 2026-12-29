@@ -42,6 +42,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -52,6 +53,7 @@ import static org.maplibre.android.style.layers.PropertyFactory.*;
 /** Local custom layers and data-only extensions, using the shared classic/native library. */
 final class NativeImports {
     static final int REQUEST_IMPORT = 1823;
+    private static final String WATER_ID = "custom-extension-spb-drinking-water";
     private static final String CATALOG_FILE = "catalog/spb-drinking-water.sloi.json";
     private static final String[] SUFFIXES = {"-fill", "-line", "-point"};
     private final Activity activity;
@@ -72,6 +74,7 @@ final class NativeImports {
     private boolean adding, resumed, pickerOpen, refreshPending;
     private Runnable pendingDetail;
     private Runnable pendingCatalogue;
+    private int jobsInFlight;
     private Runnable changed;
     private NativePlaces places;
     private SlintMapPopup popup;
@@ -132,10 +135,11 @@ final class NativeImports {
     }
 
     boolean waterInstalled() {
-        return entries.stream().anyMatch(entry -> entry.id.equals("custom-extension-spb-drinking-water"));
+        return entries.stream().anyMatch(entry -> entry.id.equals(WATER_ID));
     }
     void appendInstalled(NativeSheet sheet, Runnable back) {
-        if (loading) {
+        // Back can reopen the catalogue while a settings edit is still being written.
+        if (loading || jobsInFlight > 0) {
             sheet.note("Загрузка слоёв…");
             pendingCatalogue = () -> {
                 if (sheet.isShowing()) {
@@ -156,13 +160,13 @@ final class NativeImports {
         for (Entry entry : entries) {
             String detail = entry.record.optInt("featureCount") + " объектов · "
                 + (entry.enabled() ? "Включён" : "Скрыт");
-            String glyph = entry.id.equals("custom-extension-spb-drinking-water") ? "WATER" : "LAYERS";
+            String glyph = entry.id.equals(WATER_ID) ? "WATER" : "LAYERS";
             sheet.tintedItem(entry.name(), detail, glyph, layerTint(entry), () -> details(entry, back));
         }
     }
 
     private void refreshCatalogue() {
-        if (!resumed || loading || pendingCatalogue == null) return;
+        if (!resumed || loading || jobsInFlight > 0 || pendingCatalogue == null) return;
         Runnable refresh = pendingCatalogue;
         pendingCatalogue = null;
         refresh.run();
@@ -272,10 +276,14 @@ final class NativeImports {
         if(!loading&&loadError.isEmpty()&&entries.isEmpty())
             sheet.note("Добавьте точки, линии или области из файла GeoJSON.");
         appendEntries(sheet,()->menu(back,true));
-        if(entries.size()<NativeImportsStore.MAX_LAYERS) {
+        if (entries.size() < NativeImportsStore.MAX_LAYERS) {
             sheet.action("Импорт GeoJSON или .sloi.json","DOWNLOAD",this::picker);
-            if(!waterInstalled())sheet.action("Питьевая вода Петербурга","WATER",this::importCatalog);
+            if (!waterInstalled()) sheet.action("Питьевая вода Петербурга","WATER",this::importCatalog);
+        } else if (entries.stream().anyMatch(entry -> entry.record.has("extension"))) {
+            sheet.action("Обновить из .sloi.json","DOWNLOAD",this::picker);
         }
+        if (entries.stream().anyMatch(entry -> entry.id.equals(WATER_ID) && NativeImportsStore.revision(entry.record) == 0))
+            sheet.action("Обновить питьевую воду Петербурга","WATER",this::importCatalog);
         if(!migrated){
             sheet.note("Ранее добавленные GeoJSON появятся после первого открытия классической карты.");
             sheet.item("Открыть классическую карту","",screen::classic);
@@ -310,6 +318,7 @@ final class NativeImports {
         label(body,record.optInt("featureCount") + " объектов");
         if (metadata != null) {
             label(body,metadata.optString("description"));
+            if (metadata.has("revision")) label(body, "Ревизия " + NativeImportsStore.revision(record));
             label(body,metadata.optString("attribution")+"  "+metadata.optString("license"));
         }
         CheckBox enabled = toggle(body,"Показывать на карте",entry.enabled());
@@ -389,8 +398,10 @@ final class NativeImports {
             work(()->{
                 // Read the existing record again so that deleted layers
                 // cannot be recreated by a stale settings dialog.
-                JSONObject updated = storedRecord(entry.id).put("enabled",visibleLayer)
-                    .put("opacity",opacity).put("color",selected);
+                JSONObject updated = storedRecord(entry.id);
+                if (NativeImportsStore.revision(updated) != NativeImportsStore.revision(record))
+                    throw new IOException("Слой изменился. Откройте его заново");
+                updated.put("enabled",visibleLayer).put("opacity",opacity).put("color",selected);
                 if(metadata!=null){
                     JSONObject extension=updated.getJSONObject("extension");
                     extension.put("minZoom",zoom);
@@ -476,11 +487,65 @@ final class NativeImports {
         }catch(RuntimeException unavailable){pickerOpen=false;toast("Не удалось открыть выбор файла");}
     }
 
-    private void beginAdd(Job job) {
-        if(closed || adding)return;
-        adding=true;
-        if(menuStatus!=null)menuStatus.accept("Добавляю слой…");
-        work(job,success->{adding=false;refreshOpenMenu();});
+    @FunctionalInterface private interface LayerFile { JSONObject read() throws Exception; }
+    private record Update(JSONObject incoming, Entry installed, int oldRevision) {}
+
+    private void beginAdd(LayerFile file) {
+        if (closed || adding) return;
+        adding = true;
+        NativeSheet owner = menuSheet;
+        if (menuStatus != null) menuStatus.accept("Проверяю слой…");
+        class ImportJob implements Job {
+            Update preview;
+            @Override public void run() throws Exception {
+                JSONObject record = file.read();
+                Entry old = workerEntries.get(record.getString("id"));
+                if (old == null) store.put(record.toString());
+                else preview = new Update(record, old, NativeImportsStore.checkUpdate(old.record, record));
+            }
+        }
+        ImportJob job = new ImportJob();
+        work(job, success -> {
+            adding = false;
+            if (success && job.preview != null) confirmUpdate(owner, job.preview);
+            else refreshOpenMenu();
+        });
+    }
+
+    private void confirmUpdate(NativeSheet owner, Update update) {
+        if (owner == null || menuSheet != owner || !owner.isShowing()) return;
+        if (!resumed) { pendingDetail = () -> confirmUpdate(owner, update); return; }
+        refreshPending = false;
+        if (menuStatus != null) menuStatus.accept("");
+        JSONObject record = update.incoming;
+        String message = "Сейчас: " + packageSummary(update.installed.record)
+            + "\n\nПосле обновления: " + packageSummary(record)
+            + "\n\nНастройки показа сохранятся. Если правило фильтра изменилось, применится настройка из файла.";
+        showNested(new SlintAlert.Builder(activity,dark).setTitle("Обновить слой?").setMessage(message)
+            .setNegativeButton("Отмена",null).setPositiveButton("Обновить",(d,w) -> {
+                if (menuSheet != owner || !owner.isShowing() || adding) return;
+                adding = true;
+                if (menuStatus != null) menuStatus.accept("Обновляю слой…");
+                work(() -> store.updatePackage(record.toString(), update.oldRevision), success -> {
+                    adding = false;
+                    if (success) toast("Слой обновлён до ревизии " + NativeImportsStore.revision(record));
+                    refreshOpenMenu();
+                });
+            }));
+    }
+
+    static String packageSummary(JSONObject record) {
+        JSONObject meta = record.optJSONObject("extension");
+        int revision = NativeImportsStore.revision(record);
+        JSONArray bounds = record.optJSONArray("bounds");
+        JSONArray low = bounds.optJSONArray(0), high = bounds.optJSONArray(1);
+        String license = meta.optString("license");
+        return "«" + record.optString("name") + "», " + (revision == 0 ? "без ревизии" : "ревизия " + revision)
+            + "\nИсточник: " + meta.optString("attribution")
+            + "\nЛицензия: " + (license.isEmpty() ? "не указана" : license)
+            + "\nОбъектов: " + record.optInt("featureCount")
+            + String.format(Locale.ROOT, "\nГраницы (долгота, широта): [%.4f, %.4f] — [%.4f, %.4f]",
+                low.optDouble(0), low.optDouble(1), high.optDouble(0), high.optDouble(1));
     }
 
     void result(int request,int result,Intent data) {
@@ -496,8 +561,8 @@ final class NativeImports {
             }
             try(InputStream input=activity.getContentResolver().openInputStream(uri)){
                 if(input==null)throw new IOException("Файл не найден");
-                store.put(NativeImportsStore.importFile(filename,
-                    NativeImportsStore.readText(input,NativeImportsStore.MAX_BYTES)).toString());
+                return NativeImportsStore.importFile(filename,
+                    NativeImportsStore.readText(input,NativeImportsStore.MAX_BYTES));
             }
         });
     }
@@ -509,12 +574,8 @@ final class NativeImports {
     private void importCatalog() {
         beginAdd(()->{
             try(InputStream input=activity.getAssets().open(CATALOG_FILE)){
-                JSONObject record=NativeImportsStore.importFile(CATALOG_FILE,
+                return NativeImportsStore.importFile(CATALOG_FILE,
                     NativeImportsStore.readText(input,NativeImportsStore.MAX_BYTES));
-                JSONArray installed=new JSONObject(store.list()).getJSONArray("entries");
-                for(int i=0;i<installed.length();i++)
-                    if(record.getString("id").equals(installed.getJSONObject(i).getString("id")))return;
-                store.put(record.toString());
             }
         });
     }
@@ -612,6 +673,7 @@ final class NativeImports {
 
     private void work(Job job,Consumer<Boolean> done) {
         if (closed) return;
+        jobsInFlight++;
         worker.execute(()-> {
             try {
                 job.run();
@@ -628,6 +690,7 @@ final class NativeImports {
                 }
                 workerEntries = retained;
                 activity.runOnUiThread(()-> {
+                    jobsInFlight--;
                     if (closed) return;
                     int previousCount = count();
                     entries=Collections.unmodifiableList(new ArrayList<>(next));
@@ -641,6 +704,7 @@ final class NativeImports {
                 });
             } catch (Exception failure) {
                 activity.runOnUiThread(()-> {
+                    jobsInFlight--;
                     if (closed) return;
                     String message=failure.getMessage()==null?"Не удалось прочитать слой":failure.getMessage();
                     if(loading)loadError=message;

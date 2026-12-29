@@ -41,6 +41,19 @@ assert.throws(() => api.prepareImport(filename, "ж".repeat(1024 * 1024 + 1)), /
 function fromManifest(changes) {
   return api.prepareImport(filename, JSON.stringify({ ...JSON.parse(sample), ...changes }));
 }
+const rule = { label: "По тарифу", property: "fee", value: 1 };
+const legacy = fromManifest({ revision: undefined, license: undefined, filter: rule });
+assert.ok(!("revision" in legacy.extension));
+assert.ok(!("revision" in libraryApi.normalizeEntry(legacy).extension));
+assert.equal(fromManifest({ revision: 2147483647 }).extension.revision, 2147483647);
+for (const revision of [null, 0, -1, 1.5, 2147483648, "1", true]) {
+  assert.throws(() => fromManifest({ revision }), /Ревизия/);
+  assert.throws(() => api.normalizeMetadata({ ...entry.extension, revision }), /Ревизия/);
+}
+for (const license of [undefined, null, "", " \t"]) {
+  assert.throws(() => fromManifest({ revision: 1, license }), /Лицензия/);
+  assert.throws(() => api.normalizeMetadata({ ...entry.extension, revision: 1, license }), /Лицензия/);
+}
 for (const id of ["./evil", "snake_case", "X11", "-foo", "e".repeat(45), "spb-"]) {
   assert.throws(() => fromManifest({ id }), /Идентификатор/);
 }
@@ -164,8 +177,47 @@ assert.equal(saved.extension.filterEnabled, true);
 assert.equal(saved.featureCount, entry.featureCount);
 await reopened.remove(entry.id);
 assert.equal((await library.load()).entries.length, 1);
-await reopened.put(parsed);
+const first = fromManifest({ revision: 1, name: "Новые точки", attribution: "Новый источник", data: features[0],
+  style: { minZoom: 9, color: "#abcdef" }, filter: { ...rule, label: "Другая подпись" } });
+await assert.rejects(library.updatePackage(first, 0, () => true), /удалён/);
+await reopened.put({ ...legacy, enabled: false, opacity: .35 });
 assert.equal((await library.load()).entries.find((item) => item.id === entry.id).extension.minZoom, 13);
+await library.updateExtensionSettings(entry.id, { minZoom: 18, filterEnabled: true });
+await library.updateColor(entry.id, "#010203");
+await assert.rejects(library.put(first), /уже установлен/);
+const beforeUpdate = records.get(entry.id);
+assert.equal(await library.updatePackage(first, 0), null);
+assert.equal(await library.updatePackage(first, 0, () => false), null);
+assert.equal(records.get(entry.id), beforeUpdate, "Отмена оставляет старую запись");
+let prompt;
+context.confirm = (message) => { prompt = message; return true; };
+const updated = await library.updatePackage(first, 0, next => api.confirmUpdate(beforeUpdate, next));
+for (const part of ["без ревизии", "ревизия 1", first.name, "Новый источник", "ODbL-1.0", "Объектов: 1", "Границы"]) {
+  assert.ok(prompt.includes(part), part);
+}
+assert.equal(updated.featureCount, 1);
+assert.equal(updated.name, first.name);
+assert.equal(updated.extension.attribution, first.extension.attribution);
+assert.equal(updated.extension.filter.label, first.extension.filter.label);
+assert.equal(updated.extension.filterEnabled, true);
+assert.equal(updated.extension.revision, 1);
+assert.equal(updated.extension.minZoom, 18);
+assert.equal(updated.enabled, false);
+assert.equal(updated.opacity, .35);
+assert.equal(updated.color, "#010203");
+assert.deepEqual((await reopened.load()).entries.find(item => item.id === entry.id), updated);
+
+const second = fromManifest({ revision: 2, filter: { ...rule, value: "1" } });
+await assert.rejects(library.updatePackage(legacy, 1, () => true), /более новая/);
+await assert.rejects(library.updatePackage(first, 1, () => true), /более новая/);
+await assert.rejects(library.updatePackage(second, 0, () => true), /изменился/);
+await assert.rejects(library.updatePackage({ ...second, data: null }, 1, () => true), /GeoJSON/);
+assert.equal(records.get(entry.id), updated);
+assert.equal((await library.updatePackage(second, 1, () => true)).extension.filterEnabled, false, "Тип значения изменился");
+await assert.rejects(library.updatePackage(first, 2, () => true), /более новая/);
+const changed = { ...rule, property: "other", value: "1", enabled: true };
+assert.equal((await library.updatePackage(fromManifest({ revision: 3, filter: changed }), 2, () => true)).extension.filterEnabled, true);
+assert.equal((await library.updatePackage(fromManifest({ revision: 4, filter: undefined }), 3, () => true)).extension.filterEnabled, false);
 
 // An invalid row is invisible after restore. Reinstall only repairs the matching key.
 records.set(entry.id, { ...entry, extension: { ...entry.extension, minZoom: 99 } });
@@ -179,6 +231,7 @@ assert.equal((await library.load()).warnings.length, 0);
 await assert.rejects(library.put(parsed), /уже установлен/);
 records.set(entry.id, { ...plainEntry, id: entry.id });
 await assert.rejects(library.put(parsed), /уже установлен/);
+await assert.rejects(library.updatePackage(first, 0, () => true), /изменился/);
 
 const damaged = { ...entry, data: null };
 records.set(entry.id, damaged);
@@ -187,8 +240,26 @@ for (const [id, record] of records) {
 }
 await assert.rejects(library.put(parsed), /8 МиБ/);
 assert.equal(records.get(entry.id), damaged);
+records.set(entry.id, legacy);
+await assert.rejects(library.updatePackage(first, 0, () => true), /8 МиБ/);
+assert.equal(records.get(entry.id), legacy);
+records.set(entry.id, damaged);
 await library.remove("custom-fill-2");
 await library.put(parsed);
 assert.equal(records.get(entry.id).featureCount, entry.featureCount);
+
+// Exercise the pair linked from docs, including an update with no filter on either side.
+records.clear();
+function example(revision) {
+  const file = `walk-${revision}.sloi.json`;
+  return api.prepareImport(file, fs.readFileSync(new URL(`../docs/examples/${file}`, import.meta.url), "utf8"));
+}
+const walk = await library.put(example(1));
+assert.equal(walk.featureCount, 2);
+const walkUpdate = await library.updatePackage(example(2), walk.extension.revision, () => true);
+assert.equal(records.size, 1);
+assert.equal(walkUpdate.featureCount, 3);
+assert.equal(walkUpdate.data.features[2].geometry.type, "Polygon");
+assert.ok(walkUpdate.bounds[1][0] > walk.bounds[1][0]);
 
 console.log("Data extension OK");

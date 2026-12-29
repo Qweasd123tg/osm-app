@@ -246,8 +246,8 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
 
     @Override protected void onDraw(Canvas canvas) {
         if (!active || view == null) return;
-        boolean anchored = backdrop.anchored();
-        if ((!anchored || !gesture && backdrop.lights()) && reading != null && data != null && !reading.calm()
+        var pass = backdrop.state().canvasPass(gesture);
+        if (pass != null && reading != null && data != null && !reading.calm()
                 && (data.hasPaths() || selected != null)) {
             boolean motion = motionEnabled();
             long frame = SystemClock.uptimeMillis();
@@ -272,8 +272,7 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
                     previousMesh.draw(previous, view, reading, mode, volumes, density, night, motion,
                         distance, 1 - mix, this);
                 }
-                mesh.draw(data, view, reading, mode, volumes, density, night, motion, distance, alpha, this, selected,
-                    anchored ? NativeWindMesh.Pass.LIGHT : NativeWindMesh.Pass.FULL);
+                mesh.draw(data, view, reading, mode, volumes, density, night, motion, distance, alpha, this, selected, pass);
             } finally {
                 target = null;
             }

@@ -133,7 +133,8 @@ final class NativeWindRibbons {
                 double depth = camera.depth(gx, gy);
                 double px = camera.x(gx, gy), py = camera.y(gx, gy);
                 if (depth <= .08 || px < -margin || py < -margin || px > view.width+margin
-                        || py > view.height+margin || mesh.covered(gx, gy)) {
+                        || py > view.height+margin || !mesh.hasDirection(path[p+3])
+                        || mesh.covered(gx, gy)) {
                     if (!gap) opacity[count++] = -1;
                     gap = true;
                     continue;

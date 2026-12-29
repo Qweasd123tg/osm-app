@@ -119,7 +119,8 @@ final class SlintAlert extends SlintMotion.PanelDialog {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        if (!fullScreen && content==null && SlintRender.available(activity)) {
+        // Slint menus cannot mix descriptive text and actions. Use a scrolling list header instead.
+        if (!fullScreen && content==null && (items==null || !hasMessage()) && SlintRender.available(activity)) {
             SlintScene scene=SlintScene.create(activity,SlintScene.MENU,this::menuAction,this::restoreAndroid);
             if(scene!=null) {
                 installMenu(scene);
@@ -194,11 +195,7 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         } else {
             LinearLayout fields = new LinearLayout(activity);
             fields.setOrientation(LinearLayout.VERTICAL);
-            if (message != null && message.length() > 0) {
-                TextView summary = label(message, 16, false);
-                summary.setPadding(dp(10), dp(9), dp(10), dp(13));
-                fields.addView(summary, MATCH, WRAP);
-            }
+            if (hasMessage()) fields.addView(messageView(), MATCH, WRAP);
             if (content != null) fields.addView(content, MATCH, WRAP);
             ScrollView scroller = new ScrollView(activity);
             scroller.setFillViewport(false);
@@ -436,8 +433,17 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         return view;
     }
 
+    private boolean hasMessage() { return message != null && message.length() > 0; }
+
+    private TextView messageView() {
+        TextView summary = label(message, 16, false);
+        summary.setPadding(dp(10), dp(9), dp(10), dp(13));
+        return summary;
+    }
+
     private View itemList() {
         ListView list = new ListView(activity);
+        if (hasMessage()) list.addHeaderView(messageView(), null, false);
         list.setDivider(null);
         list.setPadding(0, dp(5), 0, dp(5));
         list.setSelector(new ColorDrawable(Color.TRANSPARENT));
@@ -473,7 +479,9 @@ final class SlintAlert extends SlintMotion.PanelDialog {
         };
         list.setAdapter(adapter);
         list.setOnItemClickListener((parent, row, position, id) -> {
-            int which = matching.get(position);
+            int index = position - list.getHeaderViewsCount();
+            if (index < 0) return;
+            int which = matching.get(index);
             if (singleChoice) {
                 checkedItem = which;
                 adapter.notifyDataSetChanged();
@@ -481,7 +489,7 @@ final class SlintAlert extends SlintMotion.PanelDialog {
             if (itemListener != null) itemListener.onClick(this, which);
             if (!singleChoice) dismiss();
         });
-        if (checkedItem >= 0 && checkedItem < items.length) list.setSelection(checkedItem);
+        if (checkedItem >= 0 && checkedItem < items.length) list.setSelection(checkedItem + list.getHeaderViewsCount());
         if (filterHint == null) return list;
 
         LinearLayout body = new LinearLayout(activity);

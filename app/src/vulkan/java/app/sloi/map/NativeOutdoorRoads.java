@@ -198,7 +198,7 @@ final class NativeOutdoorRoads {
         double at = arc(hit,metres);
         Range range = intersections(chain,index,metres,at);
         if (range == null) return null;
-        List<Point> points = section(chain.part.points,metres,range.low,range.high);
+        List<Point> points = section(chain.part.points,metres,range.low,range.high,false);
         if (points == null) return null;
         Set<Tags> branches = new LinkedHashSet<>();
         for (Part candidate : index.near(touch,JUNCTION)) {
@@ -218,23 +218,29 @@ final class NativeOutdoorRoads {
         Hit selected = locate(touch,chain.part);
         if (current.firstTouch != null && actual != null && current.first.part.tags.sameLevel(actual.part.tags)
             && (selected == null || selected.gap > actual.gap+.5)) {
-            Point junction = sharedJunction(current.first.part,actual.part,current.firstTouch,anchor);
-            if (junction != null) {
-                chain = extend(actual.part,index);
-                if (chain == null) return null;
-                selected = locate(touch,chain.part);
-                anchor = junction;
-            }
+            // The fragment under the second tap may not reach the junction itself.
+            Chain alternative = extend(actual.part,index);
+            if (alternative == null) return null;
+            Point junction = sharedJunction(current.first.part,alternative.part,current.firstTouch,anchor);
+            if (junction == null) return null;
+            chain = alternative;
+            selected = locate(touch,chain.part);
+            anchor = junction;
         }
         if (selected == null || selected.gap > SNAP
             || actual != null && selected.gap > actual.gap+.5) return null;
         Hit start = locate(anchor,chain.part);
         if (start == null || start.gap > JOINT) return null;
-        double[] metres = lengths(chain.part.points);
+        List<Point> line = chain.part.points;
+        double[] metres = lengths(line);
         double from = arc(start,metres), to = arc(selected,metres);
-        if (Math.abs(from-to) > LIMIT) return null;
-        List<Point> points = section(chain.part.points,metres,from,to);
+        boolean wrap = closed(line) && Math.abs(from-to) > metres[metres.length-1]/2;
+        List<Point> points = section(line,metres,from,to,wrap);
         return points == null ? null : new Selection(start,points);
+    }
+
+    private static boolean closed(List<Point> line) {
+        return line.size() > 2 && distance(line.get(0),line.get(line.size()-1)) <= .005;
     }
 
     private static Chain extend(Part seed, Index index) {
@@ -246,6 +252,7 @@ final class NativeOutdoorRoads {
         for (int side = 0; side < 2; side++) {
             for (int count = 0; count < MAX_JOINS; count++) {
                 if (Thread.currentThread().isInterrupted()) return null;
+                if (closed(nodes)) break;
                 Point tail = nodes.get(nodes.size()-1);
                 if (Math.abs(index.x(tail)) > LIMIT+300 || Math.abs(index.y(tail)) > LIMIT+300) break;
                 Join join = joinAt(nodes,index,used,tags);
@@ -416,17 +423,27 @@ final class NativeOutdoorRoads {
         return line.get(line.size()-1);
     }
 
-    private static List<Point> section(List<Point> line,double[] metres,double start,double end) {
-        double low = Math.min(start,end), high = Math.max(start,end);
-        if (high-low < .75 || high-low > LIMIT) return null;
-        List<Point> clipped = new ArrayList<>();
-        clipped.add(pointAt(line,metres,low));
+    private static void appendSection(List<Point> clipped,List<Point> line,double[] metres,double low,double high) {
+        if (clipped.isEmpty()) clipped.add(pointAt(line,metres,low));
         for (int i = 1; i < line.size() && metres[i] < high; i++) {
             if (metres[i] > low && distance(clipped.get(clipped.size()-1),line.get(i)) > .005)
                 clipped.add(line.get(i));
         }
         Point last = pointAt(line,metres,high);
         if (distance(clipped.get(clipped.size()-1),last) > .005) clipped.add(last);
+    }
+
+    private static List<Point> section(List<Point> line,double[] metres,double start,double end,boolean wrap) {
+        double low = Math.min(start,end), high = Math.max(start,end);
+        double total = metres[metres.length-1];
+        double span = wrap ? total-high+low : high-low;
+        if (span < .75 || span > LIMIT) return null;
+        List<Point> clipped = new ArrayList<>();
+        if (wrap) {
+            // Clip across the closing vertex, then simplify the whole arc once.
+            appendSection(clipped,line,metres,high,total);
+            appendSection(clipped,line,metres,0,low);
+        } else appendSection(clipped,line,metres,low,high);
         if (clipped.size() > 128) {
             List<Point> original = clipped;
             for (double tolerance : new double[]{.12,.25,.5}) {
@@ -435,7 +452,7 @@ final class NativeOutdoorRoads {
             }
         }
         if (clipped.size() < 2 || clipped.size() > 128) return null;
-        if (start > end) Collections.reverse(clipped);
+        if (wrap ? start < end : start > end) Collections.reverse(clipped);
         return List.copyOf(clipped);
     }
 

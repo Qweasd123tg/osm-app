@@ -22,6 +22,58 @@ public final class NativeWindAnchorMeshTest {
     private static final NativeOutdoorWindField.Reading WIND = new NativeOutdoorWindField.Reading(5, 270, 7);
     private static final double[] ELAPSED = {15, 3_821.75, 38_274_050.125};
 
+    @Test public void gestureSkipsPendingTextureButKeepsCanvasFallbackAfterFailure() {
+        assertNull(NativeWindBackdrop.State.PENDING.canvasPass(true));
+        assertNull(NativeWindBackdrop.State.FIXED.canvasPass(true));
+        assertNull(NativeWindBackdrop.State.ANIMATED.canvasPass(true));
+        assertSame(FULL, NativeWindBackdrop.State.FALLBACK.canvasPass(true));
+        assertSame(FULL, NativeWindBackdrop.State.FALLBACK.canvasPass(false));
+        assertSame(FULL, NativeWindBackdrop.State.PENDING.canvasPass(false));
+        assertSame(LIGHT, NativeWindBackdrop.State.ANIMATED.canvasPass(false));
+        assertNull(NativeWindBackdrop.State.FIXED.canvasPass(false));
+    }
+
+    @Test public void directionThresholdTracksSpeedAndHeightInTextureAndCanvas() throws Exception {
+        var g = grid();
+        var plan = new NativeWindViewport.Plan(g, true, false, 16);
+        var solver = new NativeOutdoorWindField();
+        var ground = solver.build(plan, 270, List.of(), PARTICLES);
+        var upper = solver.build(plan, 270, List.of(), PARTICLES, 7);
+        var weak = new NativeOutdoorWindField.Reading(.1, 270, Double.NaN);
+        assertFalse(weak.calm());
+        assertFalse(weak.hasDirection(0, 1));
+        assertTrue(weak.hasDirection(7, 1));
+        assertNotEquals(new NativeWindBackdrop.Key(ground, null, ARROWS, false, false, weak.speed()),
+            new NativeWindBackdrop.Key(ground, null, ARROWS, false, false, WIND.speed()));
+        var plane = NativeWindPlane.paths(plan, 16, 1.5f);
+        var camera = plane.camera(g);
+        var mesh = new NativeWindMesh();
+        for (var pass : new NativeWindMesh.Pass[]{WORLD, FULL}) {
+            for (var mode : new NativeWindMesh.Mode[]{ARROWS, FLOW, SPEED}) {
+                var still = new Frame(camera, plane.density());
+                mesh.draw(ground, camera, weak, mode, false, plane.density(), false, false, 0, 1,
+                    still, null, pass);
+                assertEquals(0, still.vertices);
+                render(mesh, ground, camera, plane.density(), mode, false, false, 0, null, pass).assertVisible();
+            }
+            var elevated = new Frame(camera, plane.density());
+            mesh.draw(upper, camera, weak, ARROWS, false, plane.density(), false, false, 0, 1,
+                elevated, null, pass);
+            elevated.assertVisible();
+        }
+
+        // Uniform paths as ribbons isolate speed changes from changes of camera or geometry.
+        var lines = new NativeOutdoorWindField.Result(plan, 270, ground.model(), ground.walls(),
+            new NativeOutdoorWindMotion.Trail[0], null, ground.trails());
+        var first = render(mesh, lines, camera, plane.density(), FLOW, false, true, 0, null, FULL);
+        first.assertVisible();
+        var hidden = new Frame(camera, plane.density());
+        mesh.draw(lines, camera, weak, FLOW, false, plane.density(), false, true, 0, 1,
+            hidden, ground.trails()[0], FULL);
+        assertEquals(0, hidden.vertices);
+        first.assertEqualsFrame(render(mesh, lines, camera, plane.density(), FLOW, false, true, 0, null, FULL));
+    }
+
     @Test public void arrowMeasurementsStayAtOneWorldLocationEvenWithMotionEnabled() throws Exception {
         var g = grid();
         var plan = new NativeWindViewport.Plan(g, true, false, 16);

@@ -1,6 +1,7 @@
 {
   "type": "SloiDataExtension",
   "version": 1,
+  "revision": 1,
   "id": "spb-drinking-water",
   "name": "Питьевая вода · Петербург",
   "description": "Отмеченные в OpenStreetMap точки питьевой воды. Снимок BBBike за ноябрь 2026 года.",

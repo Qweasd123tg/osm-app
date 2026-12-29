@@ -388,7 +388,8 @@ function createLayerControls(layer) {
 
 function customDescriptor(entry) {
   const meta = entry.extension;
-  const source = meta ? [meta.description, meta.attribution, meta.license].filter(Boolean).join(" · ")
+  const source = meta ? [meta.description, meta.attribution, meta.license, meta.revision && `Ревизия ${meta.revision}`]
+    .filter(Boolean).join(" · ")
     : `Локальный GeoJSON · ${entry.featureCount} объектов`;
   return { id: entry.id, title: entry.name, source, custom: true, min: .1, max: 1 };
 }
@@ -740,8 +741,10 @@ function setImportStatus(message, isError = false) {
 function setImportBusy(busy) {
   importBusy = busy;
   elements.importButton.disabled = busy || !libraryLoaded || !mapReady;
+  const water = customLayers.get(window.SloiDataExtension.storageId("spb-drinking-water"))?.extension;
   $("install-water").disabled = elements.importButton.disabled;
-  $("extension-catalog").hidden = [...customLayers.values()].some(item => item.extension?.id === "spb-drinking-water");
+  $("install-water").textContent = water ? "Обновить" : "Установить";
+  $("extension-catalog").hidden = Boolean(water?.revision);
 }
 
 async function restoreCustomLayers() {
@@ -778,6 +781,14 @@ function attachCustomLayer(entry) {
     : window.SloiLayerRuntime.validateGeoJson(entry.data);
   const record = { ...entry, bounds: checked.bounds, featureCount: checked.featureCount };
   const style = window.SloiLayerRuntime.geoJsonStyle(entry.id, entry.color);
+  const previous = layerControls.get(entry.id);
+  previous?.detach();
+  function removeSource() {
+    for (const spec of style.layers) {
+      if (map.getLayer(spec.id)) map.removeLayer(spec.id);
+    }
+    if (map.getSource(style.sourceId)) map.removeSource(style.sourceId);
+  }
   // Packages already have a zoom rule. Plain GeoJSON can be hidden
   // on a scale change without unloading or re-parsing its source.
   const inRange = () => Boolean(record.extension) || distances.visible(entry.id) !== false;
@@ -788,10 +799,7 @@ function attachCustomLayer(entry) {
     ...descriptor, dataType: "geojson", sourceLabel: descriptor.source,
     mapLayers: () => {
       if (!settingsForLayer(descriptor).enabled) {
-        for (const spec of style.layers) {
-          if (map.getLayer(spec.id)) map.removeLayer(spec.id);
-        }
-        if (map.getSource(style.sourceId)) map.removeSource(style.sourceId);
+        removeSource();
         return [];
       }
       if (!map.getSource(style.sourceId)) {
@@ -821,8 +829,17 @@ function attachCustomLayer(entry) {
       if (settingsForLayer(descriptor).enabled) for (const spec of style.layers) setLayerVisibility(spec.id, inRange());
     });
   }
-  const directoryLink = extensionLink(entry.name, controls.detail, true);
-  $("installed-data-layers").append(directoryLink);
+  controls.detach = () => {
+    record.releaseDistance?.();
+    layerRuntime.unregister(entry.id);
+    removeSource();
+    controls.card.remove();
+    controls.detail.remove();
+    if (popup) { popup.remove(); popup = null; }
+  };
+  controls.directoryLink = extensionLink(entry.name, controls.detail, true);
+  if (previous) previous.directoryLink.replaceWith(controls.directoryLink);
+  else $("installed-data-layers").append(controls.directoryLink);
   if (record.extension) {
     controls.detail.append(window.SloiDataExtension.controls(record.extension, async settings => {
       await layerLibrary.updateExtensionSettings(entry.id, settings);
@@ -866,22 +883,14 @@ function attachCustomLayer(entry) {
     remove.disabled = true;
     try {
       await layerLibrary.remove(entry.id);
-      record.releaseDistance?.();
+      controls.detach();
       try { distances.set(entry.id, 0); } catch (error) { console.warn(error.message); }
-      layerRuntime.unregister(entry.id);
-      for (const spec of style.layers) {
-        if (map.getLayer(spec.id)) map.removeLayer(spec.id);
-      }
-      if (map.getSource(style.sourceId)) map.removeSource(style.sourceId);
       customLayers.delete(entry.id);
-      directoryLink.remove();
+      controls.directoryLink.remove();
       setImportBusy(importBusy);
-      controls.card.remove();
-      controls.detail.remove();
       layerControls.delete(entry.id);
       delete state.customLayers[entry.id];
       state.layerOrder = state.layerOrder.filter((id) => id !== entry.id);
-      if (popup) { popup.remove(); popup = null; }
       applyMapState();
       setImportStatus(`Слой «${entry.name}» удалён.`);
       if (activeExtensionDetail === controls.detail && !$("settings-page").hidden) backSettingsPage();
@@ -894,6 +903,7 @@ function attachCustomLayer(entry) {
   });
   actions.append(locate, remove);
   controls.detail.append(actions, detailStatus);
+  if (previous?.detail === activeExtensionDetail) showSettingsPanel("extension-detail", { detail: controls.detail });
 }
 
 // On the first frame after a pan MapLibre can hit the bus line while its
@@ -1165,19 +1175,34 @@ function focusDataLayer(record, target) {
 
 async function installDataLayer(name, text) {
   const input = window.SloiDataExtension.prepareImport(name, text);
-  const entry = await layerLibrary.put(input);
+  const previous = customLayers.get(input.id);
+  let entry;
+  if (previous?.extension) {
+    entry = await layerLibrary.updatePackage(input, previous.extension.revision ?? 0, next => {
+      if (!window.SloiDataExtension.confirmUpdate(previous, next)) return false;
+      syncImportedDisplay();
+      return true;
+    });
+    if (!entry) return null;
+  } else {
+    entry = await layerLibrary.put(input);
+  }
   attachCustomLayer(entry);
-  state.customLayers[entry.id] = { enabled: true, opacity: entry.extension ? .95 : .7 };
-  state.layerOrder = [...currentLayerOrder().filter(id => id !== entry.id), entry.id];
+  if (!previous) {
+    state.customLayers[entry.id] = { enabled: true, opacity: entry.extension ? .95 : .7 };
+    state.layerOrder = [...currentLayerOrder().filter(id => id !== entry.id), entry.id];
+  }
   applyMapState();
-  return entry;
+  return { entry, updated: Boolean(previous) };
 }
 
 async function importGeoJson(name, text) {
   try {
     setImportStatus("Проверяю и сохраняю слой…");
-    const entry = await installDataLayer(name, text);
-    setImportStatus(`Добавлен слой «${entry.name}» · ${entry.featureCount} объектов`);
+    const result = await installDataLayer(name, text);
+    if (!result) return setImportStatus("Обновление отменено.");
+    const { entry, updated } = result;
+    setImportStatus(`${updated ? "Обновлён" : "Добавлен"} слой «${entry.name}» · ${entry.featureCount} объектов`);
   } catch (error) {
     setImportStatus(`Не удалось добавить слой: ${error.message}`, true);
   } finally { setImportBusy(false); }
@@ -4481,8 +4506,9 @@ $("install-water").addEventListener("click", async () => {
     const name = "spb-drinking-water.sloi.json";
     const response = await fetch("catalog/" + name, { credentials: "omit", redirect: "error" });
     if (!response.ok) throw new Error("Файл слоя недоступен");
-    const entry = await installDataLayer(name, await response.text());
-    if (!$("settings-page").hidden && activeSettingsPanel === "module-settings") {
+    const result = await installDataLayer(name, await response.text());
+    if (result && !$("settings-page").hidden && activeSettingsPanel === "module-settings") {
+      const { entry } = result;
       const link = [...$("installed-data-layers").children].find(node => node.dataset.extensionOpen === entry.id);
       openSettingsPage("extension-detail", { detail: layerControls.get(entry.id).detail, opener: link });
     }

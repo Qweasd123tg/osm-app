@@ -112,6 +112,11 @@
     };
   }
 
+  // The browser normally keeps display settings in map state, not in the package.
+  function displaySettings({ enabled, opacity }) {
+    return typeof enabled === "boolean" && Number.isFinite(opacity) ? { enabled, opacity } : {};
+  }
+
   function requestError(prefix, request) {
     const detail = request && request.error && request.error.message;
     return new Error(detail ? `${prefix}: ${detail}` : prefix);
@@ -214,7 +219,7 @@
           for (const record of request.result || []) {
             try {
               const entry = normalizeEntry(record, { requireId: true, runtime: this.runtime });
-              if (entries.length < maxEntries) entries.push(entry);
+              if (entries.length < maxEntries) entries.push({ ...entry, ...displaySettings(record) });
               else warnings.push(`Слой ${entry.id} пропущен: достигнут лимит ${maxEntries}`);
             } catch (error) {
               const id = record && typeof record.id === "string" ? record.id : "без идентификатора";
@@ -228,10 +233,38 @@
 
     async put(input) {
       const entry = normalizeEntry(input, { runtime: this.runtime });
-      if (await this.nativeEntries()) {
-        const result = this.nativeHost.putImportedLayer(JSON.stringify({
-          ...entry, enabled: true, opacity: entry.extension ? .95 : .7,
-        }), false);
+      return this.#save({ ...entry, ...displaySettings(input) });
+    }
+
+    async updatePackage(input, expectedRevision, confirmUpdate) {
+      if (!Number.isInteger(expectedRevision) || expectedRevision < 0) throw new Error("Неверная ревизия установленного слоя");
+      const entry = normalizeEntry(input, { requireId: true, runtime: this.runtime });
+      if (!(entry.extension?.revision > expectedRevision)) {
+        throw new Error(`Слой «${entry.name}» уже установлен. Для обновления нужна более новая ревизия пакета`);
+      }
+      if (confirmUpdate?.(entry) !== true) return null;
+      return this.#save(entry, expectedRevision);
+    }
+
+    async #save(entry, expectedRevision) {
+      const updating = expectedRevision !== undefined;
+      const checkExisting = (existing) => {
+        if (updating) {
+          if (existing?.extension?.id !== entry.extension.id || (existing.extension.revision ?? 0) !== expectedRevision) {
+            throw new Error("Установленный пакет изменился или был удалён");
+          }
+        } else if (existing && (entry.extension || existing.extension)) {
+          throw new Error(`Слой «${existing.name}» уже установлен`);
+        }
+      };
+      const native = await this.nativeEntries();
+      if (native) {
+        checkExisting(native.find(record => record.id === entry.id));
+        const result = updating
+          ? this.nativeHost.updateImportedPackage?.(JSON.stringify(entry), expectedRevision)
+          : this.nativeHost.putImportedLayer(JSON.stringify({
+            ...entry, enabled: true, opacity: entry.extension ? .95 : .7,
+          }), false);
         if (!result) throw new Error("Слой не сохранён. Проверьте лимиты и наличие пакета");
         return JSON.parse(result);
       }
@@ -253,18 +286,22 @@
             try {
               const records = request.result || [];
               const existing = records.find((record) => record?.id === entry.id);
-              if (existing && (entry.extension || existing.extension)) {
-                // Only an incoming extension can repair its own key. Apply the same checks as load().
-                let repair = false;
-                if (entry.extension) {
-                  try {
-                    normalizeEntry(existing, { requireId: true, runtime: this.runtime });
-                  } catch (_error) {
-                    repair = true;
-                  }
-                }
-                if (!repair) {
-                  throw new Error(`Слой «${existing.name}» уже установлен. Удалите его перед установкой другой версии`);
+              let current = existing;
+              if (existing && entry.extension) {
+                // A damaged row skipped by load() can be repaired by put, never by an update.
+                try { current = normalizeEntry(existing, { requireId: true, runtime: this.runtime }); }
+                catch (_error) { current = null; }
+              }
+              checkExisting(current);
+              if (updating) {
+                const before = current.extension;
+                const after = entry.extension;
+                Object.assign(entry, displaySettings(existing));
+                entry.color = current.color;
+                after.minZoom = before.minZoom;
+                if (before.filter && after.filter && before.filter.property === after.filter.property
+                    && before.filter.value === after.filter.value) {
+                  after.filterEnabled = before.filterEnabled;
                 }
               }
               if (records.length + (existing ? 0 : 1) > maxEntries) {

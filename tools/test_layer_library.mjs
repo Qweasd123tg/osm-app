@@ -219,6 +219,37 @@ await shared.put({ ...normalized, id: "custom-new" });
 assert.equal((await shared.load()).entries.length, 2);
 assert.equal(migrationCalls, 1);
 
+// Package upgrades must use the dedicated, revision-checked bridge, never put/remove.
+vm.runInContext(fs.readFileSync(path.join(root, "app/src/main/assets/data-extension.js"), "utf8"), context);
+const installed = { ...normalized, id: "custom-extension-green", enabled: false, opacity: .4,
+  extension: { id: "green", attribution: "Автор", minZoom: 16, filterEnabled: false } };
+nativeState.entries.push(installed);
+const incoming = { ...normalized, id: installed.id, color: "#ABCDEF", ignored: true,
+  extension: { ...installed.extension, revision: 2, license: "CC0", minZoom: 10 } };
+await assert.rejects(shared.put(incoming), /уже установлен/);
+await assert.rejects(shared.updatePackage(incoming, 0, () => true), /не сохранён/);
+const calls = [];
+context.window.AndroidHost.updateImportedPackage = (json, expectedRevision) => {
+  calls.push(expectedRevision);
+  if (expectedRevision === 2) return "";
+  const received = JSON.parse(json);
+  assert.deepEqual(received, JSON.parse(JSON.stringify(libraryApi.normalizeEntry(incoming))));
+  const saved = { ...installed, extension: { ...received.extension, minZoom: installed.extension.minZoom } };
+  nativeState.entries[nativeState.entries.indexOf(installed)] = saved;
+  return JSON.stringify(saved);
+};
+await assert.rejects(shared.updatePackage(incoming), /ревизия/);
+const saved = await shared.updatePackage(incoming, 0, () => true);
+assert.equal(saved.color, installed.color);
+assert.equal(saved.enabled, false);
+assert.equal(saved.opacity, .4);
+assert.equal(saved.extension.minZoom, 16);
+assert.equal(saved.extension.revision, 2);
+await assert.rejects(shared.updatePackage(incoming, 2, () => true), /более новая/);
+await assert.rejects(shared.updatePackage({ ...incoming, extension: { ...incoming.extension, revision: 3 } }, 2, () => true), /не сохранён/);
+assert.deepEqual(calls, [0, 2]);
+assert.deepEqual((await shared.load()).entries.find(e => e.id === installed.id), saved);
+
 // A failed migration leaves the old library available and untouched.
 nativeState.migrated = false;
 context.window.AndroidHost.migrateImportedLayers = () => false;

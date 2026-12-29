@@ -28,6 +28,7 @@ final class NativeWindMesh {
     private final float[] clipX = new float[144], clipY = new float[144];
     private final float[] clipAlpha = new float[144], clipSpeed = new float[144];
     private Result result;
+    private Reading reading;
     private NativeWindViewport viewport;
     private NativeWindViewport.Projection projection;
     private double targetX, targetY, viewX, viewY, height;
@@ -86,6 +87,7 @@ final class NativeWindMesh {
 
     void clear() {
         result = null;
+        reading = null;
         viewport = null;
         projection = null;
         cover = null;
@@ -95,9 +97,13 @@ final class NativeWindMesh {
         count = indexCount = 0;
     }
 
-    private void camera(Result data, NativeWindViewport view, boolean volumes) {
+    boolean hasDirection(float ratio) { return reading.hasDirection(result.level(), ratio); }
+
+    private void camera(Result data, NativeWindViewport view, boolean volumes, Reading wind) {
         boolean occlusion = volumes && view.tilt >= 1 && data.local();
-        if (data == result && viewport == view && pitched == occlusion) return;
+        // Projected ribbons cache gaps at sites without a reliable direction.
+        if (data == result && viewport == view && pitched == occlusion && reading.speed() == wind.speed()) return;
+        reading = wind;
         boolean sameField = result == data;
         result = data;
         viewport = view;
@@ -146,7 +152,8 @@ final class NativeWindMesh {
         this.mode = mode;
         this.moving = moving;
         if (night != dark) theme(dark);
-        camera(data, view, volumes);
+        camera(data, view, volumes, reading);
+        if (selected != null && !hasDirection(selected.path()[selected.anchor() + 3])) selected = null;
         now = metres / data.plan().grid().cell();
         boolean arrow = mode == Mode.ARROWS || !moving;
         double desired = arrow ? 37 : mode == Mode.SPEED ? 29 : 23;
@@ -186,6 +193,7 @@ final class NativeWindMesh {
         // readable even when little air reaches a sheltered yard. Its length is a
         // visual cue only and does not determine how far its head moves per second.
         int anchor = trail.anchor();
+        if (!hasDirection(path[anchor + 3])) return;
         float strength = Math.max(.09f, Math.min(2f, path[anchor + 3]));
         float zoom = scale;
         if (pitched) {

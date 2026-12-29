@@ -760,6 +760,7 @@ final class NativeGuidance {
         }
         LatLng point = fix == null ? new LatLng(request.latitude(), request.longitude())
             : new LatLng(fix.optDouble(1), fix.optDouble(0));
+        manualMove();
         map.easeCamera(NativeMapActivity.centerPoint(map,point, 15.7), 400);
     }
 

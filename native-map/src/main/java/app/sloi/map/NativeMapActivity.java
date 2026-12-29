@@ -277,10 +277,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
                         controls.setStatus("");
                         updateBuildings();
                         stops.update(map);
-                        if (platform != null && opening != null) {
-                            platform.open(opening);
-                            opening = null;
-                        }
+                        dispatchOpening();
                         if(integrated && systemTheme(getSharedPreferences("vulkan-map",MODE_PRIVATE))!=dark)
                             pendingReload=true;
                         if (pendingReload && resumed) { loadTheme(); return; }
@@ -498,9 +495,17 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        if (platform != null && ready) platform.open(intent); else opening = intent;
+        opening = intent;
+        dispatchOpening();
         rememberRenderer();
         accept(intent);
+    }
+
+    private void dispatchOpening() {
+        if (!ready || !resumed || platform == null || opening == null) return;
+        Intent intent = opening;
+        opening = null;
+        platform.open(intent);
     }
 
     private void accept(Intent intent) {
@@ -578,6 +583,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         resumed = true;
         if (mobility != null) mobility.resume();
         if (platform != null) platform.resume();
+        dispatchOpening();
         if (pendingReload && (ready || failed)) refreshMap();
         startPending();
     }

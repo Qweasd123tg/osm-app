@@ -39,25 +39,90 @@ final class NativeImportsStore {
         synchronized (LOCK) { return load().toString(); }
     }
 
-    String put(String record, boolean update) throws IOException {
+    String put(String record) throws IOException { return put(record, false); }
+
+    String put(String record, boolean settings) throws IOException {
+        return write(record, settings ? Edit.SETTINGS : Edit.INSTALL, 0);
+    }
+
+    String updatePackage(String record, int expectedRevision) throws IOException {
+        return write(record, Edit.UPDATE_PACKAGE, expectedRevision);
+    }
+
+    enum Edit { INSTALL, SETTINGS, UPDATE_PACKAGE }
+
+    private String write(String record, Edit edit, int expectedRevision) throws IOException {
         JSONObject normalized = normalize(parse(record, MAX_BYTES + 4096));
         synchronized (LOCK) {
             try {
                 JSONObject state = load();
-                JSONArray entries = state.getJSONArray("entries");
-                String id = normalized.getString("id");
-                int old = find(entries, id);
-                if (old >= 0 && !update && (normalized.has("extension") || entries.getJSONObject(old).has("extension")))
-                    throw new IOException("Такой слой уже установлен");
-                if (old < 0 && entries.length() >= MAX_LAYERS) throw new IOException("Можно сохранить не больше пяти слоёв");
-                entries.put(old < 0 ? entries.length() : old, normalized);
+                JSONObject entry = applyEdit(state.getJSONArray("entries"), normalized, edit, expectedRevision);
                 save(state);
-                return normalized.toString();
+                return entry.toString();
             } catch (JSONException invalid) { throw new IOException("Не удалось сохранить слой", invalid); }
         }
     }
 
-    String put(String record) throws IOException { return put(record, false); }
+    // Check again under LOCK, not just when showing the confirmation dialog. A stale
+    // settings panel must not roll back an update or recreate a deleted package.
+    static JSONObject applyEdit(JSONArray entries, JSONObject incoming, Edit edit, int expectedRevision)
+            throws IOException, JSONException {
+        String id = incoming.getString("id");
+        int index = find(entries, id);
+        JSONObject next = incoming;
+        if (index < 0) {
+            if (edit != Edit.INSTALL) throw new IOException("Слой уже удалён");
+            if (entries.length() >= MAX_LAYERS) throw new IOException("Можно сохранить не больше пяти слоёв");
+        } else {
+            JSONObject installed = entries.getJSONObject(index);
+            switch (edit) {
+                case INSTALL -> {
+                    if (installed.has("extension") || incoming.has("extension"))
+                        throw new IOException("Такой слой уже установлен");
+                }
+                case SETTINGS -> {
+                    if (revision(installed) != revision(incoming) || installed.has("extension") != incoming.has("extension"))
+                        throw new IOException("Слой изменился. Откройте его заново");
+                    copyDisplay(incoming, installed);
+                    next = installed;
+                }
+                case UPDATE_PACKAGE -> {
+                    int revision = checkUpdate(installed, incoming);
+                    if (revision != expectedRevision) throw new IOException("Слой изменился. Выберите файл заново");
+                    copyDisplay(installed, next);
+                }
+            }
+        }
+        entries.put(index < 0 ? entries.length() : index, next);
+        return next;
+    }
+
+    static int revision(JSONObject record) {
+        JSONObject metadata = record.optJSONObject("extension");
+        return metadata == null ? 0 : metadata.optInt("revision", 0);
+    }
+
+    static int checkUpdate(JSONObject installed, JSONObject incoming) throws IOException {
+        if (!installed.has("extension") || !incoming.has("extension") || !installed.optString("id").equals(incoming.optString("id")))
+            throw new IOException("Выберите пакет с тем же идентификатором");
+        int current = revision(installed);
+        if (revision(incoming) == 0) throw new IOException("Такой слой уже установлен. Для обновления нужна ревизия пакета");
+        if (revision(incoming) <= current) throw new IOException("Уже установлена ревизия " + current + ". Выберите более новую");
+        return current;
+    }
+
+    private static void copyDisplay(JSONObject from, JSONObject to) throws JSONException {
+        to.put("color", from.getString("color")).put("enabled", from.getBoolean("enabled"))
+            .put("opacity", from.getDouble("opacity"));
+        JSONObject source = from.optJSONObject("extension"), target = to.optJSONObject("extension");
+        if (source == null || target == null) return;
+        target.put("minZoom", source.getInt("minZoom"));
+        JSONObject a = source.optJSONObject("filter"), b = target.optJSONObject("filter");
+        if (a == null || b == null || !a.getString("property").equals(b.getString("property"))) return;
+        Object x = a.get("value"), y = b.get("value");
+        if (x.equals(y) || x instanceof Number n && y instanceof Number m && n.doubleValue() == m.doubleValue())
+            target.put("filterEnabled", source.getBoolean("filterEnabled"));
+    }
 
     boolean display(String json) throws IOException {
         JSONObject settings = parse(json, 4096);
@@ -200,16 +265,19 @@ final class NativeImportsStore {
         try {
             JSONObject record = new JSONObject().put("color", "#7856bd").put("enabled", true).put("opacity", .7);
             if ("SloiDataExtension".equals(raw.optString("type")) || filename.toLowerCase(Locale.ROOT).endsWith(".sloi.json")) {
-                if (!"SloiDataExtension".equals(raw.optString("type")) || raw.getInt("version") != 1) throw invalid();
+                if (!"SloiDataExtension".equals(raw.optString("type")) || !(raw.opt("version") instanceof Number version)
+                    || version.doubleValue() != 1) throw invalid();
                 String packageId = raw.getString("id");
                 JSONObject style = raw.optJSONObject("style");
                 JSONObject filter = raw.optJSONObject("filter");
-                JSONObject metadata = new JSONObject().put("id", packageId).put("description", raw.optString("description"))
-                    .put("attribution", raw.getString("attribution")).put("license", raw.optString("license"))
-                    .put("minZoom", style == null ? 13 : style.optInt("minZoom", 13))
-                    .put("filterEnabled", filter != null && filter.optBoolean("enabled", false));
+                if (raw.has("style") && style == null || raw.has("filter") && filter == null) throw invalid();
+                JSONObject metadata = new JSONObject().put("id", packageId).put("description", raw.opt("description"))
+                    .put("attribution", raw.get("attribution")).put("license", raw.opt("license"))
+                    .put("revision", raw.opt("revision"))
+                    .put("minZoom", style == null || style.isNull("minZoom") ? 13 : style.get("minZoom"))
+                    .put("filterEnabled", filter == null || filter.isNull("enabled") ? false : filter.get("enabled"));
                 if (filter != null) metadata.put("filter", filter);
-                record.put("id", "custom-extension-" + packageId).put("name", raw.getString("name"))
+                record.put("id", "custom-extension-" + packageId).put("name", raw.get("name"))
                     .put("data", raw.getJSONObject("data")).put("extension", metadata).put("opacity", .95);
                 if (style != null) record.put("color", style.optString("color", "#7856bd"));
             } else {
@@ -264,10 +332,17 @@ final class NativeImportsStore {
         Object zoom = payload.opt("minZoom"), enabled = payload.opt("filterEnabled");
         if (!(zoom instanceof Number number) || number.doubleValue() != number.intValue() || number.intValue() < 0 || number.intValue() > 19
             || !(enabled instanceof Boolean)) throw invalid();
+        String license = text(payload.has("license") ? payload.get("license") : "", 120, false);
+        if (payload.has("revision") && license.isEmpty()) throw new IOException("Для пакета с ревизией укажите лицензию");
         JSONObject result = new JSONObject().put("id", id).put("attribution", text(payload.get("attribution"), 180, true))
-            .put("description", text(payload.optString("description"), 400, false))
-            .put("license", text(payload.optString("license"), 120, false))
+            .put("description", text(payload.has("description") ? payload.get("description") : "", 400, false))
+            .put("license", license)
             .put("minZoom", number.intValue()).put("filterEnabled", enabled);
+        if (payload.has("revision")) {
+            if (!(payload.opt("revision") instanceof Number revision) || revision.intValue() < 1
+                    || revision.doubleValue() != revision.intValue()) throw new IOException("Ревизия должна быть целым числом от 1 до 2147483647");
+            result.put("revision", revision.intValue());
+        }
         if (payload.has("filter")) {
             JSONObject filter = payload.getJSONObject("filter");
             String property = filter.getString("property");

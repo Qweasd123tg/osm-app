@@ -5,6 +5,7 @@ import org.junit.Test;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import static org.junit.Assert.*;
@@ -82,6 +83,26 @@ public class LabLivePreviewTest {
         assertTrue(position.contains(tram.lon(),tram.lat()));
         assertTrue(position.east()-position.west()<.04);
         assertSame(visible,LabLivePreview.requestArea(visible,14,ordinary,null));
+    }
+
+    @Test public void olderRouteCannotReplaceMarkerOrCardBeforeFiltering() {
+        LabTransit.Vehicle bus26=new LabTransit.Vehicle("bus:1","526","bus","26","","",30.36,59.95,10,200);
+        LabTransit.Vehicle stale10=vehicle("bus:1","510","bus","10");
+        LabTransit.Vehicle gone=vehicle("bus:2","510","bus","10");
+        List<LabTransit.Vehicle> rows=LabVehicles.snapshot(Arrays.asList(bus26,gone),Collections.singletonList(stale10));
+        assertEquals(Collections.singletonList(bus26),rows);
+        LabLivePreview.Selection only26=new LabLivePreview.Selection(true,true,false,false,set("bus:26"),null,null,set());
+        LabLivePreview.Selection only10=new LabLivePreview.Selection(true,true,false,false,set("bus:10"),null,null,set());
+        assertTrue(only26.matches(rows.get(0)));
+        assertFalse(only10.matches(rows.get(0)));
+
+        LabTransit.Vehicle newer10=new LabTransit.Vehicle("bus:1","510","bus","10","","",30.37,59.96,20,300);
+        LabTransit.Vehicle invalid=new LabTransit.Vehicle("bus:1","510","bus","10","","",Double.NaN,59.96,20,400);
+        assertEquals(rows,LabVehicles.snapshot(Collections.emptyList(), Arrays.asList(bus26,invalid,stale10)));
+        rows=LabVehicles.snapshot(rows,Collections.singletonList(newer10));
+        assertEquals(Collections.singletonList(newer10),rows);
+        assertTrue(only10.matches(rows.get(0)));
+        assertFalse(only26.matches(rows.get(0)));
     }
 
     @Test public void selectionRetainsIdentityWhenLatestFixOmitsLabels() {

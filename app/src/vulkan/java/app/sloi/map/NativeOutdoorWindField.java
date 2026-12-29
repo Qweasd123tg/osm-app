@@ -1,5 +1,7 @@
 package app.sloi.map;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.function.IntSupplier;
 
@@ -99,8 +101,13 @@ final class NativeOutdoorWindField {
     // Relative to the incident speed at the same height. Keep the old inspector's bands.
     static int band(double ratio) { return ratio < .66 ? 0 : ratio < 1.14 ? 1 : 2; }
 
+    // Worker-local. A completed solve outlives cancellation of any one slice.
+    record Solved(Field volume, NativeWindWalls index, List<Footprint> obstacles,
+                  double from, boolean economy) {}
+    private Solved solved;
     private Result previous, street;
-    private List<Footprint> obstacles;
+
+    Solved solved() { return solved; }
 
     Result build(Plan plan, double from, List<Footprint> buildings) throws InterruptedException {
         return build(plan, from, buildings, Paths.BOTH);
@@ -118,25 +125,29 @@ final class NativeOutdoorWindField {
     Result build(Plan plan, double from, List<Footprint> buildings, Paths paths, IntSupplier chooseLevel)
             throws InterruptedException {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-        boolean same = previous != null && previous.plan.grid().equals(plan.grid()) && buildings.equals(obstacles);
-        boolean reuse = same && previous.from == from && previous.plan.economy() == plan.economy();
         var grid = plan.grid();
-        Field volume;
-        if (reuse) volume = previous.volume;
-        else {
+        boolean same = solved != null && solved.volume.grid().equals(grid) && buildings.equals(solved.obstacles);
+        if (!same || solved.from != from || solved.economy != plan.economy()) {
+            var index = same ? solved.index : new NativeWindWalls(grid, buildings);
             var scene = NativeOutdoorWindSolver.raster(grid, buildings);
-            volume = model == Model.CLASSIC
+            Field volume = model == Model.CLASSIC
                 ? NativeWindClassic.solve(scene, from, plan.economy() ? 18 : 28)
                 : NativeOutdoorWindSolver.solve(scene, from, plan.economy() ? 18 : 34);
+            var obstacles = same ? solved.obstacles : Collections.unmodifiableList(new ArrayList<>(buildings));
+            solved = new Solved(volume, index, obstacles, from, plan.economy());
+            street = null;
         }
-        var index = same ? previous.walls : new NativeWindWalls(grid, buildings);
+        Field volume = solved.volume;
         // A tap during projection only changes which of the eight slices
         // needs trajectories. Read the choice once, just before tracing.
         int level = chooseLevel.getAsInt();
         if (level < 0 || level >= NativeOutdoorWindSolver.LEVEL_COUNT) throw new IllegalArgumentException("level");
-        Result cached = !reuse ? null : previous.level == level ? previous : level == 0 ? street : null;
+        // An older result can still seed line placement, never supply paths or
+        // ratios for a newly solved volume whose first trace was cancelled.
+        Result cached = previous != null && previous.volume == volume && previous.level == level
+            ? previous : level == 0 ? street : null;
         boolean samePlan = cached != null && cached.plan.equals(plan);
-        NativeWindWalls walls = cached != null ? cached.walls : index.slice(level);
+        NativeWindWalls walls = cached != null ? cached.walls : solved.index.slice(level);
         var model = cached != null ? cached.model : volume.slice(level);
         // Build only the path family visible in this mode. The first switch
         // to the other family reuses the solved velocities, walls and tint.
@@ -160,10 +171,8 @@ final class NativeOutdoorWindField {
         byte[] ratios = cached != null ? cached.ratios : speeds(model, walls);
         var result = new Result(plan, from, model, walls, trails, ratios, lines, level, volume);
         // Retain the street view for Back, not eight separate sets of paths.
-        if (!reuse) street = null;
         if (level == 0) street = result;
         previous = result;
-        obstacles = buildings;
         return result;
     }
 

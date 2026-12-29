@@ -44,13 +44,17 @@
   }
 
   function normalizeMetadata(value) {
-    const { id, description, attribution, license, minZoom, filter, filterEnabled } = object(value, "Расширение");
+    const { id, revision, description, attribution, license, minZoom, filter, filterEnabled } = object(value, "Расширение");
     storageId(id);
+    if (revision !== undefined && (!Number.isInteger(revision) || revision < 1 || revision > 2147483647)) {
+      throw new Error("Ревизия должна быть целым числом от 1 до 2147483647");
+    }
     const metadata = {
       id,
       description: line(description, "Описание", 400),
       attribution: line(attribution, "Источник данных", 180, true),
-      license: line(license, "Лицензия", 120),
+      license: line(license, "Лицензия", 120, revision !== undefined),
+      ...(revision !== undefined ? { revision } : {}),
       ...normalizeSettings({ minZoom, filterEnabled }, Boolean(filter)),
     };
     if (filter !== undefined) {
@@ -84,6 +88,7 @@
     const filterEnabled = data.filter === undefined ? false : object(data.filter, "Фильтр").enabled ?? false;
     const extension = normalizeMetadata({
       id: data.id,
+      revision: data.revision,
       description: data.description,
       attribution: data.attribution,
       license: data.license,
@@ -98,6 +103,17 @@
       data: data.data,
       extension,
     };
+  }
+
+  function confirmUpdate(current, next) {
+    function summary({ name, extension, featureCount, bounds }) {
+      const revision = extension.revision ? `ревизия ${extension.revision}` : "без ревизии";
+      const area = bounds.map(point => `[${point.map(value => value.toFixed(4)).join(", ")}]`).join(" — ");
+      return `«${name}», ${revision}\nИсточник: ${extension.attribution}\nЛицензия: ${extension.license || "не указана"}`
+        + `\nОбъектов: ${featureCount}\nГраницы (долгота, широта): ${area}`;
+    }
+    return root.confirm(`Обновить слой?\n\nСейчас: ${summary(current)}\n\nПосле обновления: ${summary(next)}`
+      + "\n\nНастройки показа сохранятся. Если правило фильтра изменилось, применится настройка из файла.");
   }
 
   function attributionHtml(extension) {
@@ -259,6 +275,7 @@
   }
 
   root.SloiDataExtension = Object.freeze({
-    prepareImport, normalizeMetadata, normalizeSettings, storageId, attributionHtml, applyToMap, nearestVisiblePoint, controls,
+    prepareImport, confirmUpdate, normalizeMetadata, normalizeSettings, storageId, attributionHtml,
+    applyToMap, nearestVisiblePoint, controls,
   });
 })(typeof window !== "undefined" ? window : globalThis);

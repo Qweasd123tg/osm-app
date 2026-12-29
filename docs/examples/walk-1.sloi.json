@@ -1,0 +1,54 @@
+{
+  "type": "SloiDataExtension",
+  "version": 1,
+  "revision": 1,
+  "id": "walk-demo",
+  "name": "Прогулка · пример",
+  "attribution": "Слои · условные данные",
+  "license": "CC0-1.0",
+  "style": {
+    "color": "#296869",
+    "minZoom": 13
+  },
+  "data": {
+    "type": "FeatureCollection",
+    "features": [
+      {
+        "type": "Feature",
+        "properties": {
+          "name": "Старт"
+        },
+        "geometry": {
+          "type": "Point",
+          "coordinates": [
+            30.318,
+            59.94
+          ]
+        }
+      },
+      {
+        "type": "Feature",
+        "properties": {
+          "name": "Прогулка"
+        },
+        "geometry": {
+          "type": "LineString",
+          "coordinates": [
+            [
+              30.318,
+              59.94
+            ],
+            [
+              30.322,
+              59.941
+            ],
+            [
+              30.324,
+              59.94
+            ]
+          ]
+        }
+      }
+    ]
+  }
+}

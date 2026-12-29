@@ -54,6 +54,34 @@ public final class NativeSkateRoadsTest {
         assertEquals(ROAD,other.first().part().tags());
     }
 
+    @Test public void junctionSwitchFollowsOverlappingBranchFragments() {
+        var avenue = part(ROAD,-200,0,200,0);
+        var near = part(CROSS,0,0,0,100);
+        var far = part(CROSS,0,80,0,240);
+        var parts = List.of(avenue,near,far);
+        var start = preview(p(0,0),parts);
+        assertNotNull(start);
+        assertEquals(ROAD,start.first().part().tags());
+        for (int y : new int[]{50,200}) {
+            var result = refine(start,p(0,y),parts);
+            assertNotNull(result);
+            assertEquals(CROSS,result.first().part().tags());
+            assertEquals(0,distance(p(0,0),result.points().get(0)),.01);
+            assertEquals(y,length(result.points()),.01);
+        }
+    }
+
+    @Test public void junctionSwitchStillRequiresContinuousSameLevelBranchAndSharedVertex() {
+        var avenue = part(ROAD,-200,0,200,0);
+        var far = part(CROSS,0,80,0,240);
+        for (var near : List.of(part(CROSS,0,0,0,79),part(BRIDGE,0,0,0,100),part(CROSS,0,-50,0,100))) {
+            var parts = List.of(avenue,near,far);
+            var start = preview(p(0,0),parts);
+            assertNotNull(start);
+            assertNull(refine(start,p(0,200),parts));
+        }
+    }
+
     @Test public void noSwitchFromAFirstTapAwayFromTheJunction() {
         var avenue = part(ROAD,-200,0,0,0,150,0);
         var branch = part(CROSS,0,0,0,180);
@@ -115,6 +143,39 @@ public final class NativeSkateRoadsTest {
         assertNotNull(valid);
         assertEquals(9900,length(valid.points()),.02);
         assertNull(refine(start,p(10010,0),List.of(longRoad)));
+    }
+
+    @Test public void closedLineTakesShortArcRegardlessOfFirstVertexAndDirection() {
+        var square = part(ROAD,0,0,100,0,100,100,0,100,0,0);
+        var reversed = part(ROAD,0,0,0,100,100,100,100,0,0,0);
+        var rotated = part(ROAD,100,0,100,100,0,100,0,0,100,0);
+        for (var loop : List.of(square,reversed,rotated)) {
+            var parts = List.of(loop);
+            for (boolean backward : new boolean[]{false,true}) {
+                var from = backward ? p(0,5) : p(5,0);
+                var to = backward ? p(5,0) : p(0,5);
+                var start = preview(from,parts);
+                assertNotNull(start);
+                var result = refine(start,to,parts);
+                assertNotNull(result);
+                assertEquals(10,length(result.points()),.01);
+                assertEquals(3,result.points().size());
+                assertEquals(0,distance(from,result.points().get(0)),.01);
+                assertEquals(0,distance(p(0,0),result.points().get(1)),.01);
+                assertEquals(0,distance(to,result.points().get(2)),.01);
+            }
+        }
+    }
+
+    @Test public void closedLineChecksLengthLimitsOnTheWholeShortArc() {
+        var parts = List.of(part(ROAD,0,0,6000,0,6000,6000,0,6000,0,0));
+        var start = preview(p(.25,0),parts);
+        assertNotNull(start);
+        var valid = refine(start,p(0,5),parts);
+        assertNotNull(valid);
+        assertEquals(5.25,length(valid.points()),.01);
+        assertNull(refine(start,p(0,.25),parts));
+        assertNull(refine(start,p(6000,6000),parts));
     }
 
     @Test public void storesLongStraightLineWithFewerThan128Points() {

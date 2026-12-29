@@ -474,10 +474,11 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         sheet.onDismiss(() -> { if (layerPage==sheet) layerPage=null; });
         sheet.headerAction("Настройки",this::settings);
         sheet.section("Расширения");
-        sheet.item("Маршруты Петербурга","",mobility.lineSelected(),places::transportSearch,on->{
+        Runnable searchRoutes=()->places.transportSearch(()->layers(true));
+        sheet.item("Маршруты Петербурга","",mobility.lineSelected(),searchRoutes,on->{
             if (on) {
                 sheet.dismiss();
-                places.transportSearch();
+                searchRoutes.run();
             } else mobility.hideLine();
             layerSettingsChanged();
         });
@@ -576,15 +577,18 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     private void offlinePage(){offline.menu(()->settings(true));}
     private void interfacePage(){
         NativeSheet sheet=new NativeSheet(screen,"Интерфейс и карта",()->settings(true));
-        if (BuildConfig.SLOI_SLINT) sheet.setting("Интерфейс Slint",screen.controls().useDock(),on->{
-            prefs.edit().putBoolean("slint",on).apply();
-            screen.controls().configureDock();
-            screen.controls().invalidate();
-            if(on&&!screen.controls().useDock())
-                Toast.makeText(screen,"Для текущих настроек доступности включён интерфейс Android",Toast.LENGTH_SHORT).show();
-            sheet.dismiss();
-            interfacePage();
-        });
+        if (BuildConfig.SLOI_SLINT) {
+            boolean slint=prefs.getBoolean("slint",true);
+            sheet.setting("Интерфейс Slint",slint,on->{
+                prefs.edit().putBoolean("slint",on).apply();
+                screen.controls().configureDock();
+                screen.controls().invalidate();
+                sheet.dismiss();
+                interfacePage();
+            });
+            if (slint && !screen.controls().useDock())
+                sheet.note("Временно используется интерфейс Android. Так бывает при включённом TalkBack или крупном шрифте.");
+        }
         sheet.group(new String[]{"Классическая карта","Проверить плавность карты"},
             new String[]{"MAP","CLOCK"},screen::classic,screen::toggleBenchmark);
         sheet.note("Слои "+BuildConfig.VERSION_NAME+" · MapLibre Native Vulkan");
@@ -600,7 +604,8 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         List<Runnable> actions=new java.util.ArrayList<>();
         java.util.Collections.addAll(titles,"Маршруты Петербурга","Транспорт сейчас","Метро Петербурга","Тени");
         java.util.Collections.addAll(marks,"ROUTE","CITYBUS","METRO","SHADOW");
-        actions.add(places::transportSearch);actions.add(()->liveOptions(()->extensions(true)));
+        actions.add(()->places.transportSearch(()->extensions(true)));
+        actions.add(()->liveOptions(()->extensions(true)));
         actions.add(()->metro.menu(()->extensions(true),this::layerSettingsChanged));
         actions.add(()->shadowOptions(()->extensions(true),false));
         if (outdoor.windAvailable()) { titles.add("Ветер");marks.add("WIND");actions.add(()->outdoor.wind(()->extensions(true))); }
@@ -621,8 +626,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
 
     private void extensionDownload(String apk) {
         try {
-            Uri uri=Uri.parse("https://github.com/Qweasd123tg/osm-app/releases/download/v"
-                + BuildConfig.VERSION_NAME + "/" + apk);
+            Uri uri=Uri.parse("https://github.com/Qweasd123tg/osm-app/releases/download/v0.7.38/" + apk);
             screen.startActivity(new Intent(Intent.ACTION_VIEW,uri));
         } catch (android.content.ActivityNotFoundException | SecurityException failure) {
             Toast.makeText(screen,"Не удалось открыть ссылку GitHub",Toast.LENGTH_SHORT).show();

@@ -136,6 +136,27 @@ final class LabVehicles {
         return tint == null ? LabTransit.color(type) : String.format(java.util.Locale.ROOT,"#%06x",tint & 0xffffff);
     }
 
+    // Resolve fixes before filtering. Only IDs in this viewport packet survive.
+    static List<LabTransit.Vehicle> snapshot(List<LabTransit.Vehicle> previous, List<LabTransit.Vehicle> packet) {
+        if (packet == previous || packet.isEmpty()) return packet;
+        Map<String, LabTransit.Vehicle> next = new LinkedHashMap<>();
+        for (LabTransit.Vehicle row : packet) {
+            if (valid(row)) next.merge(row.id(), row, LabVehicles::latest);
+        }
+        for (LabTransit.Vehicle old : previous) {
+            LabTransit.Vehicle row = next.get(old.id());
+            if (row != null) next.put(old.id(), latest(old, row));
+        }
+        return new ArrayList<>(next.values());
+    }
+
+    private static LabTransit.Vehicle latest(LabTransit.Vehicle old, LabTransit.Vehicle row) {
+        if (row.observedAt() < old.observedAt()) return old;
+        // Repeated fixes must not move the marker or restart its animation.
+        if (row.observedAt() == old.observedAt() && sameLine(old, row)) return old;
+        return row;
+    }
+
     void update(List<LabTransit.Vehicle> vehicles) {
         if (closed) return;
         long now = SystemClock.uptimeMillis();
@@ -145,12 +166,7 @@ final class LabVehicles {
             if (!valid(vehicle)) continue;
             Track previous = tracks.get(vehicle.id());
             Track track;
-            if (previous != null && (vehicle.observedAt() < previous.target.observedAt()
-                    || vehicle.equals(previous.target))) {
-                track = previous;
-            } else if (previous != null && vehicle.observedAt() == previous.target.observedAt()
-                    && sameLine(previous.target, vehicle)) {
-                // Repeated fixes must not move the marker or restart its animation.
+            if (previous != null && latest(previous.target, vehicle) == previous.target) {
                 track = previous;
             } else {
                 track = new Track(vehicle, previous, now, Objects.equals(selected, vehicle.id()));
@@ -182,7 +198,7 @@ final class LabVehicles {
         return count;
     }
 
-    String hit(MapLibreMap map, PointF screen) {
+    LabTransit.Vehicle hit(MapLibreMap map, PointF screen) {
         Pressed saved = pressed;
         pressed = null;
         if (!layerVisible(map)) return null;
@@ -191,9 +207,10 @@ final class LabVehicles {
                 && Math.hypot(screen.x - saved.x(), screen.y - saved.y()) <= 8 * density) {
             // A vehicle may travel beyond the hit box before Android delivers
             // the confirmed single tap. Preserve only the original short hit.
-            return saved.id();
+            return tracks.get(saved.id()).target;
         }
-        return hitRendered(map, screen);
+        Track hit = tracks.get(hitRendered(map, screen));
+        return hit == null ? null : hit.target;
     }
 
     void remember(MapLibreMap map, PointF point) {

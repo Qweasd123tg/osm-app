@@ -509,17 +509,17 @@ final class LabMobility {
     }
 
     private void setPositions(List<Vehicle> rows) {
-        positions = rows;
+        positions = LabVehicles.snapshot(positions, rows);
         // Selection belongs to the card, not to the current viewport packet.
         // Keep the last known fleet and registration identifiers if a newer
         // packet omits them, and never adopt a different service.
         if(scene==null&&selected!=null) {
-            for(Vehicle v:rows)if(LabLivePreview.sameVehicle(selected,v))
+            for(Vehicle v:positions)if(LabLivePreview.sameVehicle(selected,v))
                 selected=LabLivePreview.mergeSelected(selected,v);
         }
         LabLivePreview.Selection selection=vehicleSelection();
-        List<Vehicle> display = new ArrayList<>(rows.size());
-        for(Vehicle v:rows) {
+        List<Vehicle> display = new ArrayList<>(positions.size());
+        for(Vehicle v:positions) {
             if(scene!=null||selection.matches(v)) {
                 display.add(scene==null&&LabLivePreview.sameVehicle(selected,v)?selected:v);
             }
@@ -531,8 +531,6 @@ final class LabMobility {
             :"Транспорт выкл.");
         if(selected!=null&&scene==null&&!filters)card();
     }
-
-    private boolean matches(Vehicle v) { return vehicleSelection().matches(v); }
 
     private void label(String text) {
         feedLabel = text;
@@ -553,19 +551,17 @@ final class LabMobility {
         if (pickEndpoint!=0) { setEndpoint(pickEndpoint==1,point,null); return true; }
         if (platform != null && platform.pick(point)) return true;
         if (trip && (a == null || b == null)) { choose(point); return true; }
-        String id = markers.hit(map, map.getProjection().toScreenLocation(point));
-        if (id != null) {
-            for (Vehicle v : positions) if (id.equals(v.id()) && matches(v)) {
-                if(platform!=null && platform.inspectVehicle(v,v.routeId().equals(lineId)?line:null,navigating))return true;
-                if (LabLivePreview.sameVehicle(selected,v) && !filters) { controls.expandPanel(); card(); return true; }
-                if(platform!=null)platform.beforeTrip();
-                reset();
-                selected = v;
-                markers.select(id);
-                if (v.routeId().isEmpty()) { error = "Нет схемы линии"; render(); card(); }
-                else requestPath();
-                return true;
-            }
+        Vehicle v = markers.hit(map, map.getProjection().toScreenLocation(point));
+        if (v != null && vehicleSelection().matches(v)) {
+            if(platform!=null && platform.inspectVehicle(v,v.routeId().equals(lineId)?line:null,navigating))return true;
+            if (LabLivePreview.sameVehicle(selected,v) && !filters) { controls.expandPanel(); card(); return true; }
+            if(platform!=null)platform.beforeTrip();
+            reset();
+            selected = v;
+            markers.select(v.id());
+            if (v.routeId().isEmpty()) { error = "Нет схемы линии"; render(); card(); }
+            else requestPath();
+            return true;
         }
         if (platform != null && line != null) {
             LabTransit.Stop stop = path.hitStop(map,point);

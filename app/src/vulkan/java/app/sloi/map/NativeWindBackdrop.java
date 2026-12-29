@@ -17,6 +17,7 @@ import static app.sloi.map.NativeOutdoorWindField.Reading;
 import static app.sloi.map.NativeOutdoorWindField.Result;
 import static app.sloi.map.NativeOutdoorWindMotion.Trail;
 import static app.sloi.map.NativeWindMesh.Mode;
+import static app.sloi.map.NativeWindMesh.Pass;
 
 /**
  * The camera transforms the base paths and the city in the same MapLibre
@@ -32,7 +33,21 @@ final class NativeWindBackdrop {
         t.setPriority(Thread.NORM_PRIORITY - 1);
         return t;
     });
-    private record Key(Result field, Trail selected, Mode mode, boolean dark, boolean motion) {}
+    record Key(Result field, Trail selected, Mode mode, boolean dark, boolean motion, double speed) {}
+
+    enum State {
+        PENDING, FIXED, ANIMATED, FALLBACK;
+
+        Pass canvasPass(boolean gesture) {
+            return switch (this) {
+                case PENDING -> gesture ? null : Pass.FULL;
+                case FIXED -> null;
+                case ANIMATED -> gesture ? null : Pass.LIGHT;
+                case FALLBACK -> Pass.FULL;
+            };
+        }
+    }
+
     private Key requested;
     private Future<?> job;
     private Style style;
@@ -54,7 +69,11 @@ final class NativeWindBackdrop {
     }
 
     boolean anchored() { return installed && raster.visible(); }
-    boolean lights() { return anchored() && requested.motion; }
+    State state() {
+        if (job != null) return State.PENDING;
+        if (!anchored()) return State.FALLBACK;
+        return requested.motion ? State.ANIMATED : State.FIXED;
+    }
 
     void update(Result field, Reading wind, Mode mode, boolean night, boolean motion,
                 Trail selected, double zoom, float density) {
@@ -63,8 +82,9 @@ final class NativeWindBackdrop {
             clear();
             return;
         }
-        if (requested != null && requested.field == field && requested.selected == selected
-                && requested.mode == mode && requested.dark == night && requested.motion == motion) return;
+        // Speed can change which anchors have a direction without a new solve.
+        Key task = new Key(field, selected, mode, night, motion, wind.speed());
+        if (task.equals(requested)) return;
         cancel();
         try {
             raster.visible(false);
@@ -72,7 +92,6 @@ final class NativeWindBackdrop {
             fallback(invalid);
             return;
         }
-        Key task = new Key(field, selected, mode, night, motion);
         requested = task;
         job = worker.submit(() -> {
             try {
@@ -80,8 +99,12 @@ final class NativeWindBackdrop {
                 if (Thread.interrupted()) return;
                 Bitmap pixels = render(task, area, wind);
                 if (!Thread.interrupted()) main.post(() -> publish(task, area, pixels));
-            } catch (RuntimeException | OutOfMemoryError invalid) {
-                main.post(() -> { if (requested == task) fallback(invalid); });
+            } catch (RuntimeException | OutOfMemoryError | LinkageError invalid) {
+                main.post(() -> {
+                    if (requested != task) return;
+                    fallback(invalid);
+                    changed.run();
+                });
             }
         });
     }
