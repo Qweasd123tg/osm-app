@@ -1,7 +1,9 @@
 package app.sloi.map;
 
-import android.app.Activity;
-import android.widget.CheckBox;
+import android.graphics.Color;
+import android.graphics.PointF;
+import android.graphics.drawable.GradientDrawable;
+import android.view.Gravity;
 import android.content.DialogInterface;
 import android.os.Handler;
 import android.os.Looper;
@@ -18,8 +20,11 @@ import org.maplibre.android.camera.CameraUpdateFactory;
 import org.maplibre.android.geometry.LatLng;
 import org.maplibre.android.geometry.LatLngBounds;
 import org.maplibre.android.maps.MapLibreMap;
+import org.maplibre.android.maps.MapView;
 import org.maplibre.android.maps.Style;
+import org.maplibre.android.tile.TileOperation;
 import org.maplibre.android.style.layers.LineLayer;
+import org.maplibre.android.style.layers.CircleLayer;
 import org.maplibre.android.style.sources.GeoJsonSource;
 import org.maplibre.android.style.sources.VectorSource;
 import org.maplibre.geojson.Feature;
@@ -36,6 +41,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.Consumer;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -52,41 +58,63 @@ final class NativeOutdoor {
     private static final String[] QUALITY = {"smooth", "rough", "bad"};
     private static final String[] QUALITY_LABELS = {"Ровное", "Шероховатое", "Плохое"};
     private static final String[] COLORS = {"#208b61", "#c66c13", "#d84963"};
-    private final Activity activity;
+    private final NativeMapActivity activity;
     private final MapLibreMap map;
     private final InstalledExtensions installed;
     private final ExtensionStateStore storage;
     private final NativeWindLayer windLayer;
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Runnable roadsReady = this::refreshRoads;
+    private final MapView.OnTileActionListener onTile = (op, x, y, z, wrap, zoom, source) -> {
+        if (op == TileOperation.EndParse && "openmaptiles".equals(source)) {
+            main.removeCallbacks(roadsReady);
+            main.postDelayed(roadsReady,170);
+        }
+    };
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private Style style;
     private boolean dark;
     private GeoJsonSource skateSource, draftSource;
     private boolean resumed, closed, skateEnabled, editing;
-    private boolean skateInstalled, windInstalled;
+    private boolean skateInstalled, windInstalled, cataloguePending, skateOverview;
     private int skateDistance;
     private Boolean skateVisible;
     private SlintAlert dialog;
     private Future<?> roadTask, rememberTask;
-    private int skateGeneration;
+    private final NativeSkateDraft history = new NativeSkateDraft();
+    private final NativeSkateStore skateStore;
+    private final NativeSkatePanel panel;
+    private final NativeModuleState modules;
+    private final Runnable layersChanged, packagesChanged, prepareEditor;
+    private final Consumer<Runnable> chooseDistance;
+    private NativeSheet skatePage;
+    private LatLng queuedTap;
+    private String pickError;
+    private int reviewQuality = -1;
+    private String reviewNote = "";
     private String roadSignature = "", lastSkate = "", draftJson = "";
-    private NativeOutdoorRoads.Selection draft;
     private JSONObject original;
     private final Map<NativeOutdoorRoads.Part, NativeOutdoorRoads.Part> remembered = new LinkedHashMap<>();
     private int rememberedPoints;
 
-    NativeOutdoor(NativeMapActivity activity, MapLibreMap map, ExtensionStateStore storage, NativeWindLayer windLayer) {
+    NativeOutdoor(NativeMapActivity activity, MapLibreMap map, ExtensionStateStore storage,
+                  NativeWindLayer windLayer, Runnable layersChanged, Runnable packagesChanged,
+                  Runnable prepareEditor, Consumer<Runnable> chooseDistance) {
         this.activity = activity;
         this.map = map;
         this.storage = storage;
         this.windLayer = windLayer;
+        this.layersChanged = layersChanged;
+        this.packagesChanged = packagesChanged;
+        this.prepareEditor = prepareEditor;
+        this.chooseDistance = chooseDistance;
+        modules = new NativeModuleState(activity);
+        skateStore = new NativeSkateStore(storage);
+        panel = new NativeSkatePanel(activity, this::clearDraft, () -> revise(true),
+            () -> revise(false), this::reviewDraft);
         installed = new InstalledExtensions(activity);
         readSettings();
-    }
-
-    private static JSONObject object(String raw, String member) throws JSONException {
-        if (raw != null) return new JSONObject(raw);
-        return new JSONObject().put("version", 1).put(member, new JSONObject());
+        installed.watch(this::packagesUpdated);
     }
 
     private void readSettings() {
@@ -94,29 +122,32 @@ final class NativeOutdoor {
             JSONObject packages = new JSONObject(installed.installedJson());
             skateInstalled = packages.has("skate");
             windInstalled = packages.has("wind");
-            JSONObject modules = object(storage.read(ExtensionStateStore.MODULES_KEY), "modules").getJSONObject("modules");
-            JSONObject skate = modules.optJSONObject("skate");
-            skateEnabled = skateInstalled && skate != null && skate.optBoolean("enabled");
-        } catch (JSONException ignored) { }
+        } catch (JSONException invalid) { return; }
+        if (!skateInstalled) {
+            if (skatePage != null) skatePage.dismiss();
+            if (dialog != null) dialog.dismiss();
+            if (editing) clearDraft();
+        }
         windLayer.installed(windInstalled);
+        boolean windSaved = modules.disableMissing("wind", windInstalled);
+        if (!modules.disableMissing("skate", skateInstalled) || !windSaved)
+            toast("Не удалось сохранить настройки расширений");
+        skateEnabled = skateInstalled && modules.enabled("skate", false);
     }
 
-    private void saveSettings(String module, boolean enabled) {
-        try {
-            for (int attempt = 0; attempt < 3; attempt++) {
-                String old = storage.read(ExtensionStateStore.MODULES_KEY);
-                JSONObject root = object(old, "modules");
-                JSONObject modules = root.getJSONObject("modules");
-                JSONObject entry = modules.optJSONObject(module);
-                if (entry == null) entry = new JSONObject().put("settings", new JSONObject());
-                entry.put("enabled", enabled);
-                modules.put(module, entry);
-                int result = storage.compareAndSet(ExtensionStateStore.MODULES_KEY, old, root.toString());
-                if (result == 1) return;
-                if (result < 0) break;
-            }
-        } catch (JSONException ignored) { }
-        toast("Не удалось сохранить настройки слоя");
+    private void packagesUpdated() {
+        if (closed) return;
+        boolean hadWind = windInstalled, hadSkate = skateInstalled;
+        readSettings();
+        cataloguePending |= hadWind != windInstalled || hadSkate != skateInstalled;
+        if (!resumed) return;
+        renderSkate();
+        skateControls();
+        idle();
+        if (cataloguePending) {
+            cataloguePending = false;
+            packagesChanged.run();
+        }
     }
 
     boolean windEnabled() { return windLayer.enabled(); }
@@ -128,7 +159,7 @@ final class NativeOutdoor {
         if(resumed&&!closed&&skateEnabled)startDraft(null);
     }
     private void skateControls() {
-        if(activity instanceof NativeMapActivity screen)screen.controls().skateAction(skateEnabled,editing);
+        activity.controls().skateAction(skateEnabled,editing);
     }
 
     void windEnabled(boolean on) { windLayer.enabled(on); }
@@ -137,18 +168,25 @@ final class NativeOutdoor {
     boolean windBack() { return windLayer.back(); }
     void reserveChipSpace(boolean reserved) { windLayer.reserveChipSpace(reserved); }
 
-    void skateEnabled(boolean on) {
+    boolean skateEnabled(boolean on) {
         boolean next = on && skateInstalled;
-        if (skateEnabled == next) return;
+        if (skateEnabled == next) return true;
+        if (!modules.save("skate", next, null)) {
+            toast("Не удалось сохранить настройки покрытия");
+            return false;
+        }
         skateEnabled = next;
+        skateOverview = false;
         if (!next) clearDraft();
         else skateControls();
-        saveSettings("skate", next);
         renderSkate();
+        layersChanged.run();
+        return true;
     }
 
     void distances(int wind, int skate) {
         windLayer.distance(wind);
+        if (skateDistance != skate) skateOverview = false;
         skateDistance = Math.max(-1, Math.min(20000, skate));
         updateSkateVisibility();
         idle();
@@ -161,9 +199,15 @@ final class NativeOutdoor {
                 * 40075016.68557849 / (512 * Math.pow(2, camera.zoom)) * 100;
     }
 
+    void manualMove() {
+        // A deliberate overview of a long saved path may exceed the user's
+        // scale threshold. Restore it at the next ordinary map movement.
+        skateOverview = false;
+    }
+
     private void updateSkateVisibility() {
         if (style == null) return;
-        boolean visible = skateEnabled && (skateDistance <= 0 || scale() <= skateDistance);
+        boolean visible = skateEnabled && (skateOverview || skateDistance <= 0 || scale() <= skateDistance);
         if (skateVisible != null && skateVisible == visible) return;
         skateVisible = visible;
         for (String id : new String[]{SKATE_ROAD, SKATE_WALK}) {
@@ -192,9 +236,14 @@ final class NativeOutdoor {
             guides.setMinZoom(14);
             style.addLayer(guides);
         }
-        style.addLayer(new LineLayer(DRAFT_LAYER, DRAFT_SOURCE).withProperties(
+        style.addLayer(new LineLayer(DRAFT_LAYER, DRAFT_SOURCE).withFilter(has("path")).withProperties(
             lineColor("#347bdd"), lineWidth(6f), lineCap("round"), lineJoin("round")));
+        style.addLayer(new CircleLayer(DRAFT_LAYER + "-points", DRAFT_SOURCE)
+            .withFilter(has("marker")).withProperties(circleRadius(5.5f),
+                circleColor(dark ? "#a8c7fa" : "#104994"),
+                circleStrokeColor(dark ? "#1b2943" : "#ffffff"), circleStrokeWidth(2f)));
         windLayer.attach(style, dark);
+        if (editing) refreshPanel();
         skateVisible = null;
         lastSkate = draftJson = "";
         roadSignature = "";
@@ -207,33 +256,31 @@ final class NativeOutdoor {
         windLayer.detach();
         style = null;
         skateSource = draftSource = null;
-        skateGeneration++;
-        if (roadTask != null) roadTask.cancel(true);
-        cancelRemember();
+        stopPick();
     }
 
     void resume() {
         if (closed) return;
         resumed = true;
-        readSettings();
+        packagesUpdated();
         windLayer.resume();
-        if (!skateInstalled) clearDraft();
-        renderSkate();
-        idle();
+        if (editing) refreshPanel();
     }
 
     void pause() {
         resumed = false;
         windLayer.pause();
-        if (roadTask != null) roadTask.cancel(true);
-        cancelRemember();
-        skateGeneration++;
+        stopPick();
     }
 
     void close() {
         if (closed) return;
         pause();
         closed = true;
+        installed.unwatch();
+        if (editing) activity.mapView().removeOnTileActionListener(onTile);
+        panel.hide();
+        if (skatePage != null) skatePage.dismiss();
         if (dialog != null) dialog.dismiss();
         main.removeCallbacksAndMessages(null);
         worker.shutdownNow();
@@ -244,7 +291,7 @@ final class NativeOutdoor {
     void idle() {
         if (!resumed || closed || style == null) return;
         updateSkateVisibility();
-        if (editing && draft != null) rememberRoads(false);
+        if (editing && history.selection() != null && !history.busy()) rememberRoads(false);
         windLayer.idle();
     }
 
@@ -303,43 +350,102 @@ final class NativeOutdoor {
         return 0;
     }
 
-    void skate() { skate(null); }
+    private static double length(JSONArray points) throws JSONException {
+        double length = 0;
+        NativeOutdoorRoads.Point previous = null;
+        for (int i = 0; i < points.length(); i++) {
+            JSONArray p = points.getJSONArray(i);
+            var next = new NativeOutdoorRoads.Point(p.getDouble(0), p.getDouble(1));
+            if (previous != null) length += NativeOutdoorRoads.distance(previous,next);
+            previous = next;
+        }
+        return length;
+    }
+
+    private static String heading(JSONObject item) throws JSONException {
+        return NativeSkateDraft.kind(item.getString("kind")) + " · "
+            + NativeSkateDraft.distance(length(item.getJSONArray("points")));
+    }
+
+    private static String details(JSONObject item) {
+        String note = item.optString("note").trim();
+        return QUALITY_LABELS[quality(item.optString("quality"))] + (note.isEmpty() ? "" : " · " + note);
+    }
+
     void skate(Runnable back) {
         if (!resumed || closed || !skateInstalled) return;
         try {
             JSONArray list = segments(storage.read(ExtensionStateStore.SKATE_KEY));
-            List<String> choices = new ArrayList<>();
-            choices.add("Отметить участок");
-            choices.add(skateEnabled ? "Скрыть покрытие" : "Показать покрытие");
-            for (int i = 0; i < list.length(); i++) {
-                JSONObject item = list.getJSONObject(i);
-                choices.add(QUALITY_LABELS[quality(item.optString("quality"))] + " · "
-                    + ("road".equals(item.optString("kind")) ? "Дорога" : "Тротуар")
-                    + (item.optString("note").isEmpty() ? "" : "\n" + item.optString("note")));
+            List<JSONObject> sorted = new ArrayList<>(list.length());
+            for (int i = 0; i < list.length(); i++) sorted.add(list.getJSONObject(i));
+            sorted.sort((a,b) -> Long.compare(b.optLong("updatedAt"),a.optLong("updatedAt")));
+            NativeSheet sheet = new NativeSheet(activity,"Покрытие для скейта",back);
+            skatePage = sheet;
+            sheet.onDismiss(() -> { if (skatePage == sheet) skatePage = null; });
+            sheet.setting("Показывать на карте", skateEnabled, visible -> {
+                if (!skateEnabled(visible)) { sheet.dismiss(); skate(back); }
+            });
+            sheet.action("Отметить участок", "SKATE", () -> {
+                sheet.dismiss();
+                startDraft(null);
+            });
+            sheet.note("Сплошная линия обозначает тротуар, пунктирная — проезжую часть.");
+            sheet.valueLink("Скрывать при отдалении", NativeFeatures.label(skateDistance), true, true,
+                () -> chooseDistance.accept(() -> skate(back)));
+            Runnable reopen = () -> skate(back);
+            sheet.section("Мои участки · " + sorted.size());
+            if (sorted.isEmpty()) sheet.note("Здесь появятся ваши оценки и заметки. Они хранятся на устройстве.");
+            for (int i = 0; i < Math.min(5,sorted.size()); i++) {
+                JSONObject item = sorted.get(i);
+                int tint = Color.parseColor(COLORS[quality(item.optString("quality"))]);
+                sheet.tintedItem(heading(item),details(item),"road".equals(item.optString("kind")) ? "ROUTE" : "WALK",
+                    tint, () -> saved(item,reopen));
             }
-            show(new SlintAlert.Builder(activity, dark).setTitle("Покрытие для скейта")
-                .setItems(choices.toArray(new String[0]), (d, which) -> {
-                    if (which == 0) startDraft(null);
-                    else if (which == 1) skateEnabled(!skateEnabled);
-                    else saved(list.optJSONObject(which - 2),()->skate(back));
-                }).setNegativeButton("Закрыть", null),back);
+            if (sorted.size() > 5) sheet.item("Все участки","Поиск по заметкам и покрытию",
+                () -> allMarks(sorted,reopen));
+            sheet.show();
         } catch (JSONException ignored) { toast("Не удалось прочитать участки"); }
+    }
+
+    private void allMarks(List<JSONObject> sorted, Runnable back) {
+        try {
+            String[] rows = new String[sorted.size()];
+            for (int i = 0; i < rows.length; i++)
+                rows[i] = heading(sorted.get(i)) + "\n" + details(sorted.get(i));
+            show(new SlintAlert.Builder(activity,dark).setTitle("Мои участки")
+                .setFilterable("Заметка, покрытие или длина")
+                .setItems(rows,(d,which) -> saved(sorted.get(which),back)),back);
+        } catch (JSONException invalid) { toast("Не удалось прочитать участки"); }
     }
 
     private void saved(JSONObject item) { saved(item,null); }
     private void saved(JSONObject item,Runnable back) {
-        if (item == null) return;
-        show(new SlintAlert.Builder(activity, dark).setTitle(QUALITY_LABELS[quality(item.optString("quality"))])
+        if (item == null || !skateInstalled) return;
+        String title;
+        try { title = heading(item); }
+        catch (JSONException invalid) { toast("Не удалось прочитать участок"); return; }
+        show(new SlintAlert.Builder(activity, dark).setTitle(title).setMessage(details(item))
             .setItems(new String[]{"На карте", "Изменить оценку", "Изменить границы", "Удалить"}, (d, which) -> {
                 switch (which) {
                     case 0 -> {
-                        skateEnabled = true; saveSettings("skate", true); renderSkate(); fit(item.optJSONArray("points"));
+                        if (skateEnabled(true)) {
+                            skateOverview = true;
+                            renderSkate();
+                            fit(item.optJSONArray("points"));
+                        }
                     }
                     case 1 -> editReview(item, item.optJSONArray("points"), item.optString("kind"),()->saved(item,back));
-                    case 2 -> { fit(item.optJSONArray("points")); startDraft(item); }
+                    case 2 -> { startDraft(item); fit(item.optJSONArray("points")); }
                     case 3 -> show(new SlintAlert.Builder(activity, dark).setTitle("Удалить отметку?")
-                        .setPositiveButton("Удалить", (confirm, action) -> {if(persist(item,null)&&back!=null)back.run();})
-                        .setNegativeButton("Отмена", null),()->saved(item,back));
+                        .setMessage(title + "\n" + details(item))
+                        .setPositiveButton("Удалить", (confirm, action) -> {
+                            var status = skateStore.persist(item,null);
+                            renderSkate();
+                            if (status == NativeSkateStore.Result.SAVED) toast("Отметка удалена");
+                            else toast(status == NativeSkateStore.Result.CONFLICT
+                                ? "Участок изменился в другом окне" : "Не удалось удалить участок");
+                            if (back != null) back.run();
+                        }).setNegativeButton("Отмена", null),()->saved(item,back));
                 }
             }).setNegativeButton("Закрыть", null),back);
     }
@@ -348,38 +454,73 @@ final class NativeOutdoor {
         if (points == null || points.length() < 2) return;
         try {
             LatLngBounds.Builder bounds = new LatLngBounds.Builder();
+            double anchor = points.getJSONArray(0).getDouble(0);
             for (int i = 0; i < points.length(); i++) {
                 JSONArray point = points.getJSONArray(i);
-                bounds.include(new LatLng(point.getDouble(1), point.getDouble(0)));
+                double lon = point.getDouble(0);
+                lon -= 360 * Math.rint((lon - anchor)/360);
+                bounds.include(new LatLng(point.getDouble(1), lon));
             }
-            map.easeCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), dp(64)), 380);
-        } catch (Exception ignored) { }
+            int bottom = Math.min(activity.mapView().getHeight()/2, dp(editing ? 180 : 100));
+            map.easeCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), dp(36), dp(56), dp(36), bottom), 380);
+        } catch (RuntimeException | JSONException invalid) { toast("Не удалось показать участок"); }
     }
 
     private void startDraft(JSONObject item) {
-        windLayer.collapse();
+        if (!resumed || !skateInstalled || closed) return;
+        prepareEditor.run();
         clearDraft();
         editing = true;
-        skateControls();
+        activity.mapView().addOnTileActionListener(onTile);
         original = item;
+        reviewQuality = item == null ? -1 : quality(item.optString("quality"));
+        reviewNote = item == null ? "" : item.optString("note");
+        skateControls();
         renderDraft();
-        if (map.getCameraPosition().zoom < 14) map.easeCamera(CameraUpdateFactory.zoomTo(15.5), 300);
-        toast("Коснитесь дороги или тротуара. Второе касание задаёт конец участка.");
+        refreshPanel();
+        if (item == null && map.getCameraPosition().zoom < 14)
+            map.easeCamera(CameraUpdateFactory.zoomTo(15.5), 300);
     }
 
-    private void clearDraft() {
-        editing = false;
-        skateControls();
-        skateGeneration++;
+    private void stopPick() {
+        history.cancel();
+        queuedTap = null;
         if (roadTask != null) roadTask.cancel(true);
         roadTask = null;
         cancelRemember();
-        draft = null;
+    }
+
+    private void clearDraft() {
+        if (editing) activity.mapView().removeOnTileActionListener(onTile);
+        stopPick();
+        editing = false;
+        panel.hide();
+        skateControls();
+        history.reset();
         original = null;
+        pickError = null;
         remembered.clear();
         rememberedPoints = 0;
-        roadSignature = "";
         renderDraft();
+    }
+
+    private void revise(boolean undo) {
+        if (!editing) return;
+        stopPick();
+        if (undo) history.undo(); else history.clear();
+        pickError = null;
+        renderDraft();
+        refreshPanel();
+        rememberRoads(true);
+    }
+
+    private void refreshPanel() {
+        if (editing && resumed && !closed) panel.show(dark, history, original != null, pickError);
+    }
+
+    private static JSONObject marker(JSONArray xy) throws JSONException {
+        return new JSONObject().put("type","Feature").put("properties",new JSONObject().put("marker",true))
+            .put("geometry",new JSONObject().put("type","Point").put("coordinates",xy));
     }
 
     private void renderDraft() {
@@ -388,7 +529,18 @@ final class NativeOutdoor {
         if (guides != null) guides.setProperties(visibility(editing ? "visible" : "none"));
         try {
             JSONArray features = new JSONArray();
-            if (editing && draft != null) features.put(line(points(draft.points()), new JSONObject()));
+            var draft = history.selection();
+            if (editing && (draft != null || original != null)) {
+                JSONArray path = draft != null ? points(draft.points()) : original.getJSONArray("points");
+                features.put(line(path,new JSONObject().put("path",true)));
+                if (draft != null && !history.refined()) {
+                    var first = draft.first().point();
+                    features.put(marker(new JSONArray().put(first.lon()).put(first.lat())));
+                } else {
+                    features.put(marker(path.getJSONArray(0)));
+                    features.put(marker(path.getJSONArray(path.length()-1)));
+                }
+            }
             String value = collection(features);
             if (!value.equals(draftJson)) { draftSource.setGeoJson(value); draftJson = value; }
         } catch (JSONException ignored) { }
@@ -405,7 +557,7 @@ final class NativeOutdoor {
         try { return feature.getProperty(key).getAsString(); } catch (RuntimeException ignored) { return ""; }
     }
 
-    private static List<NativeOutdoorRoads.Part> roadParts(List<Feature> features, NativeOutdoorRoads.Tags matching) {
+    private static List<NativeOutdoorRoads.Part> roadParts(List<Feature> features, NativeOutdoorRoads.Selection matching) {
         List<NativeOutdoorRoads.Part> parts = new ArrayList<>();
         int total = 0;
         for (Feature feature : features) {
@@ -415,9 +567,10 @@ final class NativeOutdoor {
             if (subtype.isEmpty()) subtype = property(feature, "highway");
             String name = property(feature, "name");
             if (name.isEmpty()) name = property(feature, "ref");
-            String grade = property(feature, "brunnel") + ":" + property(feature, "layer");
+            String grade = NativeSkateDraft.grade(property(feature, "brunnel"),property(feature, "bridge"),
+                property(feature, "tunnel"),property(feature, "layer"),property(feature, "level"));
             NativeOutdoorRoads.Tags tags = NativeOutdoorRoads.describe(type, subtype, grade, name);
-            if (tags == null || matching != null && !matching.compatible(tags)) continue;
+            if (tags == null || matching != null && !matching.accepts(tags)) continue;
             Geometry g = feature.geometry();
             List<List<Point>> lines;
             if (g instanceof LineString l) lines = Collections.singletonList(l.coordinates());
@@ -447,24 +600,34 @@ final class NativeOutdoor {
     }
 
     private void cancelRemember() {
+        main.removeCallbacks(roadsReady);
         if (rememberTask != null) rememberTask.cancel(true);
         rememberTask = null;
         roadSignature = "";
     }
 
+    private void refreshRoads() {
+        if (!editing || !resumed || closed || style == null) return;
+        if (history.busy()) {
+            main.postDelayed(roadsReady,170);
+            return;
+        }
+        rememberRoads(true);
+    }
+
     private void rememberRoads(boolean force) {
-        if (style == null || draft == null || map.getCameraPosition().zoom < 14) return;
+        var draft = history.selection();
+        if (style == null || !style.isFullyLoaded() || draft == null || map.getCameraPosition().zoom < 14) return;
         String signature = cameraSignature();
         if (!force && signature.equals(roadSignature)) return;
         if (rememberTask != null) rememberTask.cancel(true);
         roadSignature = signature;
         List<Feature> features = vectorFeatures("transportation");
-        NativeOutdoorRoads.Tags tags = draft.first().part().tags();
-        int generation = skateGeneration;
+        int generation = history.generation();
         rememberTask = worker.submit(() -> {
-            List<NativeOutdoorRoads.Part> parts = roadParts(features, tags);
+            List<NativeOutdoorRoads.Part> parts = roadParts(features, draft);
             main.post(() -> {
-                if (!closed && editing && generation == skateGeneration) remember(parts);
+                if (!closed && editing && generation == history.generation()) remember(parts);
             });
         });
     }
@@ -477,44 +640,71 @@ final class NativeOutdoor {
     }
 
     private void pick(LatLng touch) {
-        if (map.getCameraPosition().zoom < 14) { toast("Приблизьте карту"); return; }
-        if (roadTask != null) roadTask.cancel(true);
+        if (map.getCameraPosition().zoom < 14) {
+            pickError = "Приблизьте карту, чтобы выбрать линию";
+            refreshPanel();
+            return;
+        }
+        if (history.busy()) {
+            // Two quick taps must not replace the first endpoint. Keep
+            // only the latest destination while the worker finds the start.
+            queuedTap = touch;
+            return;
+        }
         cancelRemember();
-        int generation = ++skateGeneration;
+        int generation = history.begin();
+        pickError = null;
+        refreshPanel();
+        String camera = cameraSignature();
         List<Feature> features = vectorFeatures("transportation");
-        NativeOutdoorRoads.Selection prior = draft;
-        List<NativeOutdoorRoads.Part> retained = new ArrayList<>(remembered.keySet());
+        NativeOutdoorRoads.Selection prior = history.selection();
+        List<NativeOutdoorRoads.Part> retained = prior == null ? new ArrayList<>()
+            : new ArrayList<>(remembered.keySet());
         NativeOutdoorRoads.Point point = new NativeOutdoorRoads.Point(touch.getLongitude(), touch.getLatitude());
-        toast("Выбираем линию…");
         roadTask = worker.submit(() -> {
-            List<NativeOutdoorRoads.Part> parts = roadParts(features, null);
-            retained.addAll(parts);
+            retained.addAll(roadParts(features, null));
+            if (Thread.currentThread().isInterrupted()) return;
             NativeOutdoorRoads.Selection result = prior == null ? NativeOutdoorRoads.preview(point, retained)
                 : NativeOutdoorRoads.refine(prior, point, retained);
+            if (Thread.currentThread().isInterrupted()) return;
+            if (result != null) retained.removeIf(part -> !result.accepts(part));
             main.post(() -> {
-                if (closed || !resumed || !editing || generation != skateGeneration) return;
-                if (result == null || result.points().size() < 2 || result.points().size() > 128) {
-                    toast(prior == null ? "Линия не найдена" : "Не удалось соединить точки по одной линии до 10 км");
-                    return;
+                if (closed || !resumed || !editing || generation != history.generation()) return;
+                roadTask = null;
+                LatLng follow = queuedTap;
+                queuedTap = null;
+                boolean near = result != null && (!camera.equals(cameraSignature())
+                    || nearTouch(touch, prior == null ? result.first().point() : result.points().get(result.points().size()-1)));
+                if (!history.complete(generation, near ? result : null)) {
+                    pickError = prior == null ? "Коснитесь подсвеченной дороги или тротуара"
+                        : "Выберите точку на той же линии в пределах 10 км";
+                } else {
+                    if (prior == null) {
+                        remembered.clear();
+                        rememberedPoints = 0;
+                    }
+                    remember(retained);
+                    renderDraft();
                 }
-                draft = result;
-                List<NativeOutdoorRoads.Part> matching = new ArrayList<>();
-                for (NativeOutdoorRoads.Part part : retained) if (result.first().part().tags().compatible(part.tags())) matching.add(part);
-                remember(matching);
-                renderDraft();
-                show(new SlintAlert.Builder(activity, dark).setTitle("Участок · " + Math.round(NativeOutdoorRoads.length(result.points())) + " м")
-                    .setMessage("Можно продолжить выделение вдоль этой линии.")
-                    .setPositiveButton("Далее", (d, which) -> reviewDraft())
-                    .setNegativeButton("Уточнить границы", null)
-                    .setNeutralButton("Сбросить", (d, which) -> startDraft(original)));
+                refreshPanel();
+                if (follow != null && history.selection() != null) pick(follow);
+                else if (!camera.equals(cameraSignature())) rememberRoads(true);
             });
         });
     }
 
+    private boolean nearTouch(LatLng touch, NativeOutdoorRoads.Point end) {
+        var projection = map.getProjection();
+        PointF first = projection.toScreenLocation(touch);
+        PointF second = projection.toScreenLocation(new LatLng(end.lat(),end.lon()));
+        return Math.hypot(first.x - second.x, first.y - second.y) <= dp(24);
+    }
+
     private void reviewDraft() {
-        if (draft == null) return;
+        var draft = history.selection();
+        if (draft == null || history.busy()) return;
         try {
-            editReview(original, points(draft.points()), draft.first().part().tags().kind());
+            editReview(original, points(draft.points()), draft.first().part().tags().kind(), null);
         } catch (JSONException invalid) { toast("Уточните границы участка"); }
     }
 
@@ -532,74 +722,91 @@ final class NativeOutdoor {
         return list;
     }
 
-    private void editReview(JSONObject old, JSONArray points, String kind) {editReview(old,points,kind,null);}
-    private void editReview(JSONObject old, JSONArray points, String kind,Runnable back) {
-        if (points == null) return;
-        final int[] selected = {old == null ? 0 : quality(old.optString("quality"))};
+    private void rating(Button button, int index, boolean checked) {
+        MaterialPalette palette = MaterialPalette.of(dark);
+        int color = Color.parseColor(COLORS[index]);
+        GradientDrawable background = new GradientDrawable();
+        background.setCornerRadius(dp(checked ? 24 : 12));
+        background.setColor(checked ? (color & 0xffffff) | 0x33000000 : palette.container);
+        button.setBackground(background);
+        button.setSelected(checked);
+        button.setTextColor(palette.ink);
+        SlintRender.icon(button, checked ? "CHECK" : "SKATE", color, dp(22));
+    }
+
+    private void editReview(JSONObject old, JSONArray points, String kind, Runnable back) {
+        if (points == null || !skateInstalled) return;
+        int[] selected = {editing ? reviewQuality : old == null ? -1 : quality(old.optString("quality"))};
         LinearLayout form = new LinearLayout(activity);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(20), dp(8), dp(20), dp(8));
-        CheckBox[] ratings = new CheckBox[QUALITY.length];
+        Button[] ratings = new Button[QUALITY.length];
         for (int i = 0; i < ratings.length; i++) {
-            final int index = i;
-            CheckBox item = SlintRender.toggle(activity);
-            item.setText(QUALITY_LABELS[index]);
-            item.setChecked(index == selected[0]);
-            item.setOnClickListener(view -> {
-                selected[0] = index;
-                for (int j = 0; j < ratings.length; j++) ratings[j].setChecked(index == j);
-            });
-            ratings[index] = item;
-            form.addView(item);
+            Button item = SlintRender.button(activity);
+            item.setText(QUALITY_LABELS[i]);
+            item.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            rating(item,i,i == selected[0]);
+            ratings[i] = item;
+            var params = new LinearLayout.LayoutParams(-1,-2);
+            params.bottomMargin = dp(4);
+            form.addView(item,params);
         }
         EditText note = SlintRender.edit(activity);
         note.setHint("Заметка");
         note.setFilters(new InputFilter[]{new InputFilter.LengthFilter(180)});
-        if (old != null) note.setText(old.optString("note"));
+        note.setText(editing ? reviewNote : old == null ? "" : old.optString("note"));
         form.addView(note);
-        SlintAlert owner=show(new SlintAlert.Builder(activity,dark).setTitle("Оценка покрытия").setView(form)
-            .setPositiveButton("Сохранить",null).setNegativeButton("Отмена",null),back);
-        if(owner==null)return;
-        Button save=owner.getButton(DialogInterface.BUTTON_POSITIVE);
-        if(save==null)return;
-        save.setOnClickListener(v->{
-            if(!currentDialog(owner))return;
+        String title;
+        try { title = NativeSkateDraft.kind(kind) + " · " + NativeSkateDraft.distance(length(points)); }
+        catch (JSONException invalid) { toast("Уточните границы участка"); return; }
+        var builder = new SlintAlert.Builder(activity,dark).setTitle(title).setView(form)
+            .setPositiveButton("Сохранить",null).setNegativeButton(editing ? "Границы" : "Отмена",null);
+        if (editing) {
+            Runnable retain = () -> {
+                if (editing && old == original) {
+                    reviewQuality = selected[0];
+                    reviewNote = note.getText().toString();
+                }
+            };
+            builder.setOnCancelListener(d -> retain.run());
+            builder.setNegativeButton("Границы",(d,w) -> retain.run());
+        }
+        SlintAlert owner = show(builder,back);
+        if (owner == null) return;
+        Button save = owner.getButton(DialogInterface.BUTTON_POSITIVE);
+        if (save == null) return;
+        save.setEnabled(selected[0] >= 0);
+        for (int i = 0; i < ratings.length; i++) {
+            final int index = i;
+            ratings[i].setOnClickListener(view -> {
+                selected[0] = index;
+                for (int j = 0; j < ratings.length; j++) rating(ratings[j],j,index == j);
+                save.setEnabled(true);
+            });
+        }
+        boolean[] copy = {false};
+        save.setOnClickListener(v -> {
+            if (!currentDialog(owner) || !skateInstalled || selected[0] < 0) return;
             try {
-                JSONObject segment=new JSONObject().put("id",old==null?UUID.randomUUID().toString():old.getString("id"))
+                JSONObject segment = new JSONObject().put("id",old == null ? UUID.randomUUID().toString() : old.getString("id"))
                     .put("kind",kind).put("quality",QUALITY[selected[0]]).put("points",points)
                     .put("note",note.getText().toString()).put("updatedAt",System.currentTimeMillis());
-                if(persist(old,segment)){
-                    clearDraft();skateEnabled=true;saveSettings("skate",true);renderSkate();
+                var status = copy[0] ? skateStore.saveCopy(segment) : skateStore.persist(old,segment);
+                if (status == NativeSkateStore.Result.CONFLICT) {
+                    copy[0] = true;
+                    save.setText("Сохранить копию");
+                    toast("Исходный участок изменился. Можно сохранить свою версию отдельно.");
+                } else if (status == NativeSkateStore.Result.SAVED) {
+                    if (editing) clearDraft();
                     finishDialog(owner);
-                }
-            }catch(JSONException invalid){toast("Не удалось сохранить участок");}
+                    if (skateEnabled(true)) {
+                        skateOverview = true;
+                        renderSkate();
+                        toast(copy[0] ? "Копия сохранена" : "Участок сохранён");
+                    } else toast("Отметка сохранена. Покрытие скрыто.");
+                } else toast("Не удалось сохранить участок. Проверьте свободное место и число отметок.");
+            } catch (JSONException invalid) { toast("Не удалось сохранить участок"); }
         });
-    }
-
-    private boolean persist(JSONObject old, JSONObject replacement) {
-        try {
-            for (int attempt = 0; attempt < 3; attempt++) {
-                String snapshot = storage.read(ExtensionStateStore.SKATE_KEY);
-                JSONArray list = segments(snapshot), next = new JSONArray();
-                boolean found = old == null;
-                for (int i = 0; i < list.length(); i++) {
-                    JSONObject item = list.getJSONObject(i);
-                    if (old != null && item.optString("id").equals(old.optString("id"))) {
-                        found = item.toString().equals(old.toString());
-                        continue;
-                    }
-                    next.put(item);
-                }
-                if (!found) { toast("Участок изменился в другом окне"); return false; }
-                if (replacement != null) next.put(replacement);
-                String value = new JSONObject().put("version", 1).put("segments", next).toString();
-                int result = storage.compareAndSet(ExtensionStateStore.SKATE_KEY, snapshot, value);
-                if (result == 1) { renderSkate(); toast("Сохранено"); return true; }
-                if (result < 0) break;
-            }
-        } catch (JSONException ignored) { }
-        toast("Не удалось сохранить отметку");
-        return false;
     }
 
     boolean measureWind(LatLng point) {

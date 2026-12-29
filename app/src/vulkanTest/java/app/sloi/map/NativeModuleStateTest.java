@@ -51,6 +51,32 @@ public class NativeModuleStateTest {
         assertTrue(state.enabled("spb-metro",false));
         assertFalse(state.enabled("spb-live",true));
     }
+    @Test public void removingExtensionDisablesOnlyThatLayerAndReinstallDoesNotOptIn() throws Exception {
+        Backend backend = new Backend(CLASSIC);
+        var state = new NativeModuleState(backend);
+        assertTrue(state.save("wind",true,new JSONObject().put("model","projected")));
+        assertTrue(state.save("skate",true,new JSONObject().put("favorite","walk")));
+        assertTrue(state.disableMissing("wind",false));
+        assertTrue(state.disableMissing("skate",true));
+        assertTrue(state.disableMissing("wind",true));
+        assertFalse(state.enabled("wind",true));
+        assertEquals("projected",state.read("wind").settings().getString("model"));
+        assertTrue(state.enabled("skate",false));
+        assertEquals("walk",state.read("skate").settings().getString("favorite"));
+        assertTrue(state.enabled("spb-metro",false));
+        assertTrue(state.disableMissing("missing",false));
+        assertNull(state.read("missing"));
+    }
+
+    @Test public void failedRemovalWriteDoesNotDestroyTheOriginalSettings() throws Exception {
+        Backend backend = new Backend(CLASSIC) {
+            public boolean write(String key,String value) { return false; }
+        };
+        var state = new NativeModuleState(backend);
+        assertFalse(state.disableMissing("spb-metro",false));
+        assertEquals(CLASSIC,backend.raw);
+    }
+
     private static class Backend implements ExtensionStateStore.Backend {
         String raw;
         Backend(String raw){this.raw=raw;}

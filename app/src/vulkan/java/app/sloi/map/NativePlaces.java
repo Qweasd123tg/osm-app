@@ -1299,6 +1299,11 @@ final class NativePlaces {
         return true;
     }
 
+    void cancelPointSelection() {
+        endPointSearch();
+        closeMapPick();
+    }
+
     private void closeMapPick() {
         pickingMode = null;
         if (picker == null) return;

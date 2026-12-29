@@ -20,6 +20,7 @@ import android.widget.Toast;
 import com.google.gson.JsonElement;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.maplibre.android.camera.CameraPosition;
 import org.maplibre.android.camera.CameraUpdateFactory;
 import org.maplibre.android.geometry.LatLng;
 import org.maplibre.android.geometry.LatLngBounds;
@@ -70,6 +71,7 @@ final class NativeImports {
     private Consumer<String> menuStatus;
     private boolean adding, resumed, pickerOpen, refreshPending;
     private Runnable pendingDetail;
+    private Runnable pendingCatalogue;
     private Runnable changed;
     private NativePlaces places;
     private SlintMapPopup popup;
@@ -111,6 +113,7 @@ final class NativeImports {
         pendingDetail=null;
         if(complete!=null)complete.run();
         if(refreshPending)refreshOpenMenu();
+        refreshCatalogue();
     }
     void pause(){resumed=false;}
 
@@ -118,7 +121,7 @@ final class NativeImports {
         map.removeOnCameraIdleListener(popupZoom);
         dismissPopup();
         closed = true;
-        resumed=false;pendingDetail=null;refreshPending=false;pickerOpen=false;
+        resumed=false;pendingDetail=null;pendingCatalogue=null;refreshPending=false;pickerOpen=false;
         changed = null;
         closeDialog();
         if(menuSheet!=null){menuSheet.dismiss();menuSheet=null;}
@@ -130,6 +133,39 @@ final class NativeImports {
 
     boolean waterInstalled() {
         return entries.stream().anyMatch(entry -> entry.id.equals("custom-extension-spb-drinking-water"));
+    }
+    void appendInstalled(NativeSheet sheet, Runnable back) {
+        if (loading) {
+            sheet.note("Загрузка слоёв…");
+            pendingCatalogue = () -> {
+                if (sheet.isShowing()) {
+                    sheet.dismiss();
+                    back.run();
+                }
+            };
+            return;
+        }
+        if (!loadError.isEmpty()) {
+            sheet.note(loadError);
+            return;
+        }
+        appendEntries(sheet, back);
+    }
+
+    private void appendEntries(NativeSheet sheet, Runnable back) {
+        for (Entry entry : entries) {
+            String detail = entry.record.optInt("featureCount") + " объектов · "
+                + (entry.enabled() ? "Включён" : "Скрыт");
+            String glyph = entry.id.equals("custom-extension-spb-drinking-water") ? "WATER" : "LAYERS";
+            sheet.tintedItem(entry.name(), detail, glyph, layerTint(entry), () -> details(entry, back));
+        }
+    }
+
+    private void refreshCatalogue() {
+        if (!resumed || loading || pendingCatalogue == null) return;
+        Runnable refresh = pendingCatalogue;
+        pendingCatalogue = null;
+        refresh.run();
     }
     int count() { int count=0; for (Entry entry:entries) if (entry.enabled()) count++; return count; }
     void setChanged(Runnable callback) { changed = callback; }
@@ -235,10 +271,7 @@ final class NativeImports {
         });
         if(!loading&&loadError.isEmpty()&&entries.isEmpty())
             sheet.note("Добавьте точки, линии или области из файла GeoJSON.");
-        for(Entry entry:entries) {
-            String detail=entry.record.optInt("featureCount")+" объектов · "+(entry.enabled()?"Включён":"Скрыт");
-            sheet.tintedItem(entry.name(),detail,"LAYERS",layerTint(entry),()->details(entry,()->menu(back,true)));
-        }
+        appendEntries(sheet,()->menu(back,true));
         if(entries.size()<NativeImportsStore.MAX_LAYERS) {
             sheet.action("Импорт GeoJSON или .sloi.json","DOWNLOAD",this::picker);
             if(!waterInstalled())sheet.action("Питьевая вода Петербурга","WATER",this::importCatalog);
@@ -280,7 +313,7 @@ final class NativeImports {
             label(body,metadata.optString("attribution")+"  "+metadata.optString("license"));
         }
         CheckBox enabled = toggle(body,"Показывать на карте",entry.enabled());
-        label(body,"Прозрачность");
+        label(body,"Непрозрачность");
         SeekBar alpha = seek(body,100,(int)Math.round(record.optDouble("opacity",.7)*100));
         EditText color = SlintRender.edit(activity);
         color.setSingleLine();
@@ -312,7 +345,22 @@ final class NativeImports {
                 .setSingleChoiceItems(names,-1,(d,i)->{if(current(owner))color.setText(colors[i]);d.dismiss();})
                 .setNegativeButton("Отмена",null));
         });
-        save.setOnClickListener(v->{
+        Consumer<Boolean> setBusy = busy -> {
+            save.setEnabled(!busy);
+            area.setEnabled(!busy);
+            delete.setEnabled(!busy);
+            enabled.setEnabled(!busy);
+            alpha.setEnabled(!busy);
+            color.setEnabled(!busy);
+            palette.setEnabled(!busy);
+            if (minZoom != null) minZoom.setEnabled(!busy);
+            if (filtered != null) filtered.setEnabled(!busy);
+            if (!busy) {
+                save.setText("Сохранить");
+                area.setText("Показать область");
+            }
+        };
+        Consumer<Boolean> apply = showArea -> {
             if(!current(owner))return;
             String selected = color.getText().toString().trim();
             if (!selected.matches("#[0-9a-fA-F]{6}")) {
@@ -320,55 +368,100 @@ final class NativeImports {
                 color.requestFocus();
                 return;
             }
-            boolean visibleLayer=enabled.isChecked();
+            boolean visibleLayer=showArea||enabled.isChecked();
             double opacity=alpha.getProgress()/100d;
             int zoom=minZoom==null?0:minZoom.getProgress();
             boolean filterEnabled=filtered!=null&&filtered.isChecked();
-            save.setEnabled(false);save.setText("Сохранение…");
-            delete.setEnabled(false);
+            LatLng center = map.getCameraPosition().target;
+            if (showArea && opacity == 0) {
+                toast("Увеличьте непрозрачность, чтобы увидеть объекты");
+                return;
+            }
+            if (showArea && (center == null || zoom > map.getMaxZoomLevel())) {
+                toast("Не удалось показать область на выбранном масштабе");
+                return;
+            }
+            NativeImportFocus.Location[] target = new NativeImportFocus.Location[1];
+            JSONObject[] focused = new JSONObject[1];
+            setBusy.accept(true);
+            if (showArea) area.setText("Поиск объектов…");
+            else save.setText("Сохранение…");
             work(()->{
-                JSONObject updated=new JSONObject(record.toString()).put("enabled",visibleLayer)
+                // Read the existing record again so that deleted layers
+                // cannot be recreated by a stale settings dialog.
+                JSONObject updated = storedRecord(entry.id).put("enabled",visibleLayer)
                     .put("opacity",opacity).put("color",selected);
                 if(metadata!=null){
                     JSONObject extension=updated.getJSONObject("extension");
                     extension.put("minZoom",zoom);
                     if(filtered!=null)extension.put("filterEnabled",filterEnabled);
                 }
+                if (showArea && metadata != null) {
+                    target[0] = NativeImportFocus.nearestVisiblePoint(updated,
+                        center.getLongitude(), center.getLatitude());
+                    if (target[0] == null) throw new IOException("С этим фильтром нет объектов");
+                }
                 store.put(updated.toString(),true);
+                focused[0] = updated;
             }, success->completeDetail(owner,()->{
-                if(success)returnFrom(owner,back);
-                else {save.setEnabled(true);save.setText("Сохранить");delete.setEnabled(true);}
+                if (!success) { setBusy.accept(false); return; }
+                if (showArea) {
+                    closeDialog();
+                    focus(focused[0], target[0]);
+                } else if (back != null) returnFrom(owner,back);
+                else closeDialog();
             }));
-        });
-        area.setOnClickListener(v->{if(current(owner)){closeDialog();focus(entry);}});
+        };
+        save.setOnClickListener(v->apply.accept(false));
+        area.setOnClickListener(v->apply.accept(true));
         delete.setOnClickListener(v->{
             if(!current(owner))return;
             showNested(new SlintAlert.Builder(activity,dark).setTitle("Удалить слой?")
                 .setMessage(entry.name()).setNegativeButton("Отмена",null)
                 .setPositiveButton("Удалить",(d,w)->{
                     if(!current(owner))return;
-                    save.setEnabled(false);delete.setEnabled(false);
+                    setBusy.accept(true);
                     work(()->store.delete(entry.id),success->completeDetail(owner,()->{
-                        if(success)returnFrom(owner,back);
-                        else {save.setEnabled(true);delete.setEnabled(true);}
+                        if(success){if(back!=null)returnFrom(owner,back);else closeDialog();}
+                        else setBusy.accept(false);
                     }));
                 }));
         });
     }
 
-    private void focus(Entry entry) {
+    private JSONObject storedRecord(String id) throws Exception {
+        JSONArray records = new JSONObject(store.list()).getJSONArray("entries");
+        for (int i = 0; i < records.length(); i++) {
+            JSONObject record = records.getJSONObject(i);
+            if (id.equals(record.getString("id"))) return record;
+        }
+        throw new IOException("Слой уже удалён");
+    }
+
+    private void focus(JSONObject record, NativeImportFocus.Location target) {
         try {
-            JSONArray bounds=entry.record.getJSONArray("bounds");
+            JSONObject extension = record.optJSONObject("extension");
+            if (extension != null && target != null) {
+                map.animateCamera(CameraUpdateFactory.newLatLngZoom(
+                    new LatLng(target.latitude(), target.longitude()),
+                    NativeImportFocus.zoom(extension.optInt("minZoom", 13), map.getMaxZoomLevel())), 550);
+                return;
+            }
+            JSONArray bounds=record.getJSONArray("bounds");
             JSONArray a=bounds.getJSONArray(0), b=bounds.getJSONArray(1);
             LatLng sw=new LatLng(a.getDouble(1),a.getDouble(0));
             LatLng ne=new LatLng(b.getDouble(1),b.getDouble(0));
             if (Math.abs(sw.getLatitude()-ne.getLatitude()) < 1e-7 && Math.abs(sw.getLongitude()-ne.getLongitude())<1e-7)
-                map.animateCamera(CameraUpdateFactory.newLatLngZoom(sw,16));
-            else map.animateCamera(CameraUpdateFactory.newLatLngBounds(new LatLngBounds.Builder().include(sw).include(ne).build(),dp(64)));
-            if (!entry.enabled()) work(()-> {
-                JSONObject updated=new JSONObject(entry.record.toString()).put("enabled",true);
-                store.put(updated.toString(),true);
-            },null);
+                map.animateCamera(CameraUpdateFactory.newLatLngZoom(sw,Math.min(17,map.getMaxZoomLevel())),550);
+            else {
+                LatLngBounds region = new LatLngBounds.Builder().include(sw).include(ne).build();
+                int padding = dp(70);
+                CameraPosition fit = map.getCameraForLatLngBounds(region,
+                    new int[]{padding, padding, padding, padding});
+                if (fit == null) throw new IOException("Не удалось показать область");
+                map.animateCamera(CameraUpdateFactory.newCameraPosition(new CameraPosition.Builder(fit)
+                    .zoom(Math.min(fit.zoom, Math.min(17, map.getMaxZoomLevel()))).build()),550);
+            }
         } catch (Exception invalid) { toast("Не удалось показать область"); }
     }
 
@@ -474,6 +567,9 @@ final class NativeImports {
             ?clipped(titleProperty.getAsString(),160).trim():"";
         if(title.isEmpty())title=entry.name();
         String label=title;
+        JSONObject metadata = entry.record.optJSONObject("extension");
+        String attribution = metadata == null ? "" : String.join(" · ",
+            metadata.optString("attribution"), metadata.optString("license")).replaceFirst(" · $", "");
         LatLng point=feature.geometry() instanceof Point anchor?new LatLng(anchor.latitude(),anchor.longitude()):tapped;
         List<String> properties=new ArrayList<>();
         if(feature.properties()!=null)for(Map.Entry<String,JsonElement> property:feature.properties().entrySet()){
@@ -490,6 +586,7 @@ final class NativeImports {
             popupOwner=null;
             LinearLayout body=column();
             for(String property:properties)label(body,property);
+            label(body,attribution);
             for(SlintMapPopup.Action action:actions){
                 Button control=SlintRender.button(activity);
                 control.setText(action.label().isEmpty()?action.description():action.label());
@@ -507,7 +604,7 @@ final class NativeImports {
             popup=null;
             popupOwner=null;
         });
-        popup.update(label,"",Color.parseColor(entry.record.optString("color")),String.join("\n",properties),"",
+        popup.update(label,"",Color.parseColor(entry.record.optString("color")),String.join("\n",properties),attribution,
             actions,List.of(),false,List.of());
     }
 
@@ -540,6 +637,7 @@ final class NativeImports {
                     if (previousCount != count() && changed != null) changed.run();
                     if(done!=null)done.accept(true);
                     else refreshOpenMenu();
+                    refreshCatalogue();
                 });
             } catch (Exception failure) {
                 activity.runOnUiThread(()-> {
@@ -550,6 +648,7 @@ final class NativeImports {
                     toast(message);
                     if(done!=null)done.accept(false);
                     else refreshOpenMenu();
+                    refreshCatalogue();
                 });
             }
         });

@@ -121,6 +121,7 @@ final class NativeWindLayer {
     }
 
     void installed(boolean available) {
+        if (installed && !available) options.close();
         installed = available;
         options.read();
         wasEnabled = enabled();

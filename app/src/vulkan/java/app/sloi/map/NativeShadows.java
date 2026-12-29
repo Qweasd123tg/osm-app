@@ -79,7 +79,8 @@ final class NativeShadows {
     private LocalDate manualDate;
     private int manualMinutes;
     private int distanceLimit;
-    private int generation;
+    private volatile int generation;
+    private long buildingsRevision;
     private Future<?> job;
     private Request pending, applied, failed;
     private String status = "";
@@ -170,8 +171,20 @@ final class NativeShadows {
         main.removeCallbacks(refresh);
         if(!closed&&!paused&&style!=null&&(enabled||sun))main.postDelayed(refresh,650);
     }
+    /** The offline building source can change without a camera or time change. */
+    void buildingDataChanged(){
+        if(closed||(!enabled&&pending==null&&applied==null&&failed==null))return;
+        buildingsRevision++;
+        cancel();
+        clearShadows();
+        failed=null;
+        setStatus("");
+        // Keep the ordinary camera debounce and leave paused layers dormant.
+        if(enabled&&!paused&&style!=null)idle();
+    }
     private void cancel(){
         generation++;
+        if(pending!=null)setStatus("");
         pending=null;
         if(job!=null){job.cancel(true);job=null;}
         OnDeviceSceneEngine current=engine;
@@ -186,8 +199,8 @@ final class NativeShadows {
         if(automatic)minute-=minute%5;
         return new Moment(when.toLocalDate(),minute,when.getOffset().getTotalSeconds()/60);
     }
-    record Request(OnDeviceSceneEngine.Bbox bounds,Moment time){
-        boolean contains(OnDeviceSceneEngine.Bbox viewport,Moment selected){return time.equals(selected)&&
+    record Request(OnDeviceSceneEngine.Bbox bounds,Moment time,long buildingsRevision){
+        boolean contains(OnDeviceSceneEngine.Bbox viewport,Moment selected,long revision){return buildingsRevision==revision&&time.equals(selected)&&
             OnDeviceSceneEngine.bboxCovers(bounds,viewport);}
     }
     static OnDeviceSceneEngine.Bbox padded(OnDeviceSceneEngine.Bbox view){
@@ -225,27 +238,28 @@ final class NativeShadows {
         if(angle[0]<=.5){cancel();clearShadows();setStatus("Солнце ниже горизонта");return;}
         OnDeviceSceneEngine.Bbox viewport=bounds();
         if(viewport==null||(distanceLimit==0&&map.getCameraPosition().zoom<14)){cancel();clearShadows();setStatus("Приблизьте карту для расчёта теней");return;}
-        if(pending!=null&&pending.contains(viewport,time)||applied!=null&&applied.contains(viewport,time))return;
-        if(failed!=null&&failed.contains(viewport,time))return;
-        Request request=new Request(padded(viewport),time);
+        if(pending!=null&&pending.contains(viewport,time,buildingsRevision)||applied!=null&&applied.contains(viewport,time,buildingsRevision))return;
+        if(failed!=null&&failed.contains(viewport,time,buildingsRevision))return;
+        Request request=new Request(padded(viewport),time,buildingsRevision);
         try { request(request).validate(); }
         catch(IllegalArgumentException tooLarge){
-            request=new Request(viewport,time);
+            request=new Request(viewport,time,buildingsRevision);
             try {request(request).validate();}
             catch(IllegalArgumentException invalid){cancel();clearShadows();setStatus("Приблизьте карту для расчёта теней");return;}
         }
         cancel();
         // Keep a previous result only where it describes the same moment.
-        if(applied==null||!applied.time().equals(time)||!applied.contains(viewport,time))clearShadows();
+        if(applied==null||!applied.contains(viewport,time,buildingsRevision))clearShadows();
         pending=request;
         final Request requested=request;
         int version=generation;
         setStatus("Рассчитываю тени…");
         job=worker.submit(() -> {
+            OnDeviceSceneEngine active=null;
             try{
-                OnDeviceSceneEngine active=engine();
+                active=engine(version);
                 OnDeviceSceneEngine.SceneBuildResult result=active.buildScene(request(requested),null);
-                if(Thread.currentThread().isInterrupted())return;
+                checkActive(version);
                 JSONObject bundle;
                 try(FileInputStream stream=new FileInputStream(new File(generated,result.file))){
                     bundle=new JSONObject(OnDeviceSceneEngine.readUtf8Limited(stream,32*1024*1024));
@@ -253,36 +267,63 @@ final class NativeShadows {
                 JSONObject meta=bundle.getJSONObject("layers").getJSONObject("shadows").getJSONArray("frames").getJSONObject(result.initialFrameIndex);
                 JSONObject geometry=meta.optJSONObject("geometry");
                 String features=collection(geometry);
-                active.acceptScene(result.sceneId);
+                checkActive(version);
                 String message=bundle.optBoolean("limitedCoverage")?"Тени · неполное покрытие":"Тени · "+result.buildingCount+" зданий";
                 main.post(() -> {
-                    if(!current(version))return;
+                    if(!current(version,requested))return;
+                    job=null;
                     pending=null;failed=null;applied=requested;
                     shadowSource.setGeoJson(features);
                     setStatus(message);
                 });
+            }catch(OnDeviceSceneEngine.CancelledException cancelled){
+                main.post(() -> {
+                    if(!current(version,requested))return;
+                    job=null;pending=null;
+                    setStatus("");
+                    idle();
+                });
             }catch(Exception failure){
                 main.post(() -> {
-                    if(!current(version))return;
+                    if(!current(version,requested))return;
+                    job=null;
                     pending=null;failed=requested;
                     setStatus("Не удалось рассчитать тени. Приблизьте карту или повторите.");
                 });
+            }finally{
+                // Native shadows use only the initial geometry in the bundle.
+                // Release scene contexts even if a package change cancelled a build.
+                if(active!=null)active.clearMemory();
             }
         });
     }
-    private OnDeviceSceneEngine engine(){
-        if(closed)throw new IllegalStateException("Экран закрыт");
-        if(engine==null) {
-            OnDeviceSceneEngine created=new OnDeviceSceneEngine(new File(activity.getFilesDir(),"scene-cache"),generated,
-                new File(generated,"viewport"),offline==null?null:offline.cities(),offline==null?null:offline.basemap());
-            engine=created;
-            if(closed){created.close();throw new IllegalStateException("Экран закрыт");}
-        }
-        return engine;
+    private void checkActive(int version){
+        if(closed||version!=generation)throw new OnDeviceSceneEngine.CancelledException();
+        OnDeviceSceneEngine.checkInterrupted();
     }
-    private boolean current(int version){return !closed&&!paused&&version==generation&&shadowSource!=null&&map.getStyle()==style;}
+    private OnDeviceSceneEngine engine(int version){
+        checkActive(version);
+        OnDeviceSceneEngine current=engine;
+        if(current==null) {
+            CityPackStore cities=offline==null?null:offline.cities();
+            // Recovery may have been interrupted while waiting for the store.
+            // Avoid retaining an engine without its city source after cancellation.
+            checkActive(version);
+            OnDeviceSceneEngine created=new OnDeviceSceneEngine(new File(activity.getFilesDir(),"scene-cache"),generated,
+                new File(generated,"viewport"),cities,offline==null?null:offline.basemap());
+            engine=created;
+            if(closed){created.close();throw new OnDeviceSceneEngine.CancelledException();}
+            current=created;
+        }
+        checkActive(version);
+        return current;
+    }
+    private boolean current(int version,Request requested){
+        return !closed&&!paused&&version==generation&&pending==requested&&
+            requested.buildingsRevision()==buildingsRevision&&shadowSource!=null&&map.getStyle()==style;
+    }
     private void clearShadows(){
-        if(shadowSource!=null&&applied!=null)shadowSource.setGeoJson(EMPTY);
+        if(shadowSource!=null&&applied!=null&&map.getStyle()==style)shadowSource.setGeoJson(EMPTY);
         applied=null;
     }
     static String collection(JSONObject geometry){

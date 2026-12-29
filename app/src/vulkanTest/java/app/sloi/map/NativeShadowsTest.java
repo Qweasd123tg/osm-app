@@ -14,12 +14,24 @@ public class NativeShadowsTest {
     @Test public void expandedBoundsPermitSmallCameraChangesAndRespectTheSelectedDate() {
         OnDeviceSceneEngine.Bbox viewport = new OnDeviceSceneEngine.Bbox(59.93,30.31,59.94,30.33);
         NativeShadows.Moment moment = new NativeShadows.Moment(LocalDate.of(2026,6,21),720,180);
-        NativeShadows.Request area = new NativeShadows.Request(NativeShadows.padded(viewport),moment);
+        NativeShadows.Request area = new NativeShadows.Request(NativeShadows.padded(viewport),moment,0);
         NativeShadows.request(area).validate();
-        assertTrue(area.contains(new OnDeviceSceneEngine.Bbox(59.931,30.311,59.941,30.331),moment));
-        assertFalse(area.contains(new OnDeviceSceneEngine.Bbox(59.95,30.31,59.96,30.33),moment));
-        assertFalse(area.contains(viewport,new NativeShadows.Moment(moment.date(),721,180)));
-        assertFalse(area.contains(viewport,new NativeShadows.Moment(moment.date().plusDays(1),720,180)));
+        assertTrue(area.contains(new OnDeviceSceneEngine.Bbox(59.931,30.311,59.941,30.331),moment,0));
+        assertFalse(area.contains(new OnDeviceSceneEngine.Bbox(59.95,30.31,59.96,30.33),moment,0));
+        assertFalse(area.contains(viewport,new NativeShadows.Moment(moment.date(),721,180),0));
+        assertFalse(area.contains(viewport,new NativeShadows.Moment(moment.date().plusDays(1),720,180),0));
+    }
+    @Test public void unchangedCameraUsesOnlyTheCurrentBuildingRevision() {
+        OnDeviceSceneEngine.Bbox view = new OnDeviceSceneEngine.Bbox(59.93,30.31,59.94,30.33);
+        NativeShadows.Moment time = new NativeShadows.Moment(LocalDate.of(2026,6,21),720,180);
+        NativeShadows.Request online = new NativeShadows.Request(NativeShadows.padded(view),time,0);
+        NativeShadows.Request installed = new NativeShadows.Request(NativeShadows.padded(view),time,1);
+        assertTrue(online.contains(view,time,0));
+        // Pending, applied and failed requests all use this test for cache reuse.
+        assertFalse(online.contains(view,time,1));
+        assertTrue(installed.contains(view,time,1));
+        assertFalse(installed.contains(view,time,2)); // The offline package was removed.
+        assertFalse(online.contains(view,time,2));    // Never revive the older online geometry.
     }
     @Test public void daylightBearingAndGeometryStayWithinTheMapWorld() throws Exception {
         double[] head = NativeShadows.destination(179.999,0,90);

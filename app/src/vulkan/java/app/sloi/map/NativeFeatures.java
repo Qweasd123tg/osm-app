@@ -97,9 +97,13 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         options = new NativeTripOptions(screen,offline,mobility::routeOptionsChanged,mobility::routeOrderingChanged);
         NativeWindLayer wind = new NativeWindLayer(screen,root,map,offline,state,this::layerSettingsChanged,this::inspectWind,
             back -> distance("wind","Ветер",back));
-        offline.setBuildingsChanged(wind::buildingDataChanged);
-        outdoor = new NativeOutdoor(screen,map,state,wind);
+        outdoor = new NativeOutdoor(screen,map,state,wind,this::layerSettingsChanged,this::packagesChanged,
+            this::prepareSkate,back -> distance("skate","Покрытие для скейта",back));
         shadows = new NativeShadows(screen,map,offline);
+        offline.setBuildingsChanged(() -> {
+            wind.buildingDataChanged();
+            shadows.buildingDataChanged();
+        });
         metro = new NativeMetroLayer(screen,map,places);
         imports = new NativeImports(screen,map);
         imports.setPlaces(places);
@@ -113,12 +117,15 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         transportPanel.setFilterAction(()->liveOptions(null));
         gestures=new NativeMapGestures(screen,map);
         gestures.setOnTouchDown(mobility::remember);
-        gestures.setOnManualInput(()->{overview(false);guidance.manualMove();vehicleCard.manualMove();});
+        gestures.setOnManualInput(()->{overview(false);outdoor.manualMove();guidance.manualMove();vehicleCard.manualMove();});
         gestures.setOnActiveChange(active->{if(!active)idle();});
         readDistances();
         frameLimit();
         map.addOnCameraMoveStartedListener(reason -> {
-            if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) overview(false);
+            if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
+                overview(false);
+                outdoor.manualMove();
+            }
         });
     }
 
@@ -306,7 +313,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         transportPanel.inspectingWind(show);
     }
     public boolean back() {
-        return outdoor.windBack() || places.back() || transportPanel.back() || guidance.back() || outdoor.back();
+        return outdoor.back() || outdoor.windBack() || places.back() || transportPanel.back() || guidance.back();
     }
     public boolean inspectVehicle(LabTransit.Vehicle vehicle,LabTransit.Line line,boolean navigating) {
         cancelMapLocate();
@@ -322,6 +329,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         return metro.searchStation(id,point,returnTo);
     }
     public boolean pick(LatLng point) {
+        if (outdoor.skateEditing()) return outdoor.tap(point);
         return places.pick(point) || outdoor.measureWind(point) || guidance.tap(point) || outdoor.tap(point);
     }
     public boolean tap(LatLng point) {
@@ -351,7 +359,12 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     public void locate() { places.closePlace(); guidance.locate(); }
     public void cancelMapLocate() { guidance.cancelMapLocate(); }
     public void beforeTrip() { outdoor.collapseWind(); cancelMapLocate(); metro.cancelStationSearch(); vehicleCard.dismiss(); places.closePlace(); transportPanel.close(); }
-    public void addSkateMark() { beforeTrip(); outdoor.addSkateMark(); }
+    public void addSkateMark() { outdoor.addSkateMark(); }
+
+    private void prepareSkate() {
+        places.cancelPointSelection();
+        beforeTrip();
+    }
     public void origin(Consumer<LatLng> action) { guidance.origin(action); }
     public void origin(LatLng point) { origin(point,null); }
     public void origin(LatLng point,Runnable returnTo) { beforeTrip(); mobility.origin(point,returnTo); }
@@ -434,6 +447,19 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         sheet.show();
     }
 
+    private NativeSheet layerPage, extensionPage;
+    private void packagesChanged() {
+        if (closed) return;
+        layerSettingsChanged();
+        if (extensionPage != null && extensionPage.isShowing()) {
+            extensionPage.dismiss();
+            extensions(true);
+        } else if (layerPage != null && layerPage.isShowing()) {
+            layerPage.dismiss();
+            layers(true);
+        }
+    }
+
     public void layers() { layers(false); }
     private void layers(boolean reverse) {
         cancelMapLocate();
@@ -444,6 +470,8 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         // route and metro selection intact until a deliberate map action.
         if(reverse)transportPanel.layersChanged();
         NativeSheet sheet=new NativeSheet(screen,"Слои карты",null,reverse);
+        layerPage=sheet;
+        sheet.onDismiss(() -> { if (layerPage==sheet) layerPage=null; });
         sheet.headerAction("Настройки",this::settings);
         sheet.section("Расширения");
         sheet.item("Маршруты Петербурга","",mobility.lineSelected(),places::transportSearch,on->{
@@ -465,7 +493,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         if (outdoor.windAvailable()) sheet.item("Ветер","",outdoor.windEnabled(),()->outdoor.wind(()->layers(true)),
             outdoor::windEnabled);
         if (outdoor.skateAvailable()) sheet.item("Покрытие для скейта","",outdoor.skateEnabled(),()->outdoor.skate(()->layers(true)),
-            on->{outdoor.skateEnabled(on);layerSettingsChanged();});
+            on->{if(!outdoor.skateEnabled(on)){sheet.dismiss();layers(true);}});
         sheet.section("На карте");
         sheet.item("Закладки","",bookmarksVisible(),()->places.categories(()->layers(true)),on->{
             if(places.mapEnabled(on)) {
@@ -565,6 +593,8 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
     private void extensions(){ extensions(false); }
     private void extensions(boolean reverse){
         NativeSheet sheet=new NativeSheet(screen,"Расширения",()->settings(true),reverse);
+        extensionPage=sheet;
+        sheet.onDismiss(() -> { if (extensionPage==sheet) extensionPage=null; });
         sheet.section("Установлены");
         List<String> titles=new java.util.ArrayList<>(),marks=new java.util.ArrayList<>();
         List<Runnable> actions=new java.util.ArrayList<>();
@@ -575,13 +605,29 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         actions.add(()->shadowOptions(()->extensions(true),false));
         if (outdoor.windAvailable()) { titles.add("Ветер");marks.add("WIND");actions.add(()->outdoor.wind(()->extensions(true))); }
         if (outdoor.skateAvailable()) { titles.add("Покрытие для скейта");marks.add("SKATE");actions.add(()->outdoor.skate(()->extensions(true))); }
-        if (imports.waterInstalled()) { titles.add("Питьевая вода · Петербург");marks.add("WATER");actions.add(()->imports.menu(()->extensions(true))); }
         sheet.group(titles.toArray(new String[0]),marks.toArray(new String[0]),actions.toArray(new Runnable[0]));
-        if (!imports.waterInstalled()) {
+        imports.appendInstalled(sheet,()->extensions(true));
+        if (!imports.waterInstalled() || !outdoor.windAvailable() || !outdoor.skateAvailable())
             sheet.section("Доступно");
+        if (!outdoor.windAvailable()) sheet.tintedItem("Ветер","Скачать APK 1.1 с GitHub","WIND",0,
+            ()->extensionDownload("sloi-wind-1.1.apk"));
+        if (!outdoor.skateAvailable()) sheet.tintedItem("Покрытие для скейта","Скачать APK 1.2 с GitHub","SKATE",0,
+            ()->extensionDownload("sloi-skate-1.2.apk"));
+        if (!imports.waterInstalled()) {
             sheet.install("Питьевая вода · Петербург","179 точек из OpenStreetMap",()->imports.importCatalog(()->extensions(true)));
         }
         sheet.show();
+    }
+
+    private void extensionDownload(String apk) {
+        try {
+            Uri uri=Uri.parse("https://github.com/Qweasd123tg/osm-app/releases/download/v"
+                + BuildConfig.VERSION_NAME + "/" + apk);
+            screen.startActivity(new Intent(Intent.ACTION_VIEW,uri));
+        } catch (android.content.ActivityNotFoundException | SecurityException failure) {
+            Toast.makeText(screen,"Не удалось открыть ссылку GitHub",Toast.LENGTH_SHORT).show();
+            extensions(true);
+        }
     }
 
     private void shadowOptions(Runnable back,boolean reverse) {

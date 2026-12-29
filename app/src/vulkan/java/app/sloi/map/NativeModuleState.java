@@ -39,6 +39,9 @@ final class NativeModuleState {
         }catch(JSONException|RuntimeException invalid){return null;}
     }
     boolean enabled(String id,boolean fallback){Entry entry=read(id);return entry==null?fallback:entry.enabled();}
+    boolean disableMissing(String id, boolean installed) {
+        return installed || !enabled(id, false) || save(id, false, null);
+    }
     boolean save(String id,boolean enabled,JSONObject settingsPatch){return update(id,enabled,settingsPatch,false);}
     boolean migrate(String id,boolean enabled,JSONObject settingsPatch){return update(id,enabled,settingsPatch,true);}
     private boolean update(String id,boolean enabled,JSONObject patch,boolean firstOnly){
