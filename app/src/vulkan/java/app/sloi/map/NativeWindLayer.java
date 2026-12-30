@@ -276,9 +276,9 @@ final class NativeWindLayer {
     }
 
     private void move() {
-        if (!live() || moving && overlay.cameraLocked()) return;
-        // The fallback canvas needs the current transform immediately.
-        // OnCameraMove is already dispatched once per map frame.
+        if (!live() || moving && !overlay.needsCamera()) return;
+        // Reproject the moving highlights once per map frame, even when
+        // MapLibre owns both the fixed paths and the selected pin.
         cameraChanged();
     }
 
@@ -321,7 +321,7 @@ final class NativeWindLayer {
         if (!capture()) { unavailable(); return; }
         if (!inRange) return;
         if (moving) {
-            if (probe != null) marker();
+            if (probe != null && overlay.needsProbeProjection()) marker();
             return;
         }
         if (!options.manual && area != null) {

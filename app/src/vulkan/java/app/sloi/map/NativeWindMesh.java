@@ -215,8 +215,8 @@ final class NativeWindMesh {
         if (!(tail > 0)) return;
         float begin, end;
         if (moving && pass == Pass.WORLD) {
-            // Leave the faint track in map coordinates. A drag can then
-            // suppress the moving particle without resetting its phase.
+            // MapLibre moves the faint track with the map. The LIGHT pass
+            // adds the travelling particle at the current camera position.
             begin = low;
             end = high;
             alpha *= .31f;

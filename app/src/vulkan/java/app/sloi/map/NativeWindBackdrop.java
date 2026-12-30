@@ -21,7 +21,7 @@ import static app.sloi.map.NativeWindMesh.Pass;
 
 /**
  * The camera transforms the base paths and the city in the same MapLibre
- * render pass. Android only supplies moving light when the camera is still.
+ * render pass. Android adds moving light using the latest camera transform.
  * Each field/selection makes one texture, never one per gesture or frame.
  */
 final class NativeWindBackdrop {
@@ -38,13 +38,11 @@ final class NativeWindBackdrop {
     enum State {
         PENDING, FIXED, ANIMATED, FALLBACK;
 
-        Pass canvasPass(boolean gesture) {
-            return switch (this) {
-                case PENDING -> gesture ? null : Pass.FULL;
-                case FIXED -> null;
-                case ANIMATED -> gesture ? null : Pass.LIGHT;
-                case FALLBACK -> Pass.FULL;
-            };
+        Pass canvasPass(boolean gesture, boolean motion) {
+            // While dragging, even a texture still being prepared must not
+            // stop the particles or force a full redraw of the fixed paths.
+            if (this == FALLBACK || this == PENDING && !gesture) return Pass.FULL;
+            return motion && this != FIXED ? Pass.LIGHT : null;
         }
     }
 
@@ -68,10 +66,9 @@ final class NativeWindBackdrop {
         failed = false;
     }
 
-    boolean anchored() { return installed && raster.visible(); }
     State state() {
         if (job != null) return State.PENDING;
-        if (!anchored()) return State.FALLBACK;
+        if (!installed || !raster.visible()) return State.FALLBACK;
         return requested.motion ? State.ANIMATED : State.FIXED;
     }
 

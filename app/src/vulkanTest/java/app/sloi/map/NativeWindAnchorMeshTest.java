@@ -8,6 +8,7 @@ import java.util.List;
 
 import static app.sloi.map.NativeOutdoorWindField.Paths.PARTICLES;
 import static app.sloi.map.NativeOutdoorWindField.Paths.STREAMLINES;
+import static app.sloi.map.NativeWindBackdrop.State.*;
 import static app.sloi.map.NativeWindMesh.Mode.ARROWS;
 import static app.sloi.map.NativeWindMesh.Mode.FLOW;
 import static app.sloi.map.NativeWindMesh.Mode.SPEED;
@@ -22,15 +23,58 @@ public final class NativeWindAnchorMeshTest {
     private static final NativeOutdoorWindField.Reading WIND = new NativeOutdoorWindField.Reading(5, 270, 7);
     private static final double[] ELAPSED = {15, 3_821.75, 38_274_050.125};
 
-    @Test public void gestureSkipsPendingTextureButKeepsCanvasFallbackAfterFailure() {
-        assertNull(NativeWindBackdrop.State.PENDING.canvasPass(true));
-        assertNull(NativeWindBackdrop.State.FIXED.canvasPass(true));
-        assertNull(NativeWindBackdrop.State.ANIMATED.canvasPass(true));
-        assertSame(FULL, NativeWindBackdrop.State.FALLBACK.canvasPass(true));
-        assertSame(FULL, NativeWindBackdrop.State.FALLBACK.canvasPass(false));
-        assertSame(FULL, NativeWindBackdrop.State.PENDING.canvasPass(false));
-        assertSame(LIGHT, NativeWindBackdrop.State.ANIMATED.canvasPass(false));
-        assertNull(NativeWindBackdrop.State.FIXED.canvasPass(false));
+    @Test public void gestureKeepsOnlyMovingHighlightsUnlessCanvasIsTheFallback() {
+        for (boolean gesture : new boolean[]{false, true}) {
+            assertSame(LIGHT, ANIMATED.canvasPass(gesture, true));
+            assertNull(ANIMATED.canvasPass(gesture, false));
+            assertNull(FIXED.canvasPass(gesture, false));
+            assertSame(FULL, FALLBACK.canvasPass(gesture, true));
+            assertSame(FULL, FALLBACK.canvasPass(gesture, false));
+        }
+        assertSame(LIGHT, PENDING.canvasPass(true, true));
+        assertNull(PENDING.canvasPass(true, false));
+        assertSame(FULL, PENDING.canvasPass(false, true));
+        assertSame(FULL, PENDING.canvasPass(false, false));
+    }
+
+    @Test public void panAndZoomAdvanceParticlesEvenAcrossTexturePublication() throws Exception {
+        var g = grid();
+        var plan = new NativeWindViewport.Plan(g, true, false, 16);
+        var field = new NativeOutdoorWindField().build(plan, 270,
+            List.of(footprint(g, 30, 43, 41, 43, 41, 55, 30, 55)));
+        assertTrue(field.local() && field.lines().length > 0 && field.trails().length > 0);
+        for (var mode : new NativeWindMesh.Mode[]{FLOW, SPEED}) {
+            var mesh = new NativeWindMesh();
+            var clock = new NativeWindOverlay.Clock();
+            double distance = 0;
+            for (int i = 0; i <= 12; i++) {
+                boolean dragging = i > 0 && i < 12;
+                var state = i < 4 ? PENDING : ANIMATED;
+                var camera = NativeWindMotionTest.viewport(g.lon() + i*g.dx()*.25, g.lat(), 0, 16 + i*.02);
+                double before = distance;
+                distance = clock.advance(1000 + i*16L, field, WIND, true, camera.metresPerDp);
+                assertEquals(i * .016 * WIND.atLevel(0, 1), distance, 1e-10);
+                var pass = state.canvasPass(dragging, true);
+                var frame = render(mesh, field, camera, 1, mode, false, true, distance, null, pass);
+                frame.assertVisible();
+                if (i == 0) continue;
+                // Compare at the SAME transform. Motion of the camera alone must not pass the test.
+                var frozen = render(mesh, field, camera, 1, mode, false, true, before, null, pass);
+                assertFalse(mode + " animation stopped at frame " + i, frame.sameContent(frozen));
+            }
+            clock.pause();
+            assertEquals(distance, clock.advance(60_000, field, WIND, true, 1), 0);
+        }
+    }
+
+    @Test public void visualSpeedIntegratesZoomChangesWithoutRephasingOldMotion() throws Exception {
+        var plan = new NativeWindViewport.Plan(grid(), false, false, 16);
+        var field = new NativeOutdoorWindField().build(plan, 270, List.of(), PARTICLES);
+        var clock = new NativeWindOverlay.Clock();
+        double speed = 13.3 * Math.sqrt(WIND.speed());
+        assertEquals(0, clock.advance(400, field, WIND, false, .8), 0);
+        assertEquals(.02 * .8 * speed, clock.advance(420, field, WIND, false, .8), 1e-10);
+        assertEquals(.02 * (.8 + .4) * speed, clock.advance(440, field, WIND, false, .4), 1e-10);
     }
 
     @Test public void directionThresholdTracksSpeedAndHeightInTextureAndCanvas() throws Exception {

@@ -32,8 +32,8 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
     private Mode mode = Mode.FLOW;
     private Canvas target;
     private boolean animate, night, volumes, active, realtime;
-    private long last, changed;
-    private double distance;
+    private long changed;
+    private final Clock clock = new Clock();
     private float probeX, probeY;
     private double probeAngle;
     private double probeLon, probeLat;
@@ -41,6 +41,25 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
     private Result traced;
     private boolean probe;
     private int probeBand;
+
+    /** Travel in metres. Camera gestures change projection, not simulation time. */
+    static final class Clock {
+        private long last;
+        private double metres;
+
+        void pause() { last = 0; }
+
+        double advance(long frame, Result data, Reading reading, boolean realtime, double metresPerDp) {
+            double dt = last == 0 ? 0 : Math.min(.08, Math.max(0, (frame - last) * .001));
+            last = frame;
+            boolean slice = data.local() || data.level() > 0;
+            double open = slice ? reading.atLevel(data.level(), 1) : reading.speed();
+            double displaySpeed = slice ? open / NativeOutdoorWindField.PEDESTRIAN : reading.speed();
+            double rate = realtime ? open : Math.min(65, 13.3 * Math.sqrt(displaySpeed)) * metresPerDp;
+            metres += dt * rate;
+            return metres;
+        }
+    }
 
     NativeWindOverlay(Context context) {
         super(context);
@@ -76,7 +95,6 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
     void gesture(boolean moving) {
         if (gesture == moving) return;
         gesture = moving;
-        last = 0;
         if (moving) finishTransition();
         updateVisibility();
     }
@@ -92,7 +110,6 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
     }
 
     private void groundReady() {
-        last = 0;
         finishTransition();
         invalidate();
     }
@@ -106,7 +123,15 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
 
     boolean showing(Result field) { return data == field; }
 
-    boolean cameraLocked() { return backdrop.anchored() && (!probe || nativePin); }
+    private NativeWindMesh.Pass canvasPass(boolean motion) {
+        if (reading == null || reading.calm() || data == null || !data.hasPaths() && selected == null)
+            return null;
+        return backdrop.state().canvasPass(gesture, motion);
+    }
+
+    boolean needsProbeProjection() { return probe && !nativePin; }
+
+    boolean needsCamera() { return needsProbeProjection() || canvasPass(motionEnabled()) != null; }
 
     void clearProbe() {
         if (!probe) return;
@@ -155,7 +180,7 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
             nativePin = false;
             backdrop.clear();
         }
-        last = 0;
+        clock.pause();
         updateVisibility();
     }
 
@@ -180,7 +205,7 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
             } else finishTransition();
             if (this.data != null && data != null && outgoing != null) {
                 if (mesh == null) mesh = new NativeWindMesh();
-                mesh.inherit(outgoing, this.data, data, distance);
+                mesh.inherit(outgoing, this.data, data, clock.metres);
             }
         }
         if (!motion) finishTransition();
@@ -190,7 +215,7 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
         this.mode = mode;
         this.night = dark;
         this.realtime = realtime;
-        if (animate != motion) last = 0;
+        if (animate != motion || data == null) clock.pause();
         animate = motion;
         if (first) changed = SystemClock.uptimeMillis();
         if (data == null && mesh != null) mesh.clear();
@@ -217,7 +242,7 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
         probe = false;
         selected = null;
         traced = null;
-        last = 0;
+        clock.pause();
         updateVisibility();
     }
 
@@ -234,32 +259,25 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
 
     @Override protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
-        last = 0;
+        clock.pause();
         if (visibility == VISIBLE && active) invalidate();
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
-        last = 0;
+        clock.pause();
         if (focused && active) invalidate();
     }
 
     @Override protected void onDraw(Canvas canvas) {
         if (!active || view == null) return;
-        var pass = backdrop.state().canvasPass(gesture);
-        if (pass != null && reading != null && data != null && !reading.calm()
-                && (data.hasPaths() || selected != null)) {
-            boolean motion = motionEnabled();
+        boolean motion = motionEnabled();
+        var pass = canvasPass(motion);
+        if (!motion || pass == null) clock.pause();
+        if (pass != null) {
             long frame = SystemClock.uptimeMillis();
-            double dt = last == 0 ? 0 : Math.min(.08, Math.max(0, (frame - last) * .001));
-            last = motion && !gesture ? frame : 0;
-            if (motion && !gesture) {
-                boolean slice = data.local() || data.level() > 0;
-                double open = slice ? reading.atLevel(data.level(), 1) : reading.speed();
-                double displaySpeed = slice ? open / NativeOutdoorWindField.PEDESTRIAN : reading.speed();
-                double rate = realtime ? open : Math.min(65, 13.3 * Math.sqrt(displaySpeed)) * view.metresPerDp;
-                distance += dt * rate;
-            }
+            double distance = motion ? clock.advance(frame, data, reading, realtime, view.metresPerDp)
+                : clock.metres;
             float mix = motion ? Math.min(1, (float) (frame - changed) / ENTER_MS) : 1;
             if (mix >= 1) finishTransition();
             float alpha = previous == null ? .35f + .65f * mix : mix;
@@ -276,10 +294,10 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
             } finally {
                 target = null;
             }
-            if (motion && !gesture && hasWindowFocus() && isShown() && getWindowVisibility() == VISIBLE)
+            if (motion && hasWindowFocus() && isShown() && getWindowVisibility() == VISIBLE)
                 postInvalidateOnAnimation();
         }
-        if (probe && !nativePin) drawProbe(canvas);
+        if (needsProbeProjection()) drawProbe(canvas);
     }
 
     @Override public void draw(float[] xy, int count, int[] rgba, short[] indices, int length) {
