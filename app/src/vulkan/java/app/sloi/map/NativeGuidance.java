@@ -318,10 +318,12 @@ final class NativeGuidance {
         requestLocation();
     }
 
-    private Runnable onNavigationEnded;
-    void setOnNavigationEnded(Runnable callback) { onNavigationEnded=callback; }
+    private Consumer<Boolean> onNavigationEnded;
+    void setOnNavigationEnded(Consumer<Boolean> callback) { onNavigationEnded=callback; }
 
-    void stopNavigation() {
+    void stopNavigation() { stopNavigation(true); }
+
+    private void stopNavigation(boolean showOverview) {
         if (closed) return;
         boolean active=guidance;
         generation++;
@@ -334,7 +336,7 @@ final class NativeGuidance {
         navMessage = "";
         stopLocationIfIdle();
         updatePanel();
-        if (active && onNavigationEnded!=null) onNavigationEnded.run();
+        if (active && onNavigationEnded!=null) onNavigationEnded.accept(showOverview);
     }
 
     private void follow() {
@@ -528,7 +530,8 @@ final class NativeGuidance {
             case UNCERTAIN -> navMessage = "Уточняем местоположение";
             case OFF_ROUTE -> navMessage = "Вы отклонились от маршрута";
             case ARRIVED -> {
-                stopNavigation();
+                // Arrival is automatic: keep the user's view when not following GPS.
+                stopNavigation(following);
                 toast("Вы прибыли в конец маршрута");
                 return;
             }

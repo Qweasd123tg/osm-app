@@ -62,7 +62,7 @@ public final class NativeWindViewportTest {
             var one = view(LON, LAT, zoom, 0, 0, 1).plan(false);
             var three = view(LON, LAT, zoom, 0, 0, 3).plan(false);
             assertEquals(one.detail(), three.detail());
-            assertEquals(zoom >= 15, one.detail());
+            assertEquals(zoom >= 17, one.detail());
             assertEquals(one.units() * one.grid().cell(), three.units() * three.grid().cell(), .001);
         }
     }
@@ -111,45 +111,99 @@ public final class NativeWindViewportTest {
         assertEquals(p.level(), next.level());
     }
 
-    @Test public void zoomHistoryPreservesCanonicalGridResolutionInEitherDirection() {
-        // Exercise both sides of every cell-size transition. The previous
-        // lattice level is allowed to persist for stable line anchors, but
-        // the numerical field must have the fresh plan's spatial resolution.
+    @Test public void oneStreetGridSurvivesZoomInEitherDirectionAndOnlySpacingChanges() {
         for (boolean eco : new boolean[]{false, true}) {
-            for (double longitude : new double[]{LON, 179.99995, -179.99995}) {
-                for (boolean inward : new boolean[]{false, true}) {
-                    NativeWindViewport.Plan previous = null;
-                    for (int step = 0; step <= 160; step++) {
-                        double z = 15 + (inward ? step : 160-step) * .04;
-                        var camera = view(longitude, LAT, z, step%2 == 0 ? 0 : 60, 37*step%360, 1.5);
-                        var fresh = camera.plan(eco);
-                        var next = camera.plan(eco, previous);
-                        assertEquals(fresh.grid(), next.grid());
-                        assertEquals(fresh.seedWidth(), next.seedWidth());
-                        assertEquals(fresh.seedHeight(), next.seedHeight());
-                        assertTrue(next.grid().width() <= (eco ? 132 : 192));
-                        assertTrue(next.grid().height() <= (eco ? 132 : 192));
-                        previous = next;
-                    }
+            for (double lon : new double[]{LON, 179.99995, -179.99995}) {
+                var initial = view(lon, LAT, 16.48, 0, 0, 1.5).plan(eco);
+                assertTrue(initial.detail());
+                assertEquals(480, initial.grid().width() * initial.grid().cell(), 0);
+                var previous = initial;
+                for (int step = 0; step <= 200; step++) {
+                    double z = 16.48 + (100-Math.abs(100-step)) * .05;
+                    var camera = view(lon, LAT, z, step%2 == 0 ? 0 : 60, 37*step%360, 1.5);
+                    var next = camera.plan(eco, previous);
+                    assertSame(initial.grid(), next.grid());
+                    assertEquals(camera.plan(eco).grid(), next.grid());
+                    assertTrue(Math.abs(next.level()-z) <= 1);
+                    assertTrue(next.seedHeight()*next.grid().cell() > H/1.5 * camera.metresPerDp);
+                    previous = next;
                 }
             }
         }
     }
 
-    @Test public void zoomingIntoNarrowAlleyUsesTheNewFinerRaster() throws Exception {
-        var coarse = view(LON, LAT, 16.48, 0, 0, 1.5).plan(false);
-        var camera = view(LON, LAT, 16.75, 0, 0, 1.5);
-        var finer = camera.plan(false, coarse);
-        assertTrue(finer.grid().cell() < coarse.grid().cell());
-        assertEquals(camera.plan(false).grid(), finer.grid());
-
-        // Parallel facades separated by a 3 m pedestrian passage. The
-        // exact walls leave it open, but the numerical cells can include
-        // part of the walls and the wrong zoom used to retain those cells.
+    @Test public void smallPinchKeepsPathsAndNarrowPassageEvenAcrossOldGridBoundaries() throws Exception {
+        var base = view(LON, LAT, 16.48, 0, 0, 1.5).plan(false);
         var buildings = List.of(block(1, 13), block(16, 28));
-        var oldRaster = NativeOutdoorWindSolver.raster(coarse.grid(), buildings);
-        var newRaster = NativeOutdoorWindSolver.raster(finer.grid(), buildings);
-        assertTrue(airCells(newRaster) > airCells(oldRaster) * 1.5);
+        var field = new NativeOutdoorWindField();
+        var original = field.build(base, 270, buildings);
+        assertTrue(original.local());
+        assertTrue(original.lines().length > 0 && original.trails().length > 0);
+        assertTrue(airCells(NativeOutdoorWindSolver.raster(base.grid(), buildings)) > 0);
+        for (double zoom : new double[]{16.5, 16.75, 16.9, 16.52, 16.4}) {
+            var moved = view(LON, LAT, zoom, 32, 80, 1.5).plan(false, base);
+            assertSame(base, moved);
+            assertSame(original, field.build(moved, 270, buildings));
+        }
+        var close = view(LON, LAT, 19, 0, 0, 1.5).plan(false, base);
+        var denser = field.build(close, 270, buildings);
+        assertSame(original.volume(), denser.volume());
+        assertSame(original.ratios(), denser.ratios());
+        assertNotSame(original.trails(), denser.trails());
+    }
+
+    @Test public void overviewKeepsTheSamePathsThroughSmallZoomsAndWrappedPans() throws Exception {
+        for (boolean eco : new boolean[]{true, false}) {
+            var field = new NativeOutdoorWindField();
+            for (double lon : new double[]{LON, 179.99995, -179.99995}) {
+                var base = view(lon, LAT, 14.48, 0, 0, 1.5).plan(eco);
+                assertFalse(base.detail());
+                var result = field.build(base, 270, List.of());
+                assertTrue(result.trails().length > 0);
+                for (double zoom : new double[]{14.5, 14.75, 14.9, 14.51, 14.35}) {
+                    var camera = view(NativeWindViewport.wrap(lon+.0003), LAT-.00015, zoom, 0, 0, 1.5);
+                    var next = camera.plan(eco, base);
+                    assertSame(base, next);
+                    assertSame(result, field.build(next, 270, List.of()));
+                    assertTrue(result.covers(camera.west, camera.north));
+                    assertTrue(result.covers(camera.east, camera.south));
+                }
+                assertNotEquals(base, view(lon+.2, LAT, 14.5, 0, 0, 1.5).plan(eco, base));
+            }
+        }
+    }
+
+    @Test public void pinchingAwayFromCentreKeepsTheSameLatticeAndGroundPoint() {
+        for (double zoom : new double[]{14.48, 16.48}) for (double lon : new double[]{LON, 179.99995}) {
+            var initial = view(lon, LAT, zoom, 30, 22, 1.5);
+            var plan = initial.plan(false);
+            for (int x : new int[]{W/4, W*3/4}) for (int y : new int[]{H/4, H*3/4}) {
+                // Keep the same map feature between the fingers. The camera target
+                // changes longitude and latitude even though this is just a zoom.
+                var under = point(lon, LAT, zoom, 30, 22, x, y, 1.5);
+                var center = NativePairGesture.Mercator.project(lon, LAT);
+                var anchor = NativePairGesture.Mercator.project(under[0], under[1]);
+                var shifted = center.anchored(anchor.offsetFrom(center, 0, 0), anchor.offsetFrom(center, .27, 0));
+                var after = view(shifted.x(), shifted.latitude(), zoom+.27, 30, 22, 1.5);
+                assertSame(plan, after.plan(false, plan));
+                var actual = point(after.lon, after.lat, after.zoom, 30, 22, x, y, 1.5);
+                assertArrayEquals(under, actual, 1e-9);
+            }
+        }
+    }
+
+    @Test public void modeHasHysteresisAndReturnActionAlwaysReachesStreet() {
+        for (double dpi : new double[]{1, 1.5, 3}) {
+            var overview = view(LON, LAT, 14, 0, 0, dpi).plan(false);
+            double goal = NativeWindViewport.focusScale(W/dpi, H/dpi);
+            double focusZoom = 14 + Math.log(view(LON, LAT, 14, 0, 0, dpi).metresPerDp*100/goal)/Math.log(2);
+            var street = view(LON, LAT, focusZoom, 60, 75, dpi).plan(false, overview);
+            assertTrue(street.detail());
+            var edge = view(LON, LAT, focusZoom - Math.log(430./328)/Math.log(2), 35, 42, dpi);
+            assertTrue(edge.plan(false, street).detail());
+            assertFalse(edge.plan(false, overview).detail());
+            assertFalse(view(LON, LAT, 14, 0, 0, dpi).plan(false, street).detail());
+        }
     }
 
     private static NativeOutdoorWindSolver.Footprint block(double left, double right) {

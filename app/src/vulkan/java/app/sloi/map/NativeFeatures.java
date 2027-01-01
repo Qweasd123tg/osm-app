@@ -67,9 +67,6 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         {"wind","Ветер"}, {"skate","Покрытие для скейта"}
     };
     private static final int[] LIMITS = {0,50,100,150,200,250,300,500,750,1000,1500,2000,3000,5000,10000,20000,-1};
-    private static final String[] PATH = {"trip-background",LabPath.RIDE,LabPath.WALK,"trip-stops",
-        "trip-names",LabPath.STOP_ICON,LabPath.NAVIGATION_STOP_NAMES,LabPath.LINE_START,LabPath.LINE_FINISH,
-        LabPath.ENDS,"trip-letters"};
 
     NativeFeatures(NativeMapActivity screen, FrameLayout root, MapLibreMap map, LabMobility mobility) {
         this.screen = screen;
@@ -118,10 +115,14 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         gestures=new NativeMapGestures(screen,map);
         gestures.setOnTouchDown(mobility::remember);
         gestures.setOnManualInput(()->{overview(false);outdoor.manualMove();guidance.manualMove();vehicleCard.manualMove();});
-        gestures.setOnActiveChange(active->{if(!active)idle();});
+        gestures.setOnActiveChange(active -> {
+            wind.pairGesture(active);
+            if (!active) idle();
+        });
         readDistances();
         frameLimit();
         map.addOnCameraMoveStartedListener(reason -> {
+            shadows.cameraMoving();
             if (reason == MapLibreMap.OnCameraMoveStartedListener.REASON_API_GESTURE) {
                 overview(false);
                 outdoor.manualMove();
@@ -234,6 +235,7 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         else if (resumed) gestures.resume();
         frameLimit();
         if (running) {
+            if (style != null) vehiclesInRange(true);
             guidance.pause();
             shadows.pause();
             outdoor.pause();
@@ -789,10 +791,14 @@ final class NativeFeatures implements LabPlatform, NativePlaces.Actions {
         CameraPosition camera=map.getCameraPosition();
         if (camera.target==null) return;
         double scale=NativeMetroLayer.scale(camera.target.getLatitude(),camera.zoom);
-        for (String id:LabVehicles.LAYERS) show(id,inRange("spb-live",scale));
+        vehiclesInRange(inRange("spb-live",scale));
         for (String id:NativePlaces.LAYERS) show(id,saved && inRange("bookmarks",scale));
         boolean path=overview || inRange(mobility.lineSelected()?"spb-bus":"journey",scale);
-        for (String id:PATH) show(id,path);
+        for (String id:LabPath.LAYERS) show(id,path);
+    }
+    private void vehiclesInRange(boolean visible) {
+        mobility.vehiclesInRange(visible);
+        for (String id:LabVehicles.LAYERS) show(id,visible);
     }
     private void show(String id,boolean on) {
         if (Boolean.valueOf(on).equals(visible.get(id))) return;

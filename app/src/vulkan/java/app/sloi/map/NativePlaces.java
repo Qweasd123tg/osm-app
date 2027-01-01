@@ -1363,7 +1363,9 @@ final class NativePlaces {
         panel.setElevation(dp(5));
         Button cancel=iconControl("CLOSE","Отменить выбор",dark?0xffe7e9ed:0xff1e2430,()->back());
         Button confirm = actionButton("Выбрать точку",()-> {
-            LatLng point=map.getCameraPosition().target;
+            // Guidance can pad the camera, but the pin stays at the physical map centre.
+            View viewport=activity instanceof NativeMapActivity screen ? screen.mapView() : root;
+            LatLng point=map.getProjection().fromScreenLocation(new PointF(viewport.getWidth()/2f,viewport.getHeight()/2f));
             if(point==null)return;
             closeMapPick();
             choosePoint(point,"Точка на карте",NativePlacesSearch.coordinateLabel(point.getLatitude(),point.getLongitude()),
@@ -2102,7 +2104,7 @@ final class NativePlaces {
         addRow(content,"Маршрут сюда","",()->{dismiss();to.run();});
         addRow(content,"Сохранить место","",save);
         addRow(content,"Поделиться","",share);
-        SlintAlert card=show(title,content);
+        SlintAlert card=own(builder(title,content).setNegativeButton("Закрыть",(d,which)->d.cancel()).create());
         card.setOnCancelListener(d->close.run());
     }
 

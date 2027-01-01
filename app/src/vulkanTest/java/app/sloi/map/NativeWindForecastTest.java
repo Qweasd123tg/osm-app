@@ -37,7 +37,8 @@ public class NativeWindForecastTest {
 
     private static final class Scheduler implements NativeWindForecast.Scheduler {
         final List<Runnable> scheduled = new ArrayList<>();
-        @Override public void post(Runnable work, long delay) { scheduled.add(work); }
+        long lastDelay = -1;
+        @Override public void post(Runnable work, long delay) { scheduled.add(work); lastDelay = delay; }
         @Override public void remove(Runnable work) { scheduled.remove(work); }
         void tick() {
             List<Runnable> current = List.copyOf(scheduled);
@@ -75,6 +76,24 @@ public class NativeWindForecastTest {
         final Scheduler scheduler = new Scheduler();
         final Transport transport = new Transport();
         final NativeWindForecast forecast = new NativeWindForecast(store, () -> callbacks++, scheduler, transport, () -> now);
+    }
+
+    @Test public void coldOpeningIsImmediateButRepeatedPansAndCacheRefreshStillSettle() throws Exception {
+        Fixture f = new Fixture();
+        f.forecast.update(WEST);
+        assertEquals(0, f.scheduler.lastDelay);
+        f.forecast.update(WEST);
+        assertEquals(1, f.scheduler.scheduled.size());
+        f.forecast.update(EAST);
+        assertEquals(300, f.scheduler.lastDelay);
+        f.scheduler.tick();
+        assertEquals(1, f.transport.requests.size());
+        assertEquals(EAST, f.transport.last().area);
+        f.forecast.update(null);
+        NativeWindForecast.store(f.store,entry(WEST, NOW-950, 8, NOW+3600), NOW);
+        f.forecast.update(WEST);
+        assertTrue(f.forecast.snapshot().cached());
+        assertEquals(300, f.scheduler.lastDelay);
     }
 
     @Test public void rapidMapMovementCancelsQueuedAndRunningRequests() throws Exception {

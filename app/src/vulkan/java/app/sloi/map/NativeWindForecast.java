@@ -92,6 +92,7 @@ final class NativeWindForecast {
             return;
         }
 
+        boolean opening = !active;
         active = true;
         area = next;
         long now = clock.getAsLong();
@@ -110,7 +111,10 @@ final class NativeWindForecast {
             fromCache = entry != null;
         }
         normalizeSelection(rows(entry, now));
-        if (pending == null && needsRefresh(entry, now) && !recentFailure(now)) schedule(false);
+        // No camera debounce before the very first reading. Still coalesce
+        // pans between districts and background refreshes of usable data.
+        if (pending == null && needsRefresh(entry, now) && !recentFailure(now))
+            schedule(opening && entry == null);
     }
 
     void select(long unixSeconds) {

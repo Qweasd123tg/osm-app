@@ -62,7 +62,6 @@ final class NativeWindClassic {
 
         float[] wake = shelter(g, scene.roofs(), u, v);
         float[] speed = new float[length], pressure = new float[length];
-        float[] rhs = new float[length], inverse = new float[length];
         float[] up = new float[LEVEL_COUNT], down = new float[LEVEL_COUNT];
         for (int z = 0; z < LEVEL_COUNT; z++) {
             double above = height(z), dz = thickness(z), slope = g.cell() * g.cell() / dz;
@@ -78,9 +77,11 @@ final class NativeWindClassic {
         }
 
         // Keep the original Float32Array stores, with double arithmetic
-        // between them as in JavaScript. This includes SOR's pressure update.
+        // between them as in JavaScript. The velocity pass overwrites every
+        // output cell, so its two planes double as rhs and inverse until then.
         for (int z = 0; z < LEVEL_COUNT; z++) {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            float[] rhs = east[z], inverse = south[z];
             for (int y = 1; y < h - 1; y++) {
                 int i = z * size + y * w + 1;
                 for (int x = 1; x < w - 1; x++, i++) {
@@ -93,9 +94,10 @@ final class NativeWindClassic {
                     if (z > 0 && speed[i - size] != 0) count += down[z];
                     if (z == LEVEL_COUNT - 1 || speed[i + size] != 0) count += up[z];
                     if (count == 0) continue;
-                    rhs[i] = (float) (.5 * (u * ((west != 0 ? s + west : 0) - (right != 0 ? s + right : 0))
+                    int cell = i - z * size;
+                    rhs[cell] = (float) (.5 * (u * ((west != 0 ? s + west : 0) - (right != 0 ? s + right : 0))
                         + v * ((north != 0 ? s + north : 0) - (bottom != 0 ? s + bottom : 0))));
-                    inverse[i] = (float) (1 / count);
+                    inverse[cell] = (float) (1 / count);
                 }
             }
         }
@@ -103,18 +105,7 @@ final class NativeWindClassic {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             for (int z = 0; z < LEVEL_COUNT; z++) {
                 double below = down[z], above = z == LEVEL_COUNT - 1 ? 0 : up[z];
-                for (int y = 1; y < h - 1; y++) {
-                    int i = z * size + y * w + 1;
-                    for (int x = 1; x < w - 1; x++, i++) {
-                        double inv = inverse[i];
-                        if (inv == 0) continue;
-                        double sum = rhs[i] + (double) pressure[i - 1] + pressure[i + 1]
-                            + pressure[i - w] + pressure[i + w];
-                        if (below != 0) sum += below * pressure[i - size];
-                        if (above != 0) sum += above * pressure[i + size];
-                        pressure[i] = (float) (pressure[i] + 1.65 * (sum * inv - pressure[i]));
-                    }
-                }
+                relax(pressure, east[z], south[z], w, h, z * size, below, above);
             }
         }
         for (int z = 0; z < LEVEL_COUNT; z++) {
@@ -139,12 +130,42 @@ final class NativeWindClassic {
                         + (speed[i + 1] != 0 ? .5 * (s + speed[i + 1]) * u + pressure[i] - pressure[i + 1] : 0));
                     double vy = .5 * ((speed[i - w] != 0 ? .5 * (s + speed[i - w]) * v + pressure[i - w] - pressure[i] : 0)
                         + (speed[i + w] != 0 ? .5 * (s + speed[i + w]) * v + pressure[i] - pressure[i + w] : 0));
-                    double limit = Math.max(1, Math.hypot(vx, vy) / (2 * ambient));
+                    // Only skip hypot well below the original 2× speed cap.
+                    double limit = vx * vx + vy * vy < 3 * ambient * ambient ? 1
+                        : Math.max(1, Math.hypot(vx, vy) / (2 * ambient));
                     east[z][p] = (float) (vx / limit);
                     south[z][p] = (float) (vy / limit);
                 }
             }
         }
         return NativeOutdoorWindSolver.classicField(scene, east, south);
+    }
+
+    /** Same in-place SOR as the row scan. On a diagonal (x+y constant),
+     * cells are independent: west and north are already updated, east and
+     * south are not. Short row bands keep the working set local. Never
+     * reorder the additions, the heights or the Float32 store. */
+    private static void relax(float[] pressure, float[] rhs, float[] inverse, int w, int h,
+                              int offset, double below, double above) {
+        int size = w * h, columns = w - 2;
+        final int band = 16;
+        for (int y = 1; y < h - 1; y += band) {
+            int rows = Math.min(band, h - 1 - y);
+            int first = offset + y * w + 1;
+            for (int d = 0; d < columns + rows - 1; d++) {
+                int begin = Math.max(0, d - columns + 1), end = Math.min(rows, d + 1);
+                int i = first + d + begin * (w - 1);
+                for (int j = begin; j < end; j++, i += w - 1) {
+                    int cell = i - offset;
+                    double inv = inverse[cell];
+                    if (inv == 0) continue;
+                    double sum = rhs[cell] + (double) pressure[i - 1] + pressure[i + 1]
+                        + pressure[i - w] + pressure[i + w];
+                    if (below != 0) sum += below * pressure[i - size];
+                    if (above != 0) sum += above * pressure[i + size];
+                    pressure[i] = (float) (pressure[i] + 1.65 * (sum * inv - pressure[i]));
+                }
+            }
+        }
     }
 }

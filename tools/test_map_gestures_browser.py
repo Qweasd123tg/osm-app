@@ -47,7 +47,17 @@ def same_center(before, after):
     assert all(abs(a - b) < 1e-8 for a, b in zip(before["center"], after["center"])), (before, after)
 
 
-def pair_at(radius, degrees, center=(190, 420)):
+def anchor_at(page, midpoint):
+    return page.evaluate("point => map.unproject(point).toArray()", midpoint)
+
+
+def assert_anchor(page, anchor, midpoint):
+    pixel = page.evaluate("anchor => {const {x,y}=map.project(anchor); return [x,y]}", anchor)
+    assert math.dist(pixel, midpoint) < .5, (pixel, midpoint)
+
+
+# Centered pairs (also used by the rotation tests) on the 390 x 844 viewport.
+def pair_at(radius, degrees, center=(195, 422)):
     radians = math.radians(degrees)
     x, y = radius * math.cos(radians), radius * math.sin(radians)
     return [(center[0] - x, center[1] - y), (center[0] + x, center[1] + y)]
@@ -72,7 +82,7 @@ def assert_camera_axes(before, after, *axes):
 
 
 def pure_pinches(page, cdp):
-    for start, end in [(65, 112), (113, 68)]:
+    for start, end, offset in [(65, 112, (0, 0)), (113, 68, (28, 55))]:
         set_camera(page)
         before = camera(page)
         page.evaluate("""() => {
@@ -89,16 +99,46 @@ def pure_pinches(page, cdp):
             applyMapState=(...args)=>{gestureWork.wholeStyle++;return apply(...args)};
             window.AndroidHost={cancelShadowFrame(){gestureWork.cancels++}};
         }""")
-        gesture(page, cdp, pair_at(start, 37), pair_at(end, 37))
+        # Projection uses canvas pixels; the contacts use client coordinates.
+        midpoint = (130, 320)
+        anchor = anchor_at(page, midpoint)
+        client = (midpoint[0] + offset[0], midpoint[1] + offset[1])
+        page.evaluate("([x,y])=>map.getContainer().style.transform=`translate(${x}px,${y}px)`", offset)
+        try:
+            gesture(page, cdp, pair_at(start, 37, client), pair_at(end, 37, client))
+        finally:
+            page.evaluate("map.getContainer().style.transform=''")
         after = camera(page)
         work = page.evaluate("gestureWork")
         assert work["moves"] > 1 and work["writes"] == 2, work
         assert work["wholeStyle"] == 0 and work["cancels"] == 0, work
-        same_center(before, after)
+        assert_anchor(page, anchor, midpoint)
         assert_camera_axes(before, after, "pitch", "bearing")
         # The SDK may discard a small span change before activating pinch.
         expected = before["zoom"] + math.log2(end / start)
         assert abs(after["zoom"] - expected) < .12, (before, after, expected)
+
+
+def pure_turn(page, cdp):
+    midpoint = (130, 320)
+    # Also turn without lifting after a pinch has activated the zoom handler.
+    for start in (90, 65):
+        set_camera(page)
+        send_touch(cdp, "touchStart", pair_at(start, 0, midpoint))
+        try:
+            if start != 90:
+                send_touch(cdp, "touchMove", pair_at(90, 0, midpoint))
+                page.wait_for_function("map.getZoom() > 15.2")
+            before = camera(page)
+            page.wait_for_timeout(24)
+            send_touch(cdp, "touchMove", pair_at(90, 24, midpoint))
+        finally:
+            send_touch(cdp, "touchEnd", [])
+        page.wait_for_function("!mapTouchActive && !map.isMoving()")
+        after = camera(page)
+        same_center(before, after)
+        assert_camera_axes(before, after, "zoom", "pitch")
+        assert abs(angle_delta(after["bearing"] - before["bearing"])) > 10, after
 
 
 def burst_inputs(page):
@@ -154,10 +194,13 @@ def burst_inputs(page):
             return {count,after};
         }
         const scenarios = [
+            // Slow pinch with vertical drift must not become a tilt.
+            {start:pairAt(70,0),samples:[pairAt(80,0),pairAt(82,0,416),pairAt(84,0,412),pairAt(86,0,408)],
+             release:pairAt(86,0,408)},
             // A burst of incremental zoom and wrapped rotations followed by
             // a different final sample simulates a raw Android pointer-up.
-            {start:pairAt(70,0),samples:Array.from({length:45},(_,i)=>pairAt(90+i*.7,12+i*.6)),
-             release:pairAt(106,30)},
+            {start:pairAt(70,0,310),samples:Array.from({length:45},(_,i)=>pairAt(90+i*.7,12+i*.6,315+i)),
+             release:pairAt(106,30,343)},
             // Reversing near maxZoom must lose the same excess movement
             // for every sample, even when rendering only the final pose.
             {start:pairAt(70,0),zoom:18.8,samples:[pairAt(100,10),pairAt(130,24),pairAt(92,35),pairAt(80,44)],
@@ -178,6 +221,7 @@ def burst_inputs(page):
             return results;
         } finally { map.off("moveend",count); }
     }""")
+    assert abs(result[0]["individual"]["after"]["pitch"] - 29) < .01, result[0]
     for scenario in result:
         individual, burst = scenario["individual"], scenario["burst"]
         same_center(individual["after"], burst["after"])
@@ -251,7 +295,7 @@ def tilt_after_a_longer_lead(page, cdp):
     # One finger can initially move far enough to start a transform before
     # the other joins it in a coherent vertical motion.
     set_camera(page, pitch=0)
-    before = camera(page)
+    anchor = anchor_at(page, (170, 435))
     start = [(120, 370), (220, 500)]
     send_touch(cdp, "touchStart", start[:1])
     try:
@@ -260,13 +304,17 @@ def tilt_after_a_longer_lead(page, cdp):
         lead = [(120, 340), start[1]]
         send_touch(cdp, "touchMove", lead)
         page.wait_for_timeout(150)
-        move_touches(page, cdp, lead, [(120, 280), (220, 410)])
+        before_tilt = camera(page)
+        assert_anchor(page, anchor, (170, 420))
+        # The lead zoomed. Keep the span fixed from here to isolate tilt.
+        move_touches(page, cdp, lead, [(120, 250), (220, 410)])
     finally:
         send_touch(cdp, "touchEnd", [])
     page.wait_for_function("!mapTouchActive && !map.isMoving()")
     after = camera(page)
     assert after["pitch"] > 25, after
-    same_center(before, after)
+    same_center(before_tilt, after)
+    assert_camera_axes(before_tilt, after, "zoom", "bearing")
 
 
 def pan_one_finger(page, cdp):
@@ -331,20 +379,23 @@ def corrected_release(page, cdp, release):
         window.addEventListener('touchmove',recordPairMove,true);
     }""")
     before = camera(page)
-    samples = [(70, 0), (80, 12), (95, 26), (110, 40)]
+    samples = [(70, 0, (135, 335)), (80, 12, (146, 340)), (95, 26, (157, 345)), (110, 40, (168, 350))]
+    anchor = anchor_at(page, samples[0][2])
     send_touch(cdp, "touchStart", pair_at(*samples[0]))
     try:
-        for radius, angle in samples[1:]:
+        for sample in samples[1:]:
             page.wait_for_timeout(24)
-            send_touch(cdp, "touchMove", pair_at(radius, angle))
+            send_touch(cdp, "touchMove", pair_at(*sample))
         page.wait_for_function("""expected=>lastPairMove.length===2 &&
             lastPairMove.every((point,index)=>Math.abs(point.x-expected[index][0])<.1 &&
                 Math.abs(point.y-expected[index][1])<.1)""", arg=pair_at(*samples[-1]))
         predicted = camera(page)
+        assert_anchor(page, anchor, samples[-1][2])
         assert predicted["zoom"] > before["zoom"] + .4, predicted
         expected_turn = -(samples[-1][1] - samples[0][1]) * TOUCH_ROTATION_GAIN
         assert abs(angle_delta(predicted["bearing"] - before["bearing"] - expected_turn)) < .1, predicted
-        actual_radius, actual_angle = 100, 34
+        actual_radius, actual_angle, midpoint = 100, 34, (172, 350)
+        raw = pair_at(actual_radius, actual_angle, midpoint)
         states = page.evaluate("""({points,release})=>{
             const target=map.getCanvas();
             const touch=(index,[x,y])=>new Touch({identifier:lastPairMove[index].id,target,
@@ -355,6 +406,8 @@ def corrected_release(page, cdp, release):
             const dispatch=(type,touches,changedTouches)=>{
                 const event=new TouchEvent(type,{bubbles:true,cancelable:true,touches,
                     targetTouches:touches,changedTouches});
+                if (release === 'late' && type === 'touchend' && !touches.length)
+                    Object.defineProperty(event, 'timeStamp', {value:event.timeStamp + 250});
                 target.dispatchEvent(event);
                 trusted.push(event.isTrusted);
             };
@@ -374,12 +427,13 @@ def corrected_release(page, cdp, release):
             }
             dispatch('touchend',[],[survivor]);
             return {first,final:snapshot(),trusted};
-        }""", {"points": pair_at(actual_radius, actual_angle), "release": release})
+        }""", {"points": raw, "release": release})
         assert not any(states["trusted"]), states
         final = states["final"]
-        same_center(before, final)
         assert_camera_axes(before, final, "pitch")
-        if release == "survivor-moved":
+        if release in ("survivor-moved", "late"):
+            predicted_first = pair_at(*samples[-1])[0]
+            midpoint = tuple((a + b) / 2 for a, b in zip(predicted_first, raw[1]))
             assert final == states["first"], states
         else:
             assert abs(final["zoom"] - predicted["zoom"] - math.log2(actual_radius / samples[-1][0])) < .01, (release, predicted, states)
@@ -389,11 +443,14 @@ def corrected_release(page, cdp, release):
             if release == "staged":
                 assert abs(final["zoom"] - states["first"]["zoom"]) > .02, states
                 assert abs(angle_delta(final["bearing"] - states["first"]["bearing"])) > 1, states
+        assert_anchor(page, anchor, midpoint)
     finally:
         send_touch(cdp, "touchEnd", [])
         page.wait_for_function("!mapTouchActive && !map.isMoving() && map.dragPan.isEnabled()")
         page.evaluate("window.removeEventListener('touchmove',recordPairMove,true)")
-    assert_camera_axes(final, camera(page), "zoom", "bearing", "pitch")
+    settled = camera(page)
+    same_center(final, settled)
+    assert_camera_axes(final, settled, "zoom", "bearing", "pitch")
 
 
 def visible_basemap_layers(page, theme):
@@ -472,10 +529,11 @@ def main():
             tilt_two_fingers(page, cdp)
             tilt_after_a_longer_lead(page, cdp)
             pure_pinches(page, cdp)
+            pure_turn(page, cdp)
             burst_inputs(page)
             coincident_contacts(page, cdp)
             capture_and_cancel(page, cdp)
-            for release in ["simultaneous", "staged", "survivor-moved"]:
+            for release in ["simultaneous", "staged", "survivor-moved", "late"]:
                 corrected_release(page, cdp, release)
             persistent_camera_and_theme(page)
             page.evaluate("map.remove()")
@@ -485,7 +543,7 @@ def main():
     finally:
         server.shutdown()
         server.server_close()
-    print("Map gestures OK: trusted tilt and pure pinch, coincident contacts, fixed center, single-finger pan, three-finger block, cancellation and both-axis release correction")
+    print("Map gestures OK: centered tilt and turn, anchored pinch, coincident contacts, single-finger pan, three-finger block, cancellation and release correction")
 
 
 if __name__ == "__main__":

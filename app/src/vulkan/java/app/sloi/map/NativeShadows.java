@@ -73,7 +73,7 @@ final class NativeShadows {
     private Style style;
     private GeoJsonSource shadowSource, sunSource, selectionSource;
     private FillLayer shadows;
-    private boolean enabled, sun, automatic, paused, dark;
+    private boolean enabled, sun, automatic, paused, dark, moving;
     private volatile boolean closed;
     private float opacity;
     private LocalDate manualDate;
@@ -167,7 +167,13 @@ final class NativeShadows {
         main.removeCallbacksAndMessages(null);
         if(engine!=null)engine.close();
     }
+    void cameraMoving(){
+        moving=true;
+        main.removeCallbacks(refresh);
+        if (pending != null) cancel();
+    }
     void idle(){
+        moving=false;
         main.removeCallbacks(refresh);
         if(!closed&&!paused&&style!=null&&(enabled||sun))main.postDelayed(refresh,650);
     }
@@ -180,7 +186,7 @@ final class NativeShadows {
         failed=null;
         setStatus("");
         // Keep the ordinary camera debounce and leave paused layers dormant.
-        if(enabled&&!paused&&style!=null)idle();
+        if(enabled&&!paused&&!moving&&style!=null)idle();
     }
     private void cancel(){
         generation++;
@@ -220,7 +226,7 @@ final class NativeShadows {
         return new OnDeviceSceneEngine.Bbox(south,west,north,east);
     }
     private void update(){
-        if(closed||paused||style==null||map.getStyle()!=style)return;
+        if(closed||paused||style==null||map.getStyle()!=style||moving&&(enabled||sun))return;
         main.removeCallbacks(refresh);
         LatLng center=map.getCameraPosition().target;
         if(center==null)return;

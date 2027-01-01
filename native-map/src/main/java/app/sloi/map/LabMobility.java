@@ -212,9 +212,14 @@ final class LabMobility {
     private void myPlace() {
         // A denied or timed-out lookup must not replace a manual origin.
         if(a==null)gpsOrigin=true;
-        long expected = ++originRevision;
+        long expected = ++originRevision, cameraAtRequest = fitGeneration;
         platform.origin(point -> {
-            if (trip && expected == originRevision && !closed && point != null) setEndpoint(true,point,"Моё место",true);
+            if (!trip || expected != originRevision || closed || point == null) return;
+            // A late fix can complete the route, but cannot take the camera
+            // back from a gesture made while waiting for the origin.
+            boolean moved = cameraHeld && cameraAtRequest != fitGeneration;
+            setEndpoint(true,point,"Моё место",true);
+            if (moved) cameraHeld = true;
         });
     }
 
@@ -615,11 +620,11 @@ final class LabMobility {
         if(wasNavigating&&platform!=null)platform.stopNavigation();
     }
 
-    void navigationEnded() {
+    void navigationEnded(boolean showOverview) {
         if(navigating){
             navigating=false;
             card();
-            if(interactive() && !routes.isEmpty())fit();
+            if(showOverview && interactive() && !routes.isEmpty())fit();
         }
     }
 
@@ -1040,6 +1045,7 @@ final class LabMobility {
         viewport();
         card();
     }
+    void vehiclesInRange(boolean visible) { markers.setInRange(visible); }
     int movingCount() { return markers.movingCount(); }
     int loadedCount() { return positions.size(); }
     int fixesCount() { return replies; }

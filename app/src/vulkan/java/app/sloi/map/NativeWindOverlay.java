@@ -189,7 +189,6 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
                 && animate == motion && this.realtime == realtime) return;
         // Only blend re-tessellations of the same wind. A changed direction,
         // a newly loaded wall or a different district must invalidate old trails.
-        boolean first = this.data == null && data != null;
         if (this.data != data) {
             NativeWindMesh outgoing = mesh;
             boolean blend = motion && this.data != null && data != null && mesh != null
@@ -217,7 +216,6 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
         this.realtime = realtime;
         if (animate != motion || data == null) clock.pause();
         animate = motion;
-        if (first) changed = SystemClock.uptimeMillis();
         if (data == null && mesh != null) mesh.clear();
         updateVisibility();
     }
@@ -278,9 +276,10 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
             long frame = SystemClock.uptimeMillis();
             double distance = motion ? clock.advance(frame, data, reading, realtime, view.metresPerDp)
                 : clock.metres;
-            float mix = motion ? Math.min(1, (float) (frame - changed) / ENTER_MS) : 1;
-            if (mix >= 1) finishTransition();
-            float alpha = previous == null ? .35f + .65f * mix : mix;
+            // A new direction or a cold first frame is useful immediately.
+            // Only cross-fade when both compatible path sets are available.
+            float mix = previous != null && motion ? Math.min(1, (float) (frame - changed) / ENTER_MS) : 1;
+            if (mix >= 1 && previous != null) finishTransition();
             if (mesh == null) mesh = new NativeWindMesh();
             paint.setStyle(Paint.Style.FILL);
             paint.setColor(0xffffffff);
@@ -290,7 +289,7 @@ final class NativeWindOverlay extends View implements NativeWindMesh.Sink {
                     previousMesh.draw(previous, view, reading, mode, volumes, density, night, motion,
                         distance, 1 - mix, this);
                 }
-                mesh.draw(data, view, reading, mode, volumes, density, night, motion, distance, alpha, this, selected, pass);
+                mesh.draw(data, view, reading, mode, volumes, density, night, motion, distance, mix, this, selected, pass);
             } finally {
                 target = null;
             }

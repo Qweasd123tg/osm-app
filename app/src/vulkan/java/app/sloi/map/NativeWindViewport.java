@@ -8,7 +8,10 @@ import static app.sloi.map.NativeOutdoorWindSolver.Grid;
  */
 final class NativeWindViewport {
     static final double METRES = 111320.0;
-    static final double MAX_DETAIL_SCALE = 150.0;
+    // One physical patch in both power modes. Reserve a guard band for the
+    // 8-cell snap of its centre and avoid toggling near the coverage limit.
+    private static final double STREET_METRES = 480;
+    private static final double ENTER_STREET = 410, LEAVE_STREET = 450;
     private static final double EARTH = 40075016.68557849;
 
     record Plan(Grid grid, boolean detail, boolean economy, int level, int seedSide) {
@@ -76,7 +79,20 @@ final class NativeWindViewport {
         return Math.toDegrees(Math.atan(Math.sinh((.5 - y) * 2 * Math.PI)));
     }
 
-    boolean detail() { return metresPerDp * 100 <= MAX_DETAIL_SCALE; }
+    // Use the unpitched window, not the (possibly very distant) horizon.
+    // A small window must still be at street zoom to load building geometry.
+    private static double spanDp(double w, double h) { return Math.max(840, Math.hypot(w, h)); }
+
+    boolean detail(Plan previous) {
+        double limit = previous == null ? (ENTER_STREET + LEAVE_STREET) / 2
+            : previous.detail() ? LEAVE_STREET : ENTER_STREET;
+        return metresPerDp * spanDp(flatWidth, flatHeight) <= limit;
+    }
+
+    /** Target scale in metres per 100 dp for opening/returning to a street probe. */
+    static double focusScale(double widthDp, double heightDp) {
+        return 100 * .8 * ENTER_STREET / spanDp(widthDp, heightDp);
+    }
 
     /**
      * A marker halfway above a tall sheet can be more than a screen away
@@ -95,90 +111,70 @@ final class NativeWindViewport {
 
     Plan plan(boolean economy) { return plan(economy, null); }
 
-    /** Keep the same physical volume while the camera can use its interior.
-     * Only the projection, not street resolution, follows bearing and pitch.
-     * The old field still refreshes whenever its geometry or forecast changes. */
+    /** Two accuracy modes: uniform regional wind, or a fixed street solve.
+     * The integer level affects path spacing only, not the physical model.
+     * Changing it can retrace a slice without solving the volume again. */
     Plan plan(boolean economy, Plan previous) {
-        boolean local = detail();
-        int budget = economy ? 132 : 192;
+        boolean local = detail(previous);
+        if (previous != null && (previous.economy() != economy || previous.detail() != local)) previous = null;
+        int level = previous != null && Math.abs(zoom - previous.level()) <= 1
+            ? previous.level() : (int) Math.round(zoom);
         double cos = Math.cos(Math.toRadians(Math.rint(lat * 16) / 16));
-        int level = (int) Math.floor(zoom + .5);
-        if (local) {
-            // Use the same latitude band as the grid spacing. Sampling
-            // minute latitude changes exactly could toggle the resolution
-            // at a quarter-octave boundary during an ordinary pan.
-            double planningScale = EARTH * cos / world;
-            double longest = Math.max(flatWidth, flatHeight) * planningScale;
-            double diagonal = Math.hypot(flatWidth, flatHeight) * planningScale;
-            double margin = Math.max(68, 105*planningScale);
-            double side = Math.min(2050, Math.max(longest + 2*margin, 1.13*diagonal));
-            double cell = resolution(side, budget);
-            double dx = cell / (METRES*cos), dy = cell / METRES;
+        if (!local) return overview(economy, previous, level, cos);
 
-            // Reserve seeds for the centre and most of the visible ground
-            // at maximum pitch, in any orientation. The ray through y=15%
-            // of the screen at pitch 60° has depth factor 1/(1-.35*tan(60)/1.5).
-            // Keep the original local resolution. At the minimum cell size
-            // the unused cells of the budget can extend the useful area.
-            double farY = .35 * flatHeight;
-            double pitchRadius = Math.hypot(flatWidth*.5, farY*2) * planningScale
-                / (1 - .35*Math.sqrt(3)/1.5);
-            double seedSpan = Math.max(longest*1.78, 2*pitchRadius) + 16*cell;
-            int n = cell <= 1.25
-                ? Math.min(budget, roundCells(Math.max(side, seedSpan+16*cell) / cell))
-                : budget;
-            int seeds = Math.min(n, roundCells(seedSpan / cell));
-
-            if (previous != null && previous.detail() && previous.economy() == economy
-                    && Math.abs(zoom - previous.level()) <= .85) {
-                var g = previous.grid();
-                // Preserve the world anchors across a nearby grid change.
-                // Reuse the pressure field only at the canonical resolution:
-                // a coarse cell that no longer fits the zoom can close a
-                // narrow street, and a smaller domain may cut it short.
-                level = previous.level();
-                if (g.cell() == cell && g.dx() == dx && g.dy() == dy
-                        && g.width() == n && g.height() == n
-                        && previous.seedWidth() == seeds && previous.seedHeight() == seeds) {
-                    double x = Math.abs(g.x(lon) - g.width()*.5);
-                    double y = Math.abs(g.y(lat) - g.height()*.5);
-                    double radius = diagonal * .5 / cell + 8;
-                    if (x+radius <= previous.seedWidth()*.5 && y+radius <= previous.seedHeight()*.5)
-                        return previous;
-                }
+        int n = economy ? 128 : 192;
+        double cell = STREET_METRES / n;
+        // Adapt only the region seeded with particles. At high zoom leave
+        // the rest of the patch in the solve for wakes from upstream blocks.
+        double farY = .35 * flatHeight;
+        double pitchRadius = Math.hypot(flatWidth*.5, farY*2) / (1 - .35*Math.sqrt(3)/1.5);
+        double seedDp = Math.max(Math.max(flatWidth, flatHeight)*1.78, 2*pitchRadius);
+        // Budget for the wide end of the retained lattice, not just its
+        // nominal zoom. Otherwise the far street goes blank under pitch.
+        double referenceScale = 2 * EARTH * cos / (512L << level);
+        int seeds = Math.min(n, roundCells(seedDp * referenceScale / cell + 16));
+        if (previous != null) {
+            Grid g = previous.grid();
+            double offset = Math.max(Math.abs(g.x(lon)-n*.5), Math.abs(g.y(lat)-n*.5));
+            double radius = Math.hypot(flatWidth, flatHeight) * metresPerDp / (2 * cell);
+            if (offset + radius <= seeds*.5 && offset <= seeds*.22) {
+                if (level == previous.level() && seeds == previous.seedSide()) return previous;
+                return new Plan(g, true, economy, level, seeds);
             }
-            double x = wrap(Math.rint(lon/(dx*8)) * dx*8);
-            double y = Math.rint(lat/(dy*8)) * dy*8;
-            return new Plan(new Grid(x,y,cell,dx,dy,n,n), true, economy, level, seeds);
         }
-        // The ambient overview has no street model. Cover the full projected area.
-        double widthM = (east - west) * METRES * cos;
-        double heightM = (north - south) * METRES;
+        return new Plan(snapped(lon, lat, cell, cos, n, n), true, economy, level, seeds);
+    }
+
+    private Plan overview(boolean economy, Plan previous, int level, double cos) {
+        if (previous != null && level == previous.level()) {
+            Grid g = previous.grid();
+            // Test the unwrapped footprint as a whole, including a view
+            // straddling the date line. A small zoom only moves the camera.
+            double cx = lon + wrap(g.lon() - lon);
+            if (Math.max(east-cx, cx-west) <= (g.width()*.5-2)*g.dx()
+                    && Math.max(north-g.lat(), g.lat()-south) <= (g.height()*.5-2)*g.dy())
+                return previous;
+        }
+        // No pressure solve on the overview: this grid is only a carrier for
+        // uniform paths. Leave space on all sides for off-centre pinches.
+        double w = (east - west) * METRES * cos, h = (north - south) * METRES;
         double margin = 120 * metresPerDp;
-        double limit = 200000;
-        double metresX = Math.min(limit, widthM + 2 * margin);
-        double metresY = Math.min(limit, heightM + 2 * margin);
-        double cell = resolution(Math.max(metresX, metresY), budget);
-        int columns = Math.min(budget, roundCells(metresX / cell));
-        int rows = Math.min(budget, roundCells(metresY / cell));
-        double dx = cell / (METRES * cos);
-        double dy = cell / METRES;
-        double x = lon + clamp((west + east) / 2 - lon, columns * dx * .23);
-        double y = lat + clamp((north + south) / 2 - lat, rows * dy * .23);
-        x = wrap(Math.rint(x / (dx * 8)) * (dx * 8));
-        y = Math.rint(y / (dy * 8)) * (dy * 8);
-        Grid grid = new Grid(x, y, cell, dx, dy, columns, rows);
-        return new Plan(grid, false, economy, level);
+        double widthM = Math.min(200000, w + 2 * Math.max(.25*w, margin));
+        double heightM = Math.min(200000, h + 2 * Math.max(.25*h, margin));
+        int budget = economy ? 80 : 112;
+        double cell = Math.pow(2, Math.ceil(Math.log(Math.max(widthM, heightM) / budget) / Math.log(2)));
+        int columns = Math.min(budget, roundCells(widthM / cell));
+        int rows = Math.min(budget, roundCells(heightM / cell));
+        Grid g = snapped((west+east)*.5, (north+south)*.5, cell, cos, columns, rows);
+        return new Plan(g, false, economy, level);
+    }
+
+    private static Grid snapped(double x, double y, double cell, double cos, int w, int h) {
+        double dx = cell / (METRES*cos), dy = cell / METRES;
+        return new Grid(wrap(Math.rint(x/(8*dx))*8*dx), Math.rint(y/(8*dy))*8*dy, cell, dx, dy, w, h);
     }
 
     private static int roundCells(double value) { return Math.max(32, 8 * (int)Math.ceil(value / 8)); }
-
-    private static double resolution(double span, int budget) {
-        double minimum = Math.max(1.25, span / budget);
-        return 1.25 * Math.pow(2, Math.ceil(4 * Math.log(minimum / 1.25) / Math.log(2)) / 4);
-    }
-
-    private static double clamp(double x, double cap) { return Math.max(-cap, Math.min(cap, x)); }
 
     /** Inverse of the homography taking the unit screen to the visible ground quadrilateral. */
     private static double[] inverseQuad(double[] p) {

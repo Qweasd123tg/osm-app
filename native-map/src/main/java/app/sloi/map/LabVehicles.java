@@ -54,6 +54,7 @@ final class LabVehicles {
     private GeoJsonSource source;
     private Style style;
     private boolean paused, closed;
+    private boolean inRange = true;
     private String selected;
     private final Map<String, Integer> custom = new LinkedHashMap<>();
     private record Pressed(String id, float x, float y, long time, GeoJsonSource source) {}
@@ -221,7 +222,7 @@ final class LabVehicles {
     }
 
     private boolean layerVisible(MapLibreMap map) {
-        if (closed || paused || tracks.isEmpty() || style == null || source == null || map.getStyle() != style)
+        if (closed || paused || !inRange || tracks.isEmpty() || style == null || source == null || map.getStyle() != style)
             return false;
         SymbolLayer layer = style.getLayerAs(LAYER_ID);
         double zoom = map.getZoom();
@@ -253,6 +254,14 @@ final class LabVehicles {
         return nearest;
     }
 
+    void setInRange(boolean visible) {
+        if (closed || inRange == visible) return;
+        inRange = visible;
+        pressed = null;
+        if (visible) syncLabels();
+        redraw();
+    }
+
     void pause() {
         paused = true;
         pressed = null;
@@ -280,7 +289,7 @@ final class LabVehicles {
     }
 
     private void draw() {
-        if (paused || closed || source == null) return;
+        if (paused || !inRange || closed || source == null) return;
         long now = SystemClock.uptimeMillis();
         List<Feature> features = new ArrayList<>(tracks.size());
         boolean animating = false;
@@ -375,7 +384,7 @@ final class LabVehicles {
 
     // Each route/color shares one bitmap across vehicles and movement frames.
     private void syncLabels() {
-        if (style == null || !style.isFullyLoaded()) return;
+        if (!inRange || style == null || !style.isFullyLoaded()) return;
         Set<String> current = new HashSet<>();
         for (Track track : tracks.values()) {
             if (current.add(track.badge) && labels.add(track.badge))

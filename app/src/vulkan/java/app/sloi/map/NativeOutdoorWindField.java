@@ -105,7 +105,9 @@ final class NativeOutdoorWindField {
     record Solved(Field volume, NativeWindWalls index, List<Footprint> obstacles,
                   double from, boolean economy) {}
     private Solved solved;
-    private Result previous, street;
+    // Bounded to ground + the two most recently viewed elevated slices;
+    // no second volume is retained for the slice cache.
+    private Result previous, street, upper, alternate;
 
     Solved solved() { return solved; }
 
@@ -135,7 +137,7 @@ final class NativeOutdoorWindField {
                 : NativeOutdoorWindSolver.solve(scene, from, plan.economy() ? 18 : 34);
             var obstacles = same ? solved.obstacles : Collections.unmodifiableList(new ArrayList<>(buildings));
             solved = new Solved(volume, index, obstacles, from, plan.economy());
-            street = null;
+            street = upper = alternate = null;
         }
         Field volume = solved.volume;
         // A tap during projection only changes which of the eight slices
@@ -144,8 +146,9 @@ final class NativeOutdoorWindField {
         if (level < 0 || level >= NativeOutdoorWindSolver.LEVEL_COUNT) throw new IllegalArgumentException("level");
         // An older result can still seed line placement, never supply paths or
         // ratios for a newly solved volume whose first trace was cancelled.
-        Result cached = previous != null && previous.volume == volume && previous.level == level
-            ? previous : level == 0 ? street : null;
+        Result cached = level == 0 ? street
+            : upper != null && upper.level == level ? upper
+            : alternate != null && alternate.level == level ? alternate : null;
         boolean samePlan = cached != null && cached.plan.equals(plan);
         NativeWindWalls walls = cached != null ? cached.walls : solved.index.slice(level);
         var model = cached != null ? cached.model : volume.slice(level);
@@ -164,14 +167,16 @@ final class NativeOutdoorWindField {
             if (lines.length == 0 && trails.length == 0)
                 trails = NativeOutdoorWindMotion.trace(plan, model, walls);
         }
-        if (samePlan && trails == cached.trails && lines == cached.lines) {
-            previous = cached;
-            return cached;
+        Result result = cached;
+        if (!samePlan || trails != cached.trails || lines != cached.lines) {
+            byte[] ratios = cached != null ? cached.ratios : speeds(model, walls);
+            result = new Result(plan, from, model, walls, trails, ratios, lines, level, volume);
         }
-        byte[] ratios = cached != null ? cached.ratios : speeds(model, walls);
-        var result = new Result(plan, from, model, walls, trails, ratios, lines, level, volume);
-        // Retain the street view for Back, not eight separate sets of paths.
         if (level == 0) street = result;
+        else {
+            if (upper != cached) alternate = upper;
+            upper = result;
+        }
         previous = result;
         return result;
     }

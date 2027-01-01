@@ -2,6 +2,8 @@ package app.sloi.map;
 
 import org.junit.Test;
 
+import app.sloi.map.NativePairGesture.Mercator;
+
 import static org.junit.Assert.*;
 
 public class NativePairGestureTest {
@@ -31,10 +33,40 @@ public class NativePairGestureTest {
 
     private static double log2(double value) { return Math.log(value) / Math.log(2); }
 
+    @Test public void queuedPinchesPreserveGroundAnchorAcrossScaleAndTurn() {
+        Mercator center = Mercator.project(25, 57);
+        Mercator start = Mercator.project(27, 56);
+        Mercator middle = Mercator.project(30, 58);
+        Mercator end = Mercator.project(28, 57);
+        // All unprojections come from the same frame. The final +90° turn
+        // sends an eastward offset south, and one zoom level halves it.
+        Mercator queued = middle.offsetFrom(center, .4, 32);
+        Mercator first = center.anchored(start.offsetFrom(center, 0, 0), queued);
+        Mercator last = first.anchored(queued, end.offsetFrom(center, 1, 90));
+        assertEquals(27, last.x(), 1e-10);
+        assertEquals(start.y() - 1.5, last.y(), 1e-10);
+        assertEquals(56, new Mercator(last.x(), last.y() + 1.5).latitude(), 1e-10);
+    }
+
+    @Test public void pinchUsesNearestWorldCopyAndBoundsMercatorLatitude() {
+        Mercator center = Mercator.project(179, 0);
+        Mercator point = Mercator.project(-177, 0);
+        Mercator offset = point.offsetFrom(center, 0, 0);
+        assertEquals(4, offset.x(), 1e-10);
+        assertEquals(-179, center.anchored(offset, point.offsetFrom(center, 1, 0)).x(), 1e-10);
+        assertEquals(175, center.anchored(offset, point.offsetFrom(center, -1, 0)).x(), 1e-10);
+        Mercator pole = new Mercator(0, 200);
+        assertEquals(85.05112878, center.anchored(offset, pole).latitude(), 1e-8);
+        assertEquals(-85.05112878, center.anchored(pole, offset).latitude(), 1e-8);
+        assertNull(Mercator.project(Double.NaN, 0));
+        assertNull(Mercator.project(0, 90));
+    }
+
     @Test public void purePinchDiscardsSubthresholdSamples() {
         NativePairGesture gesture = start(65, 37, 420, INITIAL);
         NativePairGesture.Pose subthreshold = sample(gesture, INITIAL, 68, 37, 420, false);
         assertEquals(INITIAL, subthreshold);
+        assertNull(gesture.pinch());
         NativePairGesture.Pose zoomed = sample(gesture, subthreshold, 112, 37, 420, false);
         assertEquals(15 + log2(112. / 68), zoomed.zoom(), 1e-8);
         assertEquals(INITIAL.pitch(), zoomed.pitch(), 1e-8);
@@ -60,6 +92,19 @@ public class NativePairGestureTest {
         NativePairGesture.Point b = new NativePairGesture.Point(points[1].id(), points[1].x() + 55, points[1].y());
         assertEquals(INITIAL, gesture.update(a, b, INITIAL, LIMITS, false));
         assertEquals(NativePairGesture.Mode.UNDECIDED, gesture.mode());
+        assertNull(gesture.pinch());
+    }
+
+    @Test public void onlyRealScaleChangesMoveThePivot() {
+        NativePairGesture gesture = start(70, 0, 420, INITIAL);
+        NativePairGesture.Pose zoomed = sample(gesture, INITIAL, 100, 0, 402, false);
+        assertEquals(new NativePairGesture.Pinch(190, 420, 190, 402), gesture.pinch());
+        NativePairGesture.Pose turn = sample(gesture, zoomed, 100.00001, 42, 402, false);
+        assertNull(gesture.pinch());
+        assertNotEquals(zoomed.bearing(), turn.bearing(), .1);
+        sample(gesture, turn, 90, 42, 412, false);
+        assertEquals(402, gesture.pinch().fromY(), 1e-8);
+        assertEquals(412, gesture.pinch().toY(), 1e-8);
     }
 
     @Test public void tiltThenTransformWithoutLiftingEitherFinger() {
@@ -70,11 +115,25 @@ public class NativePairGestureTest {
         assertEquals(flat.zoom(), tilted.zoom(), 1e-8);
         assertEquals(flat.bearing(), tilted.bearing(), 1e-8);
         assertEquals(NativePairGesture.Mode.PITCH, gesture.mode());
+        assertNull(gesture.pinch());
         NativePairGesture.Pose transformed = sample(gesture, tilted, 100, 50, 330, false);
+        assertEquals(330, gesture.pinch().fromY(), 1e-8);
         assertEquals(tilted.pitch(), transformed.pitch(), 1e-8);
         assertEquals(flat.zoom() + log2(100. / 70), transformed.zoom(), 1e-8);
         assertEquals(flat.bearing() - 20 * .85, transformed.bearing(), 1e-8);
         assertEquals(NativePairGesture.Mode.TRANSFORM, gesture.mode());
+    }
+
+    @Test public void gentlePinchWithVerticalDriftDoesNotTurnIntoPitch() {
+        var flat = new NativePairGesture.Pose(15, 0, 0);
+        var gesture = start(70, 0, 420, flat);
+        var pose = sample(gesture, flat, 80, 0, 420, false);
+        for (int i = 1; i <= 4; i++) {
+            pose = sample(gesture, pose, 80 + i*2, 0, 420 - i*4, false);
+            assertEquals(NativePairGesture.Mode.TRANSFORM, gesture.mode());
+            assertEquals(flat.zoom() + log2((80 + i*2) / 70.), pose.zoom(), 1e-8);
+            assertEquals(0, pose.pitch(), 0);
+        }
     }
 
     @Test public void transformCanBecomeTiltAfterLeadingFinger() {
@@ -94,8 +153,11 @@ public class NativePairGestureTest {
         NativePairGesture gesture = start(70, 0, 420, high);
         NativePairGesture.Pose max = sample(gesture, high, 100, 0, 420, false);
         assertEquals(19, max.zoom(), 1e-8);
+        assertNotNull(gesture.pinch());
+        sample(gesture, max, 110, 0, 425, false);
+        assertNull(gesture.pinch());
         NativePairGesture.Pose reverse = sample(gesture, max, 95, 0, 420, false);
-        assertEquals(19 + log2(95. / 100), reverse.zoom(), 1e-8);
+        assertEquals(19 + log2(95. / 110), reverse.zoom(), 1e-8);
     }
 
     @Test public void coincidentAndInvalidContactsPreserveLastValidSample() {
@@ -115,7 +177,12 @@ public class NativePairGestureTest {
         NativePairGesture.Point[] real = pair(100, 34, 420);
         NativePairGesture.Point[] prior = pair(110, 40, 420);
         NativePairGesture.Pose firstRelease = gesture.update(prior[0], real[1], predicted, LIMITS, true);
+        NativePairGesture.Pinch lifted = gesture.pinch();
         NativePairGesture.Pose finalRelease = gesture.update(real[0], real[1], firstRelease, LIMITS, true);
+        assertEquals(lifted.toX(), gesture.pinch().fromX(), 1e-8);
+        assertEquals(lifted.toY(), gesture.pinch().fromY(), 1e-8);
+        assertEquals(190, gesture.pinch().toX(), 1e-8);
+        assertEquals(420, gesture.pinch().toY(), 1e-8);
         assertEquals(15 + log2(100. / 70), finalRelease.zoom(), 1e-8);
         assertEquals(INITIAL.bearing() - 34 * .85, finalRelease.bearing(), 1e-8);
         assertEquals(INITIAL.pitch(), finalRelease.pitch(), 1e-8);

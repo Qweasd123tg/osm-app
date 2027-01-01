@@ -2,7 +2,7 @@ package app.sloi.map;
 
 /**
  * Camera math shared with the classic map's map-gestures.js. Points are in
- * density-independent view coordinates. A two-contact gesture never pans.
+ * density-independent view coordinates. Only a change of scale moves the target.
  */
 final class NativePairGesture {
     record Point(int id, double x, double y) {
@@ -11,6 +11,30 @@ final class NativePairGesture {
     }
 
     record Pose(double zoom, double bearing, double pitch) {}
+    record Pinch(double fromX, double fromY, double toX, double toY) {}
+
+    // Mercator in degrees, positive east and south. Screen-to-ground projection
+    // already accounts for padding and pitch; only scale and bearing change here.
+    record Mercator(double x, double y) {
+        static Mercator project(double longitude, double latitude) {
+            if (!Double.isFinite(longitude) || !(Math.abs(latitude) < 90)) return null;
+            return new Mercator(longitude, -Math.toDegrees(Math.log(Math.tan(Math.toRadians(45 + latitude / 2)))));
+        }
+
+        double latitude() { return -Math.toDegrees(Math.atan(Math.sinh(Math.toRadians(y)))); }
+
+        Mercator offsetFrom(Mercator center, double zoomDelta, double bearingDelta) {
+            double dx = angleDelta(x - center.x), dy = y - center.y;
+            double scale = Math.pow(2, -zoomDelta), radians = Math.toRadians(bearingDelta);
+            double cos = scale * Math.cos(radians), sin = scale * Math.sin(radians);
+            return new Mercator(dx * cos - dy * sin, dx * sin + dy * cos);
+        }
+
+        Mercator anchored(Mercator from, Mercator to) {
+            return new Mercator(angleDelta(x + from.x - to.x), clamp(y + from.y - to.y, -180, 180));
+        }
+    }
+
     record Limits(double minZoom, double maxZoom, double minPitch, double maxPitch,
                   boolean zoom, boolean rotate, boolean tilt) {}
     enum Mode { UNDECIDED, TRANSFORM, PITCH }
@@ -30,6 +54,7 @@ final class NativePairGesture {
     private double pitchAngle;
     private double verticalTravel;
     private int verticalSamples;
+    private Pinch pinch;
     private boolean zoomActive;
     private boolean rotateActive;
     private Mode mode = Mode.UNDECIDED;
@@ -50,8 +75,10 @@ final class NativePairGesture {
     int firstId() { return startA.id; }
     int secondId() { return startB.id; }
     Mode mode() { return mode; }
+    Pinch pinch() { return pinch; }
 
     Pose update(Point a, Point b, Pose current, Limits limits, boolean finalSample) {
+        pinch = null;
         if (a == null || b == null) return current;
         if (a.id == startB.id && b.id == startA.id) {
             Point swap = a;
@@ -73,6 +100,7 @@ final class NativePairGesture {
         Point deltaA = a.minus(startA), deltaB = b.minus(startB);
         Point stepA = a.minus(previousA), stepB = b.minus(previousB);
         double stepDistance = previousDistance, stepAngle = previousAngle;
+        double fromX = (previousA.x + previousB.x) / 2, fromY = midpointY(previousA, previousB);
         previousA = a;
         previousB = b;
         previousDistance = separation;
@@ -94,14 +122,17 @@ final class NativePairGesture {
         }
 
         if (mode == Mode.TRANSFORM) {
-            boolean stableSpan = Math.abs(separation - stepDistance) < 6;
-            boolean stableAngle = angularDistance(separation, stepDistance, direction, stepAngle) < 6;
+            double travel = (stepA.y + stepB.y) / 2;
+            // Judge the whole prospective tilt, not each tiny pinch increment.
+            if (verticalSamples == 0 || travel * verticalTravel < 0) {
+                pitchDistance = stepDistance;
+                pitchAngle = stepAngle;
+                verticalSamples = 0;
+                verticalTravel = 0;
+            }
+            boolean stableSpan = Math.abs(separation - pitchDistance) < 6;
+            boolean stableAngle = angularDistance(separation, pitchDistance, direction, pitchAngle) < 6;
             if (limits.tilt && coherentVertical(stepA, stepB, .5) && stableSpan && stableAngle) {
-                double travel = (stepA.y + stepB.y) / 2;
-                if (travel * verticalTravel < 0) {
-                    verticalSamples = 0;
-                    verticalTravel = 0;
-                }
                 verticalSamples++;
                 verticalTravel += travel;
             } else {
@@ -129,8 +160,12 @@ final class NativePairGesture {
                     limits.minPitch, limits.maxPitch));
         }
         if (mode == Mode.TRANSFORM && (zoomChange != 0 || rotationChange != 0)) {
-            return new Pose(clamp(current.zoom + zoomChange, limits.minZoom, limits.maxZoom),
-                    current.bearing + rotationChange, current.pitch);
+            double zoom = clamp(current.zoom + zoomChange, limits.minZoom, limits.maxZoom);
+            // Float touch coordinates can slightly change the span on a pure turn.
+            if (zoom != current.zoom && Math.abs(separation - stepDistance) > .001) {
+                pinch = new Pinch(fromX, fromY, (a.x + b.x) / 2, midpointY(a, b));
+            }
+            return new Pose(zoom, current.bearing + rotationChange, current.pitch);
         }
         return current;
     }

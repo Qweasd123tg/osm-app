@@ -386,7 +386,10 @@ public final class NativeWindMotionTest {
     }
 
     private static NativeOutdoorWindField.Result cityAtLevel(int level) throws Exception {
-        var plan = viewport(LON, LAT, 0, level).plan(false);
+        // Level 16's street lattice starts closer than the z16 overview.
+        var plan = viewport(LON, LAT, 0, level == 16 ? 16.48 : level).plan(false);
+        assertTrue(plan.detail());
+        assertEquals(level, plan.level());
         var g = plan.grid();
         var buildings = new java.util.ArrayList<NativeOutdoorWindSolver.Footprint>();
         for (int y = 5; y < g.height() - 14; y += 19) {
@@ -501,7 +504,8 @@ public final class NativeWindMotionTest {
     }
 
     @Test public void smallPanRetainsMostWorldAnchorsInOpenFlow() throws Exception {
-        var plan = viewport(LON, LAT, 0, 16).plan(false);
+        var plan = viewport(LON, LAT, 0, 16.48).plan(false);
+        assertTrue(plan.detail());
         var g = plan.grid();
         var building = footprint(g, g.width() - 10, 3, g.width() - 4, 3,
             g.width() - 4, 10, g.width() - 10, 10);
@@ -667,6 +671,30 @@ public final class NativeWindMotionTest {
         assertTrue(street.local());
         assertSame(ready.volume(), field.build(plan, 270, blocks, paths, 5).volume());
         assertSame(street, field.build(plan, 270, blocks, paths, 0));
+    }
+
+    @Test public void heightToggleReusesOnlyTheCurrentVolumeAndRequestedPaths() throws Exception {
+        var g = grid();
+        var plan = new NativeWindViewport.Plan(g, true, false, 17);
+        var buildings = List.of(footprint(g, 45, 60, 50, 60, 50, 72, 45, 72));
+        var field = new NativeOutdoorWindField();
+        var paths = NativeOutdoorWindField.Paths.PARTICLES;
+        var street = field.build(plan, 270, buildings, paths, 0);
+        var first = field.build(plan, 270, buildings, paths, 2);
+        var second = field.build(plan, 270, buildings, paths, 3);
+        assertSame(street, field.build(plan, 270, buildings, paths, 0));
+        assertSame(first, field.build(plan, 270, buildings, paths, 2));
+        assertSame(second, field.build(plan, 270, buildings, paths, 3));
+        var both = field.build(plan, 270, buildings, NativeOutdoorWindField.Paths.STREAMLINES, 2);
+        assertSame(first.trails(), both.trails());
+        assertTrue(both.lines().length > 0);
+        var another = field.build(new NativeWindViewport.Plan(g, true, false, 18), 270, buildings, paths, 3);
+        assertSame(second.volume(), another.volume());
+        assertNotSame(second.trails(), another.trails());
+        var fresh = field.build(plan, 90, buildings, paths, 2);
+        assertNotSame(first.volume(), fresh.volume());
+        assertSame(fresh.volume(), field.build(plan, 90, buildings, paths, 3).volume());
+        assertSame(fresh.volume(), field.build(plan, 90, buildings, paths, 0).volume());
     }
 
     @Test public void directionAndEconomyInvalidateOnlyTheSolvedVelocities() throws Exception {

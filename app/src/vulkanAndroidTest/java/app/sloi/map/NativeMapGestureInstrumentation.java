@@ -155,6 +155,12 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         SystemClock.sleep(750);
         PointF location = ui(() -> map.getProjection().toScreenLocation(point));
         close(location.y,cy-cover/2f,4*density,"Station above sheet");
+        CameraPosition focused = camera();
+        if (focused.padding != null) for (double edge : focused.padding)
+            close(edge, 0, .01, "Station focus left camera padding");
+        PointF actualCenter = ui(() -> map.getProjection().toScreenLocation(focused.target));
+        close(actualCenter.x,cx,density,"Unpadded horizontal centre");
+        close(actualCenter.y,cy,density,"Unpadded vertical centre");
         ui(() -> { map.moveCamera(NativeMapActivity.centerPoint(map,point,16.25)); return null; });
         SystemClock.sleep(150);
         PointF centered = ui(() -> map.getProjection().toScreenLocation(point));
@@ -402,22 +408,57 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         });
     }
 
+    private static PointF midpoint(Contact[] pair) {
+        return new PointF((pair[0].x() + pair[1].x()) / 2, (pair[0].y() + pair[1].y()) / 2);
+    }
+
+    private LatLng anchorAt(Contact[] pair) throws Exception {
+        return ui(() -> map.getProjection().fromScreenLocation(midpoint(pair)));
+    }
+
+    private void checkAnchor(LatLng anchor, Contact[] pair) throws Exception {
+        PointF expected = midpoint(pair);
+        PointF actual = ui(() -> map.getProjection().toScreenLocation(anchor));
+        close(actual.x, expected.x, density, "pinch anchor x");
+        close(actual.y, expected.y, density, "pinch anchor y");
+    }
+
     private void pinchAndRotate() throws Exception {
-        CameraPosition before = pose(29, 37);
-        Contact[] start = pair(65, 0, 0);
+        CameraPosition initial = pose(29, 37);
+        CameraPosition before = ui(() -> {
+            map.moveCamera(CameraUpdateFactory.newCameraPosition(new CameraPosition.Builder(initial)
+                    .padding(0, 0, Math.round(24 * density), Math.round(96 * density)).build()));
+            return map.getCameraPosition();
+        });
+        Contact[] start = translated(pair(65, 0, 0), -24, 0);
+        LatLng anchor = anchorAt(start);
         begin(start);
-        move(pair(90, 25, 0));
-        move(pair(105, 40, 0));
+        Contact[] predicted = translated(pair(105, 40, 20), 5, 0);
+        // Force two pending samples behind the first immediate camera update.
+        CountDownLatch frame = new CountDownLatch(1);
+        ui(() -> {
+            long now = SystemClock.uptimeMillis();
+            dispatch(MotionEvent.ACTION_MOVE, translated(pair(80, 15, 5), -18, 0), downTime, now);
+            dispatch(MotionEvent.ACTION_MOVE, translated(pair(90, 25, 12), -12, 0), downTime, now);
+            dispatch(MotionEvent.ACTION_MOVE, predicted, downTime, now);
+            view.postOnAnimation(frame::countDown);
+            return null;
+        });
+        require(frame.await(3, TimeUnit.SECONDS), "No frame after pinch");
+        checkAnchor(anchor, predicted);
         // Android resampling can leave a stale predicted position as the first
         // finger lifts. Both raw pointer-up samples must correct it.
-        Contact[] actual = pair(95, 32, 0);
-        endPair(actual);
+        Contact[] actual = translated(pair(95, 32, 13), 12, 0);
+        Contact[] lifted = {predicted[0], actual[1]};
+        send(MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), lifted);
+        checkAnchor(anchor, lifted);
+        send(MotionEvent.ACTION_UP, new Contact[]{actual[0]});
         CameraPosition after = camera();
-        sameCenter(before, after);
+        checkAnchor(anchor, actual);
         close(after.zoom, before.zoom + log2(95. / 65), .025, "pinch scale including release correction");
         angle(after.bearing, before.bearing - 32 * .85, .2, "combined rotation");
         close(after.tilt, before.tilt, .1, "combined pinch pitch");
-        report.append("Fixed-center pinch and rotation OK\n");
+        report.append("Padded pinch, rotation and raw release anchors OK\n");
     }
 
     private void pitchAndTransform() throws Exception {
@@ -430,15 +471,23 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         close(tilted.tilt, 31.5, .3, "two-finger pitch");
         close(tilted.zoom, before.zoom, .02, "pitch zoom");
         angle(tilted.bearing, before.bearing, .1, "pitch bearing");
+        LatLng anchor = anchorAt(pair(70, 24, -70));
         Contact[] next = pair(95, 54, -70);
         move(next);
-        endPair(next);
         CameraPosition transformed = camera();
-        sameCenter(before, transformed);
+        checkAnchor(anchor, next);
         close(transformed.zoom, before.zoom + log2(95. / 70), .025, "pitch to pinch");
         angle(transformed.bearing, before.bearing - 30 * .85, .2, "pitch to rotation");
         close(transformed.tilt, tilted.tilt, .2, "pitch retained after transform");
-        report.append("Two-finger pitch and continuous mode change OK\n");
+        Contact[] turn = pair(95, 34, -70);
+        move(turn);
+        endPair(turn);
+        CameraPosition rotated = camera();
+        sameCenter(transformed, rotated);
+        angle(rotated.bearing, transformed.bearing + 20 * .85, .2, "centered turn after pinch");
+        close(rotated.zoom, transformed.zoom, .02, "turn zoom");
+        close(rotated.tilt, transformed.tilt, .2, "turn tilt");
+        report.append("Two-finger pitch, anchored pinch and centered turn OK\n");
     }
 
     private void releasedSurvivorAndCancellation() throws Exception {
@@ -459,6 +508,15 @@ public final class NativeMapGestureInstrumentation extends Instrumentation {
         move(new Contact[]{survivor});
         send(MotionEvent.ACTION_UP, new Contact[]{survivor});
         samePose(released, camera());
+
+        // The final single-contact UP can arrive late without an intervening MOVE.
+        begin(initial);
+        move(transformed);
+        send(MotionEvent.ACTION_POINTER_UP | (1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT), transformed);
+        CameraPosition held = camera();
+        SystemClock.sleep(160);
+        send(MotionEvent.ACTION_UP, new Contact[]{survivor});
+        samePose(held, camera());
 
         begin(initial);
         move(transformed);

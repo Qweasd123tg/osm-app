@@ -50,11 +50,16 @@ final class NativeWindLayer {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable renew = this::idle;
     private final Runnable conditions = this::settingsChanged;
+    private final Runnable volumes = this::volumesChanged;
     private final SharedPreferences.OnSharedPreferenceChangeListener onGraphics = (store, key) -> {
-        if ("economy".equals(key) || "buildings".equals(key) || "building-opacity".equals(key)) {
-            // Apply after the base map updates its layer opacity in the same UI event.
+        if ("economy".equals(key)) {
             main.removeCallbacks(renew);
             main.post(renew);
+        } else if ("buildings".equals(key) || "building-opacity".equals(key)) {
+            // Wait for the base map to apply the slider value. Only the
+            // visibility of volumes affects occlusion, not the wind solve.
+            main.removeCallbacks(volumes);
+            main.post(volumes);
         }
     };
     private final BroadcastReceiver onPower = new BroadcastReceiver() {
@@ -81,7 +86,7 @@ final class NativeWindLayer {
     private int distance;
     private boolean installed, resumed, closed, dark, moving, inspect, automatic;
     private boolean wasEnabled, hasInspector;
-    private boolean inRange;
+    private boolean inRange, pairActive;
     private boolean awaitingCamera, refreshRequested;
     private boolean profileOpen, profileFolded;
     private int profileLevel;
@@ -238,6 +243,7 @@ final class NativeWindLayer {
         probe = null;
         road = null;
         viewport = null;
+        requestedPlan = null;
         area = null;
         reading = null;
         forecast.select(0);
@@ -249,6 +255,10 @@ final class NativeWindLayer {
         panel.hide();
         controls(false);
         presentation = null;
+    }
+
+    private void volumesChanged() {
+        if (live() && inRange && viewport != null) overlay.camera(viewport, activity.hasVisibleVolumes());
     }
 
     private boolean live() { return enabled() && resumed && !closed && style != null; }
@@ -289,13 +299,24 @@ final class NativeWindLayer {
         main.post(renew);
     }
 
+    // A two-finger gesture uses successive moveCamera calls. MapLibre can
+    // report idle between them; only the final release settles the field.
+    void pairGesture(boolean active) {
+        pairActive = active;
+        if (!active && moving) finishMove(); // NativeFeatures.idle() follows.
+    }
+
     private void settled() {
-        if (!moving && !awaitingCamera) return;
+        if (pairActive || !moving && !awaitingCamera) return;
+        finishMove();
+        idle();
+    }
+
+    private void finishMove() {
         moving = false;
         awaitingCamera = false;
         engine.moving(false);
         overlay.gesture(false);
-        idle();
     }
 
     private boolean capture() {
@@ -303,7 +324,10 @@ final class NativeWindLayer {
         LatLng center = camera.target;
         if (center == null || mapView.getWidth() == 0 || mapView.getHeight() == 0) return false;
         double scale = NativeMetroLayer.scale(center.getLatitude(), camera.zoom);
-        if (!(scale <= (distance == 0 ? 1500 : distance)) || camera.zoom < 8) return false;
+        // Keep projecting the current field through a transient overshoot.
+        // Apply the visibility limit to the final camera, not to every sample.
+        if (!(moving && inRange) && (!(scale <= (distance == 0 ? 1500 : distance)) || camera.zoom < 8))
+            return false;
         VisibleRegion region = map.getProjection().getVisibleRegion();
         LatLng tl = region.farLeft, tr = region.farRight, bl = region.nearLeft, br = region.nearRight;
         try {
@@ -318,7 +342,7 @@ final class NativeWindLayer {
 
     private void cameraChanged() {
         if (!live()) return;
-        if (!capture()) { unavailable(); return; }
+        if (!capture()) { if (!moving) unavailable(); return; }
         if (!inRange) return;
         if (moving) {
             if (probe != null && overlay.needsProbeProjection()) marker();
@@ -342,7 +366,7 @@ final class NativeWindLayer {
             return;
         }
         if (presentation != null && (lastBearing != viewport.bearing || reading == null
-                || lastDetail != viewport.detail() || lastProbeVisible != probeVisible())) updatePanel();
+                || lastDetail != viewport.detail(requestedPlan) || lastProbeVisible != probeVisible())) updatePanel();
         if (probe != null) marker();
     }
 
@@ -373,11 +397,11 @@ final class NativeWindLayer {
     }
 
     void idle() {
-        if (!live() || moving) return;
+        if (!live() || moving || pairActive) return;
         main.removeCallbacks(renew);
         if (!capture()) { unavailable(); return; }
         inRange = true;
-        main.postDelayed(renew, 60_000);
+        if (!options.manual) main.postDelayed(renew, 60_000);
         area = options.manual ? null : NativeOutdoorWeather.region(viewport.lon, viewport.lat);
         forecast.update(area);
         if (area != null && refreshRequested) {
@@ -386,9 +410,12 @@ final class NativeWindLayer {
         }
         weatherChanged();
         if (inspect) {
+            // The first panel layout determines where its unobscured centre is.
             if (probe == null || automatic) selectDefault();
             else if (onScreen(probe) && !engine.streetsReady()) select(probe, false);
-            else marker();
+            else return;
+            updatePanel();
+            marker();
         }
     }
 
@@ -412,7 +439,7 @@ final class NativeWindLayer {
             boolean lowPower = economy();
             engine.model(options.model);
             requestedPlan = viewport.plan(lowPower, requestedPlan);
-            boolean lines = options.mode == Mode.FLOW && !lowPower && viewport.detail()
+            boolean lines = options.mode == Mode.FLOW && !lowPower && requestedPlan.detail()
                 && android.animation.ValueAnimator.areAnimatorsEnabled();
             engine.request(requestedPlan, value.from(), lines ? NativeOutdoorWindField.Paths.STREAMLINES
                 : NativeOutdoorWindField.Paths.PARTICLES, profileOpen ? profileLevel : 0);
@@ -424,7 +451,7 @@ final class NativeWindLayer {
     private Result matching() {
         Result data = engine.result();
         if (data == null || reading == null || data.from() != reading.from()
-                || !profileOpen && data.level() != 0 || data.plan().detail() != viewport.detail()) return null;
+                || !profileOpen && data.level() != 0 || data.plan().detail() != viewport.detail(requestedPlan)) return null;
         var g = data.plan().grid();
         double x = g.x(viewport.lon), y = g.y(viewport.lat);
         if (x < 0 || x > g.width() || y < 0 || y > g.height()) return null;
@@ -462,7 +489,15 @@ final class NativeWindLayer {
         // A freshly attached style can finish enabling its 3D extrusions
         // after the initial camera capture but before the worker returns.
         overlay.camera(viewport, activity.hasVisibleVolumes());
-        overlay.display(data, reading, options.mode, dark, !economy(), options.realtime);
+        // An overview contains no street measurements. Keep its particles
+        // while the first street tiles load, never use it for the probe.
+        Result paths = data;
+        if (paths == null && reading != null && engine.calculating() && viewport.detail(requestedPlan)) {
+            Result prior = engine.result();
+            if (prior != null && !prior.plan().detail() && prior.from() == reading.from()
+                    && prior.covers(viewport.lon, viewport.lat)) paths = prior;
+        }
+        overlay.display(paths, reading, options.mode, dark, !economy(), options.realtime);
         if (data != null && options.mode == Mode.SPEED) surface.show(style, data, dark);
         else surface.hide();
         updatePanel();
@@ -478,7 +513,7 @@ final class NativeWindLayer {
     private void updatePanel() {
         if (viewport == null) return;
         lastBearing = viewport.bearing;
-        lastDetail = viewport.detail();
+        lastDetail = viewport.detail(requestedPlan);
         lastProbeVisible = probeVisible();
         Result data = matching();
         if (inspect && !automatic && probe != null && !awaitingCamera) {
@@ -577,7 +612,7 @@ final class NativeWindLayer {
     private void select(LatLng location, boolean automatic) {
         this.automatic = automatic;
         probe = location;
-        road = viewport != null && viewport.detail()
+        road = viewport != null && viewport.detail(requestedPlan)
             ? engine.street(location.getLongitude(), location.getLatitude()) : null;
         if (road != null && automatic) {
             LatLng snapped = new LatLng(road.lat(), road.lon());
@@ -586,8 +621,6 @@ final class NativeWindLayer {
             if (Math.hypot(a.x - b.x, a.y - b.y) < 65 * host.getResources().getDisplayMetrics().density)
                 probe = snapped;
         }
-        updatePanel();
-        marker();
     }
 
     boolean tap(LatLng location) {
@@ -600,10 +633,18 @@ final class NativeWindLayer {
             return true;
         }
         select(location, false);
+        updatePanel();
+        marker();
         // Choosing another point can replace a short return prompt with the
         // full inspector. Keep the new marker clear of the expanded panel.
         if (presentation != null && !presentation.returnToPoint() && !onScreen(probe)) focusPoint();
         return true;
+    }
+
+    private double streetScale() {
+        float density = mapView.getResources().getDisplayMetrics().density;
+        return Math.min(NativeWindViewport.focusScale(mapView.getWidth()/density, mapView.getHeight()/density),
+            (distance == 0 ? 1500 : distance) * .78);
     }
 
     private void openInspector() {
@@ -617,8 +658,12 @@ final class NativeWindLayer {
         if (!capture()) {
             var c = map.getCameraPosition();
             if (c.target == null) { collapse(); return; }
-            double goal = Math.min(85, (distance == 0 ? 1500 : distance) * .78);
+            double goal = streetScale();
             double zoom = c.zoom + Math.log(NativeMetroLayer.scale(c.target.getLatitude(), c.zoom) / goal) / Math.log(2);
+            // The zoom preserves this centre. Fetch in parallel with the
+            // animation; idle() will re-check the actual settled district.
+            if (!options.manual) forecast.update(NativeOutdoorWeather.region(
+                c.target.getLongitude(), c.target.getLatitude()));
             awaitingCamera = true;
             int id = ++panTicket;
             map.easeCamera(CameraUpdateFactory.zoomTo(Math.min(19, Math.max(8, zoom))), 490);
@@ -710,7 +755,7 @@ final class NativeWindLayer {
         double fraction = NativeWindViewport.focusFraction(w, h, side, bottom, camera.tilt, 28*density);
         PointF pixel = new PointF((float)((w-side*fraction)*.5), (float)((h-bottom*fraction)*.5));
         LatLng anchor = map.getProjection().fromScreenLocation(pixel);
-        double goal = Math.min(82, (distance == 0 ? 1500 : distance)*.78);
+        double goal = streetScale();
         double current = NativeMetroLayer.scale(probe.getLatitude(), camera.zoom);
         double zoom = Math.max(camera.zoom, Math.min(19, camera.zoom + Math.log(current / goal) / Math.log(2)));
         // With very large fonts there may be only a thin strip of map left.

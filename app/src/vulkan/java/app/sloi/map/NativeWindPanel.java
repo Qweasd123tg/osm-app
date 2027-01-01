@@ -379,6 +379,9 @@ final class NativeWindPanel {
             lineHeight(model.chip, 14, true, chipWidth - dp(47)) + dp(12));
         chipHeight = Math.min(dp(72), chipHeight);
 
+        if (!expanded) return new Geometry(chipWidth, chipHeight, width, 0, border,
+            bottom, side, 0, 0, 0, 0, 0, 0, false);
+
         int pad = width < dp(336) ? dp(12) : dp(16);
         boolean profile = model.profileShowing();
         boolean folded = model.folded();
@@ -432,11 +435,10 @@ final class NativeWindPanel {
         chipParams.leftMargin = dp(48);
         chipParams.topMargin = dp(16);
         chip.setVisibility(expanded || reserved ? View.GONE : View.VISIBLE);
-        position(chip, chipParams, dp(24), expanded);
-        if (chip instanceof SlintScene scene) scene.update(json(true, g), dark);
-        else ((AndroidChip)chip).present();
-
         if (!expanded) {
+            position(chip, chipParams, dp(24), false);
+            if (chip instanceof SlintScene scene) scene.update(json(true, g), dark);
+            else ((AndroidChip)chip).present();
             removeInspector();
             return;
         }

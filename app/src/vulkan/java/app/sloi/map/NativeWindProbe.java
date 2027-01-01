@@ -148,7 +148,7 @@ final class NativeWindProbe {
         } else if (solving && sample == null) {
             explanation = "Считаем поток у домов…";
         } else if (unresolved && sample == null) {
-            explanation = "Не хватает детализации\nПриблизьте карту или смените точку";
+            explanation = "Не хватает детализации\nВыберите точку подальше от стен";
             if (inspect) bearing = Double.NaN;
         } else if (sample == null || !Double.isFinite(sample.ratio()) || sample.ratio() < 0) {
             explanation = (reading.speed() < .25 ? "Очень слабый фоновый ветер" : "Только фоновый ветер")
@@ -175,7 +175,7 @@ final class NativeWindProbe {
             reference += "\nПорывы до " + amount(reading.gust());
 
         return new NativeWindPanel.Model(chip, title, explanation, reference, source,
-            bearing, band, manual ? Collections.emptyList() : hours(forecast));
+            bearing, band, manual || !inspect ? Collections.emptyList() : hours(forecast));
     }
 
     private static String exposure(double ratio) {

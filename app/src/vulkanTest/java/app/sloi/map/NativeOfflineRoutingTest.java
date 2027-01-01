@@ -77,16 +77,30 @@ public class NativeOfflineRoutingTest {
         NativeOffline.Area first = region("first",limits), second = region("second",limits);
         List<NativeOffline.Area> areas = Arrays.asList(first,second);
         OfflineBasemapStore.Bounds viewport = new OfflineBasemapStore.Bounds(30.312,59.924,30.34,59.944);
-        assertEquals("second",NativeOffline.chooseSource(areas,null,viewport,15,"second",false,Collections.emptySet()));
-        assertEquals("first",NativeOffline.chooseSource(areas,null,viewport,15,"second",true,Collections.singleton("second")));
+        assertEquals("second",NativeOffline.chooseSource(areas,null,viewport,15,30.326,59.934,"second",false,Collections.emptySet()));
+        assertEquals("first",NativeOffline.chooseSource(areas,null,viewport,15,30.326,59.934,"second",true,Collections.singleton("second")));
         OfflineBasemapStore.Bounds partial = new OfflineBasemapStore.Bounds(30.312,59.924,30.8,59.944);
         assertEquals(OfflineBasemapStore.METADATA_URL,
-            NativeOffline.chooseSource(areas,null,partial,15,"first",false,Collections.emptySet()));
-        assertEquals("first",NativeOffline.chooseSource(areas,null,partial,15,"first",true,Collections.emptySet()));
+            NativeOffline.chooseSource(areas,null,partial,15,30.556,59.934,"first",false,Collections.emptySet()));
+        assertEquals("first",NativeOffline.chooseSource(areas,null,partial,15,30.556,59.934,"first",true,Collections.emptySet()));
         NativeOffline.CityArea city = new NativeOffline.CityArea(null,
             new OfflineBasemapStore.Bounds(30.0,59.7,30.9,60.1),"city");
-        assertEquals("city",NativeOffline.chooseSource(areas,city,partial,15,"first",true,Collections.emptySet()));
-        assertEquals("first",NativeOffline.chooseSource(areas,city,partial,15,"city",true,Collections.singleton("city")));
+        assertEquals("city",NativeOffline.chooseSource(areas,city,partial,15,30.556,59.934,"first",true,Collections.emptySet()));
+        assertEquals("first",NativeOffline.chooseSource(areas,city,partial,15,30.556,59.934,"city",true,Collections.singleton("city")));
+    }
+
+    @Test public void offlineCitySliverDoesNotHideASavedMapUnderTheCamera() {
+        var view = new OfflineBasemapStore.Bounds(30.628,59.89,30.75,59.98);
+        var local = region("district", new OfflineBasemapStore.Bounds(30.651,59.93,30.663,59.94));
+        var other = region("east", new OfflineBasemapStore.Bounds(30.70,59.89,30.76,59.98));
+        var city = new NativeOffline.CityArea(null,
+            new OfflineBasemapStore.Bounds(29.8,59.7,30.630,60.1),"city");
+        for (var maps : List.of(List.of(local, other), List.of(other, local))) {
+            assertEquals("district", NativeOffline.chooseSource(maps,city,view,14,30.655,59.934,
+                "city",true,Collections.emptySet()));
+            assertEquals("city", NativeOffline.chooseSource(maps,city,view,14,30.629,59.934,
+                "district",true,Collections.emptySet()));
+        }
     }
 
     private static NativeOffline.Area region(String url, OfflineBasemapStore.Bounds bounds) {

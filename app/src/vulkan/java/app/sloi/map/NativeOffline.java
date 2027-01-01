@@ -232,17 +232,21 @@ final class NativeOffline {
     void cameraIdle() {
         if (closed || !mapReady) return;
         LatLngBounds view = map.getProjection().getVisibleRegion().latLngBounds;
-        double zoom = map.getCameraPosition().zoom;
+        var camera = map.getCameraPosition();
+        if (camera.target == null) return;
         OfflineBasemapStore.Bounds visible = bounds(view);
         CityArea city = cityArea;
         if (forceUrl != null && !validForced(city)) forceUrl = null;
-        applySource(forceUrl != null ? forceUrl : chooseSource(areas,city,visible,zoom,sourceUrl,!online || cityFallback,failedSources));
+        applySource(forceUrl != null ? forceUrl : chooseSource(areas,city,visible,camera.zoom,
+            camera.target.getLongitude(), camera.target.getLatitude(), sourceUrl,!online || cityFallback,failedSources));
     }
 
     static String chooseSource(List<Area> areas, CityArea city, OfflineBasemapStore.Bounds visible,
-            double zoom, String current, boolean offline, Set<String> failed) {
+            double zoom, double lon, double lat, String current, boolean offline, Set<String> failed) {
         int tileZoom = Math.max(0, Math.min(OfflineBasemapStore.MAX_ZOOM, (int)Math.floor(zoom)));
         Area match = null;
+        var centre = new OfflineBasemapStore.Bounds(lon,lat,lon,lat);
+        boolean centred = false;
         double nearest = 0;
         for (Area area : areas) {
             if (failed.contains(area.url)) continue;
@@ -255,10 +259,17 @@ final class NativeOffline {
             }
             double overlap = Math.max(0, Math.min(coverage.east, visible.east) - Math.max(coverage.west, visible.west))
                 * Math.max(0, Math.min(coverage.north, visible.north) - Math.max(coverage.south, visible.south));
-            if (overlap > nearest) { nearest = overlap; match = area; }
+            boolean atCentre = coverage.covers(centre);
+            if (nearest != Double.POSITIVE_INFINITY && overlap > 0
+                    && (atCentre != centred ? atCentre : overlap > nearest)) {
+                nearest = overlap;
+                match = area;
+                centred = atCentre;
+            }
         }
         if (match != null && nearest == Double.POSITIVE_INFINITY) return match.url;
-        if (offline && zoom >= 8 && city != null && !failed.contains(city.url) && cityContains(city.bounds, visible))
+        if (offline && zoom >= 8 && city != null && !failed.contains(city.url) && cityContains(city.bounds, visible)
+                && (!centred || city.bounds.covers(centre)))
             return city.url;
         if (offline && match != null) return match.url;
         return OfflineBasemapStore.METADATA_URL;

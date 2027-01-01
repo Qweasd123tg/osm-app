@@ -43,8 +43,64 @@ final class WindClassicParity {
 
     public static void main(String[] args) throws Exception {
         Case[] tests = new Gson().fromJson(Files.readString(Path.of(args[0])), Case[].class);
+        if (args.length == 3 && args[2].equals("snapshot")) {
+            try (var out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(Path.of(args[1]))))) {
+                for (Case test : tests) {
+                    var scene = raster(test.grid().grid(), test.buildings());
+                    Field volume = NativeWindClassic.solve(scene, test.from(), test.iterations());
+                    for (int z = 0; z < LEVEL_COUNT; z++) {
+                        for (float value : volume.eastLevels()[z]) out.writeInt(Float.floatToRawIntBits(value));
+                        for (float value : volume.southLevels()[z]) out.writeInt(Float.floatToRawIntBits(value));
+                    }
+                }
+            }
+            return;
+        }
+        if (args[1].equals("benchmark")) {
+            for (Case test : tests) if (test.name().equals("grid-192-37") || test.name().equals("grid-128-37"))
+                benchmark(test);
+            return;
+        }
         Path output = Path.of(args[1]);
         for (Case test : tests) writeCase(test, Files.createDirectory(output.resolve(test.name())));
+    }
+
+    // Keep the results observable even when a previous run is already hot.
+    private static volatile Object sink;
+
+    private static void benchmark(Case test) throws Exception {
+        Grid g = test.grid().grid();
+        List<Footprint> buildings = test.buildings();
+        var plan = new NativeWindViewport.Plan(g, true, test.iterations() == 18, 17);
+        var mode = NativeOutdoorWindField.Paths.STREAMLINES;
+        Scene scene = raster(g, buildings);
+        long[][] times = new long[3][30];
+        for (int i = -10; i < times[0].length; i++) {
+            double from = test.from() + (i & 1) * 100;
+            long start = System.nanoTime();
+            sink = NativeWindClassic.solve(scene, from, test.iterations());
+            long solved = System.nanoTime();
+            var builder = new NativeOutdoorWindField(NativeOutdoorWindField.Model.CLASSIC);
+            var ground = builder.build(plan, from, buildings, mode, 0);
+            long traced = System.nanoTime();
+            var upper = builder.build(plan, from, buildings, mode, 3);
+            if (builder.build(plan, from, buildings, mode, 0) != ground) throw new AssertionError("Lost street");
+            long back = System.nanoTime();
+            var repeated = builder.build(plan, from, buildings, mode, 3);
+            long end = System.nanoTime();
+            if (upper.volume() != repeated.volume() || repeated.level() != 3) throw new AssertionError("Lost volume");
+            sink = repeated;
+            if (i < 0) continue;
+            times[0][i] = solved - start;
+            times[1][i] = traced - solved;
+            times[2][i] = end - back;
+        }
+        String[] labels = {"solve", "fresh field with paths", "repeat height"};
+        for (int i = 0; i < labels.length; i++) {
+            Arrays.sort(times[i]);
+            System.out.printf(java.util.Locale.ROOT, "%dx%d (%d buildings) %s: p50 %.3f ms, p90 %.3f ms%n",
+                g.width(), g.height(), buildings.size(), labels[i], times[i][14] / 1e6, times[i][26] / 1e6);
+        }
     }
 
     private static void writeCase(Case test, Path output) throws Exception {

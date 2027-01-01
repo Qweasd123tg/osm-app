@@ -43,6 +43,9 @@ final class LabPath {
     private static final String EMPTY = "{\"type\":\"FeatureCollection\",\"features\":[]}";
     static final String ENDS = "trip-ends";
     static final String LINE_START="trip-line-start", LINE_FINISH="trip-line-finish";
+    private static final String BACKGROUND = "trip-background", LETTERS = "trip-letters";
+    static final String[] LAYERS = {BACKGROUND, RIDE, WALK, STOP_CIRCLE, STOP_NAMES, STOP_ICON,
+        NAVIGATION_STOP_NAMES, LINE_START, LINE_FINISH, ENDS, LETTERS};
     private static final float STOP_SIGN_ZOOM=15f;
     private static final String SHAPE = "trip-lines", POINTS = "trip-points", STATIONS = "trip-stations";
     private static final int LABEL_LIMIT=128;
@@ -78,7 +81,7 @@ final class LabPath {
         style.addSource(points);
         style.addSource(stations);
         String edge = dark ? "#101924" : "#ffffff";
-        style.addLayer(new LineLayer("trip-background", SHAPE).withFilter(neq(get("mode"),"line")).withProperties(
+        style.addLayer(new LineLayer(BACKGROUND, SHAPE).withFilter(neq(get("mode"),"line")).withProperties(
             lineColor(edge), lineWidth(9f), lineOpacity(.88f), lineCap("round"), lineJoin("round")));
         style.addLayer(new LineLayer(RIDE, SHAPE).withFilter(neq(get("mode"), "walk")).withProperties(
             lineColor(rideColor()), lineWidth(switchCase(eq(get("mode"),"line"),literal(3),literal(6))),
@@ -128,7 +131,7 @@ final class LabPath {
 
         style.addLayer(new CircleLayer(ENDS, POINTS).withProperties(
             circleRadius(12f), circleStrokeWidth(2f), circleStrokeColor(edge), circleColor(toColor(get("color")))));
-        style.addLayer(new SymbolLayer("trip-letters", POINTS).withProperties(
+        style.addLayer(new SymbolLayer(LETTERS, POINTS).withProperties(
             textField(get("name")), textFont(new String[]{"Noto Sans Bold"}), textSize(14f),
             textColor("#ffffff"), textAllowOverlap(true), textIgnorePlacement(true)));
         renderStations();

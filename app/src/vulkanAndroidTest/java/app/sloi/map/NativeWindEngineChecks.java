@@ -81,6 +81,7 @@ final class NativeWindEngineChecks {
             Plan shifted = cachedMovementAndOverlap(detail);
             pathsOnly(shifted);
             levelChanges(shifted);
+            overviewAndBack(shifted);
             chooseWhileLoading();
             detachAndClose(style, detail);
         } finally {
@@ -189,6 +190,12 @@ final class NativeWindEngineChecks {
             // The offline catalog may become ready while the initial visible
             // source is empty. A cold urban viewport still needs verification.
             engine.geometryChanged();
+            var deadline = NativeWindEngine.class.getDeclaredField("queuedAt");
+            deadline.setAccessible(true);
+            long first = deadline.getLong(engine);
+            check(first <= SystemClock.uptimeMillis(), "Cold request was debounced");
+            for (int k = 0; k < 50; k++) engine.tilesChanged("openmaptiles");
+            check(first == deadline.getLong(engine), "Tile burst postponed the initial solve");
             return null;
         });
         Result ready = awaitResult(detail, 270, before + 2);
@@ -518,6 +525,38 @@ final class NativeWindEngineChecks {
         quiet(street, before + 1, "Return to pedestrian level while another slice is being traced");
         check(ui(buildingReads::size) == reads, "A height change queried the map geometry again");
         log.append("Wind altitude supersession, over-roof profile, immediate Back and shared volume OK\n");
+    }
+
+    private void overviewAndBack(Plan local) throws Exception {
+        int before = count();
+        Result street = ui(engine::result);
+        Plan overview = plan(local.grid().lon(), false, false);
+        ui(() -> { engine.request(overview, 270); return null; });
+        Result regional = awaitResult(overview, 270, before + 1);
+        check(!regional.local() && regional.column(local.grid().lon(), 0) == null,
+            "Overview leaked a street measurement");
+        ui(() -> { engine.request(local, 270); return null; });
+        Result restored = awaitResult(local, 270, before + 2);
+        check(restored.volume() == street.volume() && restored.trails() == street.trails(),
+            "Overview evicted the street volume or its paths");
+        ui(() -> { engine.request(overview, 270); return null; });
+        Result again = awaitResult(overview, 270, before + 3);
+        ui(() -> {
+            List<Feature> full = buildings;
+            afterEmission = () -> { buildings = full; engine.tilesChanged("openmaptiles"); };
+            // A nonempty replacement still loses a previously confirmed wall.
+            buildings = Collections.singletonList(building(local.grid().lon() + .0008));
+            engine.request(local, 270);
+            return null;
+        });
+        Result recovered = awaitResult(local, 270, before + 5);
+        ui(() -> {
+            Emission first = emissions.get(before + 3);
+            check(first.calculating() && first.result() == again && recovered.volume() == street.volume(),
+                "Overview forgot confirmed buildings or exposed an unverified replacement");
+            return null;
+        });
+        log.append("Wind overview and return preserve confirmed street geometry and paths OK\n");
     }
 
     private void chooseWhileLoading() throws Exception {

@@ -68,12 +68,34 @@
       else pendingCamera = null;
     }
 
-    function updateCamera(pose, event, force = false) {
+    function midpoint([a, b]) {
+      const { left, top, width, height } = pair.bounds;
+      return {
+        x: ((a.x + b.x) / 2 - left) * map.transform.width / width,
+        y: ((a.y + b.y) / 2 - top) * map.transform.height / height,
+      };
+    }
+
+    function updateCamera(pose, event, previous, points) {
       const current = cameraPose();
       if (pose.zoom === current.zoom && pose.pitch === current.pitch
         && !angleDelta(pose.bearing - current.bearing)) return;
-      pendingCamera = { pose, event };
-      if (force) { finishCamera(); return; }
+      let transform = pendingCamera?.transform;
+      // After pinch activation, float32 touch coordinates can produce tiny
+      // zoom deltas on a pure turn. Ignore span noise only for the pivot.
+      if (pose.zoom !== current.zoom && Math.abs(distance(...points) - distance(...previous)) > .001) {
+        // Only scaling follows the fingers. Project from the queued pose, not
+        // the last paint, so turns, tilts and world limits survive a burst.
+        transform ??= map.transform.clone();
+        if (pendingCamera) Object.assign(transform, current);
+        const anchor = transform.pointLocation(midpoint(previous));
+        transform.zoom = pose.zoom;
+        transform.bearing = pose.bearing;
+        transform.setLocationAtPoint(anchor, midpoint(points));
+        pose.center = transform.center;
+        pose.zoom = transform.zoom;
+      }
+      pendingCamera = { pose, event, transform };
       if (cameraFrame !== null) return;
       // Respond to the first sample immediately. When input outruns the
       // display, combine subsequent samples into the next camera update.
@@ -131,6 +153,7 @@
       zoom.touchstart(event, mapPoints(points), Array.from(touches));
       pair = {
         rotate, zoom,
+        bounds: canvas.getBoundingClientRect(),
         points,
         previous: points,
         distance: Math.max(1, distance(...points)),
@@ -220,13 +243,17 @@
         else if (pair.zoom.isActive() || pair.rotate.isActive()) pair.mode = "transform";
       }
       if (pair.mode === "transform") {
-        const stepDistance = Math.max(1, distance(...previous));
-        const stableSpan = Math.abs(separation - stepDistance) < 6;
-        const stableAngle = Math.min(separation, stepDistance)
-          * Math.abs(angleDelta(angle(...points) - angle(...previous))) * Math.PI / 180 < 6;
+        const travel = (step[0].y + step[1].y) / 2;
+        if (!pair.verticalSamples || travel * pair.verticalTravel < 0) {
+          pair.pitchDistance = Math.max(1, distance(...previous));
+          pair.pitchAngle = angle(...previous);
+          pair.verticalSamples = 0;
+          pair.verticalTravel = 0;
+        }
+        const stableSpan = Math.abs(separation - pair.pitchDistance) < 6;
+        const stableAngle = Math.min(separation, pair.pitchDistance)
+          * Math.abs(angleDelta(angle(...points) - pair.pitchAngle)) * Math.PI / 180 < 6;
         if (coherentVertical(step, .5) && stableSpan && stableAngle) {
-          const travel = (step[0].y + step[1].y) / 2;
-          if (travel * pair.verticalTravel < 0) { pair.verticalSamples = 0; pair.verticalTravel = 0; }
           pair.verticalSamples++;
           pair.verticalTravel += travel;
         } else { pair.verticalSamples = 0; pair.verticalTravel = 0; }
@@ -251,19 +278,9 @@
         const pitchTravel = (points[0].y + points[1].y) / 2 - pair.pitchOriginY;
         updateCamera({ ...cameraPose(), pitch: clamp(pair.pitch - pitchTravel * .45, map.getMinPitch(), map.getMaxPitch()) }, event);
       } else if (pair.mode === "transform" && (zoomChange || rotationChange)) {
-        // Apply both deltas in one camera update, around the fixed map centre.
         const current = cameraPose();
         const zoom = clamp(current.zoom + zoomChange, map.getMinZoom(), map.getMaxZoom());
-        // At the world edges or minimum usable viewport zoom, MapLibre may
-        // constrain both zoom and centre. Commit those samples one by one to
-        // preserve its constraints when the user's gesture reverses direction.
-        let force = false;
-        if (cameraFrame !== null) {
-          const center = map.getCenter();
-          const constrained = map.transform.getConstrained(center, zoom);
-          force = constrained.zoom !== zoom || constrained.center.lng !== center.lng || constrained.center.lat !== center.lat;
-        }
-        updateCamera({ ...current, zoom, bearing: current.bearing + rotationChange }, event, force);
+        updateCamera({ ...current, zoom, bearing: current.bearing + rotationChange }, event, previous, points);
       }
     }
 
@@ -273,7 +290,8 @@
       // Android may predict/resample touchmove beyond the last actual sample.
       // Pointer-up includes the real final coordinates for both the remaining
       // and released fingers; reconcile before discarding the captured pair.
-      const completing = pair && (!blocked || pair.releasing);
+      // Only near-simultaneous releases can correct the first raw sample.
+      const completing = pair && (!blocked || event.timeStamp - pair.releasedAt <= 100);
       if (completing) {
         const ended = pair.releasePoints || new Map();
         const released = pair.releasedIds || new Set();
@@ -296,7 +314,7 @@
         // The surviving touch can still contain a predicted position. Retain
         // only the final correction until its own raw changedTouch arrives.
         // Any new start/move discards this snapshot and stays fully blocked.
-        if (completing) pair.releasing = true;
+        if (completing) pair.releasedAt = event.timeStamp;
         else pair = null;
       }
     }

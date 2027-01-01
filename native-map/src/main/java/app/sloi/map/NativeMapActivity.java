@@ -309,7 +309,7 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         drawSelectedPlace();
         updateMapControls();
     }
-    void clearMapPlace() { selectMapPlace(null); }
+    void clearMapPlace() { if (mapPlace != null) selectMapPlace(null); }
     void placeCardHeight(int heightPx) { controls.placeCardHeight(heightPx); }
 
     private void attachSelectedPlace(Style style) {
@@ -385,8 +385,10 @@ public final class NativeMapActivity extends Activity implements LabControls.Act
         int bottom = Math.max(0,Math.min(covered,view.getHeight()-Math.round(96*density)));
         int right = Math.min(Math.round(64*density),view.getWidth()/4);
         CameraPosition camera = map.getCameraPosition();
-        var target = CameraUpdateFactory.newCameraPosition(new CameraPosition.Builder(camera)
-            .target(point).zoom(Math.max(16.25,camera.zoom)).padding(0,0,right,bottom).build());
+        double zoom = Math.max(16.25,camera.zoom);
+        var center = LabStopFocus.center(point.getLatitude(),point.getLongitude(),zoom,camera.tilt,
+                camera.bearing,density,view.getHeight(),right,bottom);
+        var target = centerPoint(map,new LatLng(center.latitude(),center.longitude()),zoom);
         if (android.animation.ValueAnimator.areAnimatorsEnabled()) map.easeCamera(target,400);
         else map.moveCamera(target);
     }

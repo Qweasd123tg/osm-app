@@ -157,7 +157,9 @@ public class NativeWindProbeTest {
 
         var invalidZone = new NativeWindForecast.Snapshot(hour, rows, 0,
             "Unknown/Zone", 19800, false, false, false);
-        var fallback = NativeWindProbe.model(reading, null, null, false, invalidZone, false, false, 0, false);
+        var chip = NativeWindProbe.model(reading, null, null, false, invalidZone, false, false, 0, false);
+        assertTrue(chip.hours().isEmpty());
+        var fallback = NativeWindProbe.model(reading, null, null, false, invalidZone, false, false, 0, true);
         assertEquals("18:30", fallback.hours().get(1).label());
         assertTrue(fallback.hours().get(0).selected());
         var manual = NativeWindProbe.model(reading, null, null, true, forecast, false, false, 0, false);

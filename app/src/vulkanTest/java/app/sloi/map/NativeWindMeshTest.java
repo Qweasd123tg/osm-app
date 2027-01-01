@@ -304,6 +304,7 @@ public final class NativeWindMeshTest {
         var panel = NativeWindProbe.model(WIND, null, null, true, null, true, false, 0, true, true);
         assertFalse(panel.detail().contains("м/с"));
         assertTrue(panel.detail().contains("детализации"));
+        assertFalse(panel.detail().contains("Приблизьте")); // Zoom no longer refines the street grid.
         assertTrue(Double.isNaN(panel.bearing()));
     }
 
@@ -316,6 +317,24 @@ public final class NativeWindMeshTest {
             var frame = draw(mesh, result, camera, WIND, NativeWindMesh.Mode.FLOW, false, false, true, 17);
             assertTrue(frame.visibleTriangles > 100);
             assertTrue(frame.maxAlpha > 100);
+        }
+    }
+
+    @Test public void speedTintPreservesEveryQuantizedSpeedAndBorderInBothThemes() {
+        int w = 276, h = 19;
+        byte[] ratios = new byte[w * h];
+        for (int i = 0; i < ratios.length; i++) ratios[i] = (byte) (i % w);
+        for (boolean dark : new boolean[]{false, true}) {
+            int[] actual = NativeWindSurface.pixels(ratios, w, h, dark);
+            for (int i = 0; i < ratios.length; i++) {
+                int value = ratios[i] & 255;
+                double speed = (value - 1) / 127.;
+                int x = i % w, y = i / w;
+                int edge = Math.min(Math.min(x, w - 1 - x), Math.min(y, h - 1 - y));
+                double strength = speed < 1 ? .21 + .16 * speed : .37 + .16 * Math.min(1, (speed - 1) / .6);
+                int alpha = (int) Math.round(255 * strength * Math.min(1, edge * .13));
+                assertEquals(value == 0 ? 0 : alpha << 24 | NativeWindMesh.color(speed, dark), actual[i]);
+            }
         }
     }
 

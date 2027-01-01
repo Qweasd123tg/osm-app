@@ -14,6 +14,9 @@ import org.maplibre.android.maps.UiSettings;
 
 import java.util.function.Consumer;
 
+import app.sloi.map.NativePairGesture.Mercator;
+import app.sloi.map.NativePairGesture.Pose;
+
 /**
  * Owns MapView's two-finger gesture while all ordinary single-finger gestures
  * retain the MapLibre recognizers, including kinetic panning and quick zoom.
@@ -55,10 +58,12 @@ final class NativeMapGestures implements View.OnTouchListener {
     private boolean captured;
     private boolean blocked;
     private boolean releasing;
+    private long releasedAt;
     private boolean scheduled;
     private NativePairGesture pair;
     private NativePairGesture.Point releasedPoint;
-    private NativePairGesture.Pose pending;
+    private record Pending(Pose pose, Mercator target) {}
+    private Pending pending;
     private CameraPosition lastCommitted;
 
     NativeMapGestures(NativeMapActivity activity, MapLibreMap map) {
@@ -164,7 +169,10 @@ final class NativeMapGestures implements View.OnTouchListener {
             pair = null;
         }
         if (action == MotionEvent.ACTION_UP) {
-            if (releasing && pair != null && releasedPoint != null) {
+            // Android can supply the raw position of the second finger a
+            // frame later. A late lift with no intervening MOVE is no longer
+            // a resampling correction; don't combine it with a stale contact.
+            if (releasing && pair != null && releasedPoint != null && event.getEventTime() - releasedAt <= 100) {
                 NativePairGesture.Point survivor = find(event, otherId(releasedPoint.id()));
                 if (survivor != null) update(releasedPoint, survivor, true);
             }
@@ -178,6 +186,7 @@ final class NativeMapGestures implements View.OnTouchListener {
                 if (a != null && b != null) {
                     update(a, b, true);
                     releasedPoint = point(event, event.getActionIndex());
+                    releasedAt = event.getEventTime();
                     releasing = true;
                 }
             }
@@ -199,7 +208,7 @@ final class NativeMapGestures implements View.OnTouchListener {
 
         if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_MOVE) {
             if (pair == null) {
-                pair = NativePairGesture.start(point(event, 0), point(event, 1), pose());
+                pair = NativePairGesture.start(point(event, 0), point(event, 1), pose(camera()));
             } else {
                 NativePairGesture.Point a = find(event, pair.firstId());
                 NativePairGesture.Point b = find(event, pair.secondId());
@@ -283,7 +292,7 @@ final class NativeMapGestures implements View.OnTouchListener {
         return index < 0 ? null : point(event, index);
     }
 
-    private NativePairGesture.Pose pose() {
+    private CameraPosition camera() {
         CameraPosition current = map.getCameraPosition();
         if (lastCommitted != null && !sameCamera(current, lastCommitted)) {
             // A route/GPS/sheet action or another camera owner superseded our
@@ -291,7 +300,11 @@ final class NativeMapGestures implements View.OnTouchListener {
             pending = null;
             lastCommitted = current;
         }
-        return pending == null ? new NativePairGesture.Pose(current.zoom, current.bearing, current.tilt) : pending;
+        return current;
+    }
+
+    private Pose pose(CameraPosition camera) {
+        return pending == null ? new Pose(camera.zoom, camera.bearing, camera.tilt) : pending.pose;
     }
 
     private static boolean sameCamera(CameraPosition a, CameraPosition b) {
@@ -304,23 +317,41 @@ final class NativeMapGestures implements View.OnTouchListener {
     }
 
     private void update(NativePairGesture.Point a, NativePairGesture.Point b, boolean finalSample) {
-        NativePairGesture.Pose current = pose();
+        CameraPosition camera = camera();
+        Pose current = pose(camera);
         NativePairGesture.Limits limits = new NativePairGesture.Limits(map.getMinZoomLevel(), map.getMaxZoomLevel(),
                 map.getMinPitch(), map.getMaxPitch(), ui.isZoomGesturesEnabled(), ui.isRotateGesturesEnabled(),
                 ui.isTiltGesturesEnabled());
-        NativePairGesture.Pose next = pair.update(a, b, current, limits, finalSample);
+        Pose next = pair.update(a, b, current, limits, finalSample);
         if (next.zoom() == current.zoom() && next.pitch() == current.pitch()
                 && NativePairGesture.angleDelta(next.bearing() - current.bearing()) == 0) return;
 
-        pending = next;
+        NativePairGesture.Pinch pinch = pair.pinch();
+        if (pinch != null && current.pitch() != camera.tilt) {
+            // The SDK must project both midpoints at the last pitch of the tilt.
+            commitCamera();
+            camera = camera();
+        }
+        Mercator target = pending == null ? null : pending.target;
+        if (pinch != null && camera.target != null) {
+            Mercator center = Mercator.project(camera.target.getLongitude(), camera.target.getLatitude());
+            if (center != null) {
+                // Both samples use the live projection, even if several transforms
+                // are queued. Reconstruct each offset at its own zoom and bearing.
+                Mercator from = offset(camera, center, current, pinch.fromX(), pinch.fromY());
+                Mercator to = offset(camera, center, next, pinch.toX(), pinch.toY());
+                if (from != null && to != null) target = (target == null ? center : target).anchored(from, to);
+            }
+        }
+        pending = new Pending(next, target);
         // The initial update is immediate. Combine subsequent input events into
         // the next display frame. Near world edges every intermediate camera
         // step may clamp its center or zoom, so commit individually there.
-        CameraPosition camera = map.getCameraPosition();
         double density = view.getResources().getDisplayMetrics().density;
         double viewMinimum = Math.log(Math.max(view.getWidth(), view.getHeight()) / density / 512) / Math.log(2);
         boolean nearMinimum = next.zoom() < Math.max(map.getMinZoomLevel(), viewMinimum) + 1;
-        boolean nearPole = camera.target != null && Math.abs(camera.target.getLatitude()) > 75;
+        boolean nearPole = camera.target != null && Math.abs(camera.target.getLatitude()) > 75
+                || target != null && Math.abs(target.latitude()) > 75;
         if (finalSample || nearMinimum || nearPole) {
             finishCamera();
         } else if (!scheduled) {
@@ -328,6 +359,19 @@ final class NativeMapGestures implements View.OnTouchListener {
             commitCamera();
             view.postOnAnimation(frame);
         }
+    }
+
+    private Mercator offset(CameraPosition camera, Mercator center, Pose pose, double x, double y) {
+        float density = view.getResources().getDisplayMetrics().density;
+        LatLng point;
+        try {
+            point = map.getProjection().fromScreenLocation(new PointF((float) (x * density), (float) (y * density)));
+        } catch (IllegalArgumentException outsideProjection) {
+            return null;
+        }
+        if (point == null) return null;
+        Mercator ground = Mercator.project(point.getLongitude(), point.getLatitude());
+        return ground == null ? null : ground.offsetFrom(center, pose.zoom() - camera.zoom, pose.bearing() - camera.bearing);
     }
 
     private void onFrame() {
@@ -349,15 +393,15 @@ final class NativeMapGestures implements View.OnTouchListener {
 
     private void commitCamera() {
         if (pending == null) return;
-        NativePairGesture.Pose next = pose();
-        boolean valid = pending != null;
+        CameraPosition current = camera();
+        Pending update = pending;
         pending = null;
-        if (!valid || !view.isAttachedToWindow()) return;
-        CameraPosition current = map.getCameraPosition();
-        // Camera position keeps its target and padding. Thus rotated or scaled
-        // map content keeps the same geographic center even on tilted maps.
-        map.moveCamera(CameraUpdateFactory.newCameraPosition(new CameraPosition.Builder(current)
-                .zoom(next.zoom()).tilt(next.pitch()).bearing(next.bearing()).build()));
+        if (update == null || !view.isAttachedToWindow()) return;
+        Pose next = update.pose;
+        CameraPosition.Builder builder = new CameraPosition.Builder(current)
+                .zoom(next.zoom()).tilt(next.pitch()).bearing(next.bearing());
+        if (update.target != null) builder.target(new LatLng(update.target.latitude(), update.target.x()));
+        map.moveCamera(CameraUpdateFactory.newCameraPosition(builder.build()));
         lastCommitted = map.getCameraPosition();
     }
 

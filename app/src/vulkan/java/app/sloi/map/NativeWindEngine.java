@@ -35,6 +35,9 @@ final class NativeWindEngine {
     });
     private final Runnable rebuild = this::submit;
     private NativeOutdoorWindField cache = new NativeOutdoorWindField(NativeOutdoorWindField.Model.CLASSIC);
+    // Uniform overview trajectories must not evict an expensive street
+    // volume when the user briefly zooms out of the neighbourhood.
+    private NativeOutdoorWindField overview = new NativeOutdoorWindField(cache.model);
     private Future<?> job;
     private AtomicInteger levelChoice;
     private int ticket, revision, movementEpoch;
@@ -42,7 +45,8 @@ final class NativeWindEngine {
     private Style style;
     private List<Feature> streets;
     private Result result, street;
-    private boolean closed, queued, moving;
+    private boolean closed, moving;
+    private long queuedAt = Long.MAX_VALUE;
     private Selection accepted;
     private Plan acceptedPlan;
     private int acceptedRevision;
@@ -91,6 +95,10 @@ final class NativeWindEngine {
     void tilesChanged(String source) {
         if (closed || style == null || !SOURCE.equals(source)) return;
         releaseStreets();
+        // A fully installed district wins over visible vector tiles. Its
+        // geometry is invalidated separately by geometryChanged().
+        if (!refreshLocal && pending != null && accepted != null && accepted.completeLocal()
+                && sameDomain(pending.plan, acceptedPlan)) return;
         revision++;
         if (pending != null && pending.plan.detail()) {
             pending = pending.atRevision(revision);
@@ -98,8 +106,7 @@ final class NativeWindEngine {
                 // New tiles can complete a previously incomplete observation
                 // early. A burst of notifications cannot push verification
                 // past the candidate's existing confirmation deadline.
-                long delay = candidate == null ? 190 : Math.min(190, candidate.remaining(SystemClock.uptimeMillis()));
-                schedule(delay);
+                schedule(candidate == null ? 190 : Math.min(40, candidate.remaining(SystemClock.uptimeMillis())));
             }
         }
     }
@@ -126,10 +133,7 @@ final class NativeWindEngine {
             movementEpoch++;
             candidate = null;
             releaseStreets();
-            if (queued) {
-                main.removeCallbacks(rebuild);
-                queued = false;
-            }
+            unschedule();
         } else if (pending != null && pending.plan.detail()
                 && (accepted == null || !accepted.completeLocal() || !sameDomain(pending.plan, acceptedPlan))) {
             // Cached visible tiles can change during a gesture without a new
@@ -162,6 +166,10 @@ final class NativeWindEngine {
             return;
         }
         if (newFlow) {
+            // An overview may change the visible tiles even without EndParse.
+            // Re-read on return, but keep the last confirmed street outlines
+            // so that a temporarily missing building is still protected.
+            if (!plan.detail() && pending != null && pending.plan.detail()) revision++;
             cancelJob();
             candidate = null;
         }
@@ -176,17 +184,23 @@ final class NativeWindEngine {
             result = street;
             displayed = next.atRevision(displayed.revision);
         }
-        if (job == null && !queued && !moving && !pending.equals(displayed)) {
-            boolean slice = displayed != null && displayed.level != next.level
-                && displayed.plan.equals(plan) && displayed.from == from;
-            schedule(slice ? 0 : newFlow ? 40 : 140);
-        }
+        // request() is already gated by settled camera / pair release. Post
+        // once to coalesce this UI turn, not an extra 40–140 ms debounce.
+        if (!calculating() && !moving && !pending.equals(displayed)) schedule(0);
     }
 
     private void schedule(long delay) {
-        main.removeCallbacks(rebuild);
-        main.postDelayed(rebuild, delay);
-        queued = true;
+        long at = SystemClock.uptimeMillis() + delay;
+        // Repeated EndParse notifications must never starve a queued solve.
+        if (at >= queuedAt) return;
+        unschedule();
+        main.postAtTime(rebuild, at);
+        queuedAt = at;
+    }
+
+    private void unschedule() {
+        if (queuedAt != Long.MAX_VALUE) main.removeCallbacks(rebuild);
+        queuedAt = Long.MAX_VALUE;
     }
 
     private static boolean sameDomain(Plan a, Plan b) {
@@ -211,7 +225,7 @@ final class NativeWindEngine {
     boolean streetsReady() { return streets != null; }
 
     private void submit() {
-        queued = false;
+        queuedAt = Long.MAX_VALUE;
         Request task = pending;
         if (closed || style == null || task == null || job != null || moving || task.equals(displayed)) return;
         // The SDK requires querying map sources on the UI thread. All clipping, indexing,
@@ -219,13 +233,14 @@ final class NativeWindEngine {
         Selection known = accepted;
         Plan knownPlan = acceptedPlan;
         Selection previous = sameDomain(task.plan, knownPlan) ? known : null;
-        boolean sameSource = previous != null && acceptedRevision == task.revision && !refreshLocal;
+        boolean sameSource = previous != null && !refreshLocal
+            && (previous.completeLocal() || acceptedRevision == task.revision);
         List<Feature> tiles = task.plan.detail() && !sameSource
             ? source.read(style, "building") : Collections.emptyList();
         long readAt = SystemClock.uptimeMillis();
         int motion = movementEpoch;
         int stamp = ++ticket;
-        var field = cache;
+        var field = task.plan.detail() ? cache : overview;
         Candidate suspect = candidate;
         boolean explicit = refreshLocal && task.plan.detail();
         Result reusable = previous != null && task.sameFlow(displayed) ? result : null;
@@ -284,7 +299,7 @@ final class NativeWindEngine {
         if (!task.sameFlow(pending)) {
             // Verification or a failed source read may return before the
             // worker consumed a changed height. Retry the latest request.
-            if (!moving && !queued && pending != null && !pending.equals(displayed)) schedule(0);
+            if (!moving && pending != null && !pending.equals(displayed)) schedule(0);
             return;
         }
         failed = observation == null && task.equals(pending);
@@ -309,10 +324,12 @@ final class NativeWindEngine {
                 candidate = moving ? null : observation.verification;
             } else {
                 candidate = null;
-                accepted = observation.selection;
-                acceptedPlan = task.plan;
-                acceptedRevision = task.revision;
-                if (task.plan.detail()) refreshLocal = false;
+                if (task.plan.detail()) {
+                    accepted = observation.selection;
+                    acceptedPlan = task.plan;
+                    acceptedRevision = task.revision;
+                    refreshLocal = false;
+                }
                 displayed = task;
                 result = observation.data;
                 if (result.level() == 0) street = result;
@@ -323,21 +340,20 @@ final class NativeWindEngine {
                     street = null;
             }
         }
-        if (!task.equals(pending) && !moving && !queued) schedule(70);
+        if (!task.equals(pending) && !moving && !calculating()) schedule(70);
         // A gesture may interrupt verification after reading a candidate. Its
         // next idle request observes the current tiles and starts the window again.
         changed.run();
     }
 
     Result result() { return result; }
-    boolean calculating() { return queued || job != null; }
+    boolean calculating() { return queuedAt != Long.MAX_VALUE || job != null; }
     boolean failed() { return failed; }
 
     private void cancelJob() {
         ticket++;
         levelChoice = null;
-        main.removeCallbacks(rebuild);
-        queued = false;
+        unschedule();
         if (job != null) job.cancel(true);
         job = null;
     }
@@ -366,6 +382,7 @@ final class NativeWindEngine {
         pending = displayed = null;
         street = result = null;
         cache = new NativeOutdoorWindField(model);
+        overview = new NativeOutdoorWindField(model);
         accepted = null;
         acceptedPlan = null;
         candidate = null;
